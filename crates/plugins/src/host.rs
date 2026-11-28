@@ -793,6 +793,12 @@ enum TrapPath {
     /// A re-read the admin makes of a declaration it already holds: a resource trap only evicts; the caller keeps
     /// the answer from load.
     Refresh,
+    /// Rendering part of a page for a reader (a filter point such as a plugin section, or a plugin block): a
+    /// resource trap evicts and marks the plugin degraded, and is not a strike. A render has the ordinary 2 s
+    /// ceiling, so a busy database or a burst of page views makes a few renders slow without anything being wrong;
+    /// counting them disabled the plugin for the whole site (vyasa-docs on krishiv.ai, 2026-11-28). The page shows
+    /// the section as unresolved meanwhile.
+    Render,
 }
 
 /// True for a trap that says the call was too slow or too hungry, not that the plugin's code is broken: the epoch
@@ -1229,6 +1235,19 @@ impl WasmtimeHost {
             self.evict(plugin_id).await;
             return;
         }
+        if is_resource_trap(trap) && path == TrapPath::Render {
+            // A slow render of one page must not switch the plugin off for every page: evict so the next call
+            // starts clean, and say so on the plugins page, without a strike.
+            self.evict(plugin_id).await;
+            self.repo
+                .mark_degraded(
+                    plugin_id,
+                    &format!("{reason} (a page render; the plugin stays on)"),
+                )
+                .await
+                .ok();
+            return;
+        }
         if is_resource_trap(trap) {
             let strikes = {
                 let mut all = self
@@ -1337,6 +1356,69 @@ mod refresh_trap_tests {
             host.on_trap(row.id, &trap(t), "hook: slow", TrapPath::Call)
                 .await;
         }
+        let now = repo
+            .list()
+            .await
+            .expect("list")
+            .into_iter()
+            .find(|p| p.id == row.id)
+            .expect("row");
+        assert!(!now.enabled);
+        assert_eq!(now.status, "errored");
+    }
+
+    #[tokio::test]
+    async fn slow_page_renders_never_disable_the_plugin_and_say_so() {
+        let db = TestDb::new().await;
+        let repo = PluginsRepo::new(db.pool().clone());
+        let row = crate::lifecycle::install(
+            &repo,
+            "sections",
+            "1.0.0",
+            b"\0asm",
+            "aaa",
+            &serde_json::json!([]),
+        )
+        .await
+        .expect("install");
+        repo.set_enabled(row.id, true).await.expect("enable");
+        repo.set_status(row.id, "loaded").await.expect("status");
+        let host = WasmtimeHost::new(repo.clone()).expect("engine");
+        for _ in 0..(STRIKE_LIMIT + 2) {
+            host.on_trap(
+                row.id,
+                &trap(wasmtime::Trap::Interrupt),
+                "filter-at render-section: slow",
+                TrapPath::Render,
+            )
+            .await;
+        }
+        let now = repo
+            .list()
+            .await
+            .expect("list")
+            .into_iter()
+            .find(|p| p.id == row.id)
+            .expect("row");
+        assert!(now.enabled, "slow renders must not disable the plugin");
+        assert_eq!(now.status, "degraded");
+        assert!(
+            now.status_reason.contains("a page render"),
+            "{}",
+            now.status_reason
+        );
+        assert!(
+            host.strikes.lock().expect("strikes").get(&row.id).is_none(),
+            "nor record a strike"
+        );
+        // A code trap in a render is still a broken plugin.
+        host.on_trap(
+            row.id,
+            &trap(wasmtime::Trap::UnreachableCodeReached),
+            "filter-at render-section",
+            TrapPath::Render,
+        )
+        .await;
         let now = repo
             .list()
             .await
@@ -1690,7 +1772,7 @@ impl WasmtimeHost {
             Ok(Err(message)) => V2Outcome::Failed(message),
             Err(trap) => {
                 let msg = Self::trap_reason(&trap);
-                self.on_trap(plugin_id, &trap, &msg, TrapPath::Call).await;
+                self.on_trap(plugin_id, &trap, &msg, TrapPath::Render).await;
                 V2Outcome::Failed(msg)
             }
         }
@@ -1829,7 +1911,7 @@ impl WasmtimeHost {
             Ok(out) => V2Outcome::Ok(out),
             Err(trap) => {
                 let msg = format!("filter-at {point}: {}", Self::trap_reason(&trap));
-                self.on_trap(plugin_id, &trap, &msg, TrapPath::Call).await;
+                self.on_trap(plugin_id, &trap, &msg, TrapPath::Render).await;
                 V2Outcome::Failed(msg)
             }
         }
