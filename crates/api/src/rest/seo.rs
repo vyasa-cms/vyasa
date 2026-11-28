@@ -1,7 +1,7 @@
 //! REST surface of the SEO helpers: redirects, an entry's signals, and
 //! outbound link checks.
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::Json;
 use serde::Deserialize;
@@ -13,12 +13,34 @@ use crate::policy;
 use crate::seo::{self, LinkCheck, Redirect, SeoSignals};
 use crate::state::AppState;
 
-/// `GET /api/v1/redirects` — every redirect, newest first.
+/// Paging for the redirect list.
+#[derive(Deserialize, utoipa::IntoParams, Default)]
+pub struct ListRedirectsQuery {
+    /// Page size, 1 to 500 (default 500).
+    pub limit: Option<i64>,
+    /// Rows to skip (default 0).
+    pub offset: Option<i64>,
+}
+
+/// `GET /api/v1/redirects` — one page of redirects, newest first; the
+/// `x-total-count` header says how many there are in all.
 #[utoipa::path(get, path = "/api/v1/redirects", tag = "seo",
     security(("session_cookie" = [])),
-    responses((status = 200, description = "Redirects", body = [Redirect])))]
-pub async fn list_redirects(State(state): State<AppState>) -> ApiResult<Json<Vec<Redirect>>> {
-    Ok(Json(seo::list_redirects(&state.pool).await?))
+    params(ListRedirectsQuery),
+    responses((status = 200, description = "Redirects; `x-total-count` is the total", body = [Redirect])))]
+pub async fn list_redirects(
+    State(state): State<AppState>,
+    Query(query): Query<ListRedirectsQuery>,
+) -> ApiResult<(axum::http::HeaderMap, Json<Vec<Redirect>>)> {
+    let (rows, total) = seo::list_redirects(
+        &state.pool,
+        query.limit.unwrap_or(seo::REDIRECTS_PAGE_MAX),
+        query.offset.unwrap_or(0),
+    )
+    .await?;
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert("x-total-count", total.into());
+    Ok((headers, Json(rows)))
 }
 
 /// A redirect to write.
