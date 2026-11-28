@@ -573,22 +573,37 @@ async fn every_docs_section_renders_a_three_thousand_page_site_well_inside_the_l
             match out {
                 V2Outcome::Ok(html) => {
                     if kind == "docs/sidebar" {
-                        assert!(html.contains("aria-current"), "{}", &html[..html.len().min(400)]);
+                        assert!(
+                            html.contains("aria-current"),
+                            "{}",
+                            &html[..html.len().min(400)]
+                        );
                     }
                 }
-                other => panic!("{kind}: {}", match other {
-                    V2Outcome::Failed(r) => r,
-                    _ => "unsupported".to_owned(),
-                }),
+                other => panic!(
+                    "{kind}: {}",
+                    match other {
+                        V2Outcome::Failed(r) => r,
+                        _ => "unsupported".to_owned(),
+                    }
+                ),
             }
         }
         times.sort();
-        report.push(format!("{kind} {:?} (payload {} KB)", times[1], payload.len() / 1024));
+        report.push(format!(
+            "{kind} {:?} (payload {} KB)",
+            times[1],
+            payload.len() / 1024
+        ));
         assert!(
             times[1] < std::time::Duration::from_millis(200),
             "{kind}: median {:?} of {times:?}",
             times[1]
         );
     }
-    eprintln!("render-section on {} pages: {}", tree.len(), report.join("; "));
+    eprintln!(
+        "render-section on {} pages: {}",
+        tree.len(),
+        report.join("; ")
+    );
 }

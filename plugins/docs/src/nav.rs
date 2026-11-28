@@ -197,7 +197,7 @@ pub fn page_of(payload: &Payload<'_>, whole: bool) -> Option<Page> {
         .ancestors
         .as_ref()?
         .iter()
-        .map(|a| a.to_string())
+        .map(ToString::to_string)
         .collect();
     let raw = &ctx.tree;
     let by_id: HashMap<&str, usize> = raw
@@ -243,9 +243,16 @@ pub fn page_of(payload: &Payload<'_>, whole: bool) -> Option<Page> {
         }
         // Without a nav root the sidebar lists the top-level pages that are
         // not versions or sections, and everything under them.
-        root.is_none() && cur.is_none() && !flag(last, |f| f.version_root) && !flag(last, |f| f.section_root)
+        root.is_none()
+            && cur.is_none()
+            && !flag(last, |f| f.version_root)
+            && !flag(last, |f| f.section_root)
     };
-    let mut tree: Vec<Node> = raw.iter().filter(|n| keep(n)).filter_map(RawNode::to_node).collect();
+    let mut tree: Vec<Node> = raw
+        .iter()
+        .filter(|n| keep(n))
+        .filter_map(RawNode::to_node)
+        .collect();
     // The tree is what the host could list; when it lacks the page itself
     // (a tree read that failed or was cut short), the page still knows its
     // own title, so its heading and trail do not vanish with it.
