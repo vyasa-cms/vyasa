@@ -639,10 +639,13 @@ impl From<String> for Stop {
 }
 
 impl<E: Env> Ctx<'_, E> {
+    /// Past the run's deadline: no new request, write or delete starts.
+    fn out_of_time(&self) -> bool {
+        self.env.now_ms() >= self.budget.deadline_ms
+    }
+
     fn get(&mut self, url: &str, accept: &str, etag: Option<&str>) -> Result<Reply, Stop> {
-        if self.report.requests >= self.budget.max_requests
-            || self.env.now_ms() >= self.budget.deadline_ms
-        {
+        if self.report.requests >= self.budget.max_requests || self.out_of_time() {
             return Err(Stop::Budget);
         }
         self.report.requests += 1;
@@ -956,19 +959,37 @@ fn sync<E: Env>(cx: &mut Ctx<E>, hint: Option<&str>) -> Result<(), Stop> {
     if cx.env.kv_get("sync/pruned")?.as_deref() != Some(sig.as_str()) {
         let cursor = cx.env.kv_get("sync/prune-cursor")?.unwrap_or_default();
         let mut last: Option<String> = None;
-        for key in managed.keys().filter(|k| k.as_str() > cursor.as_str()) {
-            if wanted.contains(key.as_str()) {
-                continue;
-            }
-            if cx.report.deleted >= cx.budget.max_writes {
-                if let Some(last) = &last {
-                    cx.env.kv_set("sync/prune-cursor", last)?;
+        // The cursor is saved when the run stops here (for its write count, its
+        // clock or a refusal) and every PRUNE_CURSOR_EVERY deletes. A folder
+        // change makes every page of the old folder unwanted, and each trash is
+        // a database write: on a busy site 500 of them outlasted the host's
+        // one-minute deadline. That run was interrupted with nothing saved, so
+        // every later run started over, and three traps in ten minutes turned
+        // the plugin off.
+        let pruned = (|| -> Result<(), Stop> {
+            for key in managed.keys().filter(|k| k.as_str() > cursor.as_str()) {
+                if wanted.contains(key.as_str()) {
+                    continue;
                 }
-                return Err(Stop::Budget);
+                if cx.report.deleted >= cx.budget.max_writes || cx.out_of_time() {
+                    return Err(Stop::Budget);
+                }
+                cx.env.delete_entry(key)?;
+                cx.report.deleted += 1;
+                last = Some(key.clone());
+                if cx.report.deleted % PRUNE_CURSOR_EVERY == 0 {
+                    cx.env.kv_set("sync/prune-cursor", key)?;
+                }
             }
-            cx.env.delete_entry(key)?;
-            cx.report.deleted += 1;
-            last = Some(key.clone());
+            Ok(())
+        })();
+        if let Err(stop) = pruned {
+            if let Some(last) = &last {
+                // Best effort: a refused save only repeats some deletes, which
+                // are no-ops for a page already in the trash.
+                let _ = cx.env.kv_set("sync/prune-cursor", last);
+            }
+            return Err(stop);
         }
         cx.env.kv_set("sync/pruned", &sig)?;
         cx.env.kv_delete("sync/prune-cursor");
@@ -1048,7 +1069,7 @@ fn sync<E: Env>(cx: &mut Ctx<E>, hint: Option<&str>) -> Result<(), Stop> {
                 }
                 continue;
             }
-            if cx.report.created + cx.report.updated >= cx.budget.max_writes {
+            if cx.report.created + cx.report.updated >= cx.budget.max_writes || cx.out_of_time() {
                 return Err(Stop::Budget);
             }
             // The entry, and what to write instead when the host refuses it.
@@ -1995,6 +2016,9 @@ pub const ORDINARY_BUDGET_MS: u64 = 10_000;
 /// Kept back for the last request, the parse after it and the status write.
 /// One GitHub tree request takes about 300 ms and its listing 160 KB to parse.
 pub const RESERVE_MS: u64 = 1_000;
+/// Deletes between two saves of the prune cursor, so a run the host stops
+/// part way keeps most of its progress.
+pub const PRUNE_CURSOR_EVERY: u32 = 50;
 
 /// Whether a call of `total` ms may run a sync at all.
 pub fn sync_fits(total: u64) -> bool {
@@ -2064,6 +2088,10 @@ mod tests {
         quota_after_put: Option<String>,
         /// Whether `refuse_writes_from` has been reached.
         refusing_writes: std::cell::Cell<bool>,
+        /// Milliseconds one `delete_entry` takes (a trash on a busy site).
+        delete_ms: u64,
+        /// Every `delete_entry` call, repeats included.
+        deletes: u32,
     }
 
     impl Fake {
@@ -2320,7 +2348,10 @@ mod tests {
                 .collect())
         }
         fn delete_entry(&mut self, key: &str) -> Result<(), String> {
-            self.0.borrow_mut().entries.remove(key);
+            let mut f = self.0.borrow_mut();
+            f.entries.remove(key);
+            f.now += f.delete_ms;
+            f.deletes += 1;
             Ok(())
         }
     }
@@ -3031,6 +3062,67 @@ mod tests {
             .0
             .blocks_json
             .contains("/docs/guides/setup"));
+    }
+
+    /// A folder change leaves every page of the old folder unwanted. Trashing
+    /// them is slow on a busy site: the run stops at its own deadline, not the
+    /// host's, keeps its place, and the next runs carry on from there.
+    #[test]
+    fn a_slow_prune_stops_at_the_deadline_and_the_next_run_resumes_where_it_stopped() {
+        let mut files = Files::new();
+        for i in 0..120 {
+            files.insert(format!("docs/p{i:03}.md"), format!("# Page {i}\n"));
+        }
+        let f = fake_with(files);
+        let b = Budget {
+            max_requests: 1_000,
+            max_writes: 500,
+            ..budget(&f)
+        };
+        assert!(run(&mut Wrap(&f), &cfg(), None, b).unwrap().finished);
+        assert_eq!(f.borrow().entries.len(), 120);
+        {
+            let mut fk = f.borrow_mut();
+            let mut moved = Files::new();
+            moved.insert("guide/index.md".into(), "# Guide\n".into());
+            fk.commits.insert(SHA2.into(), moved);
+            fk.head = SHA2.into();
+            fk.delete_ms = 1_000;
+        }
+        let moved = Config {
+            folder: vec!["guide".into()],
+            ..cfg()
+        };
+        let mut runs = 0;
+        loop {
+            runs += 1;
+            assert!(runs <= 5, "the prune made no progress");
+            let start = f.borrow().now;
+            let b = Budget {
+                max_requests: 1_000,
+                max_writes: 500,
+                ..budget(&f)
+            };
+            let report = run(&mut Wrap(&f), &moved, None, b).unwrap();
+            // At most one delete starts at the deadline and runs past it.
+            assert!(f.borrow().now <= start + 61_000, "{report:?}");
+            if runs == 1 {
+                assert!(!report.finished, "{report:?}");
+                assert!(report.deleted > 0 && report.deleted < 120, "{report:?}");
+                assert!(f.borrow().kv.borrow().contains_key("sync/prune-cursor"));
+            }
+            if report.finished {
+                break;
+            }
+        }
+        let fk = f.borrow();
+        assert_eq!(fk.deletes, 120, "every old page trashed once, none twice");
+        assert!(
+            fk.entries.keys().all(|k| !k.contains(":p")),
+            "{:?}",
+            fk.entries.keys()
+        );
+        assert!(!fk.kv.borrow().contains_key("sync/prune-cursor"));
     }
 
     #[test]
