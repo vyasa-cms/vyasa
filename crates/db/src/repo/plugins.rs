@@ -285,6 +285,30 @@ impl PluginsRepo {
         Ok(())
     }
 
+    /// Marks a plugin `degraded` with a reason, unless it is already
+    /// `errored` or `disabled`.
+    ///
+    /// A failed action reports `degraded` from a spawned task, so it can land
+    /// after a trap has marked the plugin `errored` and switched it off: the
+    /// errored status and its cause must stay what the plugins page shows.
+    ///
+    /// Returns whether the row changed.
+    ///
+    /// # Errors
+    /// [`AppError::Db`] on failure.
+    pub async fn mark_degraded(&self, plugin_id: i64, reason: &str) -> Result<bool, AppError> {
+        let done = sqlx::query(
+            "UPDATE plugins SET status = 'degraded', status_reason = $2
+             WHERE id = $1 AND status NOT IN ('errored', 'disabled')",
+        )
+        .bind(plugin_id)
+        .bind(reason.chars().take(500).collect::<String>())
+        .execute(&self.pool)
+        .await
+        .map_err(|e| AppError::db(format!("plugin status failed: {e}")))?;
+        Ok(done.rows_affected() > 0)
+    }
+
     /// The newest audit rows for a plugin.
     ///
     /// # Errors

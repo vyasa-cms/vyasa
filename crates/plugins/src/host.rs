@@ -1244,10 +1244,7 @@ impl WasmtimeHost {
                 self.evict(plugin_id).await;
                 let reason =
                     format!("{reason} (call {strikes} of {STRIKE_LIMIT} allowed in ten minutes)");
-                self.repo
-                    .set_status_reason(plugin_id, "degraded", &reason)
-                    .await
-                    .ok();
+                self.repo.mark_degraded(plugin_id, &reason).await.ok();
                 return;
             }
         }
