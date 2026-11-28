@@ -2611,10 +2611,12 @@ mod tests {
         let shown = listed(&first);
         assert_eq!(shown.len(), MAX_PROBLEMS);
         // The listed pages are fixed; the others are still plain text.
+        // Same titles, so the plan (and every other page's hash) is unchanged.
         let mut fixed = files;
         for line in &shown {
             let path = line.split(':').next().unwrap();
-            fixed.insert(path.to_owned(), "# Fixed\n".into());
+            let title = fixed[path].lines().next().unwrap().to_owned();
+            fixed.insert(path.to_owned(), format!("{title}\n"));
         }
         {
             let mut fk = f.borrow_mut();
@@ -2680,8 +2682,9 @@ mod tests {
         assert!(!listed(&second).iter().any(|l| l.starts_with("docs/a.md")));
         // Then every listed page is fixed; the left-off page comes first in
         // the plan, while the list is still full.
+        // Same titles, so the plan (and a.md's hash) is unchanged.
         for i in 0..MAX_PROBLEMS {
-            files.insert(format!("docs/p{i:03}.md"), "# Fixed\n".into());
+            files.insert(format!("docs/p{i:03}.md"), format!("# P{i}\n"));
         }
         {
             let mut fk = f.borrow_mut();
@@ -2754,13 +2757,14 @@ mod tests {
             kv.insert("sync/complete".into(), "0".into());
         }
         f.borrow_mut().requests.clear();
-        // Still refused, and a run writes at most 7 entries.
+        // Still refused, so the simpler form is put again unchanged: no
+        // write. A run makes at most 12 requests, so the reads split it.
         let mut runs = 0;
         loop {
             runs += 1;
             assert!(runs <= 20, "the sync never finishes");
             let b = Budget {
-                max_writes: 7,
+                max_requests: 12,
                 ..budget(&f)
             };
             if run(&mut Wrap(&f), &cfg(), None, b).unwrap().finished {
