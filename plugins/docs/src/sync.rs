@@ -997,7 +997,7 @@ fn sync<E: Env>(cx: &mut Ctx<E>, hint: Option<&str>) -> Result<(), Stop> {
                 cx.env.delete_entry(key)?;
                 cx.report.deleted += 1;
                 last = Some(key.clone());
-                if cx.report.deleted % PRUNE_CURSOR_EVERY == 0 {
+                if cx.report.deleted.is_multiple_of(PRUNE_CURSOR_EVERY) {
                     cx.env.kv_set("sync/prune-cursor", key)?;
                 }
             }
