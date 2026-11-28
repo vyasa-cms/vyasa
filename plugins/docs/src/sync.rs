@@ -585,6 +585,12 @@ impl Refused {
 /// The host refused this entry for what it holds (its blocks, title or key,
 /// or a parent it could not write), not for a quota or a storage fault: the
 /// entry is imported another way or left out, and the sync goes on.
+/// A fetch the host could not complete at the transport level (the host's
+/// own wording, `crates/api/src/plugin_fetch.rs`): worth one more try.
+fn is_transient(e: &str) -> bool {
+    e.starts_with("request failed: ") || e.starts_with("read failed: ")
+}
+
 fn is_refusal(e: &str) -> bool {
     e.starts_with("validation failed")
         || e.starts_with("blocks-json")
@@ -667,7 +673,21 @@ impl<E: Env> Ctx<'_, E> {
         if let Some(e) = etag {
             headers.push(("if-none-match", e.to_owned()));
         }
-        let reply = self.env.get(url, &headers)?;
+        let reply = match self.env.get(url, &headers) {
+            // A dropped connection (GitHub closing a kept-alive one, a reset)
+            // fails one request, not the site: ask once more before the run
+            // fails (krishiv.ai 2026-11-28, "request failed: transport error").
+            Err(e) if is_transient(&e) => {
+                if self.report.requests >= self.budget.max_requests
+                    || self.env.now_ms() >= self.budget.deadline_ms
+                {
+                    return Err(Stop::Fail(e));
+                }
+                self.report.requests += 1;
+                self.env.get(url, &headers)?
+            }
+            other => other?,
+        };
         match reply.status {
             200 | 304 => Ok(reply),
             401 => Err(Stop::Fail(
@@ -2064,6 +2084,8 @@ mod tests {
         requests: Vec<String>,
         etag_seen: Vec<Option<String>>,
         fail_status: Option<u16>,
+        /// Requests still to fail as a dropped connection does.
+        drop_next: u32,
         step_ms: u64,
         /// Block kinds the host refuses, like a host that validates blocks.
         refuse_kinds: Vec<&'static str>,
@@ -2185,6 +2207,10 @@ mod tests {
                     .find(|(k, _)| *k == "if-none-match")
                     .map(|(_, v)| v.clone()),
             );
+            if f.drop_next > 0 {
+                f.drop_next -= 1;
+                return Err("request failed: transport error".to_owned());
+            }
             if let Some(s) = f.fail_status {
                 return Ok(Reply {
                     status: s,
@@ -3653,6 +3679,30 @@ mod tests {
         assert!(run(&mut Wrap(&f), &cfg(), None, b)
             .unwrap_err()
             .contains("token"));
+    }
+
+    #[test]
+    fn a_dropped_connection_is_asked_once_more_and_two_in_a_row_fail_the_run() {
+        let clean = fake_with(repo_one());
+        let b = budget(&clean);
+        run(&mut Wrap(&clean), &cfg(), None, b).unwrap();
+        let want = clean.borrow().requests.len();
+
+        let f = fake_with(repo_one());
+        f.borrow_mut().drop_next = 1;
+        let b = budget(&f);
+        run(&mut Wrap(&f), &cfg(), None, b).expect("one dropped request is retried");
+        assert_eq!(
+            f.borrow().requests.len(),
+            want + 1,
+            "exactly one extra request"
+        );
+
+        let f = fake_with(repo_one());
+        f.borrow_mut().drop_next = 2;
+        let b = budget(&f);
+        let e = run(&mut Wrap(&f), &cfg(), None, b).unwrap_err();
+        assert!(e.contains("transport error"), "{e}");
     }
 
     #[test]
