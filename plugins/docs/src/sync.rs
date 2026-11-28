@@ -2628,7 +2628,11 @@ mod tests {
         assert!(!after.more_problems, "{after:?}");
         // Only the fixed pages are read and written; the others are not.
         assert_eq!(raw_fetches(&f), MAX_PROBLEMS, "{after:?}");
-        assert_eq!(after.created + after.updated, MAX_PROBLEMS, "{after:?}");
+        assert_eq!(
+            usize::try_from(after.created + after.updated).ok(),
+            Some(MAX_PROBLEMS),
+            "{after:?}"
+        );
         for line in &rest {
             assert!(!shown.contains(line), "{line}");
             assert!(
@@ -2826,6 +2830,7 @@ mod tests {
             map: BTreeMap::new(),
             full: false,
             dirty: false,
+            dropped: Vec::new(),
         };
         let long_name = "文".repeat(210);
         let reason = format!("validation failed: \"{}\"", "鍵\"".repeat(300));
