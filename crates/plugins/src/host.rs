@@ -804,6 +804,50 @@ fn is_resource_trap(err: &wasmtime::Error) -> bool {
     )
 }
 
+/// Calls `advance` once every [`EPOCH_TICK_MILLIS`], never in a burst.
+///
+/// A call's deadline is a number of ticks. Tokio's default for a late interval is to fire every missed tick at
+/// once, so after the runtime stalled (a component compiling on a worker thread, a starved machine) a call could
+/// reach its two-second deadline having hardly run. Delaying instead means a deadline of N ticks is never shorter
+/// than N - 1 intervals.
+async fn run_epoch_ticker(advance: impl Fn() + Send) {
+    let mut tick = tokio::time::interval(std::time::Duration::from_millis(EPOCH_TICK_MILLIS));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tick.tick().await;
+        advance();
+    }
+}
+
+#[cfg(test)]
+mod epoch_ticker_tests {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn a_stalled_runtime_does_not_make_up_missed_ticks_at_once() {
+        let ticks = Arc::new(AtomicU32::new(0));
+        let counted = Arc::clone(&ticks);
+        let ticker = tokio::spawn(super::run_epoch_ticker(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+        }));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let before = ticks.load(Ordering::SeqCst);
+
+        // Block the only worker thread for twenty intervals.
+        std::thread::sleep(Duration::from_millis(20 * super::EPOCH_TICK_MILLIS));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+
+        let made_up = ticks.load(Ordering::SeqCst) - before;
+        ticker.abort();
+        assert!(
+            (1..=2).contains(&made_up),
+            "{made_up} ticks right after the stall"
+        );
+    }
+}
+
 impl WasmtimeHost {
     /// Wires the text model plugins may call through `ai-complete`.
     pub fn set_ai_backend(&self, backend: Arc<dyn AiBackend>) {
@@ -843,14 +887,7 @@ impl WasmtimeHost {
 
         // Advance epochs every 50 ms so deadline checks fire promptly.
         let ticker = engine.clone();
-        tokio::spawn(async move {
-            let mut tick =
-                tokio::time::interval(std::time::Duration::from_millis(EPOCH_TICK_MILLIS));
-            loop {
-                tick.tick().await;
-                ticker.increment_epoch();
-            }
-        });
+        tokio::spawn(run_epoch_ticker(move || ticker.increment_epoch()));
 
         let mut linker: Linker<HostCtx> = Linker::new(&engine);
         wasmtime_wasi::p2::add_to_linker_async::<HostCtx>(&mut linker)
