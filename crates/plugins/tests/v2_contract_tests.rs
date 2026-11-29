@@ -903,7 +903,9 @@ async fn a_render_degrade_clears_once_the_window_passes_or_a_new_version_loads()
         serde_json::json!(["log:write", "db:read:posts", "kv:read", "kv:write"]),
     )
     .await;
-    let window = std::time::Duration::from_millis(300);
+    // A window far longer than one starved call plus a reload on a slow runner (a 300 ms one ran out on CI);
+    // passing it is a backdate of the mark, not a sleep.
+    let window = std::time::Duration::from_secs(30);
     let starved = starved_host_passing(&f, Some(("render-section", "")))
         .await
         .with_strike_window(window);
@@ -918,7 +920,9 @@ async fn a_render_degrade_clears_once_the_window_passes_or_a_new_version_loads()
 
     // After the window a call that does not trap writes `loaded`, without another load. (`render-section` with an
     // empty payload fits the starved budget: `starved_host_passing` picks one where it does.)
-    tokio::time::sleep(window + std::time::Duration::from_millis(50)).await;
+    assert!(
+        starved.backdate_degrade_mark(f.plugin_id, window + std::time::Duration::from_millis(50))
+    );
     let out = starved
         .call_filter_at_render(f.plugin_id, "render-section", "", &f.env)
         .await;

@@ -1148,6 +1148,27 @@ impl WasmtimeHost {
         self
     }
 
+    /// Moves the plugin's `degraded` mark `by` into the past, as if that much time had passed since the trap;
+    /// `false` when there is no mark (or the clock cannot go back that far). For tests that need the strike window
+    /// to pass without sleeping through it, so a slow machine cannot run out of the window by accident.
+    #[doc(hidden)]
+    pub fn backdate_degrade_mark(&self, plugin_id: i64, by: Duration) -> bool {
+        let mut all = self
+            .degraded_at
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(at) = all.get_mut(&plugin_id) else {
+            return false;
+        };
+        match at.checked_sub(by) {
+            Some(earlier) => {
+                *at = earlier;
+                true
+            }
+            None => false,
+        }
+    }
+
     fn refusal(name: &str) -> AppError {
         AppError::validation(format!("plugin {name} is disabled or errored"))
     }
