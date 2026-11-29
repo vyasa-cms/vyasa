@@ -250,6 +250,41 @@ struct CallClock {
     host_since: Option<std::time::Instant>,
 }
 
+/// The longest one host import of each kind may take. A database or a remote that is slow for everyone (live,
+/// 2026-11-29: trivial reads at 1-1.5 s during a sync) gives the guest an error it can handle at this bound, instead
+/// of the call running into the wall ceiling and trapping. The ceiling (`host_wait_allowance`) stays the bound on
+/// the whole call.
+const HOST_READ_LIMIT: Duration = Duration::from_secs(5);
+/// See [`HOST_READ_LIMIT`]; writes touch more rows (`put-entry` makes ~8-12 round trips).
+const HOST_WRITE_LIMIT: Duration = Duration::from_secs(10);
+/// See [`HOST_READ_LIMIT`]; outbound requests, mail and model calls.
+const HOST_NET_LIMIT: Duration = Duration::from_secs(30);
+
+/// The error text a guest gets when a host import ran past its bound.
+pub const HOST_CALL_TIMEOUT: &str = "host-call-timeout";
+
+/// Runs one host import, giving up after `limit` with [`HOST_CALL_TIMEOUT`] (an `Err` to the guest, not a trap).
+/// The import's future is dropped at the bound: a database transaction in it rolls back, but a write whose commit
+/// was already sent may still have been applied, which the message says.
+async fn bounded<T>(
+    import: &'static str,
+    limit: Duration,
+    call: impl std::future::Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    if let Ok(out) = tokio::time::timeout(limit, call).await {
+        return out;
+    }
+    tracing::warn!(
+        import,
+        limit_ms = limit.as_millis(),
+        "plugin host call timed out"
+    );
+    Err(format!(
+        "{HOST_CALL_TIMEOUT}: {import} took longer than {} s (a write may or may not have been applied)",
+        limit.as_secs()
+    ))
+}
+
 /// What the epoch check does once a call's deadline comes: `None` interrupts it, `Some(d)` lets it run for `d`
 /// more. Only the guest's own time counts toward `guest_budget`; time inside host calls (a database that is slow
 /// for everyone) does not, up to `wall_ceiling` in all.
@@ -413,39 +448,42 @@ impl host::Host for HostCtx {
     }
 
     async fn get_post(&mut self, id: u64) -> Result<host::PostSummary, String> {
-        self.data_ctx()
-            .allow_read(crate::capabilities::Capability::DbReadPosts)
-            .await?;
-        let Ok(Some(row)) = sqlx::query_as::<
-            _,
-            (
-                i64,
-                String,
-                String,
-                String,
-                String,
-                Option<chrono::DateTime<chrono::Utc>>,
-            ),
-        >(
-            "SELECT id, type::text AS t, slug, title, COALESCE(excerpt,''), published_at \
-             FROM posts WHERE id = $1 AND status = 'published'",
-        )
-        .bind(i64::try_from(id).unwrap_or(-1))
-        .fetch_optional(&self.dest)
-        .await
-        else {
-            return Err(String::from("not found"));
-        };
-        let (rid, ptype, slug, title, excerpt, published) = row;
-        Ok(host::PostSummary {
-            id: u64::try_from(rid).unwrap_or(0),
-            post_type: ptype,
-            slug,
-            title,
-            excerpt,
-            author_id: 0,
-            published_at: published.map(|d| d.timestamp_millis().unsigned_abs()),
+        bounded("get_post", HOST_READ_LIMIT, async {
+            self.data_ctx()
+                .allow_read(crate::capabilities::Capability::DbReadPosts)
+                .await?;
+            let Ok(Some(row)) = sqlx::query_as::<
+                _,
+                (
+                    i64,
+                    String,
+                    String,
+                    String,
+                    String,
+                    Option<chrono::DateTime<chrono::Utc>>,
+                ),
+            >(
+                "SELECT id, type::text AS t, slug, title, COALESCE(excerpt,''), published_at \
+                 FROM posts WHERE id = $1 AND status = 'published'",
+            )
+            .bind(i64::try_from(id).unwrap_or(-1))
+            .fetch_optional(&self.dest)
+            .await
+            else {
+                return Err(String::from("not found"));
+            };
+            let (rid, ptype, slug, title, excerpt, published) = row;
+            Ok(host::PostSummary {
+                id: u64::try_from(rid).unwrap_or(0),
+                post_type: ptype,
+                slug,
+                title,
+                excerpt,
+                author_id: 0,
+                published_at: published.map(|d| d.timestamp_millis().unsigned_abs()),
+            })
         })
+        .await
     }
 
     async fn query_posts(
@@ -482,22 +520,27 @@ impl host::Host for HostCtx {
     }
 
     async fn get_option(&mut self, key: String) -> Result<Option<String>, String> {
-        self.data_ctx()
-            .allow_read(crate::capabilities::Capability::DbReadOptions)
-            .await?;
-        if !PUBLIC_OPTIONS.contains(&key.as_str()) {
-            return Err(String::from("capability-denied"));
-        }
-        match sqlx::query_scalar::<_, serde_json::Value>("SELECT value FROM options WHERE key = $1")
+        bounded("get_option", HOST_READ_LIMIT, async {
+            self.data_ctx()
+                .allow_read(crate::capabilities::Capability::DbReadOptions)
+                .await?;
+            if !PUBLIC_OPTIONS.contains(&key.as_str()) {
+                return Err(String::from("capability-denied"));
+            }
+            match sqlx::query_scalar::<_, serde_json::Value>(
+                "SELECT value FROM options WHERE key = $1",
+            )
             .bind(&key)
             .fetch_optional(&self.dest)
             .await
-        {
-            Ok(Some(v)) => Ok(Some(
-                v.as_str().map_or_else(|| v.to_string(), str::to_owned),
-            )),
-            _ => Ok(None),
-        }
+            {
+                Ok(Some(v)) => Ok(Some(
+                    v.as_str().map_or_else(|| v.to_string(), str::to_owned),
+                )),
+                _ => Ok(None),
+            }
+        })
+        .await
     }
 
     async fn emit_event(&mut self, kind: host::EventKind, payload: String) -> Result<(), String> {
@@ -539,55 +582,70 @@ impl host::Host for HostCtx {
     }
 
     async fn fetch(&mut self, url: String) -> Result<String, String> {
-        // https only: `check_fetch` cannot parse anything else, and a
-        // plaintext request from inside the sandbox is never what an
-        // operator meant to grant.
-        if !url.starts_with("https://") {
-            return Err(String::from("only https:// URLs may be fetched"));
-        }
-        match self
-            .broker
-            .fetch_gate(self.plugin_id, &url, self.extended_budget())
-            .await
-        {
-            crate::broker::Gate::Allowed => {}
-            crate::broker::Gate::NotGranted => return Err(String::from("capability-denied")),
-            crate::broker::Gate::OverQuota => {
+        bounded("fetch", HOST_NET_LIMIT, async {
+            // https only: `check_fetch` cannot parse anything else, and a
+            // plaintext request from inside the sandbox is never what an
+            // operator meant to grant.
+            if !url.starts_with("https://") {
+                return Err(String::from("only https:// URLs may be fetched"));
+            }
+            match self
+                .broker
+                .fetch_gate(self.plugin_id, &url, self.extended_budget())
+                .await
+            {
+                crate::broker::Gate::Allowed => {}
+                crate::broker::Gate::NotGranted => return Err(String::from("capability-denied")),
+                crate::broker::Gate::OverQuota => {
+                    return Err(String::from(crate::hostdata::QUOTA_EXCEEDED));
+                }
+            }
+            let Some(fetch) = self.fetch.clone() else {
+                return Err(String::from(
+                    "outbound fetch is not configured on this site",
+                ));
+            };
+            let body = fetch.get(&url).await?;
+            // Charge the byte quota after the fact; an over-budget plugin
+            // gets the body it already paid for and is refused next time.
+            if !self
+                .broker
+                .record_bytes(self.plugin_id, body.len() as u64, self.extended_budget())
+                .await
+            {
                 return Err(String::from(crate::hostdata::QUOTA_EXCEEDED));
             }
-        }
-        let Some(fetch) = self.fetch.clone() else {
-            return Err(String::from(
-                "outbound fetch is not configured on this site",
-            ));
-        };
-        let body = fetch.get(&url).await?;
-        // Charge the byte quota after the fact; an over-budget plugin
-        // gets the body it already paid for and is refused next time.
-        if !self
-            .broker
-            .record_bytes(self.plugin_id, body.len() as u64, self.extended_budget())
-            .await
-        {
-            return Err(String::from(crate::hostdata::QUOTA_EXCEEDED));
-        }
-        Ok(body)
+            Ok(body)
+        })
+        .await
     }
 
     async fn kv_get(&mut self, key: String) -> Result<Option<String>, String> {
-        crate::hostdata::kv_get(&self.data_ctx(), key).await
+        bounded("kv_get", HOST_READ_LIMIT, async {
+            crate::hostdata::kv_get(&self.data_ctx(), key).await
+        })
+        .await
     }
 
     async fn kv_set(&mut self, key: String, value: String) -> Result<(), String> {
-        crate::hostdata::kv_set(&self.data_ctx(), key, value).await
+        bounded("kv_set", HOST_WRITE_LIMIT, async {
+            crate::hostdata::kv_set(&self.data_ctx(), key, value).await
+        })
+        .await
     }
 
     async fn kv_delete(&mut self, key: String) -> Result<(), String> {
-        crate::hostdata::kv_delete(&self.data_ctx(), key).await
+        bounded("kv_delete", HOST_WRITE_LIMIT, async {
+            crate::hostdata::kv_delete(&self.data_ctx(), key).await
+        })
+        .await
     }
 
     async fn kv_list(&mut self, prefix: String, limit: u32) -> Result<Vec<String>, String> {
-        crate::hostdata::kv_list(&self.data_ctx(), prefix, limit).await
+        bounded("kv_list", HOST_READ_LIMIT, async {
+            crate::hostdata::kv_list(&self.data_ctx(), prefix, limit).await
+        })
+        .await
     }
 
     async fn list_comments(
@@ -595,66 +653,81 @@ impl host::Host for HostCtx {
         post_id: u64,
         limit: u32,
     ) -> Result<Vec<host::CommentSummary>, String> {
-        let rows = crate::hostdata::list_comments(&self.data_ctx(), post_id, limit).await?;
-        Ok(rows
-            .into_iter()
-            .map(|c| host::CommentSummary {
-                id: c.id.unsigned_abs(),
-                post_id: c.post_id.unsigned_abs(),
-                author_name: c.author_name,
-                body_html: c.body_html,
-                created_at: c.created_at.unsigned_abs(),
-            })
-            .collect())
+        bounded("list_comments", HOST_READ_LIMIT, async {
+            let rows = crate::hostdata::list_comments(&self.data_ctx(), post_id, limit).await?;
+            Ok(rows
+                .into_iter()
+                .map(|c| host::CommentSummary {
+                    id: c.id.unsigned_abs(),
+                    post_id: c.post_id.unsigned_abs(),
+                    author_name: c.author_name,
+                    body_html: c.body_html,
+                    created_at: c.created_at.unsigned_abs(),
+                })
+                .collect())
+        })
+        .await
     }
 
     async fn create_post(&mut self, input: host::NewPost) -> Result<u64, String> {
-        crate::hostdata::create_post(
-            &self.data_ctx(),
-            crate::hostdata::NewPost {
-                post_type: input.post_type,
-                title: input.title,
-                slug: input.slug,
-                body_html: input.body_html,
-                excerpt: input.excerpt,
-                status: input.status,
-            },
-        )
+        bounded("create_post", HOST_WRITE_LIMIT, async {
+            crate::hostdata::create_post(
+                &self.data_ctx(),
+                crate::hostdata::NewPost {
+                    post_type: input.post_type,
+                    title: input.title,
+                    slug: input.slug,
+                    body_html: input.body_html,
+                    excerpt: input.excerpt,
+                    status: input.status,
+                },
+            )
+            .await
+        })
         .await
     }
 
     async fn update_post(&mut self, id: u64, patch: host::PostPatch) -> Result<(), String> {
-        crate::hostdata::update_post(
-            &self.data_ctx(),
-            id,
-            crate::hostdata::PostPatch {
-                title: patch.title,
-                body_html: patch.body_html,
-                excerpt: patch.excerpt,
-                status: patch.status,
-            },
-        )
+        bounded("update_post", HOST_WRITE_LIMIT, async {
+            crate::hostdata::update_post(
+                &self.data_ctx(),
+                id,
+                crate::hostdata::PostPatch {
+                    title: patch.title,
+                    body_html: patch.body_html,
+                    excerpt: patch.excerpt,
+                    status: patch.status,
+                },
+            )
+            .await
+        })
         .await
     }
 
     async fn current_viewer(&mut self) -> Result<Option<host::Viewer>, String> {
-        if self
-            .broker
-            .check_capability(self.plugin_id, &crate::capabilities::Capability::ViewerRead)
-            .await
-            != crate::broker::Decision::Allowed
-        {
-            return Err(String::from("capability-denied"));
-        }
-        Ok(self.viewer.as_ref().map(|v| host::Viewer {
-            id: v.id.unsigned_abs(),
-            display_name: v.display_name.clone(),
-            role: v.role.clone(),
-        }))
+        bounded("current_viewer", HOST_READ_LIMIT, async {
+            if self
+                .broker
+                .check_capability(self.plugin_id, &crate::capabilities::Capability::ViewerRead)
+                .await
+                != crate::broker::Decision::Allowed
+            {
+                return Err(String::from("capability-denied"));
+            }
+            Ok(self.viewer.as_ref().map(|v| host::Viewer {
+                id: v.id.unsigned_abs(),
+                display_name: v.display_name.clone(),
+                role: v.role.clone(),
+            }))
+        })
+        .await
     }
 
     async fn get_post_meta(&mut self, post_id: u64, key: String) -> Result<Option<String>, String> {
-        crate::hostdata::get_post_meta(&self.data_ctx(), &self.plugin_name, post_id, key).await
+        bounded("get_post_meta", HOST_READ_LIMIT, async {
+            crate::hostdata::get_post_meta(&self.data_ctx(), &self.plugin_name, post_id, key).await
+        })
+        .await
     }
 
     async fn set_post_meta(
@@ -668,85 +741,97 @@ impl host::Host for HostCtx {
     }
 
     async fn fetch_with(&mut self, req: host::FetchRequest) -> Result<host::FetchResponse, String> {
-        if !req.url.starts_with("https://") {
-            return Err(String::from("only https:// URLs may be fetched"));
-        }
-        match self
-            .broker
-            .fetch_gate(self.plugin_id, &req.url, self.extended_budget())
-            .await
-        {
-            crate::broker::Gate::Allowed => {}
-            crate::broker::Gate::NotGranted => return Err(String::from("capability-denied")),
-            crate::broker::Gate::OverQuota => {
+        bounded("fetch_with", HOST_NET_LIMIT, async {
+            if !req.url.starts_with("https://") {
+                return Err(String::from("only https:// URLs may be fetched"));
+            }
+            match self
+                .broker
+                .fetch_gate(self.plugin_id, &req.url, self.extended_budget())
+                .await
+            {
+                crate::broker::Gate::Allowed => {}
+                crate::broker::Gate::NotGranted => return Err(String::from("capability-denied")),
+                crate::broker::Gate::OverQuota => {
+                    return Err(String::from(crate::hostdata::QUOTA_EXCEEDED));
+                }
+            }
+            let Some(fetch) = self.fetch.clone() else {
+                return Err(String::from(
+                    "outbound fetch is not configured on this site",
+                ));
+            };
+            let reply = fetch.get_with(&req.url, req.headers).await?;
+            if !self
+                .broker
+                .record_bytes(
+                    self.plugin_id,
+                    reply.body.len() as u64,
+                    self.extended_budget(),
+                )
+                .await
+            {
                 return Err(String::from(crate::hostdata::QUOTA_EXCEEDED));
             }
-        }
-        let Some(fetch) = self.fetch.clone() else {
-            return Err(String::from(
-                "outbound fetch is not configured on this site",
-            ));
-        };
-        let reply = fetch.get_with(&req.url, req.headers).await?;
-        if !self
-            .broker
-            .record_bytes(
-                self.plugin_id,
-                reply.body.len() as u64,
-                self.extended_budget(),
-            )
-            .await
-        {
-            return Err(String::from(crate::hostdata::QUOTA_EXCEEDED));
-        }
-        Ok(host::FetchResponse {
-            status: reply.status,
-            headers: reply.headers,
-            body: reply.body,
+            Ok(host::FetchResponse {
+                status: reply.status,
+                headers: reply.headers,
+                body: reply.body,
+            })
         })
+        .await
     }
 
     async fn put_entry(&mut self, input: host::EntryInput) -> Result<host::PutResult, String> {
-        let out = crate::hostdata::put_entry(
-            &self.data_ctx(),
-            crate::hostdata::EntryInput {
-                post_type: input.post_type,
-                key: input.key,
-                parent_key: input.parent_key,
-                slug: input.slug,
-                title: input.title,
-                excerpt: input.excerpt,
-                blocks_json: input.blocks_json,
-                position: input.position,
-                status: input.status,
-                terms: input.terms,
-                fields_json: input.fields_json,
-                seo_json: input.seo_json,
-                source_hash: input.source_hash,
-                edit_url: input.edit_url,
-            },
-        )
-        .await?;
-        Ok(host::PutResult {
-            id: out.id,
-            outcome: out.outcome,
+        bounded("put_entry", HOST_WRITE_LIMIT, async {
+            let out = crate::hostdata::put_entry(
+                &self.data_ctx(),
+                crate::hostdata::EntryInput {
+                    post_type: input.post_type,
+                    key: input.key,
+                    parent_key: input.parent_key,
+                    slug: input.slug,
+                    title: input.title,
+                    excerpt: input.excerpt,
+                    blocks_json: input.blocks_json,
+                    position: input.position,
+                    status: input.status,
+                    terms: input.terms,
+                    fields_json: input.fields_json,
+                    seo_json: input.seo_json,
+                    source_hash: input.source_hash,
+                    edit_url: input.edit_url,
+                },
+            )
+            .await?;
+            Ok(host::PutResult {
+                id: out.id,
+                outcome: out.outcome,
+            })
         })
+        .await
     }
 
     async fn list_managed(&mut self, post_type: String) -> Result<Vec<host::ManagedEntry>, String> {
-        Ok(crate::hostdata::list_managed(&self.data_ctx(), post_type)
-            .await?
-            .into_iter()
-            .map(|e| host::ManagedEntry {
-                key: e.key,
-                id: e.id,
-                source_hash: e.source_hash,
-            })
-            .collect())
+        bounded("list_managed", HOST_READ_LIMIT, async {
+            Ok(crate::hostdata::list_managed(&self.data_ctx(), post_type)
+                .await?
+                .into_iter()
+                .map(|e| host::ManagedEntry {
+                    key: e.key,
+                    id: e.id,
+                    source_hash: e.source_hash,
+                })
+                .collect())
+        })
+        .await
     }
 
     async fn delete_entry(&mut self, key: String) -> Result<(), String> {
-        crate::hostdata::delete_entry(&self.data_ctx(), key).await
+        bounded("delete_entry", HOST_WRITE_LIMIT, async {
+            crate::hostdata::delete_entry(&self.data_ctx(), key).await
+        })
+        .await
     }
 
     async fn now_ms(&mut self) -> u64 {
@@ -767,43 +852,49 @@ impl host::Host for HostCtx {
     }
 
     async fn send_mail(&mut self, to: String, subject: String, body: String) -> Result<(), String> {
-        crate::hostdata::send_mail(&self.data_ctx(), &self.plugin_name, to, subject, body).await
+        bounded("send_mail", HOST_NET_LIMIT, async {
+            crate::hostdata::send_mail(&self.data_ctx(), &self.plugin_name, to, subject, body).await
+        })
+        .await
     }
 
     async fn ai_complete(&mut self, system: String, user: String) -> Result<String, String> {
-        // Refusals that need no grant come first, so they spend no quota.
-        if self.ai_window == AiWindow::Forbidden {
-            return Err(String::from(
-                "ai-complete is not available in the page-html filter",
-            ));
-        }
-        if user.chars().count() > MAX_AI_PROMPT_CHARS {
-            return Err(String::from("prompt too long"));
-        }
-        if system.chars().count() > MAX_AI_SYSTEM_CHARS {
-            return Err(String::from("system prompt too long"));
-        }
-        match self
-            .broker
-            .ai_gate(self.plugin_id, self.extended_budget())
-            .await
-        {
-            crate::broker::Gate::Allowed => {}
-            crate::broker::Gate::NotGranted => return Err(String::from("capability-denied")),
-            crate::broker::Gate::OverQuota => {
-                return Err(String::from(crate::hostdata::QUOTA_EXCEEDED));
+        bounded("ai_complete", HOST_NET_LIMIT, async {
+            // Refusals that need no grant come first, so they spend no quota.
+            if self.ai_window == AiWindow::Forbidden {
+                return Err(String::from(
+                    "ai-complete is not available in the page-html filter",
+                ));
             }
-        }
-        let Some(ai) = self.ai.clone() else {
-            return Err(String::from("no text model is set up on this site"));
-        };
-        let reply = ai.complete(&self.plugin_name, system, user);
-        match self.ai_window {
-            AiWindow::Render => tokio::time::timeout(RENDER_AI_TIMEOUT, reply)
+            if user.chars().count() > MAX_AI_PROMPT_CHARS {
+                return Err(String::from("prompt too long"));
+            }
+            if system.chars().count() > MAX_AI_SYSTEM_CHARS {
+                return Err(String::from("system prompt too long"));
+            }
+            match self
+                .broker
+                .ai_gate(self.plugin_id, self.extended_budget())
                 .await
-                .unwrap_or_else(|_| Err(String::from("ai-complete timed out"))),
-            _ => reply.await,
-        }
+            {
+                crate::broker::Gate::Allowed => {}
+                crate::broker::Gate::NotGranted => return Err(String::from("capability-denied")),
+                crate::broker::Gate::OverQuota => {
+                    return Err(String::from(crate::hostdata::QUOTA_EXCEEDED));
+                }
+            }
+            let Some(ai) = self.ai.clone() else {
+                return Err(String::from("no text model is set up on this site"));
+            };
+            let reply = ai.complete(&self.plugin_name, system, user);
+            match self.ai_window {
+                AiWindow::Render => tokio::time::timeout(RENDER_AI_TIMEOUT, reply)
+                    .await
+                    .unwrap_or_else(|_| Err(String::from("ai-complete timed out"))),
+                _ => reply.await,
+            }
+        })
+        .await
     }
 }
 
@@ -2198,5 +2289,45 @@ mod guest_time_tests {
             ),
             Some(Duration::from_millis(500))
         );
+    }
+}
+
+#[cfg(test)]
+mod host_call_bound_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_host_call_past_its_bound_is_an_error_for_the_guest_not_a_hang() {
+        let slow = async {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            Ok::<u32, String>(1)
+        };
+        let started = std::time::Instant::now();
+        let out = bounded("kv_get", Duration::from_millis(20), slow).await;
+        assert!(started.elapsed() < Duration::from_secs(5));
+        let err = out.expect_err("a slow import must give up at its bound");
+        assert!(err.starts_with(HOST_CALL_TIMEOUT), "{err}");
+        assert!(err.contains("kv_get"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_host_call_inside_its_bound_returns_its_own_result() {
+        let ok = bounded("kv_get", Duration::from_secs(5), async {
+            Ok::<u32, String>(7)
+        })
+        .await;
+        assert_eq!(ok, Ok(7));
+        let err = bounded("kv_get", Duration::from_secs(5), async {
+            Err::<u32, String>("quota".into())
+        })
+        .await;
+        assert_eq!(err, Err(String::from("quota")));
+    }
+
+    #[test]
+    fn the_bounds_fit_inside_the_calls_wall_ceiling_for_an_extended_task() {
+        // An extended task's ceiling is its guest budget + 60 s; one import never takes all of it.
+        assert!(HOST_NET_LIMIT < host_wait_allowance(TaskBudget::Extended));
+        assert!(HOST_READ_LIMIT < HOST_WRITE_LIMIT && HOST_WRITE_LIMIT < HOST_NET_LIMIT);
     }
 }
