@@ -231,31 +231,50 @@ impl DynamicBlock for PluginSection {
                     &env,
                 )
                 .await;
-            // An unchanged payload is the contract's way of saying "not
-            // mine"; empty is a render that chose to show nothing; a trap
-            // or an old binary reads the same. All of them degrade instead
-            // of erroring — one broken section must not take the page down.
-            let html = match reply {
-                V2Outcome::Ok(html) if html != payload && !html.trim().is_empty() => html,
-                V2Outcome::Ok(_) | V2Outcome::Unsupported | V2Outcome::Failed(_) => {
-                    return Ok(BlockPayload::Html(format!(
-                        "<!-- vyasa: unresolved plugin section {} -->",
-                        vyasa_themes::renderer::esc(&self.decl.kind)
-                    )));
-                }
-            };
-            // Same widened allowlist plugin blocks pass through, wrapped so
-            // the theme's custom properties cascade into the markup. The
-            // wrapper attribute is `data-plugin`, not `data-section` —
-            // that name belongs to section *ids* and the studio's canvas
-            // resolves clicks by it.
-            Ok(BlockPayload::Html(format!(
-                "<div class=\"vy-plugin-section\" data-plugin=\"{}\">{}</div>",
-                vyasa_themes::renderer::esc(&self.decl.kind),
-                vyasa_themes::renderer::sanitize_plugin_html(&html)
+            Ok(BlockPayload::Html(section_html(
+                reply,
+                &payload,
+                &self.decl.kind,
+                self.decl.plugin_id,
             )))
         })
     }
+}
+
+/// The markup a section block renders from the plugin's reply.
+///
+/// An unchanged payload is the contract's way of saying "not mine", and an
+/// old binary or a trap reads the same: those become an HTML comment an
+/// author can find in the source, so one broken section never takes the
+/// page down. An empty (or blank) reply is a render that chose to show
+/// nothing, such as a table of contents for a page without headings: it
+/// renders as nothing at all, not as an unresolved section.
+fn section_html(reply: V2Outcome<String>, payload: &str, kind: &str, plugin_id: i64) -> String {
+    let html = match reply {
+        V2Outcome::Ok(html) if html.trim().is_empty() => return String::new(),
+        V2Outcome::Ok(html) if html != payload => html,
+        V2Outcome::Ok(_) | V2Outcome::Unsupported => return unresolved(kind),
+        V2Outcome::Failed(reason) => {
+            tracing::warn!(plugin_id, kind, "plugin section render failed: {reason}");
+            return unresolved(kind);
+        }
+    };
+    // Same widened allowlist plugin blocks pass through, wrapped so the
+    // theme's custom properties cascade into the markup. The wrapper
+    // attribute is `data-plugin`, not `data-section` — that name belongs to
+    // section *ids* and the studio's canvas resolves clicks by it.
+    format!(
+        "<div class=\"vy-plugin-section\" data-plugin=\"{}\">{}</div>",
+        vyasa_themes::renderer::esc(kind),
+        vyasa_themes::renderer::sanitize_plugin_html(&html)
+    )
+}
+
+fn unresolved(kind: &str) -> String {
+    format!(
+        "<!-- vyasa: unresolved plugin section {} -->",
+        vyasa_themes::renderer::esc(kind)
+    )
 }
 
 fn node_json(node: &TreeNodeData) -> serde_json::Value {
@@ -329,6 +348,38 @@ pub async fn registry_with_plugins(state: &AppState) -> DynBlockRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_empty_reply_renders_nothing_and_an_unchanged_one_is_unresolved() {
+        let payload = r#"{"kind":"docs/toc"}"#;
+        assert_eq!(
+            section_html(V2Outcome::Ok(String::new()), payload, "docs/toc", 1),
+            ""
+        );
+        assert_eq!(
+            section_html(V2Outcome::Ok(" \n".into()), payload, "docs/toc", 1),
+            ""
+        );
+        let unresolved = "<!-- vyasa: unresolved plugin section docs/toc -->";
+        assert_eq!(
+            section_html(V2Outcome::Ok(payload.into()), payload, "docs/toc", 1),
+            unresolved
+        );
+        assert_eq!(
+            section_html(V2Outcome::Unsupported, payload, "docs/toc", 1),
+            unresolved
+        );
+        assert_eq!(
+            section_html(V2Outcome::Failed("trapped".into()), payload, "docs/toc", 1),
+            unresolved
+        );
+        let html = section_html(V2Outcome::Ok("<p>Hi</p>".into()), payload, "docs/toc", 1);
+        assert!(
+            html.starts_with("<div class=\"vy-plugin-section\" data-plugin=\"docs/toc\">"),
+            "{html}"
+        );
+        assert!(html.contains("<p>Hi</p>"), "{html}");
+    }
 
     fn node(id: i64, parent: Option<i64>, title: &str) -> TreeNodeData {
         TreeNodeData {

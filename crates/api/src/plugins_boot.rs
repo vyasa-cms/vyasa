@@ -69,7 +69,7 @@ impl vyasa_plugins::hooks::DegradedSink for DegradedStatus {
         let repo = vyasa_db::repo::PluginsRepo::new(self.pool.clone());
         let reason = reason.to_owned();
         tokio::spawn(async move {
-            if let Err(e) = repo.set_status_reason(plugin_id, "degraded", &reason).await {
+            if let Err(e) = repo.mark_degraded(plugin_id, &reason).await {
                 tracing::warn!(plugin_id, "could not persist degraded status: {e}");
             }
         });

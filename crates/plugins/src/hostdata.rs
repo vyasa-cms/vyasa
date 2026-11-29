@@ -850,8 +850,9 @@ pub async fn list_managed(ctx: &Ctx<'_>, post_type: String) -> Result<Vec<Manage
         .collect())
 }
 
-/// Moves a managed entry to the trash. A key the plugin never wrote, or
-/// one an author detached, is left alone.
+/// Moves a managed entry to the trash. A key the plugin never wrote, one
+/// an author detached, or one already in the trash is left alone, and
+/// spends no write quota.
 ///
 /// # Errors
 /// `capability-denied` without `entries:sync`, or a storage message.
@@ -870,21 +871,25 @@ pub async fn delete_entry(ctx: &Ctx<'_>, key: String) -> Result<(), String> {
     if row.detached {
         return Ok(());
     }
-    ctx.allow_write(&Capability::EntriesSync, &format!("delete-entry {key}"))
-        .await?;
     let svc = PostService::new(vyasa_db::repo::PostsRepo::new(ctx.pool.clone()));
     let current = svc.get(row.post_id).await.map_err(|e| e.to_string())?;
-    if current.status != PostStatus::Trash {
-        svc.update(
-            row.post_id,
-            UpdatePost {
-                status: Some(PostStatus::Trash),
-                ..UpdatePost::default()
-            },
-        )
-        .await
-        .map_err(|e| e.to_string())?;
+    if current.status == PostStatus::Trash {
+        // Nothing to write: a prune that resumes after a stop deletes the
+        // same keys again, and must not spend the write quota or add an
+        // audit row for pages already in the trash.
+        return Ok(());
     }
+    ctx.allow_write(&Capability::EntriesSync, &format!("delete-entry {key}"))
+        .await?;
+    svc.update(
+        row.post_id,
+        UpdatePost {
+            status: Some(PostStatus::Trash),
+            ..UpdatePost::default()
+        },
+    )
+    .await
+    .map_err(|e| e.to_string())?;
     Ok(())
 }
 

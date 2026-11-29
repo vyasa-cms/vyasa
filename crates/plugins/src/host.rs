@@ -793,6 +793,12 @@ enum TrapPath {
     /// A re-read the admin makes of a declaration it already holds: a resource trap only evicts; the caller keeps
     /// the answer from load.
     Refresh,
+    /// Rendering part of a page for a reader (a filter point such as a plugin section, or a plugin block): a
+    /// resource trap evicts and marks the plugin degraded, and is not a strike. A render has the ordinary 2 s
+    /// ceiling, so a busy database or a burst of page views makes a few renders slow without anything being wrong;
+    /// counting them disabled the plugin for the whole site. The page shows
+    /// the section as unresolved meanwhile.
+    Render,
 }
 
 /// True for a trap that says the call was too slow or too hungry, not that the plugin's code is broken: the epoch
@@ -1229,6 +1235,19 @@ impl WasmtimeHost {
             self.evict(plugin_id).await;
             return;
         }
+        if is_resource_trap(trap) && path == TrapPath::Render {
+            // A slow render of one page must not switch the plugin off for every page: evict so the next call
+            // starts clean, and say so on the plugins page, without a strike.
+            self.evict(plugin_id).await;
+            self.repo
+                .mark_degraded(
+                    plugin_id,
+                    &format!("{reason} (a page render; the plugin stays on)"),
+                )
+                .await
+                .ok();
+            return;
+        }
         if is_resource_trap(trap) {
             let strikes = {
                 let mut all = self
@@ -1244,10 +1263,7 @@ impl WasmtimeHost {
                 self.evict(plugin_id).await;
                 let reason =
                     format!("{reason} (call {strikes} of {STRIKE_LIMIT} allowed in ten minutes)");
-                self.repo
-                    .set_status_reason(plugin_id, "degraded", &reason)
-                    .await
-                    .ok();
+                self.repo.mark_degraded(plugin_id, &reason).await.ok();
                 return;
             }
         }
@@ -1279,6 +1295,7 @@ impl WasmtimeHost {
 
 #[cfg(test)]
 mod refresh_trap_tests {
+    use super::STRIKE_LIMIT;
     use vyasa_db::repo::PluginsRepo;
     use vyasa_testkit::TestDb;
 
@@ -1352,6 +1369,69 @@ mod refresh_trap_tests {
     }
 
     #[tokio::test]
+    async fn slow_page_renders_never_disable_the_plugin_and_say_so() {
+        let db = TestDb::new().await;
+        let repo = PluginsRepo::new(db.pool().clone());
+        let row = crate::lifecycle::install(
+            &repo,
+            "sections",
+            "1.0.0",
+            b"\0asm",
+            "aaa",
+            &serde_json::json!([]),
+        )
+        .await
+        .expect("install");
+        repo.set_enabled(row.id, true).await.expect("enable");
+        repo.set_status(row.id, "loaded").await.expect("status");
+        let host = WasmtimeHost::new(repo.clone()).expect("engine");
+        for _ in 0..(STRIKE_LIMIT + 2) {
+            host.on_trap(
+                row.id,
+                &trap(wasmtime::Trap::Interrupt),
+                "filter-at render-section: slow",
+                TrapPath::Render,
+            )
+            .await;
+        }
+        let now = repo
+            .list()
+            .await
+            .expect("list")
+            .into_iter()
+            .find(|p| p.id == row.id)
+            .expect("row");
+        assert!(now.enabled, "slow renders must not disable the plugin");
+        assert_eq!(now.status, "degraded");
+        assert!(
+            now.status_reason.contains("a page render"),
+            "{}",
+            now.status_reason
+        );
+        assert!(
+            host.strikes.lock().expect("strikes").get(&row.id).is_none(),
+            "nor record a strike"
+        );
+        // A code trap in a render is still a broken plugin.
+        host.on_trap(
+            row.id,
+            &trap(wasmtime::Trap::UnreachableCodeReached),
+            "filter-at render-section",
+            TrapPath::Render,
+        )
+        .await;
+        let now = repo
+            .list()
+            .await
+            .expect("list")
+            .into_iter()
+            .find(|p| p.id == row.id)
+            .expect("row");
+        assert!(!now.enabled);
+        assert_eq!(now.status, "errored");
+    }
+
+    #[tokio::test]
     async fn a_code_trap_on_the_refresh_path_still_disables_the_plugin() {
         let db = TestDb::new().await;
         let repo = PluginsRepo::new(db.pool().clone());
@@ -1390,12 +1470,13 @@ mod refresh_trap_tests {
 #[cfg(test)]
 mod refusal_tests {
     use std::sync::Arc;
+    use std::time::{Duration, Instant};
 
     use vyasa_common::AppError;
     use vyasa_db::repo::PluginsRepo;
     use vyasa_testkit::TestDb;
 
-    use super::{HostEnv, WasmtimeHost};
+    use super::{HostEnv, WasmtimeHost, REFUSAL_TTL};
     use crate::broker::Broker;
 
     #[tokio::test]
@@ -1438,6 +1519,51 @@ mod refusal_tests {
         }
         // Enable, disable and install evict: the next load reads the table again.
         host.evict(row.id).await;
+        assert!(matches!(
+            host.load(row.id, &env).await,
+            Err(AppError::NotFound { .. })
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_remembered_refusal_expires_after_the_ttl() {
+        let db = TestDb::new().await;
+        let repo = PluginsRepo::new(db.pool().clone());
+        let row = crate::lifecycle::install(
+            &repo,
+            "docs",
+            "1.0.0",
+            b"\0asm",
+            "aaa",
+            &serde_json::json!([]),
+        )
+        .await
+        .expect("install");
+        let host = WasmtimeHost::new(repo.clone()).expect("engine");
+        let env = HostEnv::background(
+            Arc::new(Broker::new(repo.clone(), db.pool().clone())),
+            db.pool().clone(),
+        );
+        repo.set_enabled(row.id, false).await.expect("disable");
+        // The first load reads the disabled row and remembers the refusal.
+        assert!(matches!(
+            host.load(row.id, &env).await,
+            Err(AppError::Validation { .. })
+        ));
+        repo.delete_plugin(row.id).await.expect("delete");
+        assert!(host.recent_refusal(row.id).is_some());
+        // Age the entry past the TTL instead of sleeping a minute.
+        let aged = Instant::now()
+            .checked_sub(REFUSAL_TTL + Duration::from_secs(1))
+            .expect("the monotonic clock is past one minute");
+        host.refused
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_mut(&row.id)
+            .expect("remembered")
+            .0 = aged;
+        assert!(host.recent_refusal(row.id).is_none());
+        // An expired refusal is not used: the load reads the table again (the row is gone).
         assert!(matches!(
             host.load(row.id, &env).await,
             Err(AppError::NotFound { .. })
@@ -1647,7 +1773,7 @@ impl WasmtimeHost {
             Ok(Err(message)) => V2Outcome::Failed(message),
             Err(trap) => {
                 let msg = Self::trap_reason(&trap);
-                self.on_trap(plugin_id, &trap, &msg, TrapPath::Call).await;
+                self.on_trap(plugin_id, &trap, &msg, TrapPath::Render).await;
                 V2Outcome::Failed(msg)
             }
         }
@@ -1786,7 +1912,7 @@ impl WasmtimeHost {
             Ok(out) => V2Outcome::Ok(out),
             Err(trap) => {
                 let msg = format!("filter-at {point}: {}", Self::trap_reason(&trap));
-                self.on_trap(plugin_id, &trap, &msg, TrapPath::Call).await;
+                self.on_trap(plugin_id, &trap, &msg, TrapPath::Render).await;
                 V2Outcome::Failed(msg)
             }
         }
