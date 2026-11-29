@@ -85,6 +85,238 @@ fn node_of(v: &Value) -> Option<Node> {
     })
 }
 
+/// A `render-section` payload as the host sends it, read without building a
+/// JSON tree: strings are borrowed where they need no unescaping, and every
+/// key a section does not use (the bound entries, other fields) is skipped.
+#[derive(serde::Deserialize)]
+pub struct Payload<'a> {
+    /// Section kind.
+    #[serde(borrow)]
+    pub kind: Option<std::borrow::Cow<'a, str>>,
+    /// The studio previewing a template.
+    #[serde(default)]
+    pub editor: bool,
+    /// The section instance's settings, kept raw.
+    #[serde(borrow, default)]
+    pub settings: Option<&'a serde_json::value::RawValue>,
+    #[serde(borrow, default)]
+    context: Option<RawContext<'a>>,
+}
+
+#[derive(serde::Deserialize)]
+struct RawContext<'a> {
+    #[serde(borrow, default)]
+    entry: Option<RawNode<'a>>,
+    #[serde(borrow, default)]
+    tree: Vec<RawNode<'a>>,
+    #[serde(borrow, default)]
+    toc: Vec<RawToc<'a>>,
+}
+
+type Text<'a> = std::borrow::Cow<'a, str>;
+
+#[derive(serde::Deserialize)]
+struct RawNode<'a> {
+    #[serde(borrow, default)]
+    id: Option<Text<'a>>,
+    #[serde(borrow, default)]
+    parent_id: Option<Text<'a>>,
+    #[serde(default)]
+    position: Option<i64>,
+    #[serde(borrow, default)]
+    title: Option<Text<'a>>,
+    #[serde(borrow, default)]
+    slug: Option<Text<'a>>,
+    #[serde(borrow, default)]
+    url: Option<Text<'a>>,
+    #[serde(borrow, default)]
+    ancestors: Option<Vec<Text<'a>>>,
+    #[serde(borrow, default)]
+    fields: Option<RawFields<'a>>,
+}
+
+/// A node's fields. Each is read leniently, like the `Value` reads this
+/// replaced: a field of another type (a legacy or hand-imported row) counts
+/// as absent instead of failing the whole payload, and with it every docs
+/// section on the page.
+#[derive(serde::Deserialize, Default)]
+struct RawFields<'a> {
+    #[serde(default, deserialize_with = "lenient_bool")]
+    hide_from_nav: Option<bool>,
+    #[serde(default, deserialize_with = "lenient_bool")]
+    version_root: Option<bool>,
+    #[serde(default, deserialize_with = "lenient_bool")]
+    section_root: Option<bool>,
+    #[serde(borrow, default, deserialize_with = "lenient_text")]
+    section_label: Option<Text<'a>>,
+    #[serde(default, deserialize_with = "lenient_bool")]
+    cards: Option<bool>,
+}
+
+/// A bool, or `None` for any other JSON value.
+fn lenient_bool<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
+    #[derive(serde::Deserialize)]
+    #[serde(untagged)]
+    enum B {
+        Bool(bool),
+        Other(serde::de::IgnoredAny),
+    }
+    Ok(match <Option<B> as serde::Deserialize>::deserialize(d)? {
+        Some(B::Bool(b)) => Some(b),
+        Some(B::Other(_)) | None => None,
+    })
+}
+
+/// A string, or `None` for any other JSON value.
+fn lenient_text<'de: 'a, 'a, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<Text<'a>>, D::Error> {
+    #[derive(serde::Deserialize)]
+    #[serde(untagged)]
+    enum T<'a> {
+        Text(#[serde(borrow)] Text<'a>),
+        Other(serde::de::IgnoredAny),
+    }
+    Ok(
+        match <Option<T<'a>> as serde::Deserialize>::deserialize(d)? {
+            Some(T::Text(t)) => Some(t),
+            Some(T::Other(_)) | None => None,
+        },
+    )
+}
+
+#[derive(serde::Deserialize)]
+struct RawToc<'a> {
+    level: Option<u64>,
+    #[serde(borrow)]
+    anchor: Option<Text<'a>>,
+    #[serde(borrow)]
+    text: Option<Text<'a>>,
+}
+
+impl RawNode<'_> {
+    fn to_node(&self) -> Option<Node> {
+        let f = self.fields.as_ref();
+        Some(Node {
+            id: self.id.as_deref()?.to_owned(),
+            parent: self.parent_id.as_deref().map(str::to_owned),
+            position: self.position.unwrap_or(0),
+            title: self.title.as_deref().unwrap_or("").to_owned(),
+            slug: self.slug.as_deref().unwrap_or("").to_owned(),
+            url: self.url.as_deref()?.to_owned(),
+            hide: f.and_then(|f| f.hide_from_nav).unwrap_or(false),
+            version_root: f.and_then(|f| f.version_root).unwrap_or(false),
+            section_root: f.and_then(|f| f.section_root).unwrap_or(false),
+            label: f
+                .and_then(|f| f.section_label.as_deref())
+                .unwrap_or("")
+                .to_owned(),
+            cards: f.and_then(|f| f.cards).unwrap_or(false),
+        })
+    }
+}
+
+/// Reads the [`Page`] out of a payload read by [`Payload`].
+///
+/// Only the nodes a section can show are kept: the top level (versions and
+/// sections for the switcher), the page's own ancestors, and everything
+/// under the page's nav root (its version or doc section). A site with three
+/// versions of a thousand pages each then indexes about a third of its tree
+/// per call instead of all of it. `whole` keeps every node: the version
+/// banner looks for the same page in the latest tree.
+#[must_use]
+pub fn page_of(payload: &Payload<'_>, whole: bool) -> Option<Page> {
+    let ctx = payload.context.as_ref()?;
+    let entry = ctx.entry.as_ref()?;
+    let id = entry.id.as_deref()?;
+    let ancestors: Vec<String> = entry
+        .ancestors
+        .as_ref()?
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    let raw = &ctx.tree;
+    let by_id: HashMap<&str, usize> = raw
+        .iter()
+        .enumerate()
+        .filter_map(|(i, n)| Some((n.id.as_deref()?, i)))
+        .collect();
+    let flag = |id: &str, f: fn(&RawFields<'_>) -> Option<bool>| {
+        by_id
+            .get(id)
+            .and_then(|&i| raw[i].fields.as_ref())
+            .and_then(f)
+            .unwrap_or(false)
+    };
+    // The nav root, as `Page::version_root` / `section_root` find it.
+    let top = ancestors.first().map_or(id, String::as_str);
+    let root: Option<&str> = if flag(top, |f| f.version_root) {
+        Some(top)
+    } else {
+        ancestors
+            .iter()
+            .map(String::as_str)
+            .chain(std::iter::once(id))
+            .rfind(|a| flag(a, |f| f.section_root))
+    };
+    // The top-level ancestor of a node, or whether its chain passes `root`.
+    let keep = |n: &RawNode<'_>| -> bool {
+        let Some(nid) = n.id.as_deref() else {
+            return false;
+        };
+        if whole || n.parent_id.is_none() || nid == id || ancestors.iter().any(|a| a == nid) {
+            return true;
+        }
+        let mut cur = n.parent_id.as_deref();
+        let mut last = nid;
+        for _ in 0..64 {
+            let Some(p) = cur else { break };
+            if Some(p) == root {
+                return true;
+            }
+            last = p;
+            cur = by_id.get(p).and_then(|&i| raw[i].parent_id.as_deref());
+        }
+        // Without a nav root the sidebar lists the top-level pages that are
+        // not versions or sections, and everything under them.
+        root.is_none()
+            && cur.is_none()
+            && !flag(last, |f| f.version_root)
+            && !flag(last, |f| f.section_root)
+    };
+    let mut tree: Vec<Node> = raw
+        .iter()
+        .filter(|n| keep(n))
+        .filter_map(RawNode::to_node)
+        .collect();
+    // The tree is what the host could list; when it lacks the page itself
+    // (a tree read that failed or was cut short), the page still knows its
+    // own title, so its heading and trail do not vanish with it.
+    if !tree.iter().any(|n| n.id == id) {
+        tree.extend(entry.to_node());
+    }
+    let mut page = Page {
+        id: id.to_owned(),
+        ancestors,
+        tree,
+        toc: ctx
+            .toc
+            .iter()
+            .filter_map(|t| {
+                Some(Toc {
+                    level: u8::try_from(t.level?).ok()?,
+                    anchor: t.anchor.as_deref()?.to_owned(),
+                    text: t.text.as_deref()?.to_owned(),
+                })
+            })
+            .collect(),
+        by_id: HashMap::new(),
+        kids: HashMap::new(),
+    };
+    page.reindex();
+    Some(page)
+}
+
 /// Reads a `render-section` payload's `context`.
 #[must_use]
 pub fn parse(payload: &Value) -> Option<Page> {
@@ -559,6 +791,30 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// A field of the wrong type counts as absent, as the old `Value` read had it, and does not fail
+    /// the payload (and with it every docs section on the page).
+    #[test]
+    fn a_field_of_another_type_reads_as_absent() {
+        let f: RawFields<'_> = serde_json::from_str(
+            r#"{"hide_from_nav": "yes", "version_root": 1, "section_root": null, "section_label": 3, "cards": [true]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            (f.hide_from_nav, f.version_root, f.section_root, f.cards),
+            (None, None, None, None)
+        );
+        assert!(f.section_label.is_none());
+        let f: RawFields<'_> = serde_json::from_str(
+            r#"{"hide_from_nav": true, "version_root": false, "section_label": "Guides", "cards": true}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            (f.hide_from_nav, f.version_root, f.section_root, f.cards),
+            (Some(true), Some(false), None, Some(true))
+        );
+        assert_eq!(f.section_label.as_deref(), Some("Guides"));
+    }
+
     /// Three versions of about a thousand pages each (staging's shape): every section of a deep page,
     /// from the payload the host sends, must render in well under the plugin's 2 s limit even unoptimised.
     #[test]
@@ -606,6 +862,69 @@ mod tests {
             tree.len(),
             start.elapsed()
         );
+    }
+
+    /// The typed read keeps only the page's version (plus the top level and
+    /// its ancestors), and must render exactly what the whole tree renders.
+    #[test]
+    fn the_typed_read_renders_what_the_whole_tree_renders() {
+        let mut tree = Vec::new();
+        // The latest tree at the top level, then two versions and a doc section.
+        for g in 0..3 {
+            tree.push(json!({"id": format!("g{g}"), "parent_id": null, "position": g, "title": format!("Group {g}"), "slug": format!("g{g}"), "url": format!("/docs/g{g}"), "fields": {"section_label": if g == 1 { "Guides" } else { "" }}}));
+            for p in 0..3 {
+                tree.push(json!({"id": format!("g{g}p{p}"), "parent_id": format!("g{g}"), "position": p, "title": format!("Page {p}"), "slug": format!("p{p}"), "url": format!("/docs/g{g}/p{p}"), "fields": {"hide_from_nav": p == 2 && g == 0}}));
+            }
+        }
+        for v in 0..2 {
+            let vid = format!("v{v}");
+            tree.push(json!({"id": vid, "parent_id": null, "position": 10 + v, "title": format!("0.{v}"), "slug": format!("0-{v}"), "url": format!("/docs/0-{v}"), "fields": {"version_root": true}}));
+            for g in 0..3 {
+                let gid = format!("v{v}g{g}");
+                tree.push(json!({"id": gid, "parent_id": vid, "position": g, "title": format!("Group {g}"), "slug": format!("g{g}"), "url": format!("/docs/0-{v}/g{g}"), "fields": {}}));
+                for p in 0..3 {
+                    tree.push(json!({"id": format!("{gid}p{p}"), "parent_id": gid, "position": p, "title": format!("Page {p}"), "slug": format!("p{p}"), "url": format!("/docs/0-{v}/g{g}/p{p}"), "fields": {}}));
+                }
+            }
+        }
+        tree.push(json!({"id": "s", "parent_id": null, "position": 20, "title": "Platform", "slug": "platform", "url": "/docs/platform", "fields": {"section_root": true}}));
+        tree.push(json!({"id": "s1", "parent_id": "s", "position": 0, "title": "Start", "slug": "start", "url": "/docs/platform/start", "fields": {"cards": true}}));
+        tree.push(json!({"id": "s1a", "parent_id": "s1", "position": 0, "title": "A & \"b\"", "slug": "a", "url": "/docs/platform/start/a", "fields": {}}));
+        let s = crate::settings::Settings::default();
+        let old = |kind: &str, page: &Page| -> String {
+            match kind {
+                "docs/sidebar" => sidebar(page, &s.latest_label, &s.unreleased()),
+                "docs/toc" => toc(page),
+                "docs/pager" => pager(page),
+                "docs/breadcrumbs" => breadcrumbs(page, &s.docs_title),
+                "docs/version-banner" => banner(page, &s.latest_label, &s.unreleased()),
+                _ => search(page, &s.latest_version, &s.search_placeholder),
+            }
+        };
+        let toc = json!([{"level": 2, "anchor": "#vy-h-1", "text": "A"}, {"level": 2, "anchor": "#vy-h-2", "text": "B"}]);
+        for (id, ancestors) in [
+            ("v1g1p1", vec!["v1", "v1g1"]),
+            ("v0g2p0", vec!["v0", "v0g2"]),
+            ("g1p0", vec!["g1"]),
+            ("g0", vec![]),
+            ("s1a", vec!["s", "s1"]),
+            ("v1", vec![]),
+        ] {
+            for kind in [
+                "docs/sidebar",
+                "docs/toc",
+                "docs/pager",
+                "docs/breadcrumbs",
+                "docs/search",
+                "docs/version-banner",
+            ] {
+                let payload = json!({"kind": kind, "settings": {}, "bound": [], "editor": false, "context": {
+                    "entry": {"id": id, "ancestors": ancestors}, "toc": toc, "tree": tree}});
+                let want = old(kind, &parse(&payload).unwrap());
+                let got = crate::sections::render(&payload.to_string(), &s);
+                assert_eq!(got, want, "{kind} on {id}");
+            }
+        }
     }
 
     fn n(id: &str, parent: Option<&str>, pos: i64, title: &str, url: &str, fields: Value) -> Value {
