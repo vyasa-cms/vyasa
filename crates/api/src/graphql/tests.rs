@@ -50,6 +50,7 @@ fn dummy_config() -> VyasaConfig {
         db: DbConfig {
             max_connections: 4,
             acquire_timeout_secs: 5,
+            statement_timeout_secs: 30,
         },
         log: LogConfig::default(),
         jobs: JobsConfig::default(),

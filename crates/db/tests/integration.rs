@@ -617,10 +617,52 @@ async fn content_tables_round_trip() {
 }
 
 #[tokio::test]
+async fn pooled_connections_carry_the_statement_timeout_but_migrations_do_not() {
+    let db = TestDb::new().await;
+    let cfg = DbConfig {
+        max_connections: 1,
+        acquire_timeout_secs: 5,
+        statement_timeout_secs: 1,
+    };
+    let pool = connect(db.url(), &cfg).await.expect("connect");
+    let shown: String = sqlx::query_scalar("SHOW statement_timeout")
+        .fetch_one(&pool)
+        .await
+        .expect("show");
+    assert_eq!(shown, "1s");
+    let slow = sqlx::query("SELECT pg_sleep(3)").execute(&pool).await;
+    let err = slow.expect_err("a 3 s statement must be cancelled at 1 s");
+    assert!(err.to_string().contains("statement timeout"), "{err}");
+
+    // The migration connection turns the limit off and back on: with one
+    // connection in the pool, the next request gets the same session.
+    run_migrations(&pool).await.expect("migrations");
+    let shown: String = sqlx::query_scalar("SHOW statement_timeout")
+        .fetch_one(&pool)
+        .await
+        .expect("show after migrations");
+    assert_eq!(shown, "1s", "the limit is back after the migrations");
+    pool.close().await;
+
+    let off = DbConfig {
+        statement_timeout_secs: 0,
+        ..cfg
+    };
+    let pool = connect(db.url(), &off).await.expect("connect");
+    let shown: String = sqlx::query_scalar("SHOW statement_timeout")
+        .fetch_one(&pool)
+        .await
+        .expect("show");
+    assert_eq!(shown, "0", "0 leaves the server default (off)");
+    pool.close().await;
+}
+
+#[tokio::test]
 async fn health_reports_failure_for_dead_database() {
     let db = DbConfig {
         max_connections: 2,
         acquire_timeout_secs: 1,
+        statement_timeout_secs: 30,
     };
     // Port 1 is reserved and nothing listens there.
     let dead = connect("postgres://nobody:nobody@127.0.0.1:1/nobody", &db).await;

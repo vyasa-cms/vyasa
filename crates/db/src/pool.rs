@@ -27,7 +27,15 @@ pub fn connect_options(url: &str) -> Result<PgConnectOptions, AppError> {
 /// Returns [`AppError::Db`] when the connection cannot be established
 /// within the configured timeout.
 pub async fn connect(url: &str, db: &DbConfig) -> Result<PgPool, AppError> {
-    let options = connect_options(url)?;
+    let mut options = connect_options(url)?;
+    if db.statement_timeout_secs > 0 {
+        // A startup parameter, so every physical connection has it from the
+        // first statement on; `RESET statement_timeout` returns to it.
+        options = options.options([(
+            "statement_timeout",
+            format!("{}s", db.statement_timeout_secs),
+        )]);
+    }
     // `acquire_timeout` bounds the whole acquire path, including
     // establishing new physical connections.
     PgPoolOptions::new()
