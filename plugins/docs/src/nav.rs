@@ -135,18 +135,54 @@ struct RawNode<'a> {
     fields: Option<RawFields<'a>>,
 }
 
+/// A node's fields. Each is read leniently, like the `Value` reads this
+/// replaced: a field of another type (a legacy or hand-imported row) counts
+/// as absent instead of failing the whole payload, and with it every docs
+/// section on the page.
 #[derive(serde::Deserialize, Default)]
 struct RawFields<'a> {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_bool")]
     hide_from_nav: Option<bool>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_bool")]
     version_root: Option<bool>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_bool")]
     section_root: Option<bool>,
-    #[serde(borrow, default)]
+    #[serde(borrow, default, deserialize_with = "lenient_text")]
     section_label: Option<Text<'a>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_bool")]
     cards: Option<bool>,
+}
+
+/// A bool, or `None` for any other JSON value.
+fn lenient_bool<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
+    #[derive(serde::Deserialize)]
+    #[serde(untagged)]
+    enum B {
+        Bool(bool),
+        Other(serde::de::IgnoredAny),
+    }
+    Ok(match <Option<B> as serde::Deserialize>::deserialize(d)? {
+        Some(B::Bool(b)) => Some(b),
+        Some(B::Other(_)) | None => None,
+    })
+}
+
+/// A string, or `None` for any other JSON value.
+fn lenient_text<'de: 'a, 'a, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<Text<'a>>, D::Error> {
+    #[derive(serde::Deserialize)]
+    #[serde(untagged)]
+    enum T<'a> {
+        Text(#[serde(borrow)] Text<'a>),
+        Other(serde::de::IgnoredAny),
+    }
+    Ok(
+        match <Option<T<'a>> as serde::Deserialize>::deserialize(d)? {
+            Some(T::Text(t)) => Some(t),
+            Some(T::Other(_)) | None => None,
+        },
+    )
 }
 
 #[derive(serde::Deserialize)]
@@ -754,6 +790,30 @@ fn search_form(page: &Page, term: &str, placeholder: &str) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// A field of the wrong type counts as absent, as the old `Value` read had it, and does not fail
+    /// the payload (and with it every docs section on the page).
+    #[test]
+    fn a_field_of_another_type_reads_as_absent() {
+        let f: RawFields<'_> = serde_json::from_str(
+            r#"{"hide_from_nav": "yes", "version_root": 1, "section_root": null, "section_label": 3, "cards": [true]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            (f.hide_from_nav, f.version_root, f.section_root, f.cards),
+            (None, None, None, None)
+        );
+        assert!(f.section_label.is_none());
+        let f: RawFields<'_> = serde_json::from_str(
+            r#"{"hide_from_nav": true, "version_root": false, "section_label": "Guides", "cards": true}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            (f.hide_from_nav, f.version_root, f.section_root, f.cards),
+            (Some(true), Some(false), None, Some(true))
+        );
+        assert_eq!(f.section_label.as_deref(), Some("Guides"));
+    }
 
     /// Three versions of about a thousand pages each (staging's shape): every section of a deep page,
     /// from the payload the host sends, must render in well under the plugin's 2 s limit even unoptimised.

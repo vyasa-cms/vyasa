@@ -516,21 +516,32 @@ const MAX_REFUSED: usize = 2_500;
 /// Entries the host refused even in their simpler form, each as a digest of
 /// its key, its source hash and the commits synced: a new commit, plan or
 /// FORMAT tries them again, and so does "Sync now", which forgets them.
+///
+/// The same type holds, under [`RETRY_SIMPLER_KEY`], the pages tried again
+/// since "Sync now", in a key of their own so they never crowd out the
+/// refusals.
 struct Refused {
+    key: &'static str,
     before: BTreeSet<String>,
     now: BTreeSet<String>,
 }
 
 impl Refused {
     fn load<E: Env>(env: &mut E) -> Result<Self, String> {
-        let before = env
-            .kv_get(REFUSED_KEY)?
-            .and_then(|t| serde_json::from_str(&t).ok())
-            .unwrap_or_default();
-        Ok(Self {
-            before,
+        let stored = env.kv_get(REFUSED_KEY)?;
+        Ok(Self::from_stored(REFUSED_KEY, stored.as_deref()))
+    }
+
+    /// A set read from `key`'s stored value; anything that is not a list of
+    /// digests (the "1" that "Sync now" writes) is an empty set.
+    fn from_stored(key: &'static str, stored: Option<&str>) -> Self {
+        Self {
+            key,
+            before: stored
+                .and_then(|t| serde_json::from_str(t).ok())
+                .unwrap_or_default(),
             now: BTreeSet::new(),
-        })
+        }
     }
 
     fn digest(key: &str, hash: &str, commits: &str) -> String {
@@ -575,22 +586,22 @@ impl Refused {
             return;
         }
         if keep.is_empty() {
-            env.kv_delete(REFUSED_KEY);
+            env.kv_delete(self.key);
         } else if let Ok(t) = serde_json::to_string(&keep) {
-            let _ = env.kv_set(REFUSED_KEY, &t);
+            let _ = env.kv_set(self.key, &t);
         }
     }
 }
 
-/// The host refused this entry for what it holds (its blocks, title or key,
-/// or a parent it could not write), not for a quota or a storage fault: the
-/// entry is imported another way or left out, and the sync goes on.
 /// A fetch the host could not complete at the transport level (the host's
 /// own wording, `crates/api/src/plugin_fetch.rs`): worth one more try.
 fn is_transient(e: &str) -> bool {
     e.starts_with("request failed: ") || e.starts_with("read failed: ")
 }
 
+/// The host refused this entry for what it holds (its blocks, title or key,
+/// or a parent it could not write), not for a quota or a storage fault: the
+/// entry is imported another way or left out, and the sync goes on.
 fn is_refusal(e: &str) -> bool {
     e.starts_with("validation failed")
         || e.starts_with("blocks-json")
@@ -676,11 +687,9 @@ impl<E: Env> Ctx<'_, E> {
         let reply = match self.env.get(url, &headers) {
             // A dropped connection (GitHub closing a kept-alive one, a reset)
             // fails one request, not the site: ask once more before the run
-            // fails (krishiv.ai 2026-11-28, "request failed: transport error").
+            // fails (seen 2026-11-28: "request failed: transport error").
             Err(e) if is_transient(&e) => {
-                if self.report.requests >= self.budget.max_requests
-                    || self.env.now_ms() >= self.budget.deadline_ms
-                {
+                if self.report.requests >= self.budget.max_requests || self.out_of_time() {
                     return Err(Stop::Fail(e));
                 }
                 self.report.requests += 1;
@@ -1018,7 +1027,10 @@ fn sync<E: Env>(cx: &mut Ctx<E>, hint: Option<&str>) -> Result<(), Stop> {
     let mut problems = Problems::load(cx.env)?;
     let mut refused = Refused::load(cx.env)?;
     // After "Sync now", each page in its simpler form is tried once more.
-    let retry = cx.env.kv_get(RETRY_SIMPLER_KEY)?.is_some();
+    // The key holds the pages already tried again in this sweep.
+    let retry_stored = cx.env.kv_get(RETRY_SIMPLER_KEY)?;
+    let retry = retry_stored.is_some();
+    let mut retried = Refused::from_stored(RETRY_SIMPLER_KEY, retry_stored.as_deref());
     // Entries the site does not have after this run: their children are
     // refused too, so they are listed without being read or offered.
     let mut absent: BTreeSet<String> = BTreeSet::new();
@@ -1049,7 +1061,7 @@ fn sync<E: Env>(cx: &mut Ctx<E>, hint: Option<&str>) -> Result<(), Stop> {
             // and listed again if it fell off a full list.
             let fallback_hash = simpler_hash(&hash);
             let retry_digest = Refused::digest(key, &fallback_hash, &combined);
-            if managed.get(key) == Some(&fallback_hash) && (!retry || refused.check(&retry_digest))
+            if managed.get(key) == Some(&fallback_hash) && (!retry || retried.check(&retry_digest))
             {
                 cx.report.unchanged += 1;
                 if !problems.contains(key) {
@@ -1190,7 +1202,7 @@ fn sync<E: Env>(cx: &mut Ctx<E>, hint: Option<&str>) -> Result<(), Stop> {
                     cx.report.count(put);
                     // Tried again since "Sync now": not again until the next.
                     if retry {
-                        refused.note(&retry_digest);
+                        retried.note(&retry_digest);
                     }
                 }
                 Err(e) if is_refusal(&e) => {
@@ -1213,6 +1225,8 @@ fn sync<E: Env>(cx: &mut Ctx<E>, hint: Option<&str>) -> Result<(), Stop> {
         refused.save(cx.env, wrote.is_ok());
         if retry && wrote.is_ok() {
             cx.env.kv_delete(RETRY_SIMPLER_KEY);
+        } else if retry {
+            retried.save(cx.env, false);
         }
     }
     cx.report.problems = Some(problems.lines());
@@ -2814,6 +2828,7 @@ mod tests {
             kv.insert("sync/complete".into(), "0".into());
         }
         f.borrow_mut().requests.clear();
+        let refused_before = f.borrow().kv.borrow().get(REFUSED_KEY).cloned();
         // Still refused, so the simpler form is put again unchanged: no
         // write. A run makes at most 12 requests, so the reads split it.
         let mut runs = 0;
@@ -2827,6 +2842,12 @@ mod tests {
             if run(&mut Wrap(&f), &cfg(), None, b).unwrap().finished {
                 break;
             }
+            // The pages tried so far are kept under the retry key, not
+            // beside the refusals, whose cap they would share.
+            let kv = f.borrow().kv.borrow().clone();
+            let tried: Vec<String> = serde_json::from_str(&kv[RETRY_SIMPLER_KEY]).unwrap();
+            assert!(!tried.is_empty() && tried.len() < n, "{tried:?}");
+            assert_eq!(kv.get(REFUSED_KEY), refused_before.as_ref());
         }
         assert!(runs > 1, "the budget splits the retry over several runs");
         assert_eq!(raw_fetches(&f), n, "each page is read once");

@@ -121,7 +121,9 @@ pub fn default_layouts() -> Value {
 /// Renders one section. An unchanged payload means "not mine"; an empty
 /// reply is one of this plugin's sections with nothing to show (no headings
 /// for the contents, no banner on the latest version, a page that is not a
-/// doc), which a host from 0.4.7 renders as nothing instead of a marker.
+/// doc). The host on main still writes its `unresolved plugin section`
+/// comment for an empty reply, as for an unchanged one; a host that renders an
+/// empty reply as nothing (a separate host change) will leave no comment.
 #[must_use]
 pub fn render(payload: &str, settings: &Settings) -> String {
     render_with(payload, || settings.clone())
@@ -133,7 +135,7 @@ pub fn render(payload: &str, settings: &Settings) -> String {
 #[must_use]
 pub fn render_with(payload: &str, settings: impl FnOnce() -> Settings) -> String {
     // One typed read of the payload: no JSON tree of the whole site is built
-    // (2026-11-28: on krishiv.ai, 2,600 pages, a render ran past the host's
+    // (2026-11-28: on a 2,600-page site a render ran past the host's
     // 2 s limit and the plugin was switched off).
     let Ok(req) = serde_json::from_str::<nav::Payload<'_>>(payload) else {
         return payload.to_owned();

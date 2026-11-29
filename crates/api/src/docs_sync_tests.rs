@@ -519,7 +519,7 @@ async fn a_bad_repository_url_fails_the_task_with_a_message_and_leaves_the_plugi
 /// The real component on the host's ordinary limits (2 s, 1e9 fuel), as a
 /// page render calls it: every docs section of a deep page on a site of three
 /// versions of about a thousand pages each, the tree as the host sends it
-/// (2026-11-28: krishiv.ai, 2,600 pages, a render ran past the limit and the
+/// (2026-11-28: on a 2,600-page site a render ran past the limit and the
 /// host switched the plugin off). Each kind's median of three calls must stay
 /// under 200 ms, a tenth of the limit, so a busy server keeps a margin.
 #[tokio::test]
@@ -538,7 +538,7 @@ async fn every_docs_section_renders_a_three_thousand_page_site_well_inside_the_l
                 tree.push(json!({"id": format!("3{v}{g:02}{p:02}"), "parent_id": gid, "position": p, "title": format!("Page {p} of group {g}"), "slug": format!("p{p}"),
                     "url": format!("/docs/engine/0-{v}/g{g}/p{p}"),
                     "fields": {"version_root": false, "hide_from_nav": false, "last_updated": "2026-11-28",
-                        "edit_url": format!("https://github.com/KrishivAI/krishiv-engine/edit/main/docs/reference/group-{g}/page-{p}.md")}}));
+                        "edit_url": format!("https://github.com/example/docs/edit/main/docs/reference/group-{g}/page-{p}.md")}}));
             }
         }
     }
