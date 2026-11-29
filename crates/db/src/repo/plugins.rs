@@ -343,6 +343,27 @@ impl PluginsRepo {
         Ok(())
     }
 
+    /// Sets the status to `to` only while it is still `from`; whether it changed. A write that raced a newer one
+    /// (a fresh `degraded`, an `errored`) then leaves that one in place.
+    ///
+    /// # Errors
+    /// [`AppError::Db`] on failure.
+    pub async fn set_status_from(
+        &self,
+        plugin_id: i64,
+        from: &str,
+        to: &str,
+    ) -> Result<bool, AppError> {
+        let done = sqlx::query("UPDATE plugins SET status = $3 WHERE id = $1 AND status = $2")
+            .bind(plugin_id)
+            .bind(from)
+            .bind(to)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| AppError::db(format!("plugin status update failed: {e}")))?;
+        Ok(done.rows_affected() > 0)
+    }
+
     /// Enable/disable; disabled plugins are excluded at load time.
     ///
     /// # Errors

@@ -916,4 +916,27 @@ async fn a_render_degrade_clears_once_the_window_passes_or_a_new_version_loads()
         "loaded",
         "a new version starts clean"
     );
+
+    // The expired mark's `loaded` lands only over `degraded` (`set_status_from`): an `errored` written in between
+    // (a strike that switched the plugin off) stays.
+    f.repo
+        .set_status(f.plugin_id, "errored")
+        .await
+        .expect("status");
+    assert!(!f
+        .repo
+        .set_status_from(f.plugin_id, "degraded", "loaded")
+        .await
+        .expect("guarded write"));
+    assert_eq!(row_of(&f).await.status, "errored", "a newer status stays");
+    f.repo
+        .set_status(f.plugin_id, "degraded")
+        .await
+        .expect("status");
+    assert!(f
+        .repo
+        .set_status_from(f.plugin_id, "degraded", "loaded")
+        .await
+        .expect("guarded write"));
+    assert_eq!(row_of(&f).await.status, "loaded");
 }

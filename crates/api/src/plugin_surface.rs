@@ -542,6 +542,20 @@ async fn declaration(
     which: Declaration,
     refresh: bool,
 ) -> Option<serde_json::Value> {
+    declaration_or_failure(state, plugin_id, name, which, refresh)
+        .await
+        .0
+}
+
+/// As [`declaration`], with whether the call failed (a trap, a timeout, a refused call), as opposed to a plugin
+/// that does not declare it or answered something unreadable.
+async fn declaration_or_failure(
+    state: &AppState,
+    plugin_id: i64,
+    name: &str,
+    which: Declaration,
+    refresh: bool,
+) -> (Option<serde_json::Value>, bool) {
     let env = HostEnv::background(std::sync::Arc::clone(&state.broker), state.pool.clone());
     let host = &state.plugin_host;
     let outcome = if refresh {
@@ -552,16 +566,16 @@ async fn declaration(
     };
     match outcome {
         V2Outcome::Ok(json) => match serde_json::from_str(&json) {
-            Ok(value) => Some(value),
+            Ok(value) => (Some(value), false),
             Err(e) => {
                 tracing::warn!(plugin = name, "{}: not JSON: {e}", which.as_str());
-                None
+                (None, false)
             }
         },
-        V2Outcome::Unsupported => None,
+        V2Outcome::Unsupported => (None, false),
         V2Outcome::Failed(reason) => {
             tracing::warn!(plugin = name, "{}: {reason}", which.as_str());
-            None
+            (None, true)
         }
     }
 }
@@ -747,11 +761,13 @@ pub async fn collect(
     // The plugin's tasks stay registered through a refresh (`forget_for_refresh`
     // leaves them), so the runner never sees an enabled plugin without them;
     // the new declarations replace the old in one write.
-    let mut schedule = declaration(state, plugin_id, name, Declaration::Schedule, false).await;
-    if schedule.is_none() && !state.plugin_surface.has_tasks(plugin_id).await {
+    let (mut schedule, failed) =
+        declaration_or_failure(state, plugin_id, name, Declaration::Schedule, false).await;
+    if failed && !state.plugin_surface.has_tasks(plugin_id).await {
         // Nothing to keep (a fresh enable or install): a single slow answer would leave the plugin without its tasks
-        // until the next restart, so ask once more. A plugin with no schedule pays one extra call at activation.
-        schedule = declaration(state, plugin_id, name, Declaration::Schedule, false).await;
+        // until the next restart, so ask once more. The retry is a re-read (no strike, no status change): one
+        // activation never counts two strikes. A plugin that declares no schedule is not asked again.
+        schedule = declaration(state, plugin_id, name, Declaration::Schedule, true).await;
     }
     {
         let mut inner = state.plugin_surface.inner.write().await;

@@ -1277,7 +1277,11 @@ impl WasmtimeHost {
     /// here instead, at the cost of one mutex lookup (a database write only the first time after the window).
     async fn clear_expired_degrade(&self, plugin_id: i64) {
         if self.degrade_state(plugin_id) == Some(false) {
-            self.repo.set_status(plugin_id, "loaded").await.ok();
+            // Only over the `degraded` it clears: a trap or an error written since then stays.
+            self.repo
+                .set_status_from(plugin_id, "degraded", "loaded")
+                .await
+                .ok();
         }
     }
 

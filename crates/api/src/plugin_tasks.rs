@@ -116,13 +116,12 @@ pub fn spawn_runner(state: AppState) {
                         .await
                         .is_err()
                         {
-                            tracing::warn!(
-                                plugin_id,
-                                task = %name,
-                                "run still going after {}s; dropped",
-                                EXTENDED_RUN_CEILING.as_secs()
-                            );
+                            // `run_one` was dropped before it wrote the result: write it here, or the task list
+                            // keeps showing the previous run's status.
+                            let reason = dropped_after(EXTENDED_RUN_CEILING);
+                            tracing::warn!(plugin_id, task = %name, "{reason}");
                             state.metrics.inc_plugin_failure();
+                            record_result(&state, plugin_id, &name, "failed", Some(&reason)).await;
                         }
                         drop(guard);
                     });
@@ -224,6 +223,22 @@ async fn run_one(state: &AppState, plugin_id: i64, name: &str, extended: bool) {
             "task ran"
         );
     }
+    record_result(state, plugin_id, name, status, error.as_deref()).await;
+}
+
+/// The error a run dropped at the ceiling records.
+fn dropped_after(ceiling: std::time::Duration) -> String {
+    format!("run still going after {}s; dropped", ceiling.as_secs())
+}
+
+/// Writes a run's outcome to its task row (the admin task list reads it); the error is kept to 500 characters.
+async fn record_result(
+    state: &AppState,
+    plugin_id: i64,
+    name: &str,
+    status: &str,
+    error: Option<&str>,
+) {
     let recorded = sqlx::query(
         "UPDATE plugin_tasks SET last_status = $3, last_error = $4
          WHERE plugin_id = $1 AND name = $2",
@@ -231,11 +246,7 @@ async fn run_one(state: &AppState, plugin_id: i64, name: &str, extended: bool) {
     .bind(plugin_id)
     .bind(name)
     .bind(status)
-    .bind(
-        error
-            .as_deref()
-            .map(|e| e.chars().take(500).collect::<String>()),
-    )
+    .bind(error.map(|e| e.chars().take(500).collect::<String>()))
     .execute(&state.pool)
     .await;
     if let Err(e) = recorded {
@@ -245,7 +256,15 @@ async fn run_one(state: &AppState, plugin_id: i64, name: &str, extended: bool) {
 
 #[cfg(test)]
 mod tests {
-    use super::InFlight;
+    use super::{dropped_after, InFlight, EXTENDED_RUN_CEILING};
+
+    #[test]
+    fn a_dropped_run_names_the_ceiling() {
+        assert_eq!(
+            dropped_after(EXTENDED_RUN_CEILING),
+            "run still going after 300s; dropped"
+        );
+    }
 
     #[test]
     fn a_task_runs_once_at_a_time() {
