@@ -779,3 +779,94 @@ async fn the_host_grants_exactly_what_the_manifest_asked_for() {
     assert!(denials >= 5, "each refusal audited, got {denials}");
     f.pool.close().await;
 }
+
+/// The plugin's row, as the plugins page reads it.
+async fn row_of(f: &Fixture) -> vyasa_db::repo::PluginRow {
+    f.repo
+        .list()
+        .await
+        .expect("list")
+        .into_iter()
+        .find(|p| p.id == f.plugin_id)
+        .expect("row")
+}
+
+/// A host on a fuel budget that loads `f`'s plugin but runs out in `register-sections`, found by doubling from a
+/// small budget (fuel counting is deterministic, so the same budget is found every run).
+async fn starved_host(f: &Fixture) -> WasmtimeHost {
+    let mut fuel = 1_000_u64;
+    while fuel < 1_000_000_000 {
+        let host = WasmtimeHost::with_limits(
+            f.repo.clone(),
+            vyasa_plugins::host::HostLimits {
+                fuel_per_call: fuel,
+                ..Default::default()
+            },
+        )
+        .expect("engine");
+        if host.load(f.plugin_id, &f.env).await.is_ok() {
+            match host
+                .call_filter_at_render(f.plugin_id, "register-sections", "", &f.env)
+                .await
+            {
+                V2Outcome::Failed(reason) if reason.contains("fuel") => {
+                    // Undo the probe: its trap marked the plugin degraded on this host.
+                    f.repo.set_status(f.plugin_id, "loaded").await.expect("status");
+                    return WasmtimeHost::with_limits(
+                        f.repo.clone(),
+                        vyasa_plugins::host::HostLimits {
+                            fuel_per_call: fuel,
+                            ..Default::default()
+                        },
+                    )
+                    .expect("engine");
+                }
+                other => panic!("no budget loads the plugin and starves register-sections (at {fuel}: {other:?})"),
+            }
+        }
+        fuel *= 2;
+    }
+    panic!("the plugin does not load on any budget tried");
+}
+
+#[tokio::test]
+async fn a_slow_surface_call_is_a_strike_and_a_slow_render_is_not() {
+    let f = setup(
+        "bookshelf",
+        V2_FIXTURE,
+        serde_json::json!(["log:write", "db:read:posts", "kv:read", "kv:write"]),
+    )
+    .await;
+    let starved = starved_host(&f).await;
+
+    // A page render that runs out of fuel, any number of times, leaves the plugin on.
+    for _ in 0..5 {
+        let out = starved
+            .call_filter_at_render(f.plugin_id, "register-sections", "", &f.env)
+            .await;
+        assert!(matches!(out, V2Outcome::Failed(_)), "{out:?}");
+    }
+    let row = row_of(&f).await;
+    assert!(row.enabled, "slow renders must not disable the plugin");
+    // The next page view reloads it; the plugins page still says why it was slow.
+    starved.load(f.plugin_id, &f.env).await.expect("reload");
+    let row = row_of(&f).await;
+    assert_eq!(row.status, "degraded", "the reload keeps the mark");
+    assert!(
+        row.status_reason.contains("a page render"),
+        "{}",
+        row.status_reason
+    );
+
+    // The same trap while collecting the plugin's surface (`register-sections` at load) is a strike: the third
+    // switches the plugin off, as in 0.4.6.
+    for _ in 0..3 {
+        let out = starved
+            .call_filter_at(f.plugin_id, "register-sections", "", &f.env)
+            .await;
+        assert!(matches!(out, V2Outcome::Failed(_)), "{out:?}");
+    }
+    let row = row_of(&f).await;
+    assert!(!row.enabled, "three slow surface calls disable the plugin");
+    assert_eq!(row.status, "errored");
+}

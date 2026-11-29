@@ -483,7 +483,7 @@ async fn a_scheduled_or_private_entry_is_never_repaired_to_published_or_draft() 
 }
 
 #[tokio::test]
-async fn deleting_a_page_already_in_the_trash_writes_no_audit_row() {
+async fn deleting_a_page_already_in_the_trash_spends_no_quota_and_writes_no_audit_row() {
     let e = setup().await;
     let c = ctx(&e, e.plugin);
     hostdata::put_entry(&c, entry("a.md", None, "A", "h1"))

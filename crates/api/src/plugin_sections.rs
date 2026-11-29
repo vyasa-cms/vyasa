@@ -224,7 +224,7 @@ impl DynamicBlock for PluginSection {
             let env = HostEnv::background(Arc::clone(&self.broker), self.pool.clone());
             let reply = self
                 .host
-                .call_filter_at(
+                .call_filter_at_render(
                     self.decl.plugin_id,
                     crate::plugin_hooks::filters::RENDER_SECTION,
                     &payload,
@@ -249,13 +249,35 @@ impl DynamicBlock for PluginSection {
 /// page down. An empty (or blank) reply is a render that chose to show
 /// nothing, such as a table of contents for a page without headings: it
 /// renders as nothing at all, not as an unresolved section.
+/// True at most once a minute for each plugin and section kind, so a section that always fails logs once a minute,
+/// not once per page view.
+fn first_failure_this_minute(plugin_id: i64, kind: &str) -> bool {
+    static LAST: std::sync::Mutex<
+        Option<std::collections::HashMap<(i64, String), std::time::Instant>>,
+    > = std::sync::Mutex::new(None);
+    let mut guard = LAST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let all = guard.get_or_insert_with(std::collections::HashMap::new);
+    let now = std::time::Instant::now();
+    all.retain(|_, at| now.duration_since(*at) < std::time::Duration::from_secs(60));
+    let key = (plugin_id, kind.to_string());
+    if all.contains_key(&key) {
+        return false;
+    }
+    all.insert(key, now);
+    true
+}
+
 fn section_html(reply: V2Outcome<String>, payload: &str, kind: &str, plugin_id: i64) -> String {
     let html = match reply {
         V2Outcome::Ok(html) if html.trim().is_empty() => return String::new(),
         V2Outcome::Ok(html) if html != payload => html,
         V2Outcome::Ok(_) | V2Outcome::Unsupported => return unresolved(kind),
         V2Outcome::Failed(reason) => {
-            tracing::warn!(plugin_id, kind, "plugin section render failed: {reason}");
+            if first_failure_this_minute(plugin_id, kind) {
+                tracing::warn!(plugin_id, kind, "plugin section render failed: {reason}");
+            }
             return unresolved(kind);
         }
     };
@@ -348,6 +370,14 @@ pub async fn registry_with_plugins(state: &AppState) -> DynBlockRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failing_section_logs_once_a_minute() {
+        assert!(first_failure_this_minute(-7, "t/once"));
+        assert!(!first_failure_this_minute(-7, "t/once"));
+        assert!(first_failure_this_minute(-7, "t/other"), "per kind");
+        assert!(first_failure_this_minute(-8, "t/once"), "per plugin");
+    }
 
     #[test]
     fn an_empty_reply_renders_nothing_and_an_unchanged_one_is_unresolved() {

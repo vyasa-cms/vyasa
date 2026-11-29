@@ -753,6 +753,9 @@ pub struct WasmtimeHost {
     fetch: Arc<std::sync::RwLock<Option<Arc<dyn FetchBackend>>>>,
     /// Recent resource traps (epoch deadline, fuel) per plugin; see [`TrapStrikes`].
     strikes: Arc<std::sync::Mutex<HashMap<i64, TrapStrikes>>>,
+    /// When a resource trap last marked each plugin `degraded`. The reload after the eviction keeps that mark
+    /// (instead of writing `loaded` over it) until [`STRIKE_WINDOW`] has passed without another one.
+    degraded_at: Arc<std::sync::Mutex<HashMap<i64, std::time::Instant>>>,
     /// Plugins `load` refused (disabled or errored), with when the refusal was read and logged; see [`REFUSAL_TTL`].
     refused: Arc<std::sync::Mutex<HashMap<i64, (std::time::Instant, String)>>>,
 }
@@ -796,8 +799,9 @@ enum TrapPath {
     /// Rendering part of a page for a reader (a filter point such as a plugin section, or a plugin block): a
     /// resource trap evicts and marks the plugin degraded, and is not a strike. A render has the ordinary 2 s
     /// ceiling, so a busy database or a burst of page views makes a few renders slow without anything being wrong;
-    /// counting them disabled the plugin for the whole site. The page shows
-    /// the section as unresolved meanwhile.
+    /// counting them disabled the plugin for the whole site. The page shows the section as unresolved meanwhile,
+    /// and the plugins page keeps `degraded` with the reason through the reload, until [`STRIKE_WINDOW`] passes
+    /// without another such trap.
     Render,
 }
 
@@ -873,6 +877,7 @@ impl WasmtimeHost {
             ai: Arc::new(std::sync::RwLock::new(None)),
             fetch: Arc::new(std::sync::RwLock::new(None)),
             strikes: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            degraded_at: Arc::new(std::sync::Mutex::new(HashMap::new())),
             refused: Arc::new(std::sync::Mutex::new(HashMap::new())),
         })
     }
@@ -920,7 +925,9 @@ impl WasmtimeHost {
         }
         pool.insert(plugin_id, Arc::clone(&inst));
         drop(pool);
-        self.repo.set_status(plugin_id, "loaded").await.ok();
+        if !self.recently_degraded(plugin_id) {
+            self.repo.set_status(plugin_id, "loaded").await.ok();
+        }
         Ok(inst)
     }
 
@@ -1218,10 +1225,40 @@ impl WasmtimeHost {
         }
     }
 
+    /// True while a resource trap's `degraded` mark is younger than [`STRIKE_WINDOW`]; forgets older ones.
+    fn recently_degraded(&self, plugin_id: i64) -> bool {
+        let mut all = self
+            .degraded_at
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match all.get(&plugin_id) {
+            Some(at) if at.elapsed() < STRIKE_WINDOW => true,
+            Some(_) => {
+                all.remove(&plugin_id);
+                false
+            }
+            None => false,
+        }
+    }
+
+    /// Evicts the plugin and marks it `degraded` with `reason`, a mark the reload keeps for [`STRIKE_WINDOW`].
+    async fn degrade(&self, plugin_id: i64, reason: &str) {
+        self.evict(plugin_id).await;
+        self.degraded_at
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(plugin_id, std::time::Instant::now());
+        self.repo.mark_degraded(plugin_id, reason).await.ok();
+    }
+
     async fn mark_errored(&self, plugin_id: i64) {
         // Evict first: the cached component must not answer another call
         // now that the plugin is disabled.
         self.evict(plugin_id).await;
+        self.degraded_at
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&plugin_id);
         self.repo.set_status(plugin_id, "errored").await.ok();
         self.repo.set_enabled(plugin_id, false).await.ok();
     }
@@ -1238,14 +1275,11 @@ impl WasmtimeHost {
         if is_resource_trap(trap) && path == TrapPath::Render {
             // A slow render of one page must not switch the plugin off for every page: evict so the next call
             // starts clean, and say so on the plugins page, without a strike.
-            self.evict(plugin_id).await;
-            self.repo
-                .mark_degraded(
-                    plugin_id,
-                    &format!("{reason} (a page render; the plugin stays on)"),
-                )
-                .await
-                .ok();
+            self.degrade(
+                plugin_id,
+                &format!("{reason} (a page render; the plugin stays on)"),
+            )
+            .await;
             return;
         }
         if is_resource_trap(trap) {
@@ -1260,10 +1294,9 @@ impl WasmtimeHost {
             };
             if strikes < STRIKE_LIMIT {
                 // Evict so the next call starts clean; the plugin stays enabled.
-                self.evict(plugin_id).await;
                 let reason =
                     format!("{reason} (call {strikes} of {STRIKE_LIMIT} allowed in ten minutes)");
-                self.repo.mark_degraded(plugin_id, &reason).await.ok();
+                self.degrade(plugin_id, &reason).await;
                 return;
             }
         }
@@ -1893,6 +1926,9 @@ impl WasmtimeHost {
     /// The payload comes back unchanged when the plugin does not handle the
     /// point, so a caller can chain plugins without knowing which of them
     /// cares about what.
+    ///
+    /// For a call the site depends on, such as collecting a plugin's surface at load: a resource trap counts as a
+    /// strike. A page render for a reader uses [`Self::call_filter_at_render`].
     pub async fn call_filter_at(
         &self,
         plugin_id: i64,
@@ -1900,19 +1936,44 @@ impl WasmtimeHost {
         payload: &str,
         env: &HostEnv,
     ) -> V2Outcome<String> {
+        self.filter_at(plugin_id, point, payload, env, TrapPath::Call)
+            .await
+    }
+
+    /// [`Self::call_filter_at`] for part of a page rendered for a reader (a title, an excerpt, a section): a
+    /// resource trap evicts the plugin and is not a strike.
+    pub async fn call_filter_at_render(
+        &self,
+        plugin_id: i64,
+        point: &str,
+        payload: &str,
+        env: &HostEnv,
+    ) -> V2Outcome<String> {
+        self.filter_at(plugin_id, point, payload, env, TrapPath::Render)
+            .await
+    }
+
+    async fn filter_at(
+        &self,
+        plugin_id: i64,
+        point: &str,
+        payload: &str,
+        env: &HostEnv,
+        path: TrapPath,
+    ) -> V2Outcome<String> {
         let (bindings, mut store) = match self.begin_call_v2(plugin_id, env).await {
             Ok(Some(pair)) => pair,
             Ok(None) => return V2Outcome::Unsupported,
             Err(e) => return V2Outcome::Failed(e.to_string()),
         };
         // Filter points are titles, excerpts and sections of a page being
-        // rendered for someone.
+        // rendered for someone, or the surface a plugin declares through them.
         store.data_mut().ai_window = AiWindow::Render;
         match bindings.call_filter_at(&mut store, point, payload).await {
             Ok(out) => V2Outcome::Ok(out),
             Err(trap) => {
                 let msg = format!("filter-at {point}: {}", Self::trap_reason(&trap));
-                self.on_trap(plugin_id, &trap, &msg, TrapPath::Render).await;
+                self.on_trap(plugin_id, &trap, &msg, path).await;
                 V2Outcome::Failed(msg)
             }
         }

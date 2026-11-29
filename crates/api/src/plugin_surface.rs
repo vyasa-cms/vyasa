@@ -732,10 +732,7 @@ pub async fn collect(
     let schedule = declaration(state, plugin_id, name, Declaration::Schedule, false).await;
     {
         let mut inner = state.plugin_surface.inner.write().await;
-        inner.tasks.retain(|t| t.plugin_id != plugin_id);
-        if let Some(v) = schedule {
-            collect_tasks(&mut inner, plugin_id, name, &v);
-        }
+        replace_tasks(&mut inner, plugin_id, name, schedule.as_ref());
     }
     Ok(skipped)
 }
@@ -1468,6 +1465,34 @@ fn collect_post_types(
     Ok(skipped)
 }
 
+/// Puts the tasks `schedule` declares in place of the plugin's earlier ones.
+///
+/// No answer (the call failed: a slow reply on a busy site, a refused read, or the plugin has no schedule) keeps
+/// what it declared before. Dropping them left an upgraded or re-saved plugin without its sync until the next
+/// restart, because `reconcile` then deleted the row. A plugin that never declared any has none to keep, and one that
+/// answers `[]` drops them.
+fn replace_tasks(
+    inner: &mut Inner,
+    plugin_id: i64,
+    name: &str,
+    schedule: Option<&serde_json::Value>,
+) {
+    match schedule {
+        Some(v) => {
+            inner.tasks.retain(|t| t.plugin_id != plugin_id);
+            collect_tasks(inner, plugin_id, name, v);
+        }
+        None => {
+            if inner.tasks.iter().any(|t| t.plugin_id == plugin_id) {
+                tracing::warn!(
+                    plugin = name,
+                    "register-schedule gave no answer; keeping the tasks it declared before"
+                );
+            }
+        }
+    }
+}
+
 fn collect_tasks(inner: &mut Inner, plugin_id: i64, name: &str, value: &serde_json::Value) {
     let Some(items) = value.as_array() else {
         return;
@@ -2177,6 +2202,34 @@ mod tests {
             serde_json::Value::Null,
             "a secret cannot ship a default"
         );
+    }
+
+    #[test]
+    fn a_schedule_with_no_answer_keeps_the_tasks_declared_before() {
+        let mut inner = Inner::default();
+        let sync = serde_json::json!([{"name": "sync", "every-seconds": 60, "budget": "extended"}]);
+        replace_tasks(&mut inner, 7, "docs", Some(&sync));
+        assert_eq!(inner.tasks.len(), 1);
+        // A refresh whose register-schedule call failed keeps the sync.
+        replace_tasks(&mut inner, 7, "docs", None);
+        assert_eq!(inner.tasks.len(), 1);
+        assert!(inner.tasks[0].extended);
+        // An answer replaces them; an empty one drops them.
+        let other = serde_json::json!([{"name": "tally", "every-seconds": 300}]);
+        replace_tasks(&mut inner, 7, "docs", Some(&other));
+        assert_eq!(
+            inner
+                .tasks
+                .iter()
+                .map(|t| t.name.as_str())
+                .collect::<Vec<_>>(),
+            ["tally"]
+        );
+        replace_tasks(&mut inner, 7, "docs", Some(&serde_json::json!([])));
+        assert!(inner.tasks.is_empty());
+        // Nothing declared before, nothing to keep.
+        replace_tasks(&mut inner, 8, "other", None);
+        assert!(inner.tasks.is_empty());
     }
 
     #[test]

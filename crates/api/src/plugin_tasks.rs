@@ -89,7 +89,7 @@ pub fn spawn_runner(state: AppState) {
                     // disabled or is being refreshed): running it with the
                     // ordinary budget would trap a task that needs the
                     // extended one. The next due time retries it.
-                    tracing::debug!(plugin_id, task = %name, "claimed task has no declaration; skipped");
+                    tracing::warn!(plugin_id, task = %name, "claimed task has no declaration; skipped");
                     continue;
                 };
                 let extended = decl.extended;
