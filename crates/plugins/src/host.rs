@@ -448,7 +448,7 @@ impl host::Host for HostCtx {
     }
 
     async fn get_post(&mut self, id: u64) -> Result<host::PostSummary, String> {
-        bounded("get_post", HOST_READ_LIMIT, async {
+        bounded("get_post", HOST_READ_LIMIT, async move {
             self.data_ctx()
                 .allow_read(crate::capabilities::Capability::DbReadPosts)
                 .await?;
@@ -520,7 +520,7 @@ impl host::Host for HostCtx {
     }
 
     async fn get_option(&mut self, key: String) -> Result<Option<String>, String> {
-        bounded("get_option", HOST_READ_LIMIT, async {
+        bounded("get_option", HOST_READ_LIMIT, async move {
             self.data_ctx()
                 .allow_read(crate::capabilities::Capability::DbReadOptions)
                 .await?;
@@ -582,7 +582,7 @@ impl host::Host for HostCtx {
     }
 
     async fn fetch(&mut self, url: String) -> Result<String, String> {
-        bounded("fetch", HOST_NET_LIMIT, async {
+        bounded("fetch", HOST_NET_LIMIT, async move {
             // https only: `check_fetch` cannot parse anything else, and a
             // plaintext request from inside the sandbox is never what an
             // operator meant to grant.
@@ -621,28 +621,28 @@ impl host::Host for HostCtx {
     }
 
     async fn kv_get(&mut self, key: String) -> Result<Option<String>, String> {
-        bounded("kv_get", HOST_READ_LIMIT, async {
+        bounded("kv_get", HOST_READ_LIMIT, async move {
             crate::hostdata::kv_get(&self.data_ctx(), key).await
         })
         .await
     }
 
     async fn kv_set(&mut self, key: String, value: String) -> Result<(), String> {
-        bounded("kv_set", HOST_WRITE_LIMIT, async {
+        bounded("kv_set", HOST_WRITE_LIMIT, async move {
             crate::hostdata::kv_set(&self.data_ctx(), key, value).await
         })
         .await
     }
 
     async fn kv_delete(&mut self, key: String) -> Result<(), String> {
-        bounded("kv_delete", HOST_WRITE_LIMIT, async {
+        bounded("kv_delete", HOST_WRITE_LIMIT, async move {
             crate::hostdata::kv_delete(&self.data_ctx(), key).await
         })
         .await
     }
 
     async fn kv_list(&mut self, prefix: String, limit: u32) -> Result<Vec<String>, String> {
-        bounded("kv_list", HOST_READ_LIMIT, async {
+        bounded("kv_list", HOST_READ_LIMIT, async move {
             crate::hostdata::kv_list(&self.data_ctx(), prefix, limit).await
         })
         .await
@@ -653,7 +653,7 @@ impl host::Host for HostCtx {
         post_id: u64,
         limit: u32,
     ) -> Result<Vec<host::CommentSummary>, String> {
-        bounded("list_comments", HOST_READ_LIMIT, async {
+        bounded("list_comments", HOST_READ_LIMIT, async move {
             let rows = crate::hostdata::list_comments(&self.data_ctx(), post_id, limit).await?;
             Ok(rows
                 .into_iter()
@@ -670,7 +670,7 @@ impl host::Host for HostCtx {
     }
 
     async fn create_post(&mut self, input: host::NewPost) -> Result<u64, String> {
-        bounded("create_post", HOST_WRITE_LIMIT, async {
+        bounded("create_post", HOST_WRITE_LIMIT, async move {
             crate::hostdata::create_post(
                 &self.data_ctx(),
                 crate::hostdata::NewPost {
@@ -688,7 +688,7 @@ impl host::Host for HostCtx {
     }
 
     async fn update_post(&mut self, id: u64, patch: host::PostPatch) -> Result<(), String> {
-        bounded("update_post", HOST_WRITE_LIMIT, async {
+        bounded("update_post", HOST_WRITE_LIMIT, async move {
             crate::hostdata::update_post(
                 &self.data_ctx(),
                 id,
@@ -705,7 +705,7 @@ impl host::Host for HostCtx {
     }
 
     async fn current_viewer(&mut self) -> Result<Option<host::Viewer>, String> {
-        bounded("current_viewer", HOST_READ_LIMIT, async {
+        bounded("current_viewer", HOST_READ_LIMIT, async move {
             if self
                 .broker
                 .check_capability(self.plugin_id, &crate::capabilities::Capability::ViewerRead)
@@ -724,7 +724,7 @@ impl host::Host for HostCtx {
     }
 
     async fn get_post_meta(&mut self, post_id: u64, key: String) -> Result<Option<String>, String> {
-        bounded("get_post_meta", HOST_READ_LIMIT, async {
+        bounded("get_post_meta", HOST_READ_LIMIT, async move {
             crate::hostdata::get_post_meta(&self.data_ctx(), &self.plugin_name, post_id, key).await
         })
         .await
@@ -741,7 +741,7 @@ impl host::Host for HostCtx {
     }
 
     async fn fetch_with(&mut self, req: host::FetchRequest) -> Result<host::FetchResponse, String> {
-        bounded("fetch_with", HOST_NET_LIMIT, async {
+        bounded("fetch_with", HOST_NET_LIMIT, async move {
             if !req.url.starts_with("https://") {
                 return Err(String::from("only https:// URLs may be fetched"));
             }
@@ -783,7 +783,7 @@ impl host::Host for HostCtx {
     }
 
     async fn put_entry(&mut self, input: host::EntryInput) -> Result<host::PutResult, String> {
-        bounded("put_entry", HOST_WRITE_LIMIT, async {
+        bounded("put_entry", HOST_WRITE_LIMIT, async move {
             let out = crate::hostdata::put_entry(
                 &self.data_ctx(),
                 crate::hostdata::EntryInput {
@@ -813,7 +813,7 @@ impl host::Host for HostCtx {
     }
 
     async fn list_managed(&mut self, post_type: String) -> Result<Vec<host::ManagedEntry>, String> {
-        bounded("list_managed", HOST_READ_LIMIT, async {
+        bounded("list_managed", HOST_READ_LIMIT, async move {
             Ok(crate::hostdata::list_managed(&self.data_ctx(), post_type)
                 .await?
                 .into_iter()
@@ -828,7 +828,7 @@ impl host::Host for HostCtx {
     }
 
     async fn delete_entry(&mut self, key: String) -> Result<(), String> {
-        bounded("delete_entry", HOST_WRITE_LIMIT, async {
+        bounded("delete_entry", HOST_WRITE_LIMIT, async move {
             crate::hostdata::delete_entry(&self.data_ctx(), key).await
         })
         .await
@@ -852,14 +852,14 @@ impl host::Host for HostCtx {
     }
 
     async fn send_mail(&mut self, to: String, subject: String, body: String) -> Result<(), String> {
-        bounded("send_mail", HOST_NET_LIMIT, async {
+        bounded("send_mail", HOST_NET_LIMIT, async move {
             crate::hostdata::send_mail(&self.data_ctx(), &self.plugin_name, to, subject, body).await
         })
         .await
     }
 
     async fn ai_complete(&mut self, system: String, user: String) -> Result<String, String> {
-        bounded("ai_complete", HOST_NET_LIMIT, async {
+        bounded("ai_complete", HOST_NET_LIMIT, async move {
             // Refusals that need no grant come first, so they spend no quota.
             if self.ai_window == AiWindow::Forbidden {
                 return Err(String::from(
