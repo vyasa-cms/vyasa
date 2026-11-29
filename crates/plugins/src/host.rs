@@ -268,7 +268,11 @@ fn deadline_update(
     if guest >= guest_budget || wall >= wall_ceiling {
         return None;
     }
-    Some((guest_budget - guest).min(wall_ceiling - wall))
+    Some(
+        guest_budget
+            .saturating_sub(guest)
+            .min(wall_ceiling.saturating_sub(wall)),
+    )
 }
 
 /// Charges a call only for the guest's own time. The epoch deadline was wall clock, host calls included, and the
