@@ -11406,7 +11406,12 @@ export interface operations {
     };
     list_redirects: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Page size, 1 to 500 (default 500). */
+                limit?: number | null;
+                /** @description Rows to skip (default 0). */
+                offset?: number | null;
+            };
             header?: never;
             path?: never;
             cookie?: never;
