@@ -3463,6 +3463,37 @@ mod tests {
         assert_eq!(pages, 600, "every page of every version is imported");
     }
 
+    /// Three versions of a thousand pages each (live's shape, 2026-11-29: the
+    /// plugin trapped out of memory and the docs went 404). No scheduled run
+    /// may hold more than a quarter of the guest's 64 MiB at once, measured
+    /// natively, where the fake's own pages share the heap and the figure is
+    /// higher than the guest's.
+    #[test]
+    fn a_sync_of_three_thousand_pages_stays_well_inside_the_guests_memory() {
+        let (f, c) = three_versions_of(1000);
+        f.borrow_mut().read_quota = None;
+        let mut runs = 0;
+        let mut worst = 0;
+        loop {
+            runs += 1;
+            assert!(runs <= 40, "the sync did not finish in 40 scheduled runs");
+            let b = task_budget(&f);
+            let (r, peak) =
+                crate::memtest::peak_during(|| run(&mut Wrap(&f), &c, None, b).unwrap());
+            worst = worst.max(peak);
+            assert!(
+                peak < crate::memtest::GUEST_MEMORY / 4,
+                "run {runs} held {} KiB at once",
+                peak / 1024
+            );
+            f.borrow_mut().now += 60_000;
+            if r.finished {
+                break;
+            }
+        }
+        eprintln!("3,000-page sync: {runs} runs, peak {} KiB", worst / 1024);
+    }
+
     /// A main tree and three sections of about 700 pages each (2,800
     /// documents) was refused before any write at 2,000.
     #[test]

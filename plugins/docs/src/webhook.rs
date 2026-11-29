@@ -70,23 +70,36 @@ pub enum Delivery {
     Ignored,
 }
 
+/// The two fields of a push event the sync needs; the rest of the body is
+/// skipped without being kept.
+#[derive(serde::Deserialize)]
+struct PushBody<'a> {
+    #[serde(borrow, default)]
+    r#ref: Option<std::borrow::Cow<'a, str>>,
+    #[serde(borrow, default)]
+    after: Option<std::borrow::Cow<'a, str>>,
+}
+
 /// Interprets a verified delivery.
 #[must_use]
 pub fn interpret(event: &str, body: &str, branch: &str, others: &[String]) -> Delivery {
     match event {
         "ping" => Delivery::Ping,
         "push" => {
-            let Ok(v) = serde_json::from_str::<serde_json::Value>(body) else {
+            // Only `ref` and `after`: a push of thousands of files is a body of
+            // megabytes, and a whole JSON tree of it takes several times that
+            // in the guest's 64 MiB.
+            let Ok(v) = serde_json::from_str::<PushBody<'_>>(body) else {
                 return Delivery::Ignored;
             };
-            let pushed = v["ref"].as_str().unwrap_or("");
+            let pushed: &str = v.r#ref.as_deref().unwrap_or("");
             let named =
                 |r: &str| pushed == format!("refs/heads/{r}") || pushed == format!("refs/tags/{r}");
             if others.iter().any(|r| named(r)) && !named(branch) {
                 return Delivery::Refresh;
             }
             let on_branch = pushed == format!("refs/heads/{branch}");
-            match (on_branch, v["after"].as_str()) {
+            match (on_branch, v.after.as_deref()) {
                 (true, Some(sha))
                     if sha.len() >= 7
                         && sha.chars().all(|c| c.is_ascii_hexdigit())
@@ -176,5 +189,26 @@ mod tests {
             Delivery::Refresh
         );
         assert_eq!(interpret("push", body, "main", &[]), Delivery::Ignored);
+    }
+
+    #[test]
+    fn a_push_of_megabytes_is_read_without_a_tree_of_it() {
+        let files: Vec<String> = (0..20_000)
+            .map(|i| format!("\"docs/reference/area-{}/page-{i}.md\"", i % 40))
+            .collect();
+        let body = format!(
+            "{{\"ref\":\"refs/heads/main\",\"after\":\"{}\",\"commits\":[{{\"id\":\"x\",\"added\":[{}],\"modified\":[]}}]}}",
+            "a".repeat(40),
+            files.join(",")
+        );
+        assert!(body.len() > 900_000, "{}", body.len());
+        let (d, peak) = crate::memtest::peak_during(|| interpret("push", &body, "main", &[]));
+        assert!(matches!(d, Delivery::Push { .. }));
+        assert!(
+            peak < 64 * 1024,
+            "held {} KiB for a {} KiB body",
+            peak / 1024,
+            body.len() / 1024
+        );
     }
 }
