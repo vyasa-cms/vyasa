@@ -1,0 +1,156 @@
+//! The `docs-bundle` example, built from a small git tree.
+
+#[allow(dead_code)]
+#[path = "../examples/docs-bundle.rs"]
+mod tool;
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use serde_json::{json, Value};
+
+fn git(dir: &Path, args: &[&str]) {
+    let ok = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .env("GIT_AUTHOR_NAME", "t")
+        .env("GIT_AUTHOR_EMAIL", "t@example.invalid")
+        .env("GIT_COMMITTER_NAME", "t")
+        .env("GIT_COMMITTER_EMAIL", "t@example.invalid")
+        .status()
+        .expect("git runs")
+        .success();
+    assert!(ok, "git {args:?}");
+}
+
+fn files(dir: &Path, below: &Path, out: &mut BTreeMap<String, Vec<u8>>) {
+    for item in std::fs::read_dir(dir).unwrap() {
+        let path = item.unwrap().path();
+        if path.is_dir() {
+            files(&path, below, out);
+        } else {
+            let name = path
+                .strip_prefix(below)
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
+            out.insert(name, std::fs::read(&path).unwrap());
+        }
+    }
+}
+
+fn fixture(name: &str) -> (PathBuf, tool::Options) {
+    let tmp = std::env::temp_dir().join(format!("docs-bundle-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let repo = tmp.join("repo");
+    for (path, text) in [
+        ("docs/index.md", "# Start here\n\nSee [install](guides/install.md).\n"),
+        (
+            "docs/guides/install.md",
+            "---\ntitle: Install\n---\n\n<Tabs>\n<Tab title=\"pip\">\n\n```bash\npip install x\n```\n\n</Tab>\n</Tabs>\n\n```tree\na/\n```\n",
+        ),
+        ("docs/guides/secret.md", "---\ntitle: Secret\nhide: true\n---\n\nHidden.\n"),
+    ] {
+        let file = repo.join(path);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, text).unwrap();
+    }
+    git(&repo, &["init", "-q"]);
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "docs"]);
+    git(&repo, &["tag", "v1.2.0"]);
+    let options = tool::Options {
+        product: "engine".into(),
+        repo: repo.to_string_lossy().into_owned(),
+        repo_url: "https://github.com/o/r".into(),
+        folder: "docs".into(),
+        git_ref: "v1.2.0".into(),
+        version: "1.2".into(),
+        latest: "1.2".into(),
+        latest_label: "1.2 (latest)".into(),
+        out: tmp.join("out"),
+    };
+    (tmp, options)
+}
+
+fn read(path: PathBuf) -> Value {
+    serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+}
+
+#[test]
+fn the_same_source_gives_the_same_bytes() {
+    let (tmp, options) = fixture("same");
+    tool::build(&options).unwrap();
+    let mut first = BTreeMap::new();
+    files(&options.out, &options.out, &mut first);
+    tool::build(&options).unwrap();
+    let mut second = BTreeMap::new();
+    files(&options.out, &options.out, &mut second);
+    assert_eq!(first, second);
+    std::fs::remove_dir_all(tmp).unwrap();
+}
+
+#[test]
+fn a_small_tree_gives_the_expected_bundle() {
+    let (tmp, options) = fixture("golden");
+    assert_eq!(tool::build(&options).unwrap(), 5);
+    let dir = options.out.join("engine/1-2");
+    let manifest = read(dir.join("manifest.json"));
+    assert_eq!(manifest["format"], "vyasa-docs-bundle/1");
+    assert_eq!(manifest["source"]["commit"].as_str().unwrap().len(), 40);
+    let paths: Vec<&str> = manifest["pages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        paths,
+        ["", "overview", "guides", "guides/install", "guides/secret"]
+    );
+    for page in manifest["pages"].as_array().unwrap() {
+        use sha2::Digest;
+        let body = std::fs::read(dir.join(page["file"].as_str().unwrap())).unwrap();
+        let sum: String = sha2::Sha256::digest(&body)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_eq!(page["sha256"], sum.as_str());
+    }
+
+    // The tree the sidebar shows: the hidden page is not in it.
+    let leaf = |path: &str, title: &str, order: u32| json!({ "path": path, "title": title, "order": order, "url": format!("/docs/engine/1-2/{path}"), "children": [] });
+    let mut guides = leaf("guides", "Guides", 20);
+    guides["children"] = json!([leaf("guides/install", "Install", 10)]);
+    assert_eq!(
+        read(dir.join("nav.json"))["children"],
+        json!([leaf("overview", "Start here", 10), guides])
+    );
+
+    // Links point at the bundle's own pages, and only core block kinds are left.
+    let overview = read(dir.join("pages/overview.json"));
+    assert_eq!(
+        overview["content"]["blocks"][0]["attrs"]["text"],
+        "See <a href=\"/docs/engine/1-2/guides/install\">install</a>."
+    );
+    let install = read(dir.join("pages/guides/install.json"));
+    let kinds: Vec<&str> = install["content"]["blocks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| b["kind"].as_str().unwrap())
+        .collect();
+    assert_eq!(kinds, ["paragraph", "code", "code"]);
+    assert_eq!(
+        install["content"]["blocks"][0]["attrs"]["text"],
+        "<strong>pip</strong>"
+    );
+    assert_eq!(read(dir.join("pages/guides/secret.json"))["noindex"], true);
+    assert_eq!(
+        read(options.out.join("engine/versions.json"))["versions"],
+        json!([{ "version": "1.2", "slug": "1-2", "latest": true, "label": "1.2 (latest)" }])
+    );
+    std::fs::remove_dir_all(tmp).unwrap();
+}
