@@ -7,6 +7,9 @@ follows [semantic versioning](https://semver.org) as described in
 
 ## [Unreleased]
 
+### Security
+- `curve25519-dalek` 5.0.0 -> 5.1.0 (RUSTSEC-2026-0620: wrong results from the AVX-512 backend; lockfile only).
+
 ### Added
 - Security checks in CI: an OSV scan of every lockfile fails on a high, critical or unscored finding; every advisory exception has a reason and an expiry date (`osv-scanner.toml`); CodeQL analyses the TypeScript and JavaScript; GitHub Actions are pinned by commit SHA; a draft pull request runs no CI job and stays red. `rustix` is updated to 1.1.6.
 - `ai-eval` (developer tool, `crates/ai-eval`, not published): runs both agent harnesses on a Theme Studio brief set with an offline renderer, and records each run's cost, steps and proposal under spend caps. A dry run unless `--live`.
