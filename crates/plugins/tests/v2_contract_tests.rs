@@ -794,6 +794,13 @@ async fn row_of(f: &Fixture) -> vyasa_db::repo::PluginRow {
 /// A host on a fuel budget that loads `f`'s plugin but runs out in `register-sections`, found by doubling from a
 /// small budget (fuel counting is deterministic, so the same budget is found every run).
 async fn starved_host(f: &Fixture) -> WasmtimeHost {
+    starved_host_passing(f, None).await
+}
+
+/// [`starved_host`], on a budget where the render call `passes` (hook, payload) still returns `Ok`. Steps of a
+/// quarter, not doubling: the fuel either call takes moves with the fixture's build (a dependency bump), so a
+/// budget that only happens to fit the passing call breaks on the next one.
+async fn starved_host_passing(f: &Fixture, passes: Option<(&str, &str)>) -> WasmtimeHost {
     let mut fuel = 1_000_u64;
     while fuel < 1_000_000_000 {
         let host = WasmtimeHost::with_limits(
@@ -812,6 +819,17 @@ async fn starved_host(f: &Fixture) -> WasmtimeHost {
                 V2Outcome::Failed(reason) if reason.contains("fuel") => {
                     // Undo the probe: its trap marked the plugin degraded on this host.
                     f.repo.set_status(f.plugin_id, "loaded").await.expect("status");
+                    if let Some((hook, payload)) = passes {
+                        let out = host
+                            .call_filter_at_render(f.plugin_id, hook, payload, &f.env)
+                            .await;
+                        f.repo.set_status(f.plugin_id, "loaded").await.expect("status");
+                        if !matches!(out, V2Outcome::Ok(_)) {
+                            // Too small for the passing call too; a larger budget may still starve the other.
+                            fuel += fuel / 4;
+                            continue;
+                        }
+                    }
                     return WasmtimeHost::with_limits(
                         f.repo.clone(),
                         vyasa_plugins::host::HostLimits {
@@ -821,10 +839,16 @@ async fn starved_host(f: &Fixture) -> WasmtimeHost {
                     )
                     .expect("engine");
                 }
-                other => panic!("no budget loads the plugin and starves register-sections (at {fuel}: {other:?})"),
+                other => panic!(
+                    "no budget loads the plugin, starves register-sections and passes {passes:?} (at {fuel}: {other:?})"
+                ),
             }
         }
-        fuel *= 2;
+        fuel = if passes.is_some() {
+            fuel + fuel / 4
+        } else {
+            fuel * 2
+        };
     }
     panic!("the plugin does not load on any budget tried");
 }
@@ -880,7 +904,9 @@ async fn a_render_degrade_clears_once_the_window_passes_or_a_new_version_loads()
     )
     .await;
     let window = std::time::Duration::from_millis(300);
-    let starved = starved_host(&f).await.with_strike_window(window);
+    let starved = starved_host_passing(&f, Some(("render-section", "")))
+        .await
+        .with_strike_window(window);
 
     // One slow render, then the next page view reloads the plugin inside the window: it stays cached and degraded.
     let out = starved
@@ -891,7 +917,7 @@ async fn a_render_degrade_clears_once_the_window_passes_or_a_new_version_loads()
     assert_eq!(row_of(&f).await.status, "degraded");
 
     // After the window a call that does not trap writes `loaded`, without another load. (`render-section` with an
-    // empty payload returns at once, inside the starved budget.)
+    // empty payload fits the starved budget: `starved_host_passing` picks one where it does.)
     tokio::time::sleep(window + std::time::Duration::from_millis(50)).await;
     let out = starved
         .call_filter_at_render(f.plugin_id, "render-section", "", &f.env)
