@@ -365,6 +365,9 @@ struct Problems {
     /// A refused page was not listed: the list is full.
     full: bool,
     dirty: bool,
+    /// Listed key and text of each page left off this run, offered again by
+    /// [`Problems::relist`] once the run's own clears have made room.
+    dropped: Vec<(String, String)>,
 }
 
 impl Problems {
@@ -384,6 +387,7 @@ impl Problems {
             map: serde_json::from_value(pages).unwrap_or_default(),
             full,
             dirty: false,
+            dropped: Vec::new(),
         })
     }
 
@@ -404,27 +408,55 @@ impl Problems {
         if self.map.get(&key) == Some(&text) {
             return;
         }
-        let new = !self.map.contains_key(&key);
-        if new && self.map.len() >= MAX_PROBLEMS {
+        if !self.insert(&key, &text) {
             self.dirty |= !self.full;
             self.full = true;
-            return;
+            if !self.map.contains_key(&key) {
+                self.dropped.push((key, text));
+            }
         }
-        let old = self.map.insert(key.clone(), text);
+    }
+
+    /// Puts `text` under `key` if the list has room for it; the list is
+    /// unchanged otherwise.
+    fn insert(&mut self, key: &str, text: &str) -> bool {
+        if !self.map.contains_key(key) && self.map.len() >= MAX_PROBLEMS {
+            return false;
+        }
+        let old = self.map.insert(key.to_owned(), text.to_owned());
         if self.serialized().len() > MAX_PROBLEMS_BYTES {
             match old {
                 Some(o) => {
-                    self.map.insert(key, o);
+                    self.map.insert(key.to_owned(), o);
                 }
                 None => {
-                    self.map.remove(&key);
+                    self.map.remove(key);
                 }
             }
-            self.dirty |= !self.full;
-            self.full = true;
-            return;
+            return false;
         }
         self.dirty = true;
+        true
+    }
+
+    /// Lists the pages left off this run that now fit, without a request:
+    /// pages cleared later in the run may have made room. With `all_seen`
+    /// (the whole plan was looked at) "more" is then exactly whether a page
+    /// is still left off; otherwise it is only ever set.
+    fn relist(&mut self, all_seen: bool) {
+        let mut left = false;
+        for (key, text) in std::mem::take(&mut self.dropped) {
+            if !self.map.contains_key(&key) && !self.insert(&key, &text) {
+                left = true;
+            }
+        }
+        if all_seen {
+            self.dirty |= self.full != left;
+            self.full = left;
+        } else if left {
+            self.dirty |= !self.full;
+            self.full = true;
+        }
     }
 
     fn contains(&self, key: &str) -> bool {
@@ -440,8 +472,7 @@ impl Problems {
     }
 
     /// Forgets pages that are no longer in the plan. "More" stays until the
-    /// list is empty; a page in its simpler form that was left off is listed
-    /// again by a later run once there is room.
+    /// list is empty or [`Problems::relist`] finds nothing left off.
     fn retain(&mut self, live: &BTreeSet<&str>) {
         let live: BTreeSet<String> = live.iter().map(|k| listed_key(k)).collect();
         let before = self.map.len();
@@ -475,27 +506,42 @@ impl Problems {
 /// Where the entries the host refused outright are remembered, so a
 /// continuation run does not fetch and offer them again.
 pub const REFUSED_KEY: &str = "sync/refused";
+/// Set by "Sync now": the next sync tries each page in its simpler form once
+/// more (the host may accept it now), and deletes the key once it has looked
+/// at the whole plan.
+pub const RETRY_SIMPLER_KEY: &str = "sync/retry-simpler";
 /// Most refused entries remembered (16 hex characters each).
 const MAX_REFUSED: usize = 2_500;
 
 /// Entries the host refused even in their simpler form, each as a digest of
 /// its key, its source hash and the commits synced: a new commit, plan or
 /// FORMAT tries them again, and so does "Sync now", which forgets them.
+///
+/// The same type holds, under [`RETRY_SIMPLER_KEY`], the pages tried again
+/// since "Sync now", in a key of their own so they never crowd out the
+/// refusals.
 struct Refused {
+    key: &'static str,
     before: BTreeSet<String>,
     now: BTreeSet<String>,
 }
 
 impl Refused {
     fn load<E: Env>(env: &mut E) -> Result<Self, String> {
-        let before = env
-            .kv_get(REFUSED_KEY)?
-            .and_then(|t| serde_json::from_str(&t).ok())
-            .unwrap_or_default();
-        Ok(Self {
-            before,
+        let stored = env.kv_get(REFUSED_KEY)?;
+        Ok(Self::from_stored(REFUSED_KEY, stored.as_deref()))
+    }
+
+    /// A set read from `key`'s stored value; anything that is not a list of
+    /// digests (the "1" that "Sync now" writes) is an empty set.
+    fn from_stored(key: &'static str, stored: Option<&str>) -> Self {
+        Self {
+            key,
+            before: stored
+                .and_then(|t| serde_json::from_str(t).ok())
+                .unwrap_or_default(),
             now: BTreeSet::new(),
-        })
+        }
     }
 
     fn digest(key: &str, hash: &str, commits: &str) -> String {
@@ -540,11 +586,17 @@ impl Refused {
             return;
         }
         if keep.is_empty() {
-            env.kv_delete(REFUSED_KEY);
+            env.kv_delete(self.key);
         } else if let Ok(t) = serde_json::to_string(&keep) {
-            let _ = env.kv_set(REFUSED_KEY, &t);
+            let _ = env.kv_set(self.key, &t);
         }
     }
+}
+
+/// A fetch the host could not complete at the transport level (the host's
+/// own wording, `crates/api/src/plugin_fetch.rs`): worth one more try.
+fn is_transient(e: &str) -> bool {
+    e.starts_with("request failed: ") || e.starts_with("read failed: ")
 }
 
 /// The host refused this entry for what it holds (its blocks, title or key,
@@ -604,10 +656,13 @@ impl From<String> for Stop {
 }
 
 impl<E: Env> Ctx<'_, E> {
+    /// Past the run's deadline: no new request, write or delete starts.
+    fn out_of_time(&self) -> bool {
+        self.env.now_ms() >= self.budget.deadline_ms
+    }
+
     fn get(&mut self, url: &str, accept: &str, etag: Option<&str>) -> Result<Reply, Stop> {
-        if self.report.requests >= self.budget.max_requests
-            || self.env.now_ms() >= self.budget.deadline_ms
-        {
+        if self.report.requests >= self.budget.max_requests || self.out_of_time() {
             return Err(Stop::Budget);
         }
         self.report.requests += 1;
@@ -629,7 +684,19 @@ impl<E: Env> Ctx<'_, E> {
         if let Some(e) = etag {
             headers.push(("if-none-match", e.to_owned()));
         }
-        let reply = self.env.get(url, &headers)?;
+        let reply = match self.env.get(url, &headers) {
+            // A dropped connection (GitHub closing a kept-alive one, a reset)
+            // fails one request, not the site: ask once more before the run
+            // fails (seen 2026-11-28: "request failed: transport error").
+            Err(e) if is_transient(&e) => {
+                if self.report.requests >= self.budget.max_requests || self.out_of_time() {
+                    return Err(Stop::Fail(e));
+                }
+                self.report.requests += 1;
+                self.env.get(url, &headers)?
+            }
+            other => other?,
+        };
         match reply.status {
             200 | 304 => Ok(reply),
             401 => Err(Stop::Fail(
@@ -921,19 +988,37 @@ fn sync<E: Env>(cx: &mut Ctx<E>, hint: Option<&str>) -> Result<(), Stop> {
     if cx.env.kv_get("sync/pruned")?.as_deref() != Some(sig.as_str()) {
         let cursor = cx.env.kv_get("sync/prune-cursor")?.unwrap_or_default();
         let mut last: Option<String> = None;
-        for key in managed.keys().filter(|k| k.as_str() > cursor.as_str()) {
-            if wanted.contains(key.as_str()) {
-                continue;
-            }
-            if cx.report.deleted >= cx.budget.max_writes {
-                if let Some(last) = &last {
-                    cx.env.kv_set("sync/prune-cursor", last)?;
+        // The cursor is saved when the run stops here (for its write count, its
+        // clock or a refusal) and every PRUNE_CURSOR_EVERY deletes. A folder
+        // change makes every page of the old folder unwanted, and each trash is
+        // a database write: on a busy site 500 of them outlasted the host's
+        // one-minute deadline. That run was interrupted with nothing saved, so
+        // every later run started over, and three traps in ten minutes turned
+        // the plugin off.
+        let pruned = (|| -> Result<(), Stop> {
+            for key in managed.keys().filter(|k| k.as_str() > cursor.as_str()) {
+                if wanted.contains(key.as_str()) {
+                    continue;
                 }
-                return Err(Stop::Budget);
+                if cx.report.deleted >= cx.budget.max_writes || cx.out_of_time() {
+                    return Err(Stop::Budget);
+                }
+                cx.env.delete_entry(key)?;
+                cx.report.deleted += 1;
+                last = Some(key.clone());
+                if cx.report.deleted.is_multiple_of(PRUNE_CURSOR_EVERY) {
+                    cx.env.kv_set("sync/prune-cursor", key)?;
+                }
             }
-            cx.env.delete_entry(key)?;
-            cx.report.deleted += 1;
-            last = Some(key.clone());
+            Ok(())
+        })();
+        if let Err(stop) = pruned {
+            if let Some(last) = &last {
+                // Best effort: a refused save only repeats some deletes, which
+                // are no-ops for a page already in the trash.
+                let _ = cx.env.kv_set("sync/prune-cursor", last);
+            }
+            return Err(stop);
         }
         cx.env.kv_set("sync/pruned", &sig)?;
         cx.env.kv_delete("sync/prune-cursor");
@@ -941,6 +1026,11 @@ fn sync<E: Env>(cx: &mut Ctx<E>, hint: Option<&str>) -> Result<(), Stop> {
     let today = civil_date(cx.env.now_ms());
     let mut problems = Problems::load(cx.env)?;
     let mut refused = Refused::load(cx.env)?;
+    // After "Sync now", each page in its simpler form is tried once more.
+    // The key holds the pages already tried again in this sweep.
+    let retry_stored = cx.env.kv_get(RETRY_SIMPLER_KEY)?;
+    let retry = retry_stored.is_some();
+    let mut retried = Refused::from_stored(RETRY_SIMPLER_KEY, retry_stored.as_deref());
     // Entries the site does not have after this run: their children are
     // refused too, so they are listed without being read or offered.
     let mut absent: BTreeSet<String> = BTreeSet::new();
@@ -970,7 +1060,9 @@ fn sync<E: Env>(cx: &mut Ctx<E>, hint: Option<&str>) -> Result<(), Stop> {
             // On the site in its simpler form at this version: unchanged too,
             // and listed again if it fell off a full list.
             let fallback_hash = simpler_hash(&hash);
-            if managed.get(key) == Some(&fallback_hash) {
+            let retry_digest = Refused::digest(key, &fallback_hash, &combined);
+            if managed.get(key) == Some(&fallback_hash) && (!retry || retried.check(&retry_digest))
+            {
                 cx.report.unchanged += 1;
                 if !problems.contains(key) {
                     problems.set(key, &name, simpler, "refused at this version");
@@ -1009,7 +1101,7 @@ fn sync<E: Env>(cx: &mut Ctx<E>, hint: Option<&str>) -> Result<(), Stop> {
                 }
                 continue;
             }
-            if cx.report.created + cx.report.updated >= cx.budget.max_writes {
+            if cx.report.created + cx.report.updated >= cx.budget.max_writes || cx.out_of_time() {
                 return Err(Stop::Budget);
             }
             // The entry, and what to write instead when the host refuses it.
@@ -1106,7 +1198,13 @@ fn sync<E: Env>(cx: &mut Ctx<E>, hint: Option<&str>) -> Result<(), Stop> {
             problems.set(key, &name, simpler, &refusal);
             problems.save(cx.env)?;
             match cx.env.put_entry(&fallback) {
-                Ok(put) => cx.report.count(put),
+                Ok(put) => {
+                    cx.report.count(put);
+                    // Tried again since "Sync now": not again until the next.
+                    if retry {
+                        retried.note(&retry_digest);
+                    }
+                }
                 Err(e) if is_refusal(&e) => {
                     refused.note(&digest);
                     if !on_site {
@@ -1120,10 +1218,16 @@ fn sync<E: Env>(cx: &mut Ctx<E>, hint: Option<&str>) -> Result<(), Stop> {
         problems.retain(&wanted);
         Ok(())
     })();
+    problems.relist(wrote.is_ok());
     // The refused entries are remembered only beside a saved list, so a page
     // that is not offered again is always named.
     if problems.save(cx.env).is_ok() {
         refused.save(cx.env, wrote.is_ok());
+        if retry && wrote.is_ok() {
+            cx.env.kv_delete(RETRY_SIMPLER_KEY);
+        } else if retry {
+            retried.save(cx.env, false);
+        }
     }
     cx.report.problems = Some(problems.lines());
     cx.report.more_problems = problems.full;
@@ -1946,6 +2050,9 @@ pub const ORDINARY_BUDGET_MS: u64 = 10_000;
 /// Kept back for the last request, the parse after it and the status write.
 /// One GitHub tree request takes about 300 ms and its listing 160 KB to parse.
 pub const RESERVE_MS: u64 = 1_000;
+/// Deletes between two saves of the prune cursor, so a run the host stops
+/// part way keeps most of its progress.
+pub const PRUNE_CURSOR_EVERY: u32 = 50;
 
 /// Whether a call of `total` ms may run a sync at all.
 pub fn sync_fits(total: u64) -> bool {
@@ -1991,6 +2098,8 @@ mod tests {
         requests: Vec<String>,
         etag_seen: Vec<Option<String>>,
         fail_status: Option<u16>,
+        /// Requests still to fail as a dropped connection does.
+        drop_next: u32,
         step_ms: u64,
         /// Block kinds the host refuses, like a host that validates blocks.
         refuse_kinds: Vec<&'static str>,
@@ -2015,6 +2124,10 @@ mod tests {
         quota_after_put: Option<String>,
         /// Whether `refuse_writes_from` has been reached.
         refusing_writes: std::cell::Cell<bool>,
+        /// Milliseconds one `delete_entry` takes (a trash on a busy site).
+        delete_ms: u64,
+        /// Every `delete_entry` call, repeats included.
+        deletes: u32,
     }
 
     impl Fake {
@@ -2108,6 +2221,10 @@ mod tests {
                     .find(|(k, _)| *k == "if-none-match")
                     .map(|(_, v)| v.clone()),
             );
+            if f.drop_next > 0 {
+                f.drop_next -= 1;
+                return Err("request failed: transport error".to_owned());
+            }
             if let Some(s) = f.fail_status {
                 return Ok(Reply {
                     status: s,
@@ -2271,7 +2388,10 @@ mod tests {
                 .collect())
         }
         fn delete_entry(&mut self, key: &str) -> Result<(), String> {
-            self.0.borrow_mut().entries.remove(key);
+            let mut f = self.0.borrow_mut();
+            f.entries.remove(key);
+            f.now += f.delete_ms;
+            f.deletes += 1;
             Ok(())
         }
     }
@@ -2562,24 +2682,176 @@ mod tests {
         let shown = listed(&first);
         assert_eq!(shown.len(), MAX_PROBLEMS);
         // The listed pages are fixed; the others are still plain text.
+        // Same titles, so the plan (and every other page's hash) is unchanged.
         let mut fixed = files;
         for line in &shown {
             let path = line.split(':').next().unwrap();
-            fixed.insert(path.to_owned(), "# Fixed\n".into());
+            let title = fixed[path].lines().next().unwrap().to_owned();
+            fixed.insert(path.to_owned(), format!("{title}\n"));
         }
         {
             let mut fk = f.borrow_mut();
             fk.commits.insert(SHA2.into(), fixed);
             fk.head = SHA2.into();
         }
+        f.borrow_mut().requests.clear();
         let after = finish(&f);
         let rest = listed(&after);
         assert_eq!(rest.len(), 10, "{after:?}");
         assert!(!after.more_problems, "{after:?}");
+        // Only the fixed pages are read and written; the others are not.
+        assert_eq!(raw_fetches(&f), MAX_PROBLEMS, "{after:?}");
+        assert_eq!(
+            usize::try_from(after.created + after.updated).ok(),
+            Some(MAX_PROBLEMS),
+            "{after:?}"
+        );
         for line in &rest {
             assert!(!shown.contains(line), "{line}");
-            assert!(line.contains("imported as plain text"), "{line}");
+            assert!(
+                line.contains("imported as plain text (refused at this version)"),
+                "{line}"
+            );
         }
+    }
+
+    /// Runs the sync until it finishes.
+    fn finish_sync(f: &RefCell<Fake>) -> Report {
+        for _ in 0..20 {
+            let b = budget(f);
+            let r = run(&mut Wrap(f), &cfg(), None, b).unwrap();
+            if r.finished {
+                return r;
+            }
+        }
+        panic!("the sync never finishes");
+    }
+
+    #[test]
+    fn a_page_left_off_before_the_listed_ones_are_fixed_is_listed_in_the_same_run() {
+        let mut files = Files::new();
+        for i in 0..MAX_PROBLEMS {
+            files.insert(
+                format!("docs/p{i:03}.md"),
+                format!("# P{i}\n\n<Callout>x</Callout>\n"),
+            );
+        }
+        let f = fake_with(files.clone());
+        f.borrow_mut().refuse_kinds = vec!["callout"];
+        let first = finish_sync(&f);
+        assert_eq!(listed(&first).len(), MAX_PROBLEMS);
+        assert!(!first.more_problems, "{first:?}");
+        // A page that sorts before them joins a full list: left off.
+        files.insert("docs/a.md".into(), "# A\n\n<Callout>x</Callout>\n".into());
+        {
+            let mut fk = f.borrow_mut();
+            fk.commits.insert(SHA2.into(), files.clone());
+            fk.head = SHA2.into();
+        }
+        let second = finish_sync(&f);
+        assert!(second.more_problems, "{second:?}");
+        assert!(!listed(&second).iter().any(|l| l.starts_with("docs/a.md")));
+        // Then every listed page is fixed; the left-off page comes first in
+        // the plan, while the list is still full.
+        // Same titles, so the plan (and a.md's hash) is unchanged.
+        for i in 0..MAX_PROBLEMS {
+            files.insert(format!("docs/p{i:03}.md"), format!("# P{i}\n"));
+        }
+        {
+            let mut fk = f.borrow_mut();
+            fk.commits.insert("3".repeat(40), files);
+            fk.head = "3".repeat(40);
+            fk.requests.clear();
+        }
+        let third = finish_sync(&f);
+        assert_eq!(
+            listed(&third),
+            vec!["docs/a.md: imported as plain text (refused at this version)".to_owned()],
+            "{third:?}"
+        );
+        assert!(!third.more_problems, "{third:?}");
+        let fetched_a = f.borrow().requests.iter().any(|u| u.ends_with("/a.md"));
+        assert!(!fetched_a, "the page in its simpler form is not read again");
+    }
+
+    #[test]
+    fn sync_now_tries_pages_in_their_simpler_form_once_more() {
+        let mut files = Files::new();
+        for i in 0..5 {
+            files.insert(
+                format!("docs/p{i}.md"),
+                format!("# P{i}\n\n<Callout>x</Callout>\n"),
+            );
+        }
+        let f = fake_with(files);
+        f.borrow_mut().refuse_kinds = vec!["callout"];
+        assert_eq!(listed(&finish_sync(&f)).len(), 5);
+        // The host now accepts callouts; without "Sync now" nothing changes.
+        f.borrow_mut().refuse_kinds = vec![];
+        f.borrow()
+            .kv
+            .borrow_mut()
+            .insert("sync/complete".into(), "0".into());
+        let quiet = finish_sync(&f);
+        assert_eq!(listed(&quiet).len(), 5, "{quiet:?}");
+        assert_eq!(quiet.created + quiet.updated, 0, "{quiet:?}");
+        // "Sync now" (guest.rs) sets the flag and clears the completed mark.
+        {
+            let fk = f.borrow();
+            let mut kv = fk.kv.borrow_mut();
+            kv.insert(RETRY_SIMPLER_KEY.into(), "1".into());
+            kv.insert("sync/complete".into(), "0".into());
+        }
+        let now = finish_sync(&f);
+        assert!(listed(&now).is_empty(), "{now:?}");
+        assert_eq!(now.updated, 5, "{now:?}");
+        assert!(!f.borrow().kv.borrow().contains_key(RETRY_SIMPLER_KEY));
+    }
+
+    #[test]
+    fn sync_now_retries_each_simpler_page_once_even_over_several_runs() {
+        let n = 30;
+        let mut files = Files::new();
+        for i in 0..n {
+            files.insert(
+                format!("docs/p{i:02}.md"),
+                format!("# P{i}\n\n<Callout>x</Callout>\n"),
+            );
+        }
+        let f = fake_with(files);
+        f.borrow_mut().refuse_kinds = vec!["callout"];
+        finish_sync(&f);
+        {
+            let fk = f.borrow();
+            let mut kv = fk.kv.borrow_mut();
+            kv.insert(RETRY_SIMPLER_KEY.into(), "1".into());
+            kv.insert("sync/complete".into(), "0".into());
+        }
+        f.borrow_mut().requests.clear();
+        let refused_before = f.borrow().kv.borrow().get(REFUSED_KEY).cloned();
+        // Still refused, so the simpler form is put again unchanged: no
+        // write. A run makes at most 12 requests, so the reads split it.
+        let mut runs = 0;
+        loop {
+            runs += 1;
+            assert!(runs <= 20, "the sync never finishes");
+            let b = Budget {
+                max_requests: 12,
+                ..budget(&f)
+            };
+            if run(&mut Wrap(&f), &cfg(), None, b).unwrap().finished {
+                break;
+            }
+            // The pages tried so far are kept under the retry key, not
+            // beside the refusals, whose cap they would share.
+            let kv = f.borrow().kv.borrow().clone();
+            let tried: Vec<String> = serde_json::from_str(&kv[RETRY_SIMPLER_KEY]).unwrap();
+            assert!(!tried.is_empty() && tried.len() < n, "{tried:?}");
+            assert_eq!(kv.get(REFUSED_KEY), refused_before.as_ref());
+        }
+        assert!(runs > 1, "the budget splits the retry over several runs");
+        assert_eq!(raw_fetches(&f), n, "each page is read once");
+        assert!(!f.borrow().kv.borrow().contains_key(RETRY_SIMPLER_KEY));
     }
 
     #[test]
@@ -2640,6 +2912,7 @@ mod tests {
             map: BTreeMap::new(),
             full: false,
             dirty: false,
+            dropped: Vec::new(),
         };
         let long_name = "文".repeat(210);
         let reason = format!("validation failed: \"{}\"", "鍵\"".repeat(300));
@@ -2838,6 +3111,67 @@ mod tests {
             .contains("/docs/guides/setup"));
     }
 
+    /// A folder change leaves every page of the old folder unwanted. Trashing
+    /// them is slow on a busy site: the run stops at its own deadline, not the
+    /// host's, keeps its place, and the next runs carry on from there.
+    #[test]
+    fn a_slow_prune_stops_at_the_deadline_and_the_next_run_resumes_where_it_stopped() {
+        let mut files = Files::new();
+        for i in 0..120 {
+            files.insert(format!("docs/p{i:03}.md"), format!("# Page {i}\n"));
+        }
+        let f = fake_with(files);
+        let b = Budget {
+            max_requests: 1_000,
+            max_writes: 500,
+            ..budget(&f)
+        };
+        assert!(run(&mut Wrap(&f), &cfg(), None, b).unwrap().finished);
+        assert_eq!(f.borrow().entries.len(), 120);
+        {
+            let mut fk = f.borrow_mut();
+            let mut moved = Files::new();
+            moved.insert("guide/index.md".into(), "# Guide\n".into());
+            fk.commits.insert(SHA2.into(), moved);
+            fk.head = SHA2.into();
+            fk.delete_ms = 1_000;
+        }
+        let moved = Config {
+            folder: vec!["guide".into()],
+            ..cfg()
+        };
+        let mut runs = 0;
+        loop {
+            runs += 1;
+            assert!(runs <= 5, "the prune made no progress");
+            let start = f.borrow().now;
+            let b = Budget {
+                max_requests: 1_000,
+                max_writes: 500,
+                ..budget(&f)
+            };
+            let report = run(&mut Wrap(&f), &moved, None, b).unwrap();
+            // At most one delete starts at the deadline and runs past it.
+            assert!(f.borrow().now <= start + 61_000, "{report:?}");
+            if runs == 1 {
+                assert!(!report.finished, "{report:?}");
+                assert!(report.deleted > 0 && report.deleted < 120, "{report:?}");
+                assert!(f.borrow().kv.borrow().contains_key("sync/prune-cursor"));
+            }
+            if report.finished {
+                break;
+            }
+        }
+        let fk = f.borrow();
+        assert_eq!(fk.deletes, 120, "every old page trashed once, none twice");
+        assert!(
+            fk.entries.keys().all(|k| !k.contains(":p")),
+            "{:?}",
+            fk.entries.keys()
+        );
+        assert!(!fk.kv.borrow().contains_key("sync/prune-cursor"));
+    }
+
     #[test]
     fn running_out_of_budget_stops_cleanly_and_the_next_run_finishes() {
         let f = fake_with(repo_one());
@@ -2958,9 +3292,11 @@ mod tests {
         assert_eq!(pages(&f), (0, 6), "the repository root is the main tree");
     }
 
-    /// The broker allows 600 key-value reads a minute, extended task or not.
-    /// A site with two sections of about 620 pages each (one folder each)
-    /// must sync inside that, on the first run, on a run that
+    /// The broker allows 600 key-value reads a minute on ordinary calls; an
+    /// extended task has its own 3,000 (`Quotas::extended`). The sync is
+    /// held to the smaller budget, so it fits either way: a site with two
+    /// sections of about 620 pages each (one folder each) must sync inside
+    /// it, on the first run, on a run that
     /// changes a page, and on a run that changes none.
     #[test]
     fn a_site_of_over_a_thousand_pages_syncs_within_the_key_value_read_quota() {
@@ -3364,6 +3700,30 @@ mod tests {
         assert!(run(&mut Wrap(&f), &cfg(), None, b)
             .unwrap_err()
             .contains("token"));
+    }
+
+    #[test]
+    fn a_dropped_connection_is_asked_once_more_and_two_in_a_row_fail_the_run() {
+        let clean = fake_with(repo_one());
+        let b = budget(&clean);
+        run(&mut Wrap(&clean), &cfg(), None, b).unwrap();
+        let want = clean.borrow().requests.len();
+
+        let f = fake_with(repo_one());
+        f.borrow_mut().drop_next = 1;
+        let b = budget(&f);
+        run(&mut Wrap(&f), &cfg(), None, b).expect("one dropped request is retried");
+        assert_eq!(
+            f.borrow().requests.len(),
+            want + 1,
+            "exactly one extra request"
+        );
+
+        let f = fake_with(repo_one());
+        f.borrow_mut().drop_next = 2;
+        let b = budget(&f);
+        let e = run(&mut Wrap(&f), &cfg(), None, b).unwrap_err();
+        assert!(e.contains("transport error"), "{e}");
     }
 
     #[test]
