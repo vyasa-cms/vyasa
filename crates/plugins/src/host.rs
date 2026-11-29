@@ -230,6 +230,92 @@ pub struct HostCtx {
 /// How long one epoch tick lasts.
 const EPOCH_TICK_MILLIS: u64 = 50;
 
+/// How long a call may wait in host calls beyond its own guest budget: an ordinary call (a page render, a
+/// request) at most 8 s more, an extended task one minute more. The wall-clock ceiling is the guest budget plus
+/// this; past it the call stops however its time was spent.
+const fn host_wait_allowance(budget: TaskBudget) -> std::time::Duration {
+    match budget {
+        TaskBudget::Ordinary => std::time::Duration::from_secs(8),
+        TaskBudget::Extended => std::time::Duration::from_secs(60),
+    }
+}
+
+/// Where one call's time went: the guest's own, or waiting in host calls.
+#[derive(Debug)]
+struct CallClock {
+    started: std::time::Instant,
+    /// Time spent in finished host calls.
+    in_host: std::time::Duration,
+    /// When the host call now running began.
+    host_since: Option<std::time::Instant>,
+}
+
+/// What the epoch check does once a call's deadline comes: `None` interrupts it, `Some(d)` lets it run for `d`
+/// more. Only the guest's own time counts toward `guest_budget`; time inside host calls (a database that is slow
+/// for everyone) does not, up to `wall_ceiling` in all.
+fn deadline_update(
+    clock: &CallClock,
+    now: std::time::Instant,
+    guest_budget: std::time::Duration,
+    wall_ceiling: std::time::Duration,
+) -> Option<std::time::Duration> {
+    let wall = now.saturating_duration_since(clock.started);
+    let host = clock.in_host
+        + clock.host_since.map_or(std::time::Duration::ZERO, |t| {
+            now.saturating_duration_since(t)
+        });
+    let guest = wall.saturating_sub(host);
+    if guest >= guest_budget || wall >= wall_ceiling {
+        return None;
+    }
+    Some((guest_budget - guest).min(wall_ceiling - wall))
+}
+
+/// Charges a call only for the guest's own time. The epoch deadline was wall clock, host calls included, and the
+/// check fires as the guest resumes: on a slow database every `kv_get` or `put_entry` that took a while ended in an
+/// `interrupt` trap in `cabi_realloc` (live, 2026-11-29), three of them switched the plugin off. A call hook now
+/// times each host call, and when the deadline comes the call runs on for the guest time it has left.
+fn charge_guest_time_only(store: &mut WasmStore<HostCtx>, ticks: u64, budget: TaskBudget) {
+    let guest_budget = std::time::Duration::from_millis(EPOCH_TICK_MILLIS.saturating_mul(ticks));
+    let wall_ceiling = guest_budget + host_wait_allowance(budget);
+    let clock = std::sync::Arc::new(std::sync::Mutex::new(CallClock {
+        started: std::time::Instant::now(),
+        in_host: std::time::Duration::ZERO,
+        host_since: None,
+    }));
+    let hooked = std::sync::Arc::clone(&clock);
+    store.call_hook(move |_, hook| {
+        let mut c = hooked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match hook {
+            wasmtime::CallHook::CallingHost => c.host_since = Some(std::time::Instant::now()),
+            wasmtime::CallHook::ReturningFromHost => {
+                if let Some(t) = c.host_since.take() {
+                    c.in_host += t.elapsed();
+                }
+            }
+            wasmtime::CallHook::CallingWasm | wasmtime::CallHook::ReturningFromWasm => {}
+        }
+        Ok(())
+    });
+    store.epoch_deadline_callback(move |_| {
+        let c = clock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(
+            match deadline_update(&c, std::time::Instant::now(), guest_budget, wall_ceiling) {
+                None => wasmtime::UpdateDeadline::Interrupt,
+                Some(left) => wasmtime::UpdateDeadline::Continue(
+                    u64::try_from(left.as_millis() / u128::from(EPOCH_TICK_MILLIS))
+                        .unwrap_or(u64::MAX)
+                        .max(1),
+                ),
+            },
+        )
+    });
+}
+
 /// Broker + pool accessor bundle shared across host calls.
 pub struct HostEnv {
     /// The capability broker.
@@ -1109,6 +1195,7 @@ impl WasmtimeHost {
                 .unwrap_or_else(|| unreachable!("limits set at instantiation"))
         });
         store.set_epoch_deadline(ticks);
+        charge_guest_time_only(&mut store, ticks, env.budget);
         store
     }
 
@@ -2050,5 +2137,62 @@ impl WasmtimeHost {
                 V2Outcome::Failed(msg)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod guest_time_tests {
+    use super::{deadline_update, CallClock};
+    use std::time::{Duration, Instant};
+
+    const S: fn(u64) -> Duration = Duration::from_secs;
+
+    fn clock(started: Instant, in_host: Duration, host_since: Option<Instant>) -> CallClock {
+        CallClock {
+            started,
+            in_host,
+            host_since,
+        }
+    }
+
+    #[test]
+    fn time_in_host_calls_is_not_the_guests() {
+        let t0 = Instant::now();
+        // 2 s of wall clock, 1.5 s of it in a slow kv_get: the guest has 1.5 s left of its 2 s.
+        let c = clock(t0, Duration::from_millis(1500), None);
+        assert_eq!(
+            deadline_update(&c, t0 + S(2), S(2), S(10)),
+            Some(Duration::from_millis(1500))
+        );
+        // A host call still running counts as host time too.
+        let c = clock(t0, Duration::ZERO, Some(t0 + Duration::from_millis(100)));
+        assert_eq!(
+            deadline_update(&c, t0 + S(2), S(2), S(10)),
+            Some(Duration::from_millis(1900))
+        );
+    }
+
+    #[test]
+    fn the_guests_own_time_and_the_wall_ceiling_still_stop_a_call() {
+        let t0 = Instant::now();
+        assert_eq!(
+            deadline_update(&clock(t0, Duration::ZERO, None), t0 + S(2), S(2), S(10)),
+            None
+        );
+        // Host calls only: the ceiling ends it.
+        assert_eq!(
+            deadline_update(&clock(t0, S(10), None), t0 + S(10), S(2), S(10)),
+            None
+        );
+        // Close to the ceiling: only what is left of it.
+        assert_eq!(
+            deadline_update(
+                &clock(t0, S(9), None),
+                t0 + Duration::from_millis(9500),
+                S(2),
+                S(10)
+            ),
+            Some(Duration::from_millis(500))
+        );
     }
 }
