@@ -5,20 +5,22 @@ use axum::http::{header, HeaderValue};
 use axum::middleware::Next;
 use axum::response::Response;
 
-/// The Content-Security-Policy value, built once at startup.
+const CSP_DEFAULT: &str = "default-src 'self'; script-src 'self'; \
+     style-src 'self' 'unsafe-inline'; \
+     img-src 'self' data: https:; frame-ancestors 'self'";
+
+const CSP_CLOUDFLARE_WEB_ANALYTICS: &str = "default-src 'self'; \
+     script-src 'self' https://static.cloudflareinsights.com; \
+     style-src 'self' 'unsafe-inline'; \
+     img-src 'self' data: https:; frame-ancestors 'self'";
+
+/// The Content-Security-Policy value, picked once at startup.
 pub fn csp_value(cloudflare_web_analytics: bool) -> HeaderValue {
-    let extra = if cloudflare_web_analytics {
-        " https://static.cloudflareinsights.com"
+    HeaderValue::from_static(if cloudflare_web_analytics {
+        CSP_CLOUDFLARE_WEB_ANALYTICS
     } else {
-        ""
-    };
-    let policy = format!(
-        "default-src 'self'; script-src 'self'{extra}; \
-         style-src 'self' 'unsafe-inline'; \
-         img-src 'self' data: https:; frame-ancestors 'self'"
-    );
-    HeaderValue::from_str(&policy)
-        .unwrap_or_else(|_| HeaderValue::from_static("default-src 'self'"))
+        CSP_DEFAULT
+    })
 }
 
 /// Appends standard security headers.
@@ -72,7 +74,7 @@ mod tests {
     use super::{csp_value, security_headers};
     use axum::body::Body;
     use axum::extract::Request;
-    use axum::http::{header, HeaderValue};
+    use axum::http::header;
     use axum::routing::get;
     use axum::Router;
     use tower::ServiceExt;
@@ -128,8 +130,12 @@ mod tests {
             script_src(&csp),
             ["'self'", "https://static.cloudflareinsights.com"]
         );
-        assert!(!csp.contains("unsafe-eval"));
-        assert!(csp.contains("style-src 'self' 'unsafe-inline'"));
+        assert_eq!(
+            csp,
+            "default-src 'self'; script-src 'self' https://static.cloudflareinsights.com; \
+             style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; \
+             frame-ancestors 'self'"
+        );
     }
 
     #[tokio::test]
@@ -137,10 +143,5 @@ mod tests {
         for on in [false, true] {
             assert_eq!(csp_of(on, "/svg").await, SVG_CSP);
         }
-    }
-
-    #[test]
-    fn the_value_is_a_valid_header() {
-        let _: HeaderValue = csp_value(true);
     }
 }
