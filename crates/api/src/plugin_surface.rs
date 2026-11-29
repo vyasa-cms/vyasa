@@ -386,6 +386,16 @@ impl PluginSurface {
         self.inner.read().await.tasks.clone()
     }
 
+    /// Whether the plugin has any scheduled task registered.
+    pub async fn has_tasks(&self, plugin_id: i64) -> bool {
+        self.inner
+            .read()
+            .await
+            .tasks
+            .iter()
+            .any(|t| t.plugin_id == plugin_id)
+    }
+
     /// Drops everything a plugin contributed except its post types' place
     /// in the registry, for a refresh that collects them again: between
     /// the two, no administrator can create a content type with one of
@@ -729,7 +739,12 @@ pub async fn collect(
     // The plugin's tasks stay registered through a refresh (`forget_for_refresh`
     // leaves them), so the runner never sees an enabled plugin without them;
     // the new declarations replace the old in one write.
-    let schedule = declaration(state, plugin_id, name, Declaration::Schedule, false).await;
+    let mut schedule = declaration(state, plugin_id, name, Declaration::Schedule, false).await;
+    if schedule.is_none() && !state.plugin_surface.has_tasks(plugin_id).await {
+        // Nothing to keep (a fresh enable or install): a single slow answer would leave the plugin without its tasks
+        // until the next restart, so ask once more. A plugin with no schedule pays one extra call at activation.
+        schedule = declaration(state, plugin_id, name, Declaration::Schedule, false).await;
+    }
     {
         let mut inner = state.plugin_surface.inner.write().await;
         replace_tasks(&mut inner, plugin_id, name, schedule.as_ref());

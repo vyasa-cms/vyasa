@@ -107,7 +107,23 @@ pub fn spawn_runner(state: AppState) {
                     };
                     let state = state.clone();
                     tokio::spawn(async move {
-                        run_one(&state, plugin_id, &name, true).await;
+                        // The epoch deadline cannot end a run parked in a host call that never returns, and
+                        // without an end the guard would skip this task every minute until a restart.
+                        if tokio::time::timeout(
+                            EXTENDED_RUN_CEILING,
+                            run_one(&state, plugin_id, &name, true),
+                        )
+                        .await
+                        .is_err()
+                        {
+                            tracing::warn!(
+                                plugin_id,
+                                task = %name,
+                                "run still going after {}s; dropped",
+                                EXTENDED_RUN_CEILING.as_secs()
+                            );
+                            state.metrics.inc_plugin_failure();
+                        }
                         drop(guard);
                     });
                 } else {
@@ -118,7 +134,13 @@ pub fn spawn_runner(state: AppState) {
     });
 }
 
+/// The longest an extended run may take in all, host calls included: five times its one-minute guest budget.
+const EXTENDED_RUN_CEILING: std::time::Duration = std::time::Duration::from_secs(300);
+
 /// Extended runs going now, by plugin and task name.
+///
+/// This is per process. Across replicas the database claim in [`claim_due`] is the only guard: another server can
+/// start the same task once it is due again while this one still runs it.
 static IN_FLIGHT: std::sync::Mutex<Vec<(i64, String)>> = std::sync::Mutex::new(Vec::new());
 
 /// One extended run of a task; at most one at a time. Dropping it ends the run.

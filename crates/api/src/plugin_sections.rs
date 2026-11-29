@@ -241,14 +241,6 @@ impl DynamicBlock for PluginSection {
     }
 }
 
-/// The markup a section block renders from the plugin's reply.
-///
-/// An unchanged payload is the contract's way of saying "not mine", and an
-/// old binary or a trap reads the same: those become an HTML comment an
-/// author can find in the source, so one broken section never takes the
-/// page down. An empty (or blank) reply is a render that chose to show
-/// nothing, such as a table of contents for a page without headings: it
-/// renders as nothing at all, not as an unresolved section.
 /// True at most once a minute for each plugin and section kind, so a section that always fails logs once a minute,
 /// not once per page view.
 fn first_failure_this_minute(plugin_id: i64, kind: &str) -> bool {
@@ -269,6 +261,14 @@ fn first_failure_this_minute(plugin_id: i64, kind: &str) -> bool {
     true
 }
 
+/// The markup a section block renders from the plugin's reply.
+///
+/// An unchanged payload is the contract's way of saying "not mine", and an
+/// old binary or a trap reads the same: those become an HTML comment an
+/// author can find in the source, so one broken section never takes the
+/// page down. An empty (or blank) reply is a render that chose to show
+/// nothing, such as a table of contents for a page without headings: it
+/// renders as nothing at all, not as an unresolved section.
 fn section_html(reply: V2Outcome<String>, payload: &str, kind: &str, plugin_id: i64) -> String {
     let html = match reply {
         V2Outcome::Ok(html) if html.trim().is_empty() => return String::new(),

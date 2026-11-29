@@ -754,8 +754,12 @@ pub struct WasmtimeHost {
     /// Recent resource traps (epoch deadline, fuel) per plugin; see [`TrapStrikes`].
     strikes: Arc<std::sync::Mutex<HashMap<i64, TrapStrikes>>>,
     /// When a resource trap last marked each plugin `degraded`. The reload after the eviction keeps that mark
-    /// (instead of writing `loaded` over it) until [`STRIKE_WINDOW`] has passed without another one.
+    /// (instead of writing `loaded` over it) until `strike_window` has passed without another one; the first call
+    /// after that writes `loaded` (see [`WasmtimeHost::clear_expired_degrade`]). [`WasmtimeHost::evict`] forgets it.
     degraded_at: Arc<std::sync::Mutex<HashMap<i64, std::time::Instant>>>,
+    /// How long resource traps count as strikes and a `degraded` mark is kept: [`STRIKE_WINDOW`] unless a test set
+    /// a shorter one with [`WasmtimeHost::with_strike_window`].
+    strike_window: Duration,
     /// Plugins `load` refused (disabled or errored), with when the refusal was read and logged; see [`REFUSAL_TTL`].
     refused: Arc<std::sync::Mutex<HashMap<i64, (std::time::Instant, String)>>>,
 }
@@ -780,9 +784,9 @@ const STRIKE_LIMIT: usize = 3;
 struct TrapStrikes(Vec<std::time::Instant>);
 
 impl TrapStrikes {
-    /// Records a trap at `now`; the number of traps inside the window, this one included.
-    fn record(&mut self, now: std::time::Instant) -> usize {
-        self.0.retain(|t| now.duration_since(*t) < STRIKE_WINDOW);
+    /// Records a trap at `now`; the number of traps inside `window`, this one included.
+    fn record(&mut self, now: std::time::Instant, window: Duration) -> usize {
+        self.0.retain(|t| now.duration_since(*t) < window);
         self.0.push(now);
         self.0.len()
     }
@@ -878,6 +882,7 @@ impl WasmtimeHost {
             fetch: Arc::new(std::sync::RwLock::new(None)),
             strikes: Arc::new(std::sync::Mutex::new(HashMap::new())),
             degraded_at: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            strike_window: STRIKE_WINDOW,
             refused: Arc::new(std::sync::Mutex::new(HashMap::new())),
         })
     }
@@ -933,12 +938,33 @@ impl WasmtimeHost {
 
     /// Drops a cached component so the next call reloads it from the
     /// database. Call after install, enable, disable or rollback.
+    ///
+    /// It also forgets a resource trap's `degraded` mark: what earned it belonged to the instance being replaced, so
+    /// the reload writes `loaded` (an upgrade inside the window used to keep the old version's reason).
     pub async fn evict(&self, plugin_id: i64) {
+        self.drop_cached(plugin_id).await;
+        self.degraded_at
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&plugin_id);
+    }
+
+    /// Drops the cached component and refusal, keeping a `degraded` mark: what a trap does to start the next call
+    /// clean.
+    async fn drop_cached(&self, plugin_id: i64) {
         self.instances.lock().await.remove(&plugin_id);
         self.refused
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&plugin_id);
+    }
+
+    /// The same host with resource traps counted, and `degraded` marks kept, over `window` instead of
+    /// [`STRIKE_WINDOW`]. For tests that need the window to pass.
+    #[must_use]
+    pub fn with_strike_window(mut self, window: Duration) -> Self {
+        self.strike_window = window;
+        self
     }
 
     fn refusal(name: &str) -> AppError {
@@ -1104,6 +1130,7 @@ impl WasmtimeHost {
         AppError,
     > {
         let pooled = self.load(plugin_id, env).await?;
+        self.clear_expired_degrade(plugin_id).await;
         let mut store = self.call_store(&pooled, plugin_id, env);
         let instance = pooled
             .pre
@@ -1225,25 +1252,38 @@ impl WasmtimeHost {
         }
     }
 
-    /// True while a resource trap's `degraded` mark is younger than [`STRIKE_WINDOW`]; forgets older ones.
+    /// True while a resource trap's `degraded` mark is younger than the strike window; forgets older ones.
     fn recently_degraded(&self, plugin_id: i64) -> bool {
+        self.degrade_state(plugin_id) == Some(true)
+    }
+
+    /// `Some(true)` while the plugin's `degraded` mark is inside the strike window, `Some(false)` once for a mark
+    /// that has just expired (which it forgets), `None` without one.
+    fn degrade_state(&self, plugin_id: i64) -> Option<bool> {
         let mut all = self
             .degraded_at
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match all.get(&plugin_id) {
-            Some(at) if at.elapsed() < STRIKE_WINDOW => true,
-            Some(_) => {
-                all.remove(&plugin_id);
-                false
-            }
-            None => false,
+        let at = *all.get(&plugin_id)?;
+        if at.elapsed() < self.strike_window {
+            return Some(true);
+        }
+        all.remove(&plugin_id);
+        Some(false)
+    }
+
+    /// Writes `loaded` over a `degraded` mark once the strike window has passed without another trap. A degraded
+    /// plugin reloaded inside the window stays cached, so `load` never runs again to do this; every call does it
+    /// here instead, at the cost of one mutex lookup (a database write only the first time after the window).
+    async fn clear_expired_degrade(&self, plugin_id: i64) {
+        if self.degrade_state(plugin_id) == Some(false) {
+            self.repo.set_status(plugin_id, "loaded").await.ok();
         }
     }
 
-    /// Evicts the plugin and marks it `degraded` with `reason`, a mark the reload keeps for [`STRIKE_WINDOW`].
+    /// Evicts the plugin and marks it `degraded` with `reason`, a mark the reload keeps for the strike window.
     async fn degrade(&self, plugin_id: i64, reason: &str) {
-        self.evict(plugin_id).await;
+        self.drop_cached(plugin_id).await;
         self.degraded_at
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1269,7 +1309,7 @@ impl WasmtimeHost {
         if is_resource_trap(trap) && path == TrapPath::Refresh {
             // A re-read of a declaration (the admin polls a settings form once a minute) must not be what disables a
             // plugin on a busy server: evict so the next call starts clean, and leave the strikes and status alone.
-            self.evict(plugin_id).await;
+            self.drop_cached(plugin_id).await;
             return;
         }
         if is_resource_trap(trap) && path == TrapPath::Render {
@@ -1290,7 +1330,7 @@ impl WasmtimeHost {
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 all.entry(plugin_id)
                     .or_default()
-                    .record(std::time::Instant::now())
+                    .record(std::time::Instant::now(), self.strike_window)
             };
             if strikes < STRIKE_LIMIT {
                 // Evict so the next call starts clean; the plugin stays enabled.
@@ -1616,10 +1656,13 @@ mod strike_tests {
     fn strikes_count_inside_the_window_only() {
         let t0 = Instant::now();
         let mut s = TrapStrikes::default();
-        assert_eq!(s.record(t0), 1);
-        assert_eq!(s.record(t0 + Duration::from_secs(5)), 2);
+        assert_eq!(s.record(t0, STRIKE_WINDOW), 1);
+        assert_eq!(s.record(t0 + Duration::from_secs(5), STRIKE_WINDOW), 2);
         // The first two fall out of the window; this is the first of a new run.
-        assert_eq!(s.record(t0 + STRIKE_WINDOW + Duration::from_secs(60)), 1);
+        assert_eq!(
+            s.record(t0 + STRIKE_WINDOW + Duration::from_secs(60), STRIKE_WINDOW),
+            1
+        );
     }
 }
 

@@ -870,3 +870,50 @@ async fn a_slow_surface_call_is_a_strike_and_a_slow_render_is_not() {
     assert!(!row.enabled, "three slow surface calls disable the plugin");
     assert_eq!(row.status, "errored");
 }
+
+#[tokio::test]
+async fn a_render_degrade_clears_once_the_window_passes_or_a_new_version_loads() {
+    let f = setup(
+        "bookshelf",
+        V2_FIXTURE,
+        serde_json::json!(["log:write", "db:read:posts", "kv:read", "kv:write"]),
+    )
+    .await;
+    let window = std::time::Duration::from_millis(300);
+    let starved = starved_host(&f).await.with_strike_window(window);
+
+    // One slow render, then the next page view reloads the plugin inside the window: it stays cached and degraded.
+    let out = starved
+        .call_filter_at_render(f.plugin_id, "register-sections", "", &f.env)
+        .await;
+    assert!(matches!(out, V2Outcome::Failed(_)), "{out:?}");
+    starved.load(f.plugin_id, &f.env).await.expect("reload");
+    assert_eq!(row_of(&f).await.status, "degraded");
+
+    // After the window a call that does not trap writes `loaded`, without another load. (`render-section` with an
+    // empty payload returns at once, inside the starved budget.)
+    tokio::time::sleep(window + std::time::Duration::from_millis(50)).await;
+    let out = starved
+        .call_filter_at_render(f.plugin_id, "render-section", "", &f.env)
+        .await;
+    assert!(matches!(out, V2Outcome::Ok(_)), "{out:?}");
+    assert_eq!(
+        row_of(&f).await.status,
+        "loaded",
+        "the mark ends with the window"
+    );
+
+    // A degrade inside the window, then an install or refresh (which evicts): the reload writes `loaded` at once.
+    let out = starved
+        .call_filter_at_render(f.plugin_id, "register-sections", "", &f.env)
+        .await;
+    assert!(matches!(out, V2Outcome::Failed(_)), "{out:?}");
+    assert_eq!(row_of(&f).await.status, "degraded");
+    starved.evict(f.plugin_id).await;
+    starved.load(f.plugin_id, &f.env).await.expect("reload");
+    assert_eq!(
+        row_of(&f).await.status,
+        "loaded",
+        "a new version starts clean"
+    );
+}
