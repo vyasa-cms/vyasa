@@ -1,6 +1,7 @@
 # Pinned so local builds, CI and the Docker image use one compiler and one
 # set of lints. Bump it here, in the Dockerfile (rust:X.Y-slim) and in the
-# workflows' dtolnay/rust-toolchain@X.Y in the same pull request.
+# workflows' dtolnay/rust-toolchain pins (the commit of branch X.Y, named in
+# the trailing comment) in the same pull request.
 [toolchain]
 channel = "1.99"
 components = ["rustfmt", "clippy"]

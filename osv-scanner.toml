@@ -1,0 +1,92 @@
+# Advisory exceptions, for osv-scanner and for the lists in deny.toml and
+# .cargo/audit.toml. Every entry needs a reason and an expiry date
+# (effectiveUntil); scripts/check-osv.py fails CI on an expired entry, on one
+# without either, and on a deny.toml or audit.toml ignore not listed here.
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0459"
+effectiveUntil = 2027-02-28
+reason = "libsqlite3-sys 0.30.1: locked only through sqlx-sqlite via sqlx-macros-core; SQLite is never built or opened. Waits on sqlx."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0543"
+effectiveUntil = 2027-02-28
+reason = "chrono unmaintained (no vulnerability); no successor released."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0555"
+effectiveUntil = 2027-02-28
+reason = "chrono-tz unmaintained (no vulnerability); no successor released."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0559"
+effectiveUntil = 2027-02-28
+reason = "chrono-tz-build unmaintained (no vulnerability); comes with chrono-tz."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2025-0141"
+effectiveUntil = 2027-02-28
+reason = "bincode 1 unmaintained (no vulnerability); transitive."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2024-0320"
+effectiveUntil = 2027-02-28
+reason = "yaml-rust unmaintained (no vulnerability); transitive."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0192"
+effectiveUntil = 2027-02-28
+reason = "ttf-parser unmaintained (no vulnerability); transitive."
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0253"
+effectiveUntil = 2027-01-15
+reason = "lru 0.16.4 unsoundness: required by async-graphql 7.2.1, the newest stable release; the fix is lru 0.18.2."
+
+# deploy/cloudflare only: dev dependencies of wrangler, not part of the
+# container or the server. Fixed in sharp 0.35.5 and undici 7.30.1; the
+# lockfile needs an update with npm.
+[[IgnoredVulns]]
+id = "GHSA-wq5f-xc86-pv6w"
+effectiveUntil = 2026-12-13
+reason = "sharp 0.35.4 via wrangler (dev only); lockfile update to 0.35.5 pending."
+
+[[IgnoredVulns]]
+id = "GHSA-2m5v-pch6-74hx"
+effectiveUntil = 2026-12-13
+reason = "undici 7.29.1 via wrangler (dev only); lockfile update to 7.30.1 pending."
+
+[[IgnoredVulns]]
+id = "GHSA-4qv8-2p9j-2685"
+effectiveUntil = 2026-12-13
+reason = "undici 7.29.1 via wrangler (dev only); lockfile update to 7.30.1 pending."
+
+[[IgnoredVulns]]
+id = "GHSA-4w7w-5xrc-9h26"
+effectiveUntil = 2026-12-13
+reason = "undici 7.29.1 via wrangler (dev only); lockfile update to 7.30.1 pending."
+
+[[IgnoredVulns]]
+id = "GHSA-55wc-3pg8-jfw6"
+effectiveUntil = 2026-12-13
+reason = "undici 7.29.1 via wrangler (dev only); lockfile update to 7.30.1 pending."
+
+[[IgnoredVulns]]
+id = "GHSA-9fm3-97px-rjf6"
+effectiveUntil = 2026-12-13
+reason = "undici 7.29.1 via wrangler (dev only); lockfile update to 7.30.1 pending."
+
+[[IgnoredVulns]]
+id = "GHSA-f72v-6w45-q472"
+effectiveUntil = 2026-12-13
+reason = "undici 7.29.1 via wrangler (dev only); lockfile update to 7.30.1 pending."
+
+[[IgnoredVulns]]
+id = "GHSA-qrxm-fqhp-jwvm"
+effectiveUntil = 2026-12-13
+reason = "undici 7.29.1 via wrangler (dev only); lockfile update to 7.30.1 pending."
+
+[[IgnoredVulns]]
+id = "GHSA-xjj6-f33q-929c"
+effectiveUntil = 2026-12-13
+reason = "undici 7.29.1 via wrangler (dev only); lockfile update to 7.30.1 pending."

@@ -8,6 +8,7 @@ follows [semantic versioning](https://semver.org) as described in
 ## [Unreleased]
 
 ### Added
+- Security checks in CI: an OSV scan of every lockfile fails on a high, critical or unscored finding; every advisory exception has a reason and an expiry date (`osv-scanner.toml`); CodeQL analyses the TypeScript and JavaScript; GitHub Actions are pinned by commit SHA; a draft pull request runs no CI job and stays red. `rustix` is updated to 1.1.6.
 - `ai-eval` (developer tool, `crates/ai-eval`, not published): runs both agent harnesses on a Theme Studio brief set with an offline renderer, and records each run's cost, steps and proposal under spend caps. A dry run unless `--live`.
 - The Sarathi harness can run a model without native tool calls, one JSON step at a time, and reports each call's prompt-cache write and read.
 - The `ai_harness` option (`vyasa`, the default, or `sarathi`) picks the agent harness a site's AI surfaces run on, read per request, so both run side by side without a restart. On Sarathi the registry's primary model is called with native tool use; usage rows, budget caps, the step list and the proposal stay as on Vyasa's own loop. In Theme Studio a Sarathi run must state its criteria with a `plan` tool and render the page with `look` after its last edit before it may finish; a finish without that is sent back to the model, and after three refusals the run ends as out of steps: the author is told the run stopped, and the model's unchecked claim is not shown as the answer.
