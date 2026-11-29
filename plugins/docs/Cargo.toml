@@ -2,7 +2,7 @@
 
 [package]
 name = "vyasa-docs"
-version = "0.1.16"
+version = "0.1.17"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 description = "Documentation sites for Vyasa: a Docs section synced from a GitHub repository"
@@ -13,7 +13,8 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 pulldown-cmark = { version = "0.13", default-features = false }
-serde_json = { version = "1", features = ["preserve_order"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
 sha2 = "0.10"
 hmac = "0.12"
 
@@ -21,6 +22,7 @@ hmac = "0.12"
 wit-bindgen = "0.30"
 
 [profile.release]
-strip = true
+# Keep the name section: a trap's backtrace then names the function (2026-11-28 live render trap was unreadable).
+strip = "debuginfo"
 lto = true
 opt-level = "s"
