@@ -2462,7 +2462,10 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** `GET /api/v1/redirects` — every redirect, newest first. */
+        /**
+         * `GET /api/v1/redirects` — one page of redirects, newest first; the
+         *     `x-total-count` header says how many there are in all.
+         */
         get: operations["list_redirects"];
         put?: never;
         /** `POST /api/v1/redirects` — write one by hand. */
@@ -11418,7 +11421,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Redirects */
+            /** @description Redirects; `x-total-count` is the total */
             200: {
                 headers: {
                     [name: string]: unknown;
