@@ -26,9 +26,20 @@ fn section(kind: &str, title: &str, description: &str, schema: &Value, sample: &
         "binds": false,
         "inline": [],
         // Asks the host for the entry, the published tree of its type and
-        // the page's headings (docs/plugin-api.md, "Section context").
-        "context": ["entry", "tree", "toc"],
+        // the page's headings (docs/plugin-api.md, "Section context"). The
+        // contents list needs only the headings: without `tree` the host
+        // neither reads nor sends the site's whole tree for it.
+        "context": context_of(kind),
     })
+}
+
+/// What a section kind asks the host for.
+fn context_of(kind: &str) -> Value {
+    if kind == "docs/toc" {
+        json!(["entry", "toc"])
+    } else {
+        json!(["entry", "tree", "toc"])
+    }
 }
 
 /// The `register-sections` reply.
@@ -107,8 +118,12 @@ pub fn default_layouts() -> Value {
     })
 }
 
-/// Renders one section. An unchanged payload means "not mine, or nothing
-/// to show", which the host reads as such.
+/// Renders one section. An unchanged payload means "not mine"; an empty
+/// reply is one of this plugin's sections with nothing to show (no headings
+/// for the contents, no banner on the latest version, a page that is not a
+/// doc). The host on main still writes its `unresolved plugin section`
+/// comment for an empty reply, as for an unchanged one; a host that renders an
+/// empty reply as nothing (a separate host change) will leave no comment.
 #[must_use]
 pub fn render(payload: &str, settings: &Settings) -> String {
     render_with(payload, || settings.clone())
@@ -119,18 +134,21 @@ pub fn render(payload: &str, settings: &Settings) -> String {
 /// settings is a key-value read against the host's quota.
 #[must_use]
 pub fn render_with(payload: &str, settings: impl FnOnce() -> Settings) -> String {
-    let Ok(req) = serde_json::from_str::<Value>(payload) else {
+    // One typed read of the payload: no JSON tree of the whole site is built
+    // (2026-11-28: on a 2,600-page site a render ran past the host's
+    // 2 s limit and the plugin was switched off).
+    let Ok(req) = serde_json::from_str::<nav::Payload<'_>>(payload) else {
         return payload.to_owned();
     };
-    let Some(kind) = req["kind"].as_str() else {
+    let Some(kind) = req.kind.as_deref() else {
         return payload.to_owned();
     };
     if !KINDS.contains(&kind) {
         return payload.to_owned();
     }
-    let Some(page) = nav::parse(&req) else {
+    let Some(page) = nav::page_of(&req, kind == "docs/version-banner") else {
         // No entry in play: the studio previewing a template, or a page that is not a doc.
-        return if req["editor"].as_bool().unwrap_or(false) {
+        return if req.editor {
             let label = descriptors()
                 .as_array()
                 .and_then(|a| {
@@ -144,7 +162,7 @@ pub fn render_with(payload: &str, settings: impl FnOnce() -> Settings) -> String
                 crate::blocks::esc(&label)
             )
         } else {
-            payload.to_owned()
+            String::new()
         };
     };
     let html = match kind {
@@ -152,24 +170,28 @@ pub fn render_with(payload: &str, settings: impl FnOnce() -> Settings) -> String
         "docs/pager" => nav::pager(&page),
         _ => {
             let settings = settings();
-            render_with_settings(kind, &req, &page, &settings)
+            let placeholder: Option<String> = req
+                .settings
+                .and_then(|r| serde_json::from_str::<Value>(r.get()).ok())
+                .and_then(|v| v["placeholder"].as_str().map(str::to_owned));
+            render_with_settings(kind, placeholder.as_deref(), &page, &settings)
         }
     };
-    if html.is_empty() {
-        payload.to_owned()
-    } else {
-        html
-    }
+    html
 }
 
-fn render_with_settings(kind: &str, req: &Value, page: &nav::Page, settings: &Settings) -> String {
+fn render_with_settings(
+    kind: &str,
+    placeholder: Option<&str>,
+    page: &nav::Page,
+    settings: &Settings,
+) -> String {
     match kind {
         "docs/sidebar" => nav::sidebar(page, &settings.latest_label, &settings.unreleased()),
         "docs/breadcrumbs" => nav::breadcrumbs(page, &settings.docs_title),
         "docs/version-banner" => nav::banner(page, &settings.latest_label, &settings.unreleased()),
         _ => {
-            let placeholder = req["settings"]["placeholder"]
-                .as_str()
+            let placeholder = placeholder
                 .filter(|p| !p.is_empty())
                 .unwrap_or(&settings.search_placeholder);
             nav::search(page, &settings.latest_version, placeholder)
@@ -219,7 +241,8 @@ mod tests {
         for s in d.as_array().unwrap() {
             assert!(s["kind"].as_str().unwrap().starts_with("docs/"));
             assert_eq!(s["category"], "navigation");
-            assert_eq!(s["context"], json!(["entry", "tree", "toc"]));
+            assert_eq!(s["context"], context_of(s["kind"].as_str().unwrap()));
+            assert!(s["context"].as_array().unwrap().contains(&json!("entry")));
             assert_eq!(s["binds"], false);
         }
     }
@@ -258,7 +281,7 @@ mod tests {
     }
 
     #[test]
-    fn rendering_dispatches_and_unchanged_means_not_mine() {
+    fn rendering_dispatches_unchanged_means_not_mine_and_empty_means_nothing_to_show() {
         let s = Settings::default();
         assert!(render(&payload("docs/sidebar", false, true), &s).contains("docs-nav"));
         assert!(render(&payload("docs/pager", false, true), &s).contains("rel=\"prev\""));
@@ -266,6 +289,8 @@ mod tests {
         assert!(
             render(&payload("docs/search", false, true), &s).contains("action=\"/docs/search\"")
         );
+        // Ours with nothing to show (the latest version has no banner): empty, not the payload.
+        assert_eq!(render(&payload("docs/version-banner", false, true), &s), "");
         let foreign = payload("store/grid", false, true);
         assert_eq!(render(&foreign, &s), foreign);
         assert_eq!(render("not json", &s), "not json");
@@ -275,8 +300,7 @@ mod tests {
     fn without_an_entry_the_studio_gets_a_placeholder_and_visitors_nothing() {
         let s = Settings::default();
         assert!(render(&payload("docs/sidebar", true, false), &s).contains("docs-placeholder"));
-        let p = payload("docs/sidebar", false, false);
-        assert_eq!(render(&p, &s), p);
+        assert_eq!(render(&payload("docs/sidebar", false, false), &s), "");
     }
 
     #[test]

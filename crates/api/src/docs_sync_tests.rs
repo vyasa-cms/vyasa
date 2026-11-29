@@ -515,3 +515,95 @@ async fn a_bad_repository_url_fails_the_task_with_a_message_and_leaves_the_plugi
         "a typo in a setting never disables the plugin's blocks and sections"
     );
 }
+
+/// The real component on the host's ordinary limits (2 s, 1e9 fuel), as a
+/// page render calls it: every docs section of a deep page on a site of three
+/// versions of about a thousand pages each, the tree as the host sends it
+/// (2026-11-28: on a 2,600-page site a render ran past the limit and the
+/// host switched the plugin off). Each kind's median of three calls must stay
+/// under 200 ms, a tenth of the limit, so a busy server keeps a margin.
+#[tokio::test]
+async fn every_docs_section_renders_a_three_thousand_page_site_well_inside_the_limit() {
+    let s = site().await;
+    let mut tree = Vec::new();
+    for v in 0..3 {
+        let vid = format!("1{v}");
+        tree.push(json!({"id": vid, "parent_id": null, "position": v, "title": format!("0.{v}"), "slug": format!("0-{v}"), "url": format!("/docs/engine/0-{v}"),
+            "fields": {"version_root": true, "hide_from_nav": false}}));
+        for g in 0..20 {
+            let gid = format!("2{v}{g:02}");
+            tree.push(json!({"id": gid, "parent_id": vid, "position": g, "title": format!("Group {g}"), "slug": format!("g{g}"), "url": format!("/docs/engine/0-{v}/g{g}"),
+                "fields": {"version_root": false, "hide_from_nav": false, "section_label": "Reference", "last_updated": "2026-11-28"}}));
+            for p in 0..49 {
+                tree.push(json!({"id": format!("3{v}{g:02}{p:02}"), "parent_id": gid, "position": p, "title": format!("Page {p} of group {g}"), "slug": format!("p{p}"),
+                    "url": format!("/docs/engine/0-{v}/g{g}/p{p}"),
+                    "fields": {"version_root": false, "hide_from_nav": false, "last_updated": "2026-11-28",
+                        "edit_url": format!("https://github.com/example/docs/edit/main/docs/reference/group-{g}/page-{p}.md")}}));
+            }
+        }
+    }
+    assert!(tree.len() > 2900);
+    let entry = json!({"id": "321948", "parent_id": "2219", "position": 48, "title": "Page 48 of group 19", "slug": "p48",
+        "url": "/docs/engine/0-2/g19/p48", "fields": {}, "ancestors": ["12", "2219"]});
+    let toc: Vec<serde_json::Value> = (0..12)
+        .map(|i| json!({"level": 2 + i % 2, "anchor": format!("#vy-h-{i}"), "text": format!("Heading {i}")}))
+        .collect();
+    let env = HostEnv::background(Arc::clone(&s.state.broker), s.state.pool.clone());
+    let mut report = Vec::new();
+    for kind in [
+        "docs/sidebar",
+        "docs/toc",
+        "docs/pager",
+        "docs/breadcrumbs",
+        "docs/search",
+        "docs/version-banner",
+    ] {
+        let payload = json!({"kind": kind, "settings": {}, "bound": [], "editor": false,
+            "context": {"entry": entry, "tree": if kind == "docs/toc" { json!([]) } else { json!(tree) }, "toc": toc}})
+        .to_string();
+        let mut times = Vec::new();
+        for _ in 0..3 {
+            let t = std::time::Instant::now();
+            let out = s
+                .state
+                .plugin_host
+                .call_filter_at(s.plugin_id, "render-section", &payload, &env)
+                .await;
+            times.push(t.elapsed());
+            match out {
+                V2Outcome::Ok(html) => {
+                    if kind == "docs/sidebar" {
+                        assert!(
+                            html.contains("aria-current"),
+                            "{}",
+                            &html[..html.len().min(400)]
+                        );
+                    }
+                }
+                other => panic!(
+                    "{kind}: {}",
+                    match other {
+                        V2Outcome::Failed(r) => r,
+                        _ => "unsupported".to_owned(),
+                    }
+                ),
+            }
+        }
+        times.sort();
+        report.push(format!(
+            "{kind} {:?} (payload {} KB)",
+            times[1],
+            payload.len() / 1024
+        ));
+        assert!(
+            times[1] < std::time::Duration::from_millis(200),
+            "{kind}: median {:?} of {times:?}",
+            times[1]
+        );
+    }
+    eprintln!(
+        "render-section on {} pages: {}",
+        tree.len(),
+        report.join("; ")
+    );
+}
