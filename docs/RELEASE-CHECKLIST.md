@@ -8,3 +8,4 @@
 6. Version bumped in workspace Cargo.toml
 7. Docker image builds + smoke test passes
 8. Migration tested against copy of production data
+9. Setu manifest updated in the same release: in setucp/manifests, `vyasa/manifest.toml` gets the new version, the download URLs, the sha256 from the release's `.sha256` files and the exec paths (Setu only offers versions listed in that manifest)
