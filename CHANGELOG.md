@@ -7,6 +7,9 @@ follows [semantic versioning](https://semver.org) as described in
 
 ## [Unreleased]
 
+### Security
+- `curve25519-dalek` 5.0.0 -> 5.1.0 (RUSTSEC-2026-0620: wrong results from the AVX-512 backend; lockfile only).
+
 ### Added
 - Themes: entry templates get the entry's headings as `toc` (each with `level`, `anchor` and `text`, with the same `#vy-h-N` anchors the content's headings carry), so a theme can draw an "on this page" list outside the content. It is empty on pages that render no entry.
 - `ai-eval` (developer tool, `crates/ai-eval`, not published): runs both agent harnesses on a Theme Studio brief set with an offline renderer, and records each run's cost, steps and proposal under spend caps. A dry run unless `--live`.
