@@ -62,6 +62,8 @@ impl std::fmt::Debug for Target {
 pub struct Arm {
     /// Vyasa's loop, or Sarathi.
     pub harness: Harness,
+    /// Whether Sarathi's prompt cache is on (the `new-cache` harness).
+    pub prompt_cache: bool,
     /// The slot's model.
     pub target: Target,
     /// The slot's name, for the saved outputs.
@@ -166,6 +168,7 @@ impl Arm {
                     api_key: t.api_key.clone(),
                     max_tokens: SARATHI_MAX_TOKENS,
                     native_tools: t.native_tools,
+                    prompt_cache: self.prompt_cache,
                 };
                 let wrap = ProbeWrap {
                     probe: Arc::clone(probe),
@@ -181,7 +184,11 @@ impl Arm {
     /// Writes what the run produced, for the labelling sheet. A write that
     /// fails is reported and does not lose a run that was paid for.
     fn save(&self, brief: &Brief, run: u32, document: &serde_json::Value) {
-        let arm = format!("{}.{}", arm_label(self.harness), self.slot);
+        let arm = format!(
+            "{}.{}",
+            arm_label(self.harness, self.prompt_cache),
+            self.slot
+        );
         let dir = self.artifacts.join(arm);
         let path = dir.join(format!("{}-{run}.json", brief.id));
         let written = std::fs::create_dir_all(&dir)
@@ -192,12 +199,21 @@ impl Arm {
     }
 }
 
+/// The harnesses a run configuration can name: the name, the loop, and
+/// whether Sarathi's prompt cache is on. Vyasa's loop has no prompt cache.
+pub const HARNESSES: [(&str, Harness, bool); 3] = [
+    ("old", Harness::Vyasa, false),
+    ("new", Harness::Sarathi, false),
+    ("new-cache", Harness::Sarathi, true),
+];
+
 /// The name a run configuration gives a harness.
 #[must_use]
-pub fn arm_label(harness: Harness) -> &'static str {
-    match harness {
-        Harness::Vyasa => "old",
-        Harness::Sarathi => "new",
+pub fn arm_label(harness: Harness, prompt_cache: bool) -> &'static str {
+    match (harness, prompt_cache) {
+        (Harness::Vyasa, _) => "old",
+        (Harness::Sarathi, false) => "new",
+        (Harness::Sarathi, true) => "new-cache",
     }
 }
 

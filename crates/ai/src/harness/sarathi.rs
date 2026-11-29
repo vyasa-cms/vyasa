@@ -84,6 +84,11 @@ pub struct SarathiModel {
     /// answers one JSON step at a time, with the tools described in the
     /// system prompt. Registry models use native tools.
     pub native_tools: bool,
+    /// Whether Sarathi's prompt cache is on (Anthropic only): a cache
+    /// breakpoint after the tools and system prompt, and automatic caching
+    /// of the conversation. Off for registry models until the phase B
+    /// measurement (PB1) passes.
+    pub prompt_cache: bool,
 }
 
 /// Never prints the key.
@@ -95,6 +100,7 @@ impl std::fmt::Debug for SarathiModel {
             .field("model", &self.model)
             .field("base_url", &self.base_url)
             .field("native_tools", &self.native_tools)
+            .field("prompt_cache", &self.prompt_cache)
             .finish_non_exhaustive()
     }
 }
@@ -123,6 +129,7 @@ impl SarathiModel {
             api_key: m.api_key.clone(),
             max_tokens,
             native_tools: true,
+            prompt_cache: false,
         }
     }
 
@@ -208,8 +215,13 @@ pub async fn run_wrapped<W: WrapCaller>(
     let profile = model.profile();
     match model.wire {
         Wire::Anthropic => {
-            let caller = sarathi_core::anthropic::AnthropicCaller::new(chain, model.max_tokens)
+            let mut caller = sarathi_core::anthropic::AnthropicCaller::new(chain, model.max_tokens)
                 .map_err(|e| external(&e.detail))?;
+            if model.prompt_cache {
+                caller = caller
+                    .with_prompt_cache()
+                    .map_err(|e| external(&e.detail))?;
+            }
             let caller = wrap.wrap(caller);
             run_with(caller, profile, model.provider, sink, spec, toolbox, true).await
         }
@@ -1051,6 +1063,7 @@ mod tests {
             api_key: "k".to_owned(),
             max_tokens: 1,
             native_tools: true,
+            prompt_cache: false,
         };
         let base = |t: Target| match t {
             Target::Provider { kind, base_url, .. } => (kind.as_str(), base_url),

@@ -136,6 +136,7 @@ fn model(url: &str) -> SarathiModel {
         api_key: "k".to_owned(),
         max_tokens: 1024,
         native_tools: true,
+        prompt_cache: false,
     }
 }
 

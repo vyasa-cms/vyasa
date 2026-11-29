@@ -220,6 +220,7 @@ fn brief(id: &str, context: &str, fault: Option<&str>) -> Brief {
 fn arm(harness: Harness, url: &str, artifacts: &Path) -> Arm {
     Arm {
         harness,
+        prompt_cache: false,
         target: Target {
             provider: ProviderId::Anthropic,
             model: "claude-test".into(),
@@ -499,7 +500,14 @@ fn the_measurement_states_its_cost_tolerance_first() {
         let mut args = measure.clone();
         args.extend(["--cost-tolerance".to_owned(), text.to_owned()]);
         let options = parse(&args).unwrap();
-        assert_eq!(options.command, Command::Measure { cost });
+        assert_eq!(
+            options.command,
+            Command::Measure {
+                cost,
+                old: "old",
+                new: "new"
+            }
+        );
         assert!(!options.live, "a pass is dry unless asked");
     }
     for bad in ["-0.1", "NaN", "inf", "much"] {
@@ -674,5 +682,62 @@ fn a_link_into_the_pass_root_is_refused() {
     args[at + 1] = dir.join("elsewhere/outputs").display().to_string();
     let why = parse(&args).unwrap_err();
     assert!(why.contains("outside --root"), "{why}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn the_new_cache_arm_marks_the_prefix_and_caches_the_conversation() {
+    for prompt_cache in [false, true] {
+        let (url, seen) = stub(usage());
+        let dir = scratch(&format!("cache-{prompt_cache}"));
+        let mut a = arm(Harness::Sarathi, &url, &dir);
+        a.prompt_cache = prompt_cache;
+        a.run(&brief("plain-02", LAW, None), "claude-test", 0)
+            .unwrap();
+        let seen = seen.lock().unwrap();
+        assert!(seen.len() > 1, "{}", seen.len());
+        for body in seen.iter() {
+            let v: Value = serde_json::from_str(body).unwrap();
+            if prompt_cache {
+                let system = v["system"].as_array().expect("system as blocks");
+                assert_eq!(
+                    system.last().unwrap()["cache_control"],
+                    json!({"type": "ephemeral"})
+                );
+                assert_eq!(v["cache_control"], json!({"type": "ephemeral"}));
+            } else {
+                assert!(v["system"].is_string(), "{body}");
+                assert!(!body.contains("cache_control"), "{body}");
+            }
+        }
+        // Every call sends the same prefix bytes, so the cache can be read.
+        let prefix = |b: &str| b[..b.find(r#","messages":"#).unwrap()].to_owned();
+        assert!(seen.iter().all(|b| prefix(b) == prefix(&seen[0])));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[test]
+fn the_measurement_compares_the_harnesses_it_is_told_to() {
+    let dir = scratch("compare");
+    let mut measure = files(&dir, &["measure"], "http://127.0.0.1:1/v1");
+    measure.extend(["--cost-tolerance".to_owned(), "old-spread".to_owned()]);
+    let with = |compare: &str| {
+        let mut args = measure.clone();
+        args.extend(["--compare".to_owned(), compare.to_owned()]);
+        parse(&args)
+    };
+    let options = with("new,new-cache").unwrap();
+    assert_eq!(
+        options.command,
+        Command::Measure {
+            cost: Cost::OldSpread,
+            old: "new",
+            new: "new-cache"
+        }
+    );
+    for bad in ["new", "new,new", "new,cached", "old,"] {
+        assert!(with(bad).is_err(), "{bad}");
+    }
     let _ = std::fs::remove_dir_all(dir);
 }
