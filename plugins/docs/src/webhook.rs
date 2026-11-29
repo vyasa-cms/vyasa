@@ -193,7 +193,7 @@ mod tests {
 
     #[test]
     fn a_push_of_megabytes_is_read_without_a_tree_of_it() {
-        let files: Vec<String> = (0..20_000)
+        let files: Vec<String> = (0..25_000)
             .map(|i| format!("\"docs/reference/area-{}/page-{i}.md\"", i % 40))
             .collect();
         let body = format!(
