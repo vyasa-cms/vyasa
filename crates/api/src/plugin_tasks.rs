@@ -95,11 +95,20 @@ pub fn spawn_runner(state: AppState) {
                 let extended = decl.extended;
                 if extended {
                     // A minute-long run must not hold back every other
-                    // plugin's tasks; the claim already stops this one
-                    // from starting twice.
+                    // plugin's tasks. The claim alone did not stop a second
+                    // run: it is due again a minute later, and a run waiting
+                    // in a slow host call outlives its deadline (the epoch
+                    // check fires only once the guest runs again). Runs
+                    // then piled up, each holding a database connection,
+                    // until every plugin call waited on the pool.
+                    let Some(guard) = InFlight::start(plugin_id, &name) else {
+                        tracing::warn!(plugin_id, task = %name, "previous run still going; this one skipped");
+                        continue;
+                    };
                     let state = state.clone();
                     tokio::spawn(async move {
                         run_one(&state, plugin_id, &name, true).await;
+                        drop(guard);
                     });
                 } else {
                     run_one(&state, plugin_id, &name, false).await;
@@ -107,6 +116,35 @@ pub fn spawn_runner(state: AppState) {
             }
         }
     });
+}
+
+/// Extended runs going now, by plugin and task name.
+static IN_FLIGHT: std::sync::Mutex<Vec<(i64, String)>> = std::sync::Mutex::new(Vec::new());
+
+/// One extended run of a task; at most one at a time. Dropping it ends the run.
+struct InFlight(i64, String);
+
+impl InFlight {
+    /// `None` while a run of the same task is still going.
+    fn start(plugin_id: i64, name: &str) -> Option<Self> {
+        let mut all = IN_FLIGHT
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if all.iter().any(|(p, n)| *p == plugin_id && n == name) {
+            return None;
+        }
+        all.push((plugin_id, name.to_owned()));
+        Some(Self(plugin_id, name.to_owned()))
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        IN_FLIGHT
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|(p, n)| !(*p == self.0 && *n == self.1));
+    }
 }
 
 /// Claims every task that is due, marking it run before running it.
@@ -180,5 +218,28 @@ async fn run_one(state: &AppState, plugin_id: i64, name: &str, extended: bool) {
     .await;
     if let Err(e) = recorded {
         tracing::warn!(plugin_id, task = name, "could not record task result: {e}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::InFlight;
+
+    #[test]
+    fn a_task_runs_once_at_a_time() {
+        let first = InFlight::start(-1, "sync").expect("first run");
+        assert!(
+            InFlight::start(-1, "sync").is_none(),
+            "second run while the first goes"
+        );
+        assert!(
+            InFlight::start(-1, "other").is_some(),
+            "another task is free"
+        );
+        drop(first);
+        assert!(
+            InFlight::start(-1, "sync").is_some(),
+            "free again once it ends"
+        );
     }
 }

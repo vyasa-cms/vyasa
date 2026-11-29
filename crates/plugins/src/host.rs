@@ -1318,11 +1318,13 @@ impl WasmtimeHost {
     fn trap_reason(err: &wasmtime::Error) -> String {
         // `{:#}` on a wasmtime error renders the whole cause chain,
         // which is where "all fuel consumed" and "epoch deadline" live.
-        let mut reason = format!("{err:#}");
-        if let Some(trap) = err.downcast_ref::<wasmtime::Trap>() {
-            reason = format!("{reason} (trap: {trap})");
+        // The trap's kind goes first: the backtrace after it is long, and the plugins page keeps only the first 500
+        // characters, which cut "(trap: interrupt)" off the end and left a slow host call looking like a memory fault.
+        let chain = format!("{err:#}");
+        match err.downcast_ref::<wasmtime::Trap>() {
+            Some(trap) => format!("{trap}: {chain}"),
+            None => chain,
         }
-        reason
     }
 }
 
