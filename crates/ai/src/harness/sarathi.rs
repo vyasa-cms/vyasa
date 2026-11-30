@@ -86,8 +86,9 @@ pub struct SarathiModel {
     pub native_tools: bool,
     /// Whether Sarathi's prompt cache is on (Anthropic only): a cache
     /// breakpoint after the tools and system prompt, and automatic caching
-    /// of the conversation. Off for registry models until the phase B
-    /// measurement (PB1) passes.
+    /// of the conversation. On for Anthropic registry models since the
+    /// phase B measurement (PB1, 2026-11-30) passed; the OpenAI wire has no
+    /// cache markers.
     pub prompt_cache: bool,
 }
 
@@ -109,14 +110,7 @@ impl SarathiModel {
     /// The run's model from a resolved registry row.
     #[must_use]
     pub fn from_resolved(m: &ResolvedModel) -> Self {
-        let wire = match m.provider {
-            ProviderId::Anthropic => Wire::Anthropic,
-            ProviderId::OpenAi
-            | ProviderId::OpenRouter
-            | ProviderId::Gemini
-            | ProviderId::Mistral
-            | ProviderId::Custom => Wire::OpenAi,
-        };
+        let wire = wire_of(m.provider);
         let max_tokens = m.row.settings["max_tokens"]
             .as_u64()
             .and_then(|n| u32::try_from(n).ok())
@@ -129,7 +123,7 @@ impl SarathiModel {
             api_key: m.api_key.clone(),
             max_tokens,
             native_tools: true,
-            prompt_cache: false,
+            prompt_cache: caches_prompt(wire),
         }
     }
 
@@ -163,6 +157,24 @@ impl SarathiModel {
         Chain::new(vec![Slot::new(self.provider, client, self.model.clone())])
             .map_err(|e| external(&e.to_string()))
     }
+}
+
+/// How Sarathi talks to a registry provider.
+const fn wire_of(provider: ProviderId) -> Wire {
+    match provider {
+        ProviderId::Anthropic => Wire::Anthropic,
+        ProviderId::OpenAi
+        | ProviderId::OpenRouter
+        | ProviderId::Gemini
+        | ProviderId::Mistral
+        | ProviderId::Custom => Wire::OpenAi,
+    }
+}
+
+/// Whether a registry model gets Sarathi's prompt cache: every Anthropic
+/// model (PB1 measured it on the strong and the cheap model alike).
+const fn caches_prompt(wire: Wire) -> bool {
+    matches!(wire, Wire::Anthropic)
 }
 
 /// Runs one agent on Sarathi against `model`.
@@ -1049,6 +1061,23 @@ mod tests {
                 first.contains("aGk="),
                 wire == Wire::Anthropic,
                 "{wire:?}: {first}"
+            );
+        }
+    }
+
+    #[test]
+    fn anthropic_registry_rows_get_the_prompt_cache() {
+        for provider in ProviderId::ALL {
+            let wire = wire_of(provider);
+            assert_eq!(
+                wire == Wire::Anthropic,
+                provider == ProviderId::Anthropic,
+                "{provider:?}"
+            );
+            assert_eq!(
+                caches_prompt(wire),
+                provider == ProviderId::Anthropic,
+                "{provider:?}"
             );
         }
     }
