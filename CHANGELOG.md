@@ -7,6 +7,9 @@ follows [semantic versioning](https://semver.org) as described in
 
 ## [Unreleased]
 
+### Security
+- `curve25519-dalek` 5.0.0 -> 5.1.0 (RUSTSEC-2026-0620: wrong results from the AVX-512 backend; lockfile only).
+
 ### Added
 - `ai-eval` (developer tool, `crates/ai-eval`, not published): runs both agent harnesses on a Theme Studio brief set with an offline renderer, and records each run's cost, steps and proposal under spend caps. A dry run unless `--live`.
 - The Sarathi harness can run a model without native tool calls, one JSON step at a time, and reports each call's prompt-cache write and read.

@@ -280,6 +280,7 @@ pub fn proposal(before: &DraftState, after: &DraftState) -> Proposal {
         required_sections: home_sections(before),
         sections: home_sections(after),
         contrast,
+        no_change_reason: None,
     }
 }
 

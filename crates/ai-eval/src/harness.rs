@@ -251,9 +251,21 @@ impl EvalHarness for Arm {
             .map_err(HarnessError::new)?;
         let wall_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         let after = &done.toolbox.sandbox;
-        let judged = proposal(&done.before, after);
+        let mut judged = proposal(&done.before, after);
         let steps = done.outcome.as_ref().map(|o| o.steps.as_slice());
         let (valid_ops, total_ops) = count_ops(steps.unwrap_or_default());
+        // A run that issued no operation and finished says why in its final
+        // reply; the structural check accepts that only on a brief that allows
+        // it. A run that ran out gets a stock reply, which is no reason.
+        if total_ops == 0 {
+            judged.no_change_reason = done
+                .outcome
+                .as_ref()
+                .ok()
+                .filter(|o| !o.ran_out)
+                .map(|o| o.reply.trim().to_owned())
+                .filter(|r| !r.is_empty());
+        }
         let mut out = HarnessOutput {
             artifact: judged
                 .to_artifact()
