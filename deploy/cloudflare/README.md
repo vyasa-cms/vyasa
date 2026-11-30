@@ -64,6 +64,14 @@ browser wizard at `/admin/setup`.
   whole run, which a transaction pooler does not keep. Before deploying a
   release with new migrations, apply them over the direct (unpooled) URL
   from your machine: `DATABASE_URL=<direct URL> vyasa migrate`.
+- Restoring the database to an earlier point (Neon's branch or
+  point-in-time restore, a `pg_restore` into the live database) while
+  containers run: Vyasa caches site options per instance against a
+  counter in the database, and a request that sees the counter lower
+  than the cache's reads the database, so the restored options are what
+  it serves. A data-only restore with triggers disabled
+  (`--disable-triggers`) does not move that counter: restart the
+  containers after one, or save any option in the admin.
 
 ## Cost and limits
 

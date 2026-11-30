@@ -17,6 +17,14 @@
 //! through this process also empties the cache at once (after its
 //! commit), so a read later in the same request sees it.
 //!
+//! Entries are served only to a request that saw the cache's own version.
+//! A request that saw a lower one (its check raced a newer one, or the
+//! database was restored to an earlier point under a running instance)
+//! reads the database and caches nothing, so a restore is seen at once. A
+//! restore that does not fire the trigger (a data-only `pg_restore
+//! --disable-triggers`) leaves the counter where it was: restart the
+//! instances after one, or write any option.
+//!
 //! Outside a request scope (jobs, startup, spawned tasks) a read goes to
 //! the database, as before the cache.
 
@@ -62,7 +70,9 @@ fn generation() -> u64 {
 
 /// Cached reads: `None` caches a missing key. Every entry was read at
 /// database version `version` or later, under local generation
-/// `generation`.
+/// `generation`, and is served only to a request that saw exactly
+/// `version`: a request that saw a lower one (a check that raced a newer
+/// one, or a database that went back in time) reads the database.
 #[derive(Debug, Default)]
 struct ReadCache {
     generation: u64,
@@ -73,8 +83,9 @@ struct ReadCache {
 impl ReadCache {
     /// Takes in database version `version`, read under local generation
     /// `current`: a newer version or generation empties the cache. An
-    /// older version (a request whose check raced a newer one) changes
-    /// nothing: the entries are newer than its view, which is fine.
+    /// older version (a request whose check raced a newer one, or a
+    /// database restored to an earlier point) changes nothing here; such a
+    /// request misses in [`Self::lookup`] and stores nothing.
     fn validate(&mut self, version: i64, current: u64) {
         if current != self.generation || version > self.version {
             self.entries.clear();
@@ -83,26 +94,32 @@ impl ReadCache {
         }
     }
 
-    /// The cached read of `key` under local generation `current`; the
-    /// inner `None` is a cached missing key.
+    /// The cached read of `key` for a request that saw database version
+    /// `seen`, under local generation `current`; the inner `None` is a
+    /// cached missing key. Nothing for a request that saw another version
+    /// than the cache's.
     #[expect(
         clippy::option_option,
         reason = "outer: cached or not; inner: the key exists or not"
     )]
-    fn lookup(&mut self, key: &str, current: u64) -> Option<Option<Value>> {
+    fn lookup(&mut self, key: &str, seen: i64, current: u64) -> Option<Option<Value>> {
         if self.generation != current {
             self.entries.clear();
             self.generation = current;
+            return None;
+        }
+        if seen != self.version {
             return None;
         }
         self.entries.get(key).cloned()
     }
 
     /// Keeps a read made at database version `version` or later, under
-    /// local generation `read_at`, unless the cache has moved past either
-    /// since (the value may predate a write).
+    /// local generation `read_at`, only when both are the cache's own (a
+    /// value from another version may predate a write, or belong to a
+    /// database that has since gone back in time).
     fn store(&mut self, key: &str, value: Option<Value>, version: i64, read_at: u64) {
-        if read_at != self.generation || version < self.version {
+        if read_at != self.generation || version != self.version {
             return;
         }
         if self.entries.len() >= MAX_ENTRIES {
@@ -189,7 +206,7 @@ impl OptionsRepo {
         };
         let read_at = generation();
         if let Some(version) = seen {
-            let cached = self.cache().lookup(key, read_at);
+            let cached = self.cache().lookup(key, version, read_at);
             let value = if let Some(value) = cached {
                 value
             } else {
@@ -301,22 +318,22 @@ mod tests {
     fn a_read_is_served_until_the_database_version_moves() {
         let mut cache = ReadCache::default();
         cache.validate(5, 0);
-        assert_eq!(cache.lookup("k", 0), None);
+        assert_eq!(cache.lookup("k", 5, 0), None);
         cache.store("k", Some(Value::from(1)), 5, 0);
         cache.store("gone", None, 5, 0);
-        assert_eq!(cache.lookup("k", 0), Some(Some(Value::from(1))));
+        assert_eq!(cache.lookup("k", 5, 0), Some(Some(Value::from(1))));
         assert_eq!(
-            cache.lookup("gone", 0),
+            cache.lookup("gone", 5, 0),
             Some(None),
             "a missing key is cached too"
         );
         // The same version in a later request: still served.
         cache.validate(5, 0);
-        assert_eq!(cache.lookup("k", 0), Some(Some(Value::from(1))));
+        assert_eq!(cache.lookup("k", 5, 0), Some(Some(Value::from(1))));
         // A write anywhere moved it: empty.
         cache.validate(6, 0);
-        assert_eq!(cache.lookup("k", 0), None);
-        assert_eq!(cache.lookup("gone", 0), None);
+        assert_eq!(cache.lookup("k", 6, 0), None);
+        assert_eq!(cache.lookup("gone", 6, 0), None);
     }
 
     #[test]
@@ -324,11 +341,36 @@ mod tests {
         let mut cache = ReadCache::default();
         cache.validate(7, 0);
         cache.store("k", Some(Value::from("new")), 7, 0);
-        // A request whose check returned 6 after another request's 7.
+        // A request whose check returned 6 after another request's 7: it
+        // reads the database, and the cache keeps serving requests at 7.
         cache.validate(6, 0);
-        assert_eq!(cache.lookup("k", 0), Some(Some(Value::from("new"))));
+        assert_eq!(cache.lookup("k", 6, 0), None);
+        assert_eq!(cache.lookup("k", 7, 0), Some(Some(Value::from("new"))));
         cache.store("j", Some(Value::from("old")), 6, 0);
-        assert_eq!(cache.lookup("j", 0), None, "read at 6, kept only at 7");
+        assert_eq!(cache.lookup("j", 7, 0), None, "read at 6, kept only at 7");
+    }
+
+    /// Review 08cda571d, 1: the database went back in time (a restore to
+    /// an earlier point) under a running instance. Requests that see the
+    /// lower version read the database, never the newer cached values.
+    #[test]
+    fn a_database_restored_to_an_older_version_is_read_not_the_cache() {
+        let mut cache = ReadCache::default();
+        cache.validate(100, 0);
+        cache.store("site_url", Some(Value::from("B")), 100, 0);
+        for _ in 0..3 {
+            cache.validate(90, 0);
+            assert_eq!(cache.lookup("site_url", 90, 0), None);
+            cache.store("site_url", Some(Value::from("A")), 90, 0);
+        }
+        // Once the counter climbs past the old value, caching resumes.
+        cache.validate(101, 0);
+        assert_eq!(cache.lookup("site_url", 101, 0), None);
+        cache.store("site_url", Some(Value::from("A")), 101, 0);
+        assert_eq!(
+            cache.lookup("site_url", 101, 0),
+            Some(Some(Value::from("A")))
+        );
     }
 
     #[test]
@@ -336,12 +378,12 @@ mod tests {
         let mut cache = ReadCache::default();
         cache.validate(1, 3);
         cache.store("k", Some(Value::from(1)), 1, 3);
-        assert_eq!(cache.lookup("k", 4), None);
+        assert_eq!(cache.lookup("k", 1, 4), None);
         // A read started under generation 3 finishes after the write.
         cache.store("k", Some(Value::from("old")), 1, 3);
-        assert_eq!(cache.lookup("k", 4), None);
+        assert_eq!(cache.lookup("k", 1, 4), None);
         cache.store("k", Some(Value::from(2)), 1, 4);
-        assert_eq!(cache.lookup("k", 4), Some(Some(Value::from(2))));
+        assert_eq!(cache.lookup("k", 1, 4), Some(Some(Value::from(2))));
     }
 
     #[test]
