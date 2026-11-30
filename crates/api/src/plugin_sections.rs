@@ -297,7 +297,7 @@ impl DynamicBlock for PluginSection {
             let env = HostEnv::background(Arc::clone(&self.broker), self.pool.clone());
             let reply = self
                 .host
-                .call_filter_at(
+                .call_filter_at_render(
                     self.decl.plugin_id,
                     crate::plugin_hooks::filters::RENDER_SECTION,
                     &payload,
@@ -307,11 +307,12 @@ impl DynamicBlock for PluginSection {
             // An unchanged payload is the contract's way of saying "not
             // mine"; empty is a render that chose to show nothing; a trap
             // or an old binary reads the same. All of them degrade instead
-            // of erroring — one broken section must not take the page down.
+            // of erroring: one broken section must not take the page down.
             Ok(BlockPayload::Html(settle(
                 &self.last_good,
                 cache_key,
                 &self.decl.kind,
+                self.decl.plugin_id,
                 &payload,
                 reply,
             )))
@@ -319,17 +320,47 @@ impl DynamicBlock for PluginSection {
     }
 }
 
+/// True at most once a minute for each plugin and section kind, so a section that always fails logs once a minute,
+/// not once per page view.
+fn first_failure_this_minute(plugin_id: i64, kind: &str) -> bool {
+    static LAST: std::sync::Mutex<
+        Option<std::collections::HashMap<(i64, String), std::time::Instant>>,
+    > = std::sync::Mutex::new(None);
+    let mut guard = LAST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let all = guard.get_or_insert_with(std::collections::HashMap::new);
+    let now = std::time::Instant::now();
+    all.retain(|_, at| now.duration_since(*at) < std::time::Duration::from_secs(60));
+    let key = (plugin_id, kind.to_string());
+    if all.contains_key(&key) {
+        return false;
+    }
+    all.insert(key, now);
+    true
+}
+
 /// Turns a render reply into the section's HTML. A good reply is stored as
-/// the last good copy; a failed one (a trap or a timeout) serves the stored
-/// copy when there is one, else the unresolved comment; an echo, a blank
-/// reply and an old binary give the comment and touch no store.
+/// the last good copy; a failed one (a trap or a timeout) is logged at most
+/// once a minute and serves the stored copy when there is one, else the
+/// unresolved comment. An empty (or blank) reply is a render that chose to
+/// show nothing, such as a table of contents for a page without headings:
+/// it renders as nothing at all, and is stored as the last good copy (empty),
+/// so a later failure of the same key shows nothing too, not older HTML. An
+/// echo and an old binary give the unresolved comment; neither touches the
+/// store.
 fn settle(
     store: &LastGood,
     key: LastGoodKey,
     kind: &str,
+    plugin_id: i64,
     payload: &str,
     reply: V2Outcome<String>,
 ) -> String {
+    // Same widened allowlist plugin blocks pass through, wrapped so the
+    // theme's custom properties cascade into the markup. The wrapper
+    // attribute is `data-plugin`, not `data-section`: that name belongs to
+    // section *ids* and the studio's canvas resolves clicks by it.
     let wrap = |html: &str| {
         format!(
             "<div class=\"vy-plugin-section\" data-plugin=\"{}\">{}</div>",
@@ -343,16 +374,26 @@ fn settle(
             vyasa_themes::renderer::esc(kind)
         )
     };
-    // An unchanged payload is the contract's way of saying "not mine";
-    // empty is a render that chose to show nothing. All of them degrade
-    // instead of erroring: one broken section must not take the page down.
     match reply {
-        V2Outcome::Ok(html) if html != payload && !html.trim().is_empty() => {
+        V2Outcome::Ok(html) if html.trim().is_empty() => {
+            store.put(key, "");
+            String::new()
+        }
+        V2Outcome::Ok(html) if html != payload => {
             let out = wrap(&html);
             store.put(key, &html);
             out
         }
-        V2Outcome::Failed(_) => store.get(&key).map_or_else(unresolved, |h| wrap(&h)),
+        V2Outcome::Failed(reason) => {
+            if first_failure_this_minute(plugin_id, kind) {
+                tracing::warn!(plugin_id, kind, "plugin section render failed: {reason}");
+            }
+            match store.get(&key) {
+                Some(h) if h.is_empty() => String::new(),
+                Some(h) => wrap(&h),
+                None => unresolved(),
+            }
+        }
         V2Outcome::Ok(_) | V2Outcome::Unsupported => unresolved(),
     }
 }
@@ -429,6 +470,14 @@ pub async fn registry_with_plugins(state: &AppState) -> DynBlockRegistry {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_failing_section_logs_once_a_minute() {
+        assert!(first_failure_this_minute(-7, "t/once"));
+        assert!(!first_failure_this_minute(-7, "t/once"));
+        assert!(first_failure_this_minute(-7, "t/other"), "per kind");
+        assert!(first_failure_this_minute(-8, "t/once"), "per plugin");
+    }
+
     fn key(plugin: i64, editor: bool) -> LastGoodKey {
         (
             plugin,
@@ -440,7 +489,7 @@ mod tests {
     }
 
     fn run(store: &LastGood, reply: V2Outcome<String>) -> String {
-        settle(store, key(1, false), "hero", "{}", reply)
+        settle(store, key(1, false), "hero", 1, "{}", reply)
     }
 
     #[test]
@@ -468,17 +517,22 @@ mod tests {
     }
 
     #[test]
-    fn echo_blank_and_unsupported_leave_the_store_alone() {
+    fn echo_and_unsupported_leave_the_store_alone_and_blank_replaces_it() {
         let s = LastGood::default();
         s.put(key(1, false), "<p>old</p>");
-        for reply in [
-            V2Outcome::Ok("{}".into()),
-            V2Outcome::Ok("  ".into()),
-            V2Outcome::Unsupported,
-        ] {
+        for reply in [V2Outcome::Ok("{}".into()), V2Outcome::Unsupported] {
             let out = run(&s, reply);
             assert!(out.starts_with("<!-- vyasa: unresolved"));
             assert_eq!(s.get(&key(1, false)).as_deref(), Some("<p>old</p>"));
+        }
+        // A blank reply is a render that chose to show nothing: no comment,
+        // and it is the last good copy now, so a later failure shows nothing
+        // rather than the older HTML.
+        for blank in ["", " \n"] {
+            s.put(key(1, false), "<p>old</p>");
+            assert_eq!(run(&s, V2Outcome::Ok(blank.into())), "");
+            assert_eq!(s.get(&key(1, false)).as_deref(), Some(""));
+            assert_eq!(run(&s, V2Outcome::Failed("trap".into())), "");
         }
         let empty = LastGood::default();
         run(&empty, V2Outcome::Ok("{}".into()));

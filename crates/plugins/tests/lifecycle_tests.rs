@@ -202,3 +202,27 @@ async fn an_upgrade_keeps_a_degraded_status() {
     assert_eq!(upgraded.status, "degraded");
     assert_eq!(upgraded.status_reason, "slug clash");
 }
+
+#[tokio::test]
+async fn a_late_degraded_mark_keeps_an_errored_status_and_its_cause() {
+    let (_db, repo) = repo().await;
+    let first = install(&repo, "demo", "1.0.0", b"\0asm-one", "aaa", &caps(&[]))
+        .await
+        .expect("install");
+    assert!(repo.mark_degraded(first.id, "action failed").await.unwrap());
+    repo.set_status_reason(first.id, "errored", "trapped: epoch deadline")
+        .await
+        .unwrap();
+
+    // The failed action's report arrives after the trap switched it off.
+    assert!(!repo.mark_degraded(first.id, "action failed").await.unwrap());
+    let row = repo
+        .list()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|p| p.id == first.id)
+        .expect("row");
+    assert_eq!(row.status, "errored");
+    assert_eq!(row.status_reason, "trapped: epoch deadline");
+}

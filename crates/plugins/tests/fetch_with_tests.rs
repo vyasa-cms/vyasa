@@ -73,7 +73,7 @@ async fn ctx_with(
         fetch: Some(fake.clone()),
         viewer: None,
         ai_window: AiWindow::Unbounded,
-        call_deadline: None,
+        call_clock: None,
         budget: vyasa_plugins::host::TaskBudget::Ordinary,
     };
     (ctx, fake, db)
