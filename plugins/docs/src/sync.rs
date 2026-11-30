@@ -313,6 +313,8 @@ pub struct Report {
     pub problems: Option<Vec<String>>,
     /// More pages were refused than the list holds.
     pub more_problems: bool,
+    /// Another run still held the lease ([`LEASE_KEY`]): this one did nothing.
+    pub overlapped: bool,
 }
 
 impl Report {
@@ -510,6 +512,11 @@ pub const REFUSED_KEY: &str = "sync/refused";
 /// more (the host may accept it now), and deletes the key once it has looked
 /// at the whole plan.
 pub const RETRY_SIMPLER_KEY: &str = "sync/retry-simpler";
+/// Pages whose full form the host refused at this version in a run that then
+/// stopped before their simpler form (no time left for it): the next run
+/// writes the simpler form first, so a slow refusal cannot stop every run at
+/// the same page.
+pub const SIMPLER_DUE_KEY: &str = "sync/simpler-due";
 /// Most refused entries remembered (16 hex characters each).
 const MAX_REFUSED: usize = 2_500;
 
@@ -558,6 +565,11 @@ impl Refused {
             self.note(digest);
         }
         known
+    }
+
+    /// Whether this entry is in the set, without keeping it for the next run.
+    fn knows(&self, digest: &str) -> bool {
+        self.before.contains(digest) || self.now.contains(digest)
     }
 
     /// Past [`MAX_REFUSED`] the rest are not remembered and are offered
@@ -633,6 +645,8 @@ struct Ctx<'a, E: Env> {
     cfg: &'a Config,
     budget: Budget,
     report: Report,
+    /// The longest one host request, write or delete took in this run, in ms.
+    slowest_ms: u64,
 }
 
 enum Stop {
@@ -645,6 +659,17 @@ enum Stop {
 /// The host's error for a read or write over its per-minute quota.
 pub const QUOTA_EXCEEDED: &str = "quota-exceeded";
 
+/// Until when (ms) a sync run holds the right to run; deleted when the run ends. A run that trapped leaves it,
+/// and the next run waits until it lapses.
+pub const LEASE_KEY: &str = "sync/lease";
+
+/// How long a lease lasts: three times the host's one-minute task limit.
+pub const LEASE_MS: u64 = 180_000;
+
+/// How far ahead of this host's clock another host's lease may be and still
+/// hold: two hosts' clocks a few seconds apart do not make a lease look lapsed.
+const LEASE_SLACK_MS: u64 = 5_000;
+
 impl From<String> for Stop {
     fn from(s: String) -> Self {
         if s.starts_with(QUOTA_EXCEEDED) {
@@ -656,9 +681,25 @@ impl From<String> for Stop {
 }
 
 impl<E: Env> Ctx<'_, E> {
-    /// Past the run's deadline: no new request, write or delete starts.
+    /// Past the run's deadline, or too close to it for one more call as slow as the slowest so far (twice
+    /// over): no new request, write or delete starts. The host's limit is wall clock, host calls included, and
+    /// its check fires once the guest runs again: on a busy database one slow `put_entry` that ended past the
+    /// limit trapped the run (live, 2026-11-29: `cabi_realloc <- put_entry`), and three such runs turned the
+    /// plugin off.
     fn out_of_time(&self) -> bool {
-        self.env.now_ms() >= self.budget.deadline_ms
+        self.env
+            .now_ms()
+            .saturating_add(self.slowest_ms.saturating_mul(2))
+            >= self.budget.deadline_ms
+    }
+
+    /// Runs one host call and remembers how long it took (see [`Ctx::out_of_time`]).
+    fn timed<T>(&mut self, call: impl FnOnce(&mut E) -> T) -> T {
+        let start = self.env.now_ms();
+        let out = call(self.env);
+        let took = self.env.now_ms().saturating_sub(start);
+        self.slowest_ms = self.slowest_ms.max(took);
+        out
     }
 
     fn get(&mut self, url: &str, accept: &str, etag: Option<&str>) -> Result<Reply, Stop> {
@@ -684,7 +725,7 @@ impl<E: Env> Ctx<'_, E> {
         if let Some(e) = etag {
             headers.push(("if-none-match", e.to_owned()));
         }
-        let reply = match self.env.get(url, &headers) {
+        let reply = match self.timed(|env| env.get(url, &headers)) {
             // A dropped connection (GitHub closing a kept-alive one, a reset)
             // fails one request, not the site: ask once more before the run
             // fails (seen 2026-11-28: "request failed: transport error").
@@ -693,7 +734,7 @@ impl<E: Env> Ctx<'_, E> {
                     return Err(Stop::Fail(e));
                 }
                 self.report.requests += 1;
-                self.env.get(url, &headers)?
+                self.timed(|env| env.get(url, &headers))?
             }
             other => other?,
         };
@@ -731,8 +772,45 @@ pub fn run<E: Env>(
         cfg,
         budget,
         report: Report::default(),
+        slowest_ms: 0,
     };
-    match sync(&mut cx, hint_commit) {
+    // One run at a time. A run held up in a slow host call outlives the minute, and the host (before 0.4.7)
+    // starts the next one anyway; runs then pile up on the database and every one of them runs past the limit.
+    let now = cx.env.now_ms();
+    let held = match cx.env.kv_get(LEASE_KEY) {
+        Ok(v) => v.and_then(|v| v.parse::<u64>().ok()),
+        Err(e) if e.starts_with(QUOTA_EXCEEDED) => {
+            cx.report.throttled = true;
+            return Ok(cx.report);
+        }
+        Err(e) => return Err(e),
+    };
+    // A lease further ahead than one run can hold it (with a few seconds' slack for another host's clock) was set
+    // before the clock stepped back: lapsed.
+    if held
+        .is_some_and(|until| now < until && until <= now.saturating_add(LEASE_MS + LEASE_SLACK_MS))
+    {
+        cx.report.overlapped = true;
+        return Ok(cx.report);
+    }
+    let until = now.saturating_add(LEASE_MS);
+    match cx.env.kv_set(LEASE_KEY, &until.to_string()) {
+        Ok(()) => {}
+        Err(e) if e.starts_with(QUOTA_EXCEEDED) => {
+            cx.report.throttled = true;
+            return Ok(cx.report);
+        }
+        Err(e) => return Err(e),
+    }
+    let outcome = sync(&mut cx, hint_commit);
+    // Before `until` no other run can have taken the lease, so it is given back without a read. A run that
+    // outlived it (stuck in a host call) gives it back only if it is still its own, not a newer run's.
+    if cx.env.now_ms() < until
+        || matches!(cx.env.kv_get(LEASE_KEY), Ok(Some(v)) if v == until.to_string())
+    {
+        cx.env.kv_delete(LEASE_KEY);
+    }
+    match outcome {
         Ok(()) => {
             cx.report.finished = true;
             Ok(cx.report)
@@ -1003,7 +1081,7 @@ fn sync<E: Env>(cx: &mut Ctx<E>, hint: Option<&str>) -> Result<(), Stop> {
                 if cx.report.deleted >= cx.budget.max_writes || cx.out_of_time() {
                     return Err(Stop::Budget);
                 }
-                cx.env.delete_entry(key)?;
+                cx.timed(|env| env.delete_entry(key))?;
                 cx.report.deleted += 1;
                 last = Some(key.clone());
                 if cx.report.deleted.is_multiple_of(PRUNE_CURSOR_EVERY) {
@@ -1031,6 +1109,8 @@ fn sync<E: Env>(cx: &mut Ctx<E>, hint: Option<&str>) -> Result<(), Stop> {
     let retry_stored = cx.env.kv_get(RETRY_SIMPLER_KEY)?;
     let retry = retry_stored.is_some();
     let mut retried = Refused::from_stored(RETRY_SIMPLER_KEY, retry_stored.as_deref());
+    let due_stored = cx.env.kv_get(SIMPLER_DUE_KEY)?;
+    let mut due = Refused::from_stored(SIMPLER_DUE_KEY, due_stored.as_deref());
     // Entries the site does not have after this run: their children are
     // refused too, so they are listed without being read or offered.
     let mut absent: BTreeSet<String> = BTreeSet::new();
@@ -1170,14 +1250,20 @@ fn sync<E: Env>(cx: &mut Ctx<E>, hint: Option<&str>) -> Result<(), Stop> {
             };
             // A page the host refuses is imported in a simpler form, or left
             // out, and listed; it never stops the rest of the sync.
-            let refusal = match cx.env.put_entry(&entry) {
-                Ok(put) => {
-                    cx.report.count(put);
-                    problems.clear(key);
-                    continue;
+            // A run that was refused the full form at this version and stopped before the simpler one
+            // left it due: straight to the simpler form, or a slow refusal would stop every run here.
+            let refusal = if fallback.is_some() && due.knows(&digest) {
+                "refused at this version".to_owned()
+            } else {
+                match cx.timed(|env| env.put_entry(&entry)) {
+                    Ok(put) => {
+                        cx.report.count(put);
+                        problems.clear(key);
+                        continue;
+                    }
+                    Err(e) if is_refusal(&e) => e,
+                    Err(e) => return Err(e.into()),
                 }
-                Err(e) if is_refusal(&e) => e,
-                Err(e) => return Err(e.into()),
             };
             let Some(fallback) = fallback else {
                 refused.note(&digest);
@@ -1195,9 +1281,16 @@ fn sync<E: Env>(cx: &mut Ctx<E>, hint: Option<&str>) -> Result<(), Stop> {
                 source_hash: fallback_hash,
                 ..fallback
             };
+            // The refused put took time too: the simpler form starts only with room for it and the list's
+            // save, like any other write. The page is left due, so the next run skips the full put and
+            // writes the simpler form first.
+            if cx.out_of_time() {
+                due.note(&digest);
+                return Err(Stop::Budget);
+            }
             problems.set(key, &name, simpler, &refusal);
             problems.save(cx.env)?;
-            match cx.env.put_entry(&fallback) {
+            match cx.timed(|env| env.put_entry(&fallback)) {
                 Ok(put) => {
                     cx.report.count(put);
                     // Tried again since "Sync now": not again until the next.
@@ -1223,6 +1316,7 @@ fn sync<E: Env>(cx: &mut Ctx<E>, hint: Option<&str>) -> Result<(), Stop> {
     // that is not offered again is always named.
     if problems.save(cx.env).is_ok() {
         refused.save(cx.env, wrote.is_ok());
+        due.save(cx.env, wrote.is_ok());
         if retry && wrote.is_ok() {
             cx.env.kv_delete(RETRY_SIMPLER_KEY);
         } else if retry {
@@ -2126,6 +2220,10 @@ mod tests {
         refusing_writes: std::cell::Cell<bool>,
         /// Milliseconds one `delete_entry` takes (a trash on a busy site).
         delete_ms: u64,
+        /// Milliseconds one `put_entry` takes (a write on a busy database).
+        put_ms: u64,
+        /// A lease value another run sets while a `put_entry` is under way.
+        lease_on_put: Option<String>,
         /// Every `delete_entry` call, repeats included.
         deletes: u32,
     }
@@ -2339,6 +2437,10 @@ mod tests {
         }
         fn put_entry(&mut self, e: &Entry) -> Result<Put, String> {
             let mut f = self.0.borrow_mut();
+            f.now += f.put_ms;
+            if let Some(lease) = f.lease_on_put.take() {
+                f.kv.borrow_mut().insert(LEASE_KEY.into(), lease);
+            }
             if f.refusing_writes.get() && f.quota_after_put.is_some() {
                 return Err(QUOTA_EXCEEDED.to_owned());
             }
@@ -3461,6 +3563,239 @@ mod tests {
             .filter(|k| k.starts_with("s:") && k.ends_with(".md"))
             .count();
         assert_eq!(pages, 600, "every page of every version is imported");
+    }
+
+    /// Three versions of a thousand pages each (live's shape, 2026-11-29: the
+    /// plugin trapped out of memory and the docs went 404). No scheduled run
+    /// may hold more than a quarter of the guest's 64 MiB at once, measured
+    /// natively, where the fake's own pages share the heap and the figure is
+    /// higher than the guest's.
+    #[test]
+    fn a_sync_of_three_thousand_pages_stays_well_inside_the_guests_memory() {
+        let (f, c) = three_versions_of(1000);
+        f.borrow_mut().read_quota = None;
+        let mut runs = 0;
+        let mut worst = 0;
+        loop {
+            runs += 1;
+            assert!(runs <= 40, "the sync did not finish in 40 scheduled runs");
+            let b = task_budget(&f);
+            let (r, peak) =
+                crate::memtest::peak_during(|| run(&mut Wrap(&f), &c, None, b).unwrap());
+            worst = worst.max(peak);
+            assert!(
+                peak < crate::memtest::GUEST_MEMORY / 4,
+                "run {runs} held {} KiB at once",
+                peak / 1024
+            );
+            f.borrow_mut().now += 60_000;
+            if r.finished {
+                break;
+            }
+        }
+        eprintln!("3,000-page sync: {runs} runs, peak {} KiB", worst / 1024);
+    }
+
+    /// Live 2026-11-29 (0.1.17): on a busy database one `put_entry` took many seconds, a run went past the host's
+    /// one-minute limit and trapped as the write returned (`cabi_realloc <- put_entry`); three of those turned the
+    /// plugin off. With writes of 20 s, 0.1.17 started a third write at 40 s (its fixed reserve ends at 48 s) and
+    /// ended at 60 s. A run now leaves room for two more calls as slow as the slowest it has seen.
+    #[test]
+    fn slow_writes_end_the_run_well_before_the_hosts_limit() {
+        let (f, c) = three_versions_of(50);
+        f.borrow_mut().read_quota = None;
+        f.borrow_mut().put_ms = 20_000;
+        let start = f.borrow().now;
+        let b = Budget {
+            deadline_ms: start + usable_ms(60_000),
+            max_requests: 250,
+            max_writes: 500,
+        };
+        let r = run(&mut Wrap(&f), &c, None, b).unwrap();
+        assert!(!r.finished);
+        assert!(r.created >= 1, "{r:?}");
+        let took = f.borrow().now - start;
+        assert!(
+            took <= 50_000,
+            "the run took {took} ms of the host's 60,000"
+        );
+        // Later runs carry on, one write each, until every page is in.
+        let mut runs = 1;
+        loop {
+            f.borrow_mut().now += 60_000;
+            let start = f.borrow().now;
+            let b = Budget {
+                deadline_ms: start + usable_ms(60_000),
+                max_requests: 250,
+                max_writes: 500,
+            };
+            let r = run(&mut Wrap(&f), &c, None, b).unwrap();
+            assert!(f.borrow().now - start <= 50_000);
+            runs += 1;
+            if r.finished {
+                break;
+            }
+            assert!(runs < 400, "the sync never finished");
+        }
+    }
+
+    /// Review of 0.1.18: the simpler form's write after a refused put started without a clock check, so a slow
+    /// refused put inside the reserve was followed by a fallback put that could end past the host's limit.
+    #[test]
+    fn a_refused_put_inside_the_reserve_writes_no_simpler_form_until_the_next_run() {
+        let f = fake_with(repo_one());
+        f.borrow_mut().refuse_kinds = vec!["callout"];
+        let b = budget(&f);
+        assert!(run(&mut Wrap(&f), &cfg(), None, b).unwrap().finished);
+        // Only the refused page changes, and a write now takes 10 s.
+        {
+            let mut fk = f.borrow_mut();
+            let mut files = fk.commits[SHA1].clone();
+            files.insert(
+                "docs/guides/install.md".into(),
+                "# Install\n\n<Callout type=\"tip\">Faster.</Callout>".into(),
+            );
+            fk.commits.insert(SHA2.into(), files);
+            fk.head = SHA2.into();
+            fk.put_ms = 10_000;
+        }
+        let start = f.borrow().now;
+        // Room for the first put (nothing slow seen yet), none for two more 10 s calls after it.
+        let b = Budget {
+            deadline_ms: start + 25_000,
+            max_requests: 250,
+            max_writes: 500,
+        };
+        let r = run(&mut Wrap(&f), &cfg(), None, b).unwrap();
+        assert!(!r.finished, "{r:?}");
+        // One 10 s put (the refused one) and the requests at 1 ms each; a second put would be 20 s or more.
+        let took = f.borrow().now - start;
+        assert!(
+            (10_000..11_000).contains(&took),
+            "one put, the refused one: {took} ms"
+        );
+        let written = |f: &RefCell<Fake>| {
+            f.borrow().entries["main:guides/install.md"]
+                .0
+                .blocks_json
+                .contains("Faster.")
+        };
+        assert!(!written(&f), "no simpler form started inside the reserve");
+        // The next run has the time: refused again, and the simpler form is written.
+        f.borrow_mut().now += 60_000;
+        let b = budget(&f);
+        let r = run(&mut Wrap(&f), &cfg(), None, b).unwrap();
+        assert!(r.finished, "{r:?}");
+        assert!(written(&f));
+    }
+
+    /// A refused put so slow that no run has room for the simpler form after it: the run that stops leaves the
+    /// page due, and the next run writes the simpler form without offering the full one again. Before, every run
+    /// was refused at the same page and stopped there, and the sync never finished.
+    #[test]
+    fn a_slow_refused_put_leaves_the_simpler_form_due_and_the_next_run_writes_it() {
+        let f = fake_with(repo_one());
+        f.borrow_mut().refuse_kinds = vec!["callout"];
+        let b = budget(&f);
+        assert!(run(&mut Wrap(&f), &cfg(), None, b).unwrap().finished);
+        {
+            let mut fk = f.borrow_mut();
+            let mut files = fk.commits[SHA1].clone();
+            files.insert(
+                "docs/guides/install.md".into(),
+                "# Install\n\n<Callout type=\"tip\">Faster.</Callout>".into(),
+            );
+            fk.commits.insert(SHA2.into(), files);
+            fk.head = SHA2.into();
+            fk.put_ms = 17_000;
+        }
+        // The host's 60 s task with its reserve: 48 s usable. A 17 s refused put leaves no room for two more.
+        let usable = |f: &RefCell<Fake>| Budget {
+            deadline_ms: f.borrow().now + usable_ms(60_000),
+            max_requests: 250,
+            max_writes: 500,
+        };
+        let written = |f: &RefCell<Fake>| {
+            f.borrow().entries["main:guides/install.md"]
+                .0
+                .blocks_json
+                .contains("Faster.")
+        };
+        let r = run(&mut Wrap(&f), &cfg(), None, usable(&f)).unwrap();
+        assert!(!r.finished, "{r:?}");
+        assert!(!written(&f));
+        assert!(f.borrow().kv.borrow().contains_key(SIMPLER_DUE_KEY));
+        // The next run skips the refused full put: one 17 s put, the simpler form, and the sync ends.
+        f.borrow_mut().now += 60_000;
+        let start = f.borrow().now;
+        let r = run(&mut Wrap(&f), &cfg(), None, usable(&f)).unwrap();
+        assert!(r.finished, "{r:?}");
+        assert!(written(&f));
+        let took = f.borrow().now - start;
+        assert!((17_000..18_000).contains(&took), "one put: {took} ms");
+        // Written in its simpler form, the page is no longer due.
+        assert!(!f.borrow().kv.borrow().contains_key(SIMPLER_DUE_KEY));
+    }
+
+    /// A lease that lapsed while its run was stuck is given back only by its own run; and a lease further ahead
+    /// than a run holds one (the clock stepped back) counts as lapsed.
+    #[test]
+    fn the_lease_is_given_back_only_by_its_own_run_and_a_far_future_one_has_lapsed() {
+        let f = fake_with(repo_one());
+        let now = f.borrow().now;
+        f.borrow()
+            .kv
+            .borrow_mut()
+            .insert(LEASE_KEY.into(), (now + LEASE_MS + 60_000).to_string());
+        let b = budget(&f);
+        let r = run(&mut Wrap(&f), &cfg(), None, b).unwrap();
+        assert!(!r.overlapped && r.finished, "{r:?}");
+        assert!(!f.borrow().kv.borrow().contains_key(LEASE_KEY));
+        // A run whose own lease lapsed while it was stuck in a 200 s write (before host 0.4.7), while a newer
+        // run took the lease: the newer run's lease stays.
+        {
+            let mut fk = f.borrow_mut();
+            fk.now += 60_000;
+            fk.put_ms = 200_000;
+            let mut files = fk.commits[SHA1].clone();
+            files.insert("docs/intro.md".into(), "# Intro\n\nChanged.\n".into());
+            fk.commits.insert(SHA2.into(), files);
+            fk.head = SHA2.into();
+        }
+        let newer = (f.borrow().now + 200_000 + LEASE_MS).to_string();
+        f.borrow_mut().lease_on_put = Some(newer.clone());
+        let b = budget(&f);
+        let r = run(&mut Wrap(&f), &cfg(), None, b).unwrap();
+        assert!(r.created + r.updated == 1, "{r:?}");
+        assert_eq!(
+            f.borrow().kv.borrow().get(LEASE_KEY),
+            Some(&newer),
+            "a newer run's lease is not dropped"
+        );
+    }
+
+    /// Before host 0.4.7 the host starts the task every minute even while the last run is still in a host call;
+    /// on live the runs piled up on the database. A run that finds another's lease does nothing, and a run that
+    /// ends gives the lease back.
+    #[test]
+    fn a_run_does_nothing_while_another_holds_the_lease() {
+        let (f, c) = three_versions_of(20);
+        let now = f.borrow().now;
+        f.borrow()
+            .kv
+            .borrow_mut()
+            .insert(LEASE_KEY.into(), (now + 30_000).to_string());
+        let b = task_budget(&f);
+        let r = run(&mut Wrap(&f), &c, None, b).unwrap();
+        assert!(r.overlapped && !r.finished, "{r:?}");
+        assert!(f.borrow().requests.is_empty(), "no request while held");
+        assert_eq!(r.created, 0);
+        // Once the lease lapses (a run that trapped never gives it back), the next run works and returns it.
+        f.borrow_mut().now += 30_000;
+        let b = task_budget(&f);
+        let r = run(&mut Wrap(&f), &c, None, b).unwrap();
+        assert!(!r.overlapped && r.created > 0, "{r:?}");
+        assert!(!f.borrow().kv.borrow().contains_key(LEASE_KEY));
     }
 
     /// A main tree and three sections of about 700 pages each (2,800
