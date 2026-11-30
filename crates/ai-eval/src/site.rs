@@ -282,8 +282,17 @@ pub fn proposal(before: &DraftState, after: &DraftState) -> Proposal {
         sections: home_sections(after),
         contrast,
         no_change_reason: None,
-        tokens: serde_json::to_value(&after.tokens).ok(),
+        tokens: tokens_json(&after.tokens),
     }
+}
+
+/// The token set as the JSON Vyasa stores, read back: through text, so an
+/// `f32` such as 16.1 reads as 16.1 rather than its widened `f64`
+/// (16.100000381469727), which a brief's `equals` would not match.
+fn tokens_json(tokens: &vyasa_themes::TokenSet) -> Option<serde_json::Value> {
+    serde_json::to_string(tokens)
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
 }
 
 /// `(valid, total)` operations of a run: each op of an `edit` call and each

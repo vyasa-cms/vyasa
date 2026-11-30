@@ -609,6 +609,17 @@ fn a_proposal_carries_the_final_tokens() {
     );
 }
 
+#[test]
+fn a_fractional_token_reads_as_written() {
+    let mut after = Starter::for_site(LAW).unwrap().draft().unwrap();
+    after.tokens.typography.base_size_px = 16.1;
+    let tokens = proposal(&after, &after).tokens.unwrap();
+    assert_eq!(
+        tokens.pointer("/typography/base_size_px"),
+        Some(&json!(16.1))
+    );
+}
+
 /// A `token` rule on the law starter's light primary colour.
 fn primary(equals: bool) -> Expect {
     let before = Starter::for_site(LAW).unwrap().draft().unwrap();
