@@ -151,6 +151,13 @@ fn a_small_tree_gives_the_expected_bundle() {
         install["content"]["blocks"][0]["attrs"]["text"],
         "<strong>pip</strong>"
     );
+    // The body HTML, from Vyasa's own renderer: the flattened tab label and both code blocks.
+    let html = std::fs::read_to_string(dir.join("pages/guides/install.html")).unwrap();
+    assert!(html.contains("<strong>pip</strong>"), "{html}");
+    assert_eq!(html.matches("<pre").count(), 2, "{html}");
+    for path in ["_root", "overview", "guides", "guides/secret"] {
+        assert!(dir.join(format!("pages/{path}.html")).is_file(), "{path}");
+    }
     assert_eq!(read(dir.join("pages/guides/secret.json"))["noindex"], true);
     assert_eq!(
         read(options.out.join("engine/versions.json"))["versions"],

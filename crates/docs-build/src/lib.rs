@@ -13,6 +13,8 @@
 //! Writes `OUT/PRODUCT/VERSION/{manifest.json,nav.json,pages/**.json}` and `OUT/PRODUCT/versions.json`. The same
 //! source gives the same bytes: keys are sorted and nothing depends on the time or the machine.
 
+pub mod render;
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -431,13 +433,15 @@ pub fn build(o: &Options) -> Result<usize, String> {
             "title": title, "excerpt": p.entry.excerpt, "order": p.entry.position, "hidden": p.hide,
             "noindex": noindex, "content": { "schema_version": 1, "blocks": flat },
         }))?;
-        let file = if p.path.is_empty() { "_root" } else { &p.path };
-        let file = format!("pages/{file}.json");
+        let stem = if p.path.is_empty() { "_root" } else { &p.path };
+        let file = format!("pages/{stem}.json");
         listed.push(json!({
             "path": p.path, "url": url(&base, &p.path), "title": title, "parent": p.parent,
             "order": p.entry.position, "file": file, "sha256": hex(&Sha256::digest(body.as_bytes())),
         }));
         write(&dir.join(&file), &body)?;
+        let html = render::render(&flat).map_err(|e| format!("{}: {e}", p.entry.key))?;
+        write(&dir.join(format!("pages/{stem}.html")), &html)?;
     }
     warnings.sort();
     let label = if o.version == o.latest {
