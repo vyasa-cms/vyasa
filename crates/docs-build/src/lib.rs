@@ -14,9 +14,14 @@
 //! Writes `OUT/PRODUCT/VERSION/{manifest.json,nav.json,pages/**.{json,html,md}}` and `OUT/PRODUCT/versions.json`. The same
 //! source gives the same bytes: keys are sorted and nothing depends on the time or the machine.
 
+pub mod assets;
 pub mod checks;
 pub mod meta;
+pub mod nav;
+pub mod pack;
+pub mod redirects;
 pub mod render;
+pub mod search;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -233,7 +238,7 @@ fn flatten(blocks: &[Value], out: &mut Vec<Value>) {
 }
 
 /// The bundle's format name.
-pub const FORMAT: &str = "vyasa-docs-bundle/1";
+pub const FORMAT: &str = "vyasa-docs-bundle/2";
 
 /// What to build.
 #[derive(Debug, Clone)]
@@ -286,11 +291,15 @@ fn bytes_of(v: Value) -> Result<String, String> {
 }
 
 fn write(path: &Path, text: &str) -> Result<(), String> {
+    write_bytes(path, text.as_bytes())
+}
+
+fn write_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let err = |e: std::io::Error| format!("{}: {e}", path.display());
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(err)?;
     }
-    std::fs::write(path, text).map_err(err)
+    std::fs::write(path, bytes).map_err(err)
 }
 
 fn hex(b: &[u8]) -> String {
@@ -311,21 +320,6 @@ struct Page {
     hide: bool,
 }
 
-/// The sidebar tree below `parent`: hidden pages and what they hold are left out.
-fn nav(parent: &str, pages: &[Page], base: &str) -> Vec<Value> {
-    let mut kids: Vec<&Page> = pages
-        .iter()
-        .filter(|p| p.parent.as_deref() == Some(parent) && !p.hide)
-        .collect();
-    kids.sort_by(|a, b| (a.entry.position, &a.path).cmp(&(b.entry.position, &b.path)));
-    kids.iter()
-        .map(|p| {
-            json!({ "path": p.path, "title": p.entry.title, "url": url(base, &p.path),
-                    "order": p.entry.position, "children": nav(&p.path, pages, base) })
-        })
-        .collect()
-}
-
 fn url(base: &str, path: &str) -> String {
     if path.is_empty() {
         base.to_owned()
@@ -341,6 +335,8 @@ struct Imported {
     warnings: Vec<String>,
     /// A page's edit link starts with this; the rest is its source path in the repository.
     edit_prefix: String,
+    /// An image in the repository is linked at this address plus its path.
+    raw_prefix: String,
 }
 
 /// Runs the importer against the checkout and orders its entries into pages, the root first.
@@ -423,11 +419,13 @@ fn import(o: &Options) -> Result<Imported, String> {
         return Err(format!("no pages under {} at {}", o.folder, o.git_ref));
     }
     let edit_prefix = vyasa_docs::github::edit_url(&cfg.repo, &o.git_ref, "");
+    let raw_prefix = vyasa_docs::github::raw_base(&cfg.repo, &commit);
     Ok(Imported {
         commit,
         pages,
         warnings,
         edit_prefix,
+        raw_prefix,
     })
 }
 
@@ -467,7 +465,7 @@ fn write_source(
     edit_prefix: &str,
     entry: &Entry,
     to: &Path,
-) -> Result<Option<String>, String> {
+) -> Result<Option<(String, String)>, String> {
     let Some(source) = entry
         .edit_url
         .strip_prefix(edit_prefix)
@@ -482,7 +480,7 @@ fn write_source(
     )?;
     let md = String::from_utf8(md).map_err(|e| format!("{source}: {e}"))?;
     write(to, &md)?;
-    Ok(Some(source))
+    Ok(Some((source, md)))
 }
 
 /// Builds one version's bundle and rewrites the product's `versions.json`. Returns the number of pages.
@@ -495,6 +493,7 @@ pub fn build(o: &Options) -> Result<usize, String> {
         pages,
         mut warnings,
         edit_prefix,
+        raw_prefix,
     } = import(o)?;
     let version_slug = o.version.replace('.', "-");
     let base = format!("/{BASE}/{}/{version_slug}", o.product);
@@ -516,6 +515,10 @@ pub fn build(o: &Options) -> Result<usize, String> {
     let nodes = meta_nodes(o, &pages, &base);
     let order = meta::reading_order(&nodes);
     let mut listed = Vec::new();
+    let mut docs = Vec::new();
+    let mut moved = Vec::new();
+    let mut assets = assets::Assets::default();
+    let mut read = |path: &str| git(&o.repo, &["cat-file", "blob", &format!("{commit}:{path}")]);
     for p in &pages {
         let blocks: Value = serde_json::from_str(&p.entry.blocks_json)
             .map_err(|x| format!("{}: {x}", p.entry.key))?;
@@ -526,6 +529,9 @@ pub fn build(o: &Options) -> Result<usize, String> {
         if p.path.is_empty() && fields["cards"] == true {
             flat.clear();
         }
+        assets
+            .rewrite(&mut flat, &raw_prefix, &base, &mut read)
+            .map_err(|e| format!("{}: {e}", url(&base, &p.path)))?;
         let seo: Value = serde_json::from_str(&p.entry.seo_json).unwrap_or_default();
         let title = title_of(o, p);
         let rendered = render::render(&flat).map_err(|e| format!("{}: {e}", p.entry.key))?;
@@ -537,6 +543,10 @@ pub fn build(o: &Options) -> Result<usize, String> {
             &p.entry,
             &dir.join(format!("pages/{stem}.md")),
         )?;
+        let source = source.map(|(path, md)| {
+            moved.push((p.path.as_str(), redirects::from_source(&md)));
+            path
+        });
         let edit_url = (!p.entry.edit_url.is_empty()).then_some(&p.entry.edit_url);
         // The root is "hidden" to the importer's sidebar, not to search engines.
         let noindex = seo["noindex"] == true;
@@ -558,58 +568,108 @@ pub fn build(o: &Options) -> Result<usize, String> {
         if let Err(e) = links.check(&url(&base, &p.path), &rendered.html) {
             broken.push(e);
         }
+        docs.push(search::Doc::new(
+            &p.path,
+            &url(&base, &p.path),
+            &title,
+            &rendered.html,
+            &rendered.toc,
+        ));
     }
     if !broken.is_empty() {
         return Err(format!("broken links:\n{}", broken.join("\n")));
     }
+    for (name, bytes) in &assets.files {
+        write_bytes(&dir.join(format!("assets/{name}")), bytes)?;
+    }
+    let search = search::corpus(docs)?;
+    checks::search_count(search.lines().count(), pages.len())?;
+    write(&dir.join("search/docs.jsonl"), &search)?;
+    let redirects = redirects::collect(&base, &page_paths, moved)?;
+    write(&dir.join("redirects.json"), &bytes_of(json!(redirects))?)?;
+    let nodes_tree = nav::tree(&nodes, "");
+    write(
+        &dir.join("nav.json"),
+        &bytes_of(
+            json!({ "url": base, "title": format!("{} {}", o.title, o.version), "children": nodes_tree }),
+        )?,
+    )?;
+    let (scopes, index) = nav::scopes(&nodes);
+    for scope in scopes {
+        write(
+            &dir.join(format!("nav/{}.json", scope.path)),
+            &bytes_of(scope.json)?,
+        )?;
+        write(&dir.join(format!("nav/{}.html", scope.path)), &scope.html)?;
+    }
+    write(&dir.join("nav/index.json"), &bytes_of(index)?)?;
+    let nav_links = pages
+        .iter()
+        .filter(|p| !p.hide && !p.path.is_empty())
+        .count();
+    finish(
+        o,
+        &Built {
+            dir: &dir,
+            base: &base,
+            version_slug: &version_slug,
+            commit: &commit,
+            listed,
+            warnings,
+            nav_links,
+        },
+    )?;
+    write_versions(o)?;
+    Ok(pages.len())
+}
+
+/// What `finish` writes the manifest from.
+struct Built<'a> {
+    dir: &'a Path,
+    base: &'a str,
+    version_slug: &'a str,
+    commit: &'a str,
+    listed: Vec<Value>,
+    warnings: Vec<String>,
+    nav_links: usize,
+}
+
+/// Checks the sizes, writes `manifest.json` (every other file with its sha256 and size, then the `bundle_id`) and
+/// packs the folder into `OUT/PRODUCT-VERSION_SLUG.tar.zst`.
+fn finish(o: &Options, b: &Built<'_>) -> Result<(), String> {
+    let files = pack::files(b.dir)?;
+    let bytes: u64 = files.iter().map(|f| f.bytes.len() as u64).sum();
+    checks::sizes(files.len() + 1, bytes, b.nav_links)?;
+    let mut warnings = b.warnings.clone();
     warnings.sort();
     let label = if o.version == o.latest {
         &o.latest_label
     } else {
         &o.version
     };
-    // Pages stay in the importer's order: every parent before its children.
-    write(
-        &dir.join("manifest.json"),
-        &bytes_of(json!({
-            "format": FORMAT, "product": o.product, "title": o.title, "version": o.version, "version_slug": version_slug,
-            "label": label, "url": base, "source": { "repo": o.repo_url, "folder": o.folder, "ref": o.git_ref, "commit": commit },
-            "tool": format!("docs-bundle {}", env!("CARGO_PKG_VERSION")), "pages": listed, "warnings": warnings,
-        }))?,
-    )?;
-    write(
-        &dir.join("nav.json"),
-        &bytes_of(
-            json!({ "url": base, "title": format!("{} {}", o.title, o.version), "children": nav("", &pages, &base) }),
-        )?,
-    )?;
-    let (files, bytes) = du(&dir)?;
-    let nav_links = pages
+    let listed: Vec<Value> = files
         .iter()
-        .filter(|p| !p.hide && !p.path.is_empty())
-        .count();
-    checks::sizes(files, bytes, nav_links)?;
-    write_versions(o)?;
-    Ok(pages.len())
-}
-
-/// Files and bytes below `dir`.
-fn du(dir: &Path) -> Result<(usize, u64), String> {
-    let err = |e: std::io::Error| format!("{}: {e}", dir.display());
-    let (mut files, mut bytes) = (0, 0);
-    for item in std::fs::read_dir(dir).map_err(err)? {
-        let item = item.map_err(err)?;
-        let kind = item.file_type().map_err(err)?;
-        if kind.is_dir() {
-            let (f, b) = du(&item.path())?;
-            files += f;
-            bytes += b;
-        } else {
-            files += 1;
-            bytes += item.metadata().map_err(err)?.len();
-        }
-    }
-    Ok((files, bytes))
+        .map(|f| json!({ "path": f.path, "sha256": pack::sha256(&f.bytes), "size": f.bytes.len() }))
+        .collect();
+    let tool = format!("vyasa-docs-build {}", env!("CARGO_PKG_VERSION"));
+    // Pages stay in the importer's order: every parent before its children.
+    let mut manifest = json!({
+        "format": FORMAT, "bundle_id": "", "product": o.product, "title": o.title, "version": o.version,
+        "version_slug": b.version_slug, "label": label, "url": b.base,
+        "source": { "repo": o.repo_url, "folder": o.folder, "ref": o.git_ref, "commit": b.commit },
+        // The renderer is vyasa-themes of the same Vyasa commit as the builder.
+        "tool": tool, "renderer": tool, "page_count": b.listed.len(), "total_bytes": bytes,
+        "pages": b.listed, "files": listed, "warnings": warnings,
+    });
+    let id = pack::sha256(bytes_of(manifest.clone())?.as_bytes());
+    manifest["bundle_id"] = json!(id);
+    let manifest = bytes_of(manifest)?;
+    write(&b.dir.join("manifest.json"), &manifest)?;
+    let root = format!("{}/{}", o.product, b.version_slug);
+    let to = o
+        .out
+        .join(format!("{}-{}.tar.zst", o.product, b.version_slug));
+    pack::pack(&root, &files, manifest.as_bytes(), &to)
 }
 
 /// `versions.json`: every version present in the product's folder, the latest first, then newest first.

@@ -45,12 +45,13 @@ fn fixture(name: &str) -> (PathBuf, tool::Options) {
     let _ = std::fs::remove_dir_all(&tmp);
     let repo = tmp.join("repo");
     for (path, text) in [
-        ("docs/index.md", "# Start here\n\nSee [install](guides/install.md).\n"),
+        ("docs/index.md", "# Start here\n\nSee [install](guides/install.md).\n\n![Shot](guides/img/shot.PNG)\n"),
         (
             "docs/guides/install.md",
-            "---\ntitle: Install\n---\n\n<Tabs>\n<Tab title=\"pip\">\n\n```bash\npip install x\n```\n\n</Tab>\n</Tabs>\n\n```tree\na/\n```\n",
+            "---\ntitle: Install\nredirect_from: [setup, /docs/engine/1-2/old/install]\n---\n\n<Tabs>\n<Tab title=\"pip\">\n\n```bash\npip install x\n```\n\n</Tab>\n</Tabs>\n\n```tree\na/\n```\n",
         ),
         ("docs/guides/secret.md", "---\ntitle: Secret\nhide: true\n---\n\nHidden.\n"),
+        ("docs/guides/img/shot.PNG", "png bytes"),
     ] {
         let file = repo.join(path);
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
@@ -99,7 +100,8 @@ fn a_small_tree_gives_the_expected_bundle() {
     assert_eq!(tool::build(&options).unwrap(), 5);
     let dir = options.out.join("engine/1-2");
     let manifest = read(dir.join("manifest.json"));
-    assert_eq!(manifest["format"], "vyasa-docs-bundle/1");
+    assert_eq!(manifest["format"], "vyasa-docs-bundle/2");
+    assert_eq!(manifest["page_count"], 5);
     assert_eq!(manifest["title"], "Krishiv Engine");
     assert_eq!(manifest["source"]["commit"].as_str().unwrap().len(), 40);
     let paths: Vec<&str> = manifest["pages"]
@@ -180,12 +182,109 @@ fn a_small_tree_gives_the_expected_bundle() {
     assert_eq!(install["pager"]["prev"]["path"], "guides");
     assert!(install["last_updated"].is_string());
     let md = std::fs::read_to_string(dir.join("pages/guides/install.md")).unwrap();
-    assert!(md.starts_with("---\ntitle: Install\n---\n"), "{md}");
+    assert!(
+        md.starts_with("---\ntitle: Install\nredirect_from:"),
+        "{md}"
+    );
     assert_eq!(
         read(options.out.join("engine/versions.json"))["versions"],
         json!([{ "version": "1.2", "slug": "1-2", "latest": true, "label": "1.2 (latest)" }])
     );
+    format_2_files(&options.out, &dir);
     std::fs::remove_dir_all(tmp).unwrap();
+}
+
+/// What `/2` adds: redirects, nav scopes, the search corpus, the file list, the bundle id and the packed bundle.
+fn format_2_files(out: &Path, dir: &Path) {
+    assert_eq!(
+        read(dir.join("redirects.json")),
+        json!({ "old/install": "guides/install", "setup": "guides/install" })
+    );
+    let index = read(dir.join("nav/index.json"));
+    let scopes: Vec<&str> = index["scopes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["scope"].as_str().unwrap())
+        .collect();
+    assert_eq!(scopes, ["overview", "guides"]);
+    assert_eq!(
+        read(dir.join("nav/guides.json"))["children"][0]["path"],
+        "guides/install"
+    );
+    let html = std::fs::read_to_string(dir.join("nav/guides.html")).unwrap();
+    assert!(
+        html.contains("<a href=\"/docs/engine/1-2/guides/install\">Install</a>"),
+        "{html}"
+    );
+    assert!(!html.contains("secret"), "{html}");
+    let corpus = std::fs::read_to_string(dir.join("search/docs.jsonl")).unwrap();
+    let docs: Vec<Value> = corpus
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let ids: Vec<&str> = docs.iter().map(|d| d["id"].as_str().unwrap()).collect();
+    assert_eq!(
+        ids,
+        ["", "guides", "guides/install", "guides/secret", "overview"]
+    );
+    assert!(
+        docs[2]["body"].as_str().unwrap().contains("pip install x"),
+        "{corpus}"
+    );
+
+    let manifest = read(dir.join("manifest.json"));
+    let mut on_disk = BTreeMap::new();
+    files(dir, dir, &mut on_disk);
+    on_disk.remove("manifest.json");
+    let listed: BTreeMap<String, u64> = manifest["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| {
+            (
+                f["path"].as_str().unwrap().to_owned(),
+                f["size"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    let sizes: BTreeMap<String, u64> = on_disk
+        .iter()
+        .map(|(k, v)| (k.clone(), v.len() as u64))
+        .collect();
+    assert_eq!(listed, sizes);
+    // bundle_id is the sha256 of the manifest written with an empty id.
+    let id = manifest["bundle_id"].as_str().unwrap().to_owned();
+    let text = std::fs::read_to_string(dir.join("manifest.json")).unwrap();
+    let blank = text.replacen(&id, "", 1);
+    use sha2::Digest;
+    let sum: String = sha2::Sha256::digest(blank.as_bytes())
+        .iter()
+        .fold(String::new(), |s, b| s + &format!("{b:02x}"));
+    assert_eq!(id, sum);
+    // The image is the bundle's copy, at its content address.
+    let sum: String = sha2::Sha256::digest(b"png bytes")
+        .iter()
+        .fold(String::new(), |s, b| s + &format!("{b:02x}"));
+    assert_eq!(
+        std::fs::read(dir.join(format!("assets/{sum}.png"))).unwrap(),
+        b"png bytes"
+    );
+    let overview = std::fs::read_to_string(dir.join("pages/overview.html")).unwrap();
+    assert!(
+        overview.contains(&format!("/docs/engine/1-2/_assets/{sum}.png")),
+        "{overview}"
+    );
+    let packed = std::fs::read(out.join("engine-1-2.tar.zst")).unwrap();
+    let tar = zstd::decode_all(packed.as_slice()).unwrap();
+    let mut archive = tar::Archive::new(tar.as_slice());
+    let names: Vec<String> = archive
+        .entries()
+        .unwrap()
+        .map(|e| e.unwrap().path().unwrap().display().to_string())
+        .collect();
+    assert_eq!(names.len(), on_disk.len() + 1);
+    assert!(names.contains(&"engine/1-2/manifest.json".to_owned()));
 }
 
 #[test]

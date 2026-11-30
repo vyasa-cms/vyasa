@@ -1,0 +1,72 @@
+# Docs bundles
+
+A docs bundle is one product's docs at one version, built once in CI from a git ref and served by Vyasa as-is. The
+builder is `crates/docs-build` (`vyasa-docs-build`); the format is `vyasa-docs-bundle/2`. The design note is
+vyasa-internal `specs/2026-11-30-docs-bundles-design.md`.
+
+## Building
+
+```bash
+cargo run --manifest-path crates/docs-build/Cargo.toml -- \
+  --product engine --title "Krishiv Engine" \
+  --repo ../krishiv-engine --repo-url https://github.com/KrishivAI/krishiv-engine \
+  --folder docs --ref v0.3.0 --version 0.3 --latest 0.3 --latest-label "0.3 (latest)" \
+  --out out [--link-products platform,sarathi]
+```
+
+The builder reads the docs folder from git at the ref, never the working tree. It runs the docs plugin's own
+importer (`vyasa_docs::sync`), so paths, slugs, order and link rewriting are the same as the plugin's, and renders
+each page with Vyasa's block renderer. It writes `out/<product>/<version-slug>/`, packs it into
+`out/<product>-<version-slug>.tar.zst`, and rewrites `out/<product>/versions.json` from the versions in `out`.
+
+The same ref gives the same bytes: entries sorted, keys sorted, no wall-clock time (a page's `last_updated` comes
+from git), tar entries with mode 0644, mtime 0 and uid/gid 0.
+
+## Layout
+
+```text
+engine/0-3/
+├── manifest.json         format, bundle_id, product, title, version, version_slug, label, url, source {repo, folder,
+│                         ref, commit}, tool, renderer, page_count, total_bytes, pages[], files[], warnings[]
+├── pages/<path>.html     the page body as the block renderer writes it (no theme layout)
+├── pages/<path>.json     path, url, parent, slug, title, excerpt, order, hidden, noindex, content (blocks), toc,
+│                         breadcrumbs, pager {prev, next}, edit_url, source, last_updated
+├── pages/<path>.md       the Markdown source at the commit (generated pages have none)
+├── nav.json              the whole sidebar tree
+├── nav/index.json        the scopes: scope, title, url, prefix, file, html
+├── nav/<scope>.json      one scope's tree: a visible top-level page and what it holds
+├── nav/<scope>.html      the same tree as nested lists of links
+├── search/docs.jsonl     one search document per page, sorted by id: id, url, title, headings, body
+├── assets/<sha256>.<ext> images the pages show from their own repository, served at <version url>/_assets/
+└── redirects.json        old path -> page path inside this version
+```
+
+The root page is `pages/_root.*`; a page path never starts with `_`.
+
+- **manifest.json.** `pages` lists every page in the importer's order (each parent before its children) with the
+  sha256 of its `.json`. `files` lists every other file with its sha256 and size. `bundle_id` is the sha256 of the
+  manifest written with `bundle_id` empty; an importer checks the id and every file and refuses a bundle that does
+  not match.
+- **Search.** The bundle holds the documents, not an index: Tantivy segment files carry random ids, so an index is
+  not byte-deterministic, and a bundle-held index would tie old bundles to one Tantivy version. Vyasa builds the
+  index when it unpacks a bundle.
+- **Assets.** The importer points a relative image at `raw.githubusercontent.com` at the commit; the builder reads
+  that blob from git instead, stores it under its sha256 and points the image at `<version url>/_assets/<file>`, so
+  a bundle never loads images from GitHub. Images from other hosts are left as written.
+- **Redirects.** From a page's frontmatter `redirect_from`: one path, a flow list `[a, b]` or a block list. A path is
+  below the version root; a leading `/` or the version's own base is stripped.
+- **Versions.** `versions.json` sits beside the version folders, outside the bundle. A bundle is immutable and does
+  not know about later versions; the site builds the version switcher from its own channel table.
+
+## Checks that fail the build
+
+- Duplicate page paths, or a path starting with `_`.
+- A link into this version that is not one of its pages; a link to `/docs/<product>/` for a product other than its
+  own and those in `--link-products`.
+- A block with a time window (`timed`) or a plugin block: its HTML would depend on the build's clock or a plugin.
+- An image linked from the repository that is not in it at the commit.
+- A `redirect_from` that is a page, starts with `_`, or is claimed by two pages.
+- A search corpus whose document count is not the page count.
+- Over 2 GB, 200,000 files or 1,500 sidebar links.
+
+Constructs the importer degrades (unknown components and the like) are listed in `manifest.json` `warnings`.

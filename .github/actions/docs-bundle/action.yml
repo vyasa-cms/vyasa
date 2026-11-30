@@ -1,0 +1,81 @@
+# Builds one docs bundle (vyasa-docs-bundle/2) from the caller's checkout and uploads it as an artifact.
+# The caller checks out its own repository with full history (fetch-depth: 0, so the ref and its commit time are
+# there); this action checks out Vyasa at `vyasa-ref`, builds crates/docs-build and runs it. Format: docs/DOCS-BUNDLES.md.
+name: docs-bundle
+description: Build a versioned docs bundle from a docs folder at a git ref
+inputs:
+  product:
+    description: The product, the path segment below /docs (engine)
+    required: true
+  title:
+    description: The product's display name (Krishiv Engine)
+    required: true
+  folder:
+    description: The docs folder in the repository
+    default: docs
+  ref:
+    description: The git ref to build (a tag)
+    required: true
+  version:
+    description: The docs version (0.3)
+    required: true
+  latest:
+    description: The product's latest version
+    required: true
+  latest-label:
+    description: The switcher label of the latest version
+    required: true
+  link-products:
+    description: Other products the pages may link to, comma-separated
+    default: ""
+  repo-path:
+    description: The caller's checkout
+    default: ${{ github.workspace }}
+  vyasa-ref:
+    description: The Vyasa ref whose builder and renderer to use
+    default: main
+outputs:
+  bundle:
+    description: The packed bundle's path
+    value: ${{ steps.build.outputs.bundle }}
+runs:
+  using: composite
+  steps:
+    - uses: actions/checkout@v7
+      with:
+        repository: vyasa-cms/vyasa
+        ref: ${{ inputs.vyasa-ref }}
+        path: .vyasa
+        persist-credentials: false
+    - uses: dtolnay/rust-toolchain@1.99
+    - id: build
+      shell: bash
+      # Vyasa's rust-toolchain.toml picks the toolchain, not the caller's.
+      working-directory: .vyasa
+      env:
+        PRODUCT: ${{ inputs.product }}
+        TITLE: ${{ inputs.title }}
+        FOLDER: ${{ inputs.folder }}
+        REF: ${{ inputs.ref }}
+        VERSION: ${{ inputs.version }}
+        LATEST: ${{ inputs.latest }}
+        LATEST_LABEL: ${{ inputs.latest-label }}
+        LINK_PRODUCTS: ${{ inputs.link-products }}
+        REPO_PATH: ${{ inputs.repo-path }}
+        REPO_URL: ${{ github.server_url }}/${{ github.repository }}
+      run: |
+        set -euo pipefail
+        out="$RUNNER_TEMP/docs-bundle"
+        args=(--product "$PRODUCT" --title "$TITLE" --repo "$REPO_PATH" --repo-url "$REPO_URL"
+              --folder "$FOLDER" --ref "$REF" --version "$VERSION" --latest "$LATEST"
+              --latest-label "$LATEST_LABEL" --out "$out")
+        if [ -n "$LINK_PRODUCTS" ]; then args+=(--link-products "$LINK_PRODUCTS"); fi
+        cargo run --locked --release --manifest-path crates/docs-build/Cargo.toml -- "${args[@]}"
+        slug="${VERSION//./-}"
+        echo "bundle=$out/$PRODUCT-$slug.tar.zst" >> "$GITHUB_OUTPUT"
+        echo "slug=$slug" >> "$GITHUB_OUTPUT"
+    - uses: actions/upload-artifact@v7
+      with:
+        name: docs-bundle-${{ inputs.product }}-${{ steps.build.outputs.slug }}
+        path: ${{ steps.build.outputs.bundle }}
+        if-no-files-found: error

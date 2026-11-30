@@ -107,6 +107,18 @@ pub fn sizes(files: usize, bytes: u64, nav_links: usize) -> Result<(), String> {
     done(bad)
 }
 
+/// The search corpus holds one document per page.
+///
+/// # Errors
+/// A different count.
+pub fn search_count(docs: usize, pages: usize) -> Result<(), String> {
+    if docs == pages {
+        Ok(())
+    } else {
+        Err(format!("search corpus: {docs} documents for {pages} pages"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{paths, sizes, Links, MAX_FILES};
@@ -150,5 +162,11 @@ mod tests {
         assert!(sizes(10, 10, 10).is_ok());
         assert!(sizes(MAX_FILES + 1, 10, 10).is_err_and(|e| e.contains("files")));
         assert!(sizes(1, 10, 1_501).is_err_and(|e| e.contains("sidebar")));
+    }
+
+    #[test]
+    fn the_corpus_has_one_document_per_page() {
+        assert!(search_count(3, 3).is_ok());
+        assert!(search_count(2, 3).is_err_and(|e| e.contains("2 documents for 3 pages")));
     }
 }

@@ -23,7 +23,7 @@ pub struct Node {
     pub cards: bool,
 }
 
-fn children<'a>(nodes: &'a [Node], parent: &str) -> Vec<&'a Node> {
+pub(crate) fn children<'a>(nodes: &'a [Node], parent: &str) -> Vec<&'a Node> {
     let mut kids: Vec<&Node> = nodes
         .iter()
         .filter(|n| n.parent.as_deref() == Some(parent) && !n.hide)

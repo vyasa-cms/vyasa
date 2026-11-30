@@ -19,9 +19,11 @@ path = "src/main.rs"
 [dependencies]
 serde_json = { version = "1", features = ["preserve_order"] }
 sha2 = "0.10"
+tar = { version = "0.4", default-features = false }
 vyasa-core = { path = "../core" }
 vyasa-docs = { path = "../../plugins/docs" }
 vyasa-themes = { path = "../themes" }
+zstd = { version = "0.13", default-features = false }
 
 [lints.rust]
 unsafe_code = "forbid"
