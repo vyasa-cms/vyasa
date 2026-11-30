@@ -326,9 +326,18 @@ impl PostService {
                     .and_then(|d| usize::try_from(d).ok())
                     .unwrap_or(1);
                 if depth + 1 > hierarchy::MAX_DEPTH {
+                    // The walk stops at `limit`: a chain that long is too
+                    // deep or loops back on itself.
+                    let reach = if depth > hierarchy::MAX_DEPTH {
+                        format!(
+                            "more than {} levels deep (or its parent chain loops back on itself)",
+                            hierarchy::MAX_DEPTH
+                        )
+                    } else {
+                        format!("{} levels deep", depth + 1)
+                    };
                     return Err(AppError::validation(format!(
-                        "an entry would sit {} levels deep; the limit is {}",
-                        depth + 1,
+                        "an entry would sit {reach}; the limit is {}",
                         hierarchy::MAX_DEPTH
                     )));
                 }
@@ -515,12 +524,20 @@ impl PostService {
 
         // A hierarchical entry that changes slug, parent or position (or
         // comes back from the trash) gets its subtree's paths rewritten.
-        let tree_changes = if hier
-            && (slug.is_some()
-                || leaving_trash
-                || input.parent_id.is_some()
-                || input.position.is_some())
-        {
+        // A write that repeats them (a docs sync re-puts every entry with
+        // its parent and position) moves nothing: the whole-tree read and
+        // check are skipped, which made each such write cost the type's
+        // entire tree.
+        let places = leaving_trash
+            || slug.is_some()
+            || input.parent_id.is_some()
+            || input.position.is_some();
+        let moves = leaving_trash
+            || current.path.is_none()
+            || slug.as_deref().is_some_and(|s| s != current.slug)
+            || input.parent_id.is_some_and(|p| p != current.parent_id)
+            || input.position.is_some_and(|p| p != current.position);
+        let tree_changes = if hier && places && moves {
             Some(
                 self.subtree_changes(&current, slug.as_deref(), input.parent_id, input.position)
                     .await?,

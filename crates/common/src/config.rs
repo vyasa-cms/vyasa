@@ -302,6 +302,14 @@ pub struct DbConfig {
     /// (`statement_timeout` on every pooled connection); `0` turns it off.
     /// Migrations run without it. Default 30: a stuck or runaway query
     /// frees its connection instead of holding one of the pool's few.
+    ///
+    /// It is sent as a startup parameter after any `options=` in the
+    /// database URL, so it wins over a `-c statement_timeout` there. A
+    /// pooler that refuses it (PgBouncer, Neon's pooled endpoint) gets a
+    /// warning and a pool without it: set
+    /// `ALTER ROLE <role> SET statement_timeout = '30s'` there. The longest
+    /// single request statement today is a full export's read of every
+    /// comment of one status (up to 100,000 rows), seconds on a large site.
     pub statement_timeout_secs: u64,
 }
 

@@ -55,7 +55,11 @@ browser wizard at `/admin/setup`.
 - `DATABASE_URL` is a secret with the database's own TLS URL. Hyperdrive
   bindings are reachable from Workers, not from inside a container, so
   the container connects to Postgres directly; Neon's pooled endpoint is
-  the right one.
+  the right one. The pooler (PgBouncer) refuses Vyasa's `statement_timeout`
+  startup parameter: Vyasa logs a warning and connects without it, so set
+  the limit on the role once (`ALTER ROLE <role> SET statement_timeout =
+  '30s'`, in Neon's SQL editor). Migrations then run under it too; run a
+  long one over the direct (unpooled) URL.
 
 ## Cost and limits
 

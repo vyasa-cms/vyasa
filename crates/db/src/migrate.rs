@@ -6,7 +6,7 @@
 //! table and never run twice.
 
 use sqlx::migrate::Migrator;
-use sqlx::PgPool;
+use sqlx::{Connection, PgConnection, PgPool};
 use vyasa_common::AppError;
 
 /// The embedded migrator for all migrations in `crates/db/migrations`.
@@ -21,32 +21,43 @@ pub static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
 /// Returns [`AppError::Db`] when a migration fails; sqlx records applied
 /// migrations transactionally, so a failed run leaves a consistent state.
 pub async fn run_migrations(pool: &PgPool) -> Result<(), AppError> {
-    // The pool's `statement_timeout` ([`vyasa_common::DbConfig`]) is for
-    // requests; a migration (an index build on a large table) may run far
-    // longer, so it gets one connection with the limit off.
-    let mut conn = pool
-        .acquire()
+    let mut conn = migration_connection(pool).await?;
+    let run = MIGRATOR
+        .run(&mut conn)
         .await
-        .map_err(|err| AppError::db(format!("migration failed: {err}")))?;
-    let fail = |err: &dyn std::fmt::Display| AppError::db(format!("migration failed: {err}"));
-    let run = async {
-        sqlx::query("SET statement_timeout = 0")
-            .execute(&mut *conn)
-            .await
-            .map_err(|e| fail(&e))?;
-        MIGRATOR.run(&mut *conn).await.map_err(|e| fail(&e))?;
-        sqlx::query("RESET statement_timeout")
-            .execute(&mut *conn)
-            .await
-            .map_err(|e| fail(&e))
-            .map(drop)
-    }
-    .await;
-    if run.is_err() {
-        // Its session may still have the limit off: never hand it back.
-        drop(conn.detach());
-    }
+        .map_err(|err| AppError::db(format!("migration failed: {err}")));
+    // Closing can only fail on a broken connection; the run's result is
+    // what counts.
+    let _ = conn.close().await;
     run
+}
+
+/// A connection of its own for the migrations, without the pool's
+/// `statement_timeout` ([`vyasa_common::DbConfig`]): the limit is for
+/// requests, and a migration (an index build on a large table) may run far
+/// longer.
+///
+/// It is opened with the pool's options plus `-c statement_timeout=0` (a
+/// later `-c` wins), never by a `SET` on a pooled session: behind a
+/// transaction pooler a `SET` lands on whichever server connection serves
+/// it and can stay there for another client. When the pool carries no
+/// limit (it is off, or a pooler refused the parameter) the options are
+/// left as they are, and the role's or server's own setting applies.
+///
+/// # Errors
+///
+/// Returns [`AppError::Db`] when the connection cannot be opened.
+pub async fn migration_connection(pool: &PgPool) -> Result<PgConnection, AppError> {
+    let mut options = (*pool.connect_options()).clone();
+    if options
+        .get_options()
+        .is_some_and(|o| o.contains("statement_timeout"))
+    {
+        options = options.options([("statement_timeout", "0")]);
+    }
+    PgConnection::connect_with(&options)
+        .await
+        .map_err(|err| AppError::db(format!("migration failed: {err}")))
 }
 
 /// Migrations embedded in this binary that the database has not applied,

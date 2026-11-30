@@ -255,3 +255,46 @@ async fn a_type_that_is_not_hierarchical_refuses_to_move() {
         .unwrap_err();
     assert!(matches!(err, AppError::Validation { .. }), "{err:?}");
 }
+
+/// A sync re-puts every entry with its own slug, parent and position:
+/// nothing moves, the path stays, and a changed position still lands.
+#[tokio::test]
+async fn a_write_that_repeats_slug_parent_and_position_moves_nothing() {
+    let (_db, svc, ty) = setup().await;
+    let guides = svc.create(create(ty, "Guides", None)).await.unwrap();
+    let install = svc
+        .create(create(ty, "Install", Some(guides.id)))
+        .await
+        .unwrap();
+    let out = svc
+        .update(
+            install.id,
+            UpdatePost {
+                slug: Some(install.slug.clone()),
+                parent_id: Some(Some(guides.id)),
+                position: Some(install.position),
+                title: Some("Installing".into()),
+                ..UpdatePost::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.title, "Installing");
+    assert_eq!(out.path.as_deref(), Some("guides/install"));
+    assert_eq!(out.position, install.position);
+    assert_eq!(out.parent_id, Some(guides.id));
+
+    let moved = svc
+        .update(
+            install.id,
+            UpdatePost {
+                parent_id: Some(Some(guides.id)),
+                position: Some(install.position + 7),
+                ..UpdatePost::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(moved.position, install.position + 7);
+    assert_eq!(moved.path.as_deref(), Some("guides/install"));
+}

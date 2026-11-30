@@ -634,14 +634,26 @@ async fn pooled_connections_carry_the_statement_timeout_but_migrations_do_not() 
     let err = slow.expect_err("a 3 s statement must be cancelled at 1 s");
     assert!(err.to_string().contains("statement timeout"), "{err}");
 
-    // The migration connection turns the limit off and back on: with one
-    // connection in the pool, the next request gets the same session.
+    // The migrations get a connection of their own with the limit off: a
+    // statement three times the pool's limit runs to the end there.
+    let mut migrating = vyasa_db::migrate::migration_connection(&pool)
+        .await
+        .expect("migration connection");
+    let shown: String = sqlx::query_scalar("SHOW statement_timeout")
+        .fetch_one(&mut migrating)
+        .await
+        .expect("show on the migration connection");
+    assert_eq!(shown, "0");
+    sqlx::query("SELECT pg_sleep(3)")
+        .execute(&mut migrating)
+        .await
+        .expect("no limit on the migration connection");
     run_migrations(&pool).await.expect("migrations");
     let shown: String = sqlx::query_scalar("SHOW statement_timeout")
         .fetch_one(&pool)
         .await
         .expect("show after migrations");
-    assert_eq!(shown, "1s", "the limit is back after the migrations");
+    assert_eq!(shown, "1s", "the pool keeps its limit after the migrations");
     pool.close().await;
 
     let off = DbConfig {
