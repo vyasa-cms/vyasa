@@ -133,12 +133,8 @@ pub fn set_relay(relay: Relay) -> Result<(), Relay> {
 /// Emits an event that arrived from another instance.
 ///
 /// Delivered to local subscribers exactly like a local one, but never
-/// relayed back out. An option change also drops this process's cached
-/// option reads, which a write on the other instance could not reach.
+/// relayed back out.
 pub fn emit_remote(event: Event) {
-    if matches!(event, Event::OptionChanged(_)) {
-        vyasa_db::repo::options::invalidate_cache();
-    }
     let _ = sender().send(event);
 }
 

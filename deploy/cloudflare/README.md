@@ -58,8 +58,12 @@ browser wizard at `/admin/setup`.
   the right one. The pooler (PgBouncer) refuses Vyasa's `statement_timeout`
   startup parameter: Vyasa logs a warning and connects without it, so set
   the limit on the role once (`ALTER ROLE <role> SET statement_timeout =
-  '30s'`, in Neon's SQL editor). Migrations then run under it too; run a
-  long one over the direct (unpooled) URL.
+  '30s'`, in Neon's SQL editor). The boot applies migrations over
+  `DATABASE_URL`, so behind the pooler they run under that limit, and the
+  migrator's session advisory lock needs one server connection for the
+  whole run, which a transaction pooler does not keep. Before deploying a
+  release with new migrations, apply them over the direct (unpooled) URL
+  from your machine: `DATABASE_URL=<direct URL> vyasa migrate`.
 
 ## Cost and limits
 

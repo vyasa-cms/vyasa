@@ -36,10 +36,13 @@ fn vault(state: &AppState) -> KeyVault {
     )
 }
 
+/// Storage settings are read fresh, not from the option cache: they pick
+/// the store an upload goes to, and a request that read options before a
+/// switch must not put a file in the old one.
 async fn option_string(state: &AppState, key: &str) -> String {
     state
         .options
-        .get(key)
+        .get_fresh(key)
         .await
         .ok()
         .and_then(|v| match v {
@@ -229,9 +232,10 @@ async fn counts(state: &AppState) -> StorageCounts {
     counts
 }
 
-/// The stored progress, if any.
+/// The stored progress, if any (read fresh: the migration task writes it
+/// while a request polls it).
 pub async fn migration(state: &AppState) -> Option<MigrationProgress> {
-    let value = state.options.get(MIGRATION_KEY).await.ok()?;
+    let value = state.options.get_fresh(MIGRATION_KEY).await.ok()?;
     serde_json::from_value(value).ok()
 }
 
