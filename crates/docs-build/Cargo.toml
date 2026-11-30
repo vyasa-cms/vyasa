@@ -1,0 +1,20 @@
+[package]
+publish = false
+name = "vyasa-docs-build"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Builds a versioned docs bundle from a docs folder at a git ref"
+
+[[bin]]
+name = "vyasa-docs-build"
+path = "src/main.rs"
+
+[dependencies]
+serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.10"
+vyasa-docs = { path = "../../plugins/docs" }
+
+[lints]
+workspace = true

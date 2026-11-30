@@ -1,4 +1,4 @@
-//! `docs-bundle`: builds a versioned docs bundle (`vyasa-docs-bundle/1`) from a docs folder at a git ref of a local
+//! `vyasa-docs-build`: builds a versioned docs bundle (`vyasa-docs-bundle/1`) from a docs folder at a git ref of a local
 //! checkout. It never talks to GitHub or to a site.
 //!
 //! The pages are made by the importer itself: [`sync::run`] runs against an [`Env`] that answers its GitHub requests
@@ -6,7 +6,7 @@
 //! kinds are rewritten to core ones, so a site can serve the pages without the plugin.
 //!
 //! ```text
-//! cargo run --release --example docs-bundle -- --product engine --repo DIR --folder docs --ref v0.3.0 \
+//! cargo run --release -p vyasa-docs-build -- --product engine --title 'Krishiv Engine' --repo DIR --folder docs --ref v0.3.0 \
 //!     --version 0.3 --repo-url https://github.com/OWNER/NAME --latest 0.3 --latest-label '0.3 (latest)' --out OUT
 //! ```
 //!
@@ -235,14 +235,26 @@ pub const FORMAT: &str = "vyasa-docs-bundle/1";
 /// What to build.
 #[derive(Debug, Clone)]
 pub struct Options {
+    /// The product, the first path segment below `/docs` (`engine`).
     pub product: String,
+    /// The product's display name (`Krishiv Engine`): the root page, nav, manifest and sections line show
+    /// `<title> <version>`.
+    pub title: String,
+    /// The local checkout the docs are read from.
     pub repo: String,
+    /// The GitHub URL of that repository, for edit links.
     pub repo_url: String,
+    /// The docs folder in the repository.
     pub folder: String,
+    /// The git ref to build (a tag or a branch).
     pub git_ref: String,
+    /// The docs version (`0.3`).
     pub version: String,
+    /// The latest version of the product.
     pub latest: String,
+    /// The switcher label of the latest version.
     pub latest_label: String,
+    /// The output folder.
     pub out: PathBuf,
 }
 
@@ -328,7 +340,7 @@ pub fn build(o: &Options) -> Result<usize, String> {
     let commit = String::from_utf8_lossy(&commit).trim().to_owned();
     let settings = Settings::from_json(
         &json!({ "repo_url": o.repo_url, "branch": o.git_ref, "folder": "", "latest_version": o.latest,
-                 "sections": format!("{}/{} = {} | {} @ {}", o.product, o.version, o.version, o.folder, o.git_ref) })
+                 "sections": format!("{}/{} = {} {} | {} @ {}", o.product, o.version, o.title, o.version, o.folder, o.git_ref) })
         .to_string(),
     );
     let cfg = settings.sync_config()?;
@@ -408,7 +420,7 @@ pub fn build(o: &Options) -> Result<usize, String> {
         }
         let seo: Value = serde_json::from_str(&p.entry.seo_json).unwrap_or_default();
         let title = if p.path.is_empty() {
-            format!("{} {}", o.product, o.version)
+            format!("{} {}", o.title, o.version)
         } else {
             p.entry.title.clone()
         };
@@ -437,7 +449,7 @@ pub fn build(o: &Options) -> Result<usize, String> {
     write(
         &dir.join("manifest.json"),
         &bytes_of(json!({
-            "format": FORMAT, "product": o.product, "version": o.version, "version_slug": version_slug,
+            "format": FORMAT, "product": o.product, "title": o.title, "version": o.version, "version_slug": version_slug,
             "label": label, "url": base, "source": { "repo": o.repo_url, "folder": o.folder, "ref": o.git_ref, "commit": commit },
             "tool": format!("docs-bundle {}", env!("CARGO_PKG_VERSION")), "pages": listed, "warnings": warnings,
         }))?,
@@ -445,7 +457,7 @@ pub fn build(o: &Options) -> Result<usize, String> {
     write(
         &dir.join("nav.json"),
         &bytes_of(
-            json!({ "url": base, "title": format!("{} {}", o.product, o.version), "children": nav("", &pages, &base) }),
+            json!({ "url": base, "title": format!("{} {}", o.title, o.version), "children": nav("", &pages, &base) }),
         )?,
     )?;
     write_versions(o)?;
@@ -489,7 +501,11 @@ fn write_versions(o: &Options) -> Result<(), String> {
     )
 }
 
-fn options(args: &[String]) -> Result<Options, String> {
+/// Reads the command line.
+///
+/// # Errors
+/// A missing, unknown or valueless argument.
+pub fn options(args: &[String]) -> Result<Options, String> {
     let mut given: BTreeMap<&str, &str> = BTreeMap::new();
     for pair in args.chunks(2) {
         let [name, value] = pair else {
@@ -508,6 +524,7 @@ fn options(args: &[String]) -> Result<Options, String> {
     };
     let o = Options {
         product: take("product")?,
+        title: take("title")?,
         repo: take("repo")?,
         repo_url: take("repo-url")?,
         folder: take("folder")?,
@@ -520,16 +537,5 @@ fn options(args: &[String]) -> Result<Options, String> {
     match given.keys().next() {
         Some(extra) => Err(format!("unknown argument --{extra}")),
         None => Ok(o),
-    }
-}
-
-fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    match options(&args).and_then(|o| build(&o)) {
-        Ok(n) => eprintln!("{n} pages"),
-        Err(e) => {
-            eprintln!("error: {e}");
-            std::process::exit(1);
-        }
     }
 }
