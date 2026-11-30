@@ -491,7 +491,7 @@ pub fn build(o: &Options) -> Result<usize, String> {
     let Imported {
         commit,
         pages,
-        mut warnings,
+        warnings,
         edit_prefix,
         raw_prefix,
     } = import(o)?;
@@ -508,10 +508,7 @@ pub fn build(o: &Options) -> Result<usize, String> {
     };
     let mut broken = Vec::new();
 
-    let dir = o.out.join(&o.product).join(&version_slug);
-    if dir.exists() {
-        std::fs::remove_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    }
+    let dir = fresh_dir(o.out.join(&o.product).join(&version_slug))?;
     let nodes = meta_nodes(o, &pages, &base);
     let order = meta::reading_order(&nodes);
     let mut listed = Vec::new();
@@ -520,15 +517,7 @@ pub fn build(o: &Options) -> Result<usize, String> {
     let mut assets = assets::Assets::default();
     let mut read = |path: &str| git(&o.repo, &["cat-file", "blob", &format!("{commit}:{path}")]);
     for p in &pages {
-        let blocks: Value = serde_json::from_str(&p.entry.blocks_json)
-            .map_err(|x| format!("{}: {x}", p.entry.key))?;
-        let mut flat = Vec::new();
-        flatten(blocks.as_array().map_or(&[], Vec::as_slice), &mut flat);
-        // A root without an overview page only has cards of its children: nav.json says the same.
-        let fields: Value = serde_json::from_str(&p.entry.fields_json).unwrap_or_default();
-        if p.path.is_empty() && fields["cards"] == true {
-            flat.clear();
-        }
+        let (mut flat, fields) = page_blocks(p)?;
         assets
             .rewrite(&mut flat, &raw_prefix, &base, &mut read)
             .map_err(|e| format!("{}: {e}", url(&base, &p.path)))?;
@@ -582,31 +571,8 @@ pub fn build(o: &Options) -> Result<usize, String> {
     for (name, bytes) in &assets.files {
         write_bytes(&dir.join(format!("assets/{name}")), bytes)?;
     }
-    let search = search::corpus(docs)?;
-    checks::search_count(search.lines().count(), pages.len())?;
-    write(&dir.join("search/docs.jsonl"), &search)?;
-    let redirects = redirects::collect(&base, &page_paths, moved)?;
-    write(&dir.join("redirects.json"), &bytes_of(json!(redirects))?)?;
-    let nodes_tree = nav::tree(&nodes, "");
-    write(
-        &dir.join("nav.json"),
-        &bytes_of(
-            json!({ "url": base, "title": format!("{} {}", o.title, o.version), "children": nodes_tree }),
-        )?,
-    )?;
-    let (scopes, index) = nav::scopes(&nodes);
-    for scope in scopes {
-        write(
-            &dir.join(format!("nav/{}.json", scope.path)),
-            &bytes_of(scope.json)?,
-        )?;
-        write(&dir.join(format!("nav/{}.html", scope.path)), &scope.html)?;
-    }
-    write(&dir.join("nav/index.json"), &bytes_of(index)?)?;
-    let nav_links = pages
-        .iter()
-        .filter(|p| !p.hide && !p.path.is_empty())
-        .count();
+    write_search_and_redirects(&dir, &base, &page_paths, docs, moved)?;
+    write_nav(o, &dir, &base, &nodes)?;
     finish(
         o,
         &Built {
@@ -616,11 +582,70 @@ pub fn build(o: &Options) -> Result<usize, String> {
             commit: &commit,
             listed,
             warnings,
-            nav_links,
+            pages: &pages,
         },
     )?;
     write_versions(o)?;
     Ok(pages.len())
+}
+
+/// `dir`, emptied: a rebuild never keeps a file the new build did not write.
+fn fresh_dir(dir: PathBuf) -> Result<PathBuf, String> {
+    if dir.exists() {
+        std::fs::remove_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    Ok(dir)
+}
+
+/// A page's flattened blocks and its fields.
+fn page_blocks(p: &Page) -> Result<(Vec<Value>, Value), String> {
+    let blocks: Value =
+        serde_json::from_str(&p.entry.blocks_json).map_err(|x| format!("{}: {x}", p.entry.key))?;
+    let mut flat = Vec::new();
+    flatten(blocks.as_array().map_or(&[], Vec::as_slice), &mut flat);
+    // A root without an overview page only has cards of its children: nav.json says the same.
+    let fields: Value = serde_json::from_str(&p.entry.fields_json).unwrap_or_default();
+    if p.path.is_empty() && fields["cards"] == true {
+        flat.clear();
+    }
+    Ok((flat, fields))
+}
+
+/// Writes `search/docs.jsonl` (one document per page, checked) and `redirects.json`.
+fn write_search_and_redirects(
+    dir: &Path,
+    base: &str,
+    pages: &BTreeSet<String>,
+    docs: Vec<search::Doc>,
+    moved: Vec<(&str, Vec<String>)>,
+) -> Result<(), String> {
+    let search = search::corpus(docs)?;
+    // Page paths are unique (checked first), so the set holds one path per page.
+    checks::search_count(search.lines().count(), pages.len())?;
+    write(&dir.join("search/docs.jsonl"), &search)?;
+    let redirects = redirects::collect(base, pages, moved)?;
+    write(&dir.join("redirects.json"), &bytes_of(json!(redirects))?)
+}
+
+/// Writes `nav.json`, one `nav/<scope>.{json,html}` per scope and `nav/index.json`.
+fn write_nav(o: &Options, dir: &Path, base: &str, nodes: &[meta::Node]) -> Result<(), String> {
+    let nodes_tree = nav::tree(nodes, "");
+    write(
+        &dir.join("nav.json"),
+        &bytes_of(
+            json!({ "url": base, "title": format!("{} {}", o.title, o.version), "children": nodes_tree }),
+        )?,
+    )?;
+    let (scopes, index) = nav::scopes(nodes);
+    for scope in scopes {
+        write(
+            &dir.join(format!("nav/{}.json", scope.path)),
+            &bytes_of(scope.json)?,
+        )?;
+        write(&dir.join(format!("nav/{}.html", scope.path)), &scope.html)?;
+    }
+    write(&dir.join("nav/index.json"), &bytes_of(index)?)?;
+    Ok(())
 }
 
 /// What `finish` writes the manifest from.
@@ -631,7 +656,7 @@ struct Built<'a> {
     commit: &'a str,
     listed: Vec<Value>,
     warnings: Vec<String>,
-    nav_links: usize,
+    pages: &'a [Page],
 }
 
 /// Checks the sizes, writes `manifest.json` (every other file with its sha256 and size, then the `bundle_id`) and
@@ -639,7 +664,12 @@ struct Built<'a> {
 fn finish(o: &Options, b: &Built<'_>) -> Result<(), String> {
     let files = pack::files(b.dir)?;
     let bytes: u64 = files.iter().map(|f| f.bytes.len() as u64).sum();
-    checks::sizes(files.len() + 1, bytes, b.nav_links)?;
+    let nav_links = b
+        .pages
+        .iter()
+        .filter(|p| !p.hide && !p.path.is_empty())
+        .count();
+    checks::sizes(files.len() + 1, bytes, nav_links)?;
     let mut warnings = b.warnings.clone();
     warnings.sort();
     let label = if o.version == o.latest {

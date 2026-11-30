@@ -196,6 +196,8 @@ fn a_small_tree_gives_the_expected_bundle() {
 
 /// What `/2` adds: redirects, nav scopes, the search corpus, the file list, the bundle id and the packed bundle.
 fn format_2_files(out: &Path, dir: &Path) {
+    use sha2::Digest;
+
     assert_eq!(
         read(dir.join("redirects.json")),
         json!({ "old/install": "guides/install", "setup": "guides/install" })
@@ -257,7 +259,6 @@ fn format_2_files(out: &Path, dir: &Path) {
     let id = manifest["bundle_id"].as_str().unwrap().to_owned();
     let text = std::fs::read_to_string(dir.join("manifest.json")).unwrap();
     let blank = text.replacen(&id, "", 1);
-    use sha2::Digest;
     let sum: String = sha2::Sha256::digest(blank.as_bytes())
         .iter()
         .fold(String::new(), |s, b| s + &format!("{b:02x}"));

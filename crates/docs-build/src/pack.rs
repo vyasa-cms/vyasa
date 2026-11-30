@@ -34,7 +34,7 @@ fn walk(dir: &Path, prefix: &str, out: &mut Vec<File>) -> Result<(), String> {
         let name = item
             .file_name()
             .into_string()
-            .map_err(|n| format!("{}: not UTF-8: {n:?}", dir.display()))?;
+            .map_err(|n| format!("{}: not UTF-8: {}", dir.display(), n.to_string_lossy()))?;
         let path = format!("{prefix}{name}");
         let kind = item.file_type().map_err(err)?;
         if kind.is_dir() {

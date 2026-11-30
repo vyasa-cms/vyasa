@@ -121,7 +121,7 @@ pub fn search_count(docs: usize, pages: usize) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{paths, sizes, Links, MAX_FILES};
+    use super::{paths, search_count, sizes, Links, MAX_FILES};
     use std::collections::BTreeSet;
 
     #[test]
