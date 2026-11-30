@@ -1,4 +1,4 @@
-# Builds one docs bundle (vyasa-docs-bundle/2) from the caller's checkout and uploads it as an artifact.
+# Builds one docs bundle (vyasa-docs-bundle/2) from the caller's checkout and uploads it, with its .sha256, as an artifact.
 # The caller checks out its own repository with full history (fetch-depth: 0, so the ref and its commit time are
 # there); this action checks out Vyasa at `vyasa-ref`, builds crates/docs-build and runs it. Format: docs/DOCS-BUNDLES.md.
 name: docs-bundle
@@ -72,10 +72,13 @@ runs:
         if [ -n "$LINK_PRODUCTS" ]; then args+=(--link-products "$LINK_PRODUCTS"); fi
         cargo run --locked --release --manifest-path crates/docs-build/Cargo.toml -- "${args[@]}"
         slug="${VERSION//./-}"
+        (cd "$out" && sha256sum "$PRODUCT-$slug.tar.zst" > "$PRODUCT-$slug.tar.zst.sha256")
         echo "bundle=$out/$PRODUCT-$slug.tar.zst" >> "$GITHUB_OUTPUT"
         echo "slug=$slug" >> "$GITHUB_OUTPUT"
     - uses: actions/upload-artifact@v7
       with:
         name: docs-bundle-${{ inputs.product }}-${{ steps.build.outputs.slug }}
-        path: ${{ steps.build.outputs.bundle }}
+        path: |
+          ${{ steps.build.outputs.bundle }}
+          ${{ steps.build.outputs.bundle }}.sha256
         if-no-files-found: error
