@@ -6018,6 +6018,7 @@ dependencies = [
  "vyasa-common",
  "vyasa-core",
  "vyasa-db",
+ "vyasa-plugins",
  "vyasa-testkit",
  "wasmtime",
  "wasmtime-wasi",

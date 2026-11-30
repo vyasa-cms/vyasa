@@ -345,8 +345,10 @@ fn first_failure_this_minute(plugin_id: i64, kind: &str) -> bool {
 /// once a minute and serves the stored copy when there is one, else the
 /// unresolved comment. An empty (or blank) reply is a render that chose to
 /// show nothing, such as a table of contents for a page without headings:
-/// it renders as nothing at all. An echo and an old binary give the
-/// unresolved comment; neither touches the store.
+/// it renders as nothing at all, and is stored as the last good copy (empty),
+/// so a later failure of the same key shows nothing too, not older HTML. An
+/// echo and an old binary give the unresolved comment; neither touches the
+/// store.
 fn settle(
     store: &LastGood,
     key: LastGoodKey,
@@ -373,7 +375,10 @@ fn settle(
         )
     };
     match reply {
-        V2Outcome::Ok(html) if html.trim().is_empty() => String::new(),
+        V2Outcome::Ok(html) if html.trim().is_empty() => {
+            store.put(key, "");
+            String::new()
+        }
         V2Outcome::Ok(html) if html != payload => {
             let out = wrap(&html);
             store.put(key, &html);
@@ -383,7 +388,11 @@ fn settle(
             if first_failure_this_minute(plugin_id, kind) {
                 tracing::warn!(plugin_id, kind, "plugin section render failed: {reason}");
             }
-            store.get(&key).map_or_else(unresolved, |h| wrap(&h))
+            match store.get(&key) {
+                Some(h) if h.is_empty() => String::new(),
+                Some(h) => wrap(&h),
+                None => unresolved(),
+            }
         }
         V2Outcome::Ok(_) | V2Outcome::Unsupported => unresolved(),
     }
@@ -508,7 +517,7 @@ mod tests {
     }
 
     #[test]
-    fn echo_blank_and_unsupported_leave_the_store_alone() {
+    fn echo_and_unsupported_leave_the_store_alone_and_blank_replaces_it() {
         let s = LastGood::default();
         s.put(key(1, false), "<p>old</p>");
         for reply in [V2Outcome::Ok("{}".into()), V2Outcome::Unsupported] {
@@ -517,10 +526,13 @@ mod tests {
             assert_eq!(s.get(&key(1, false)).as_deref(), Some("<p>old</p>"));
         }
         // A blank reply is a render that chose to show nothing: no comment,
-        // and the stored copy stays.
+        // and it is the last good copy now, so a later failure shows nothing
+        // rather than the older HTML.
         for blank in ["", " \n"] {
+            s.put(key(1, false), "<p>old</p>");
             assert_eq!(run(&s, V2Outcome::Ok(blank.into())), "");
-            assert_eq!(s.get(&key(1, false)).as_deref(), Some("<p>old</p>"));
+            assert_eq!(s.get(&key(1, false)).as_deref(), Some(""));
+            assert_eq!(run(&s, V2Outcome::Failed("trap".into())), "");
         }
         let empty = LastGood::default();
         run(&empty, V2Outcome::Ok("{}".into()));

@@ -28,9 +28,15 @@ ed25519-dalek = "3"
 hex = "0.4.3"
 url = "2"
 
+[features]
+# Test-only hooks (`WasmtimeHost::backdate_degrade_mark`); the crate's dev-dependency on itself turns it on for its
+# integration tests.
+testing = []
+
 [lints]
 workspace = true
 
 [dev-dependencies]
+vyasa-plugins = { path = ".", features = ["testing"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 vyasa-testkit = { path = "../testkit" }

@@ -167,8 +167,10 @@ pub const RENDER_AI_TIMEOUT: std::time::Duration = std::time::Duration::from_mil
 /// store is serving.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AiWindow {
-    /// Routes, actions, events and scheduled tasks: the provider's own
-    /// timeout applies.
+    /// Routes, actions, events and scheduled tasks: no render bound, but
+    /// the call is still an import, so it gets `host-call-timeout` after
+    /// 30 s (the network import bound), or sooner at the call's wall
+    /// ceiling, even where the provider's own timeout is longer.
     Unbounded,
     /// Render-path hooks other than `page-html`: bounded by
     /// [`RENDER_AI_TIMEOUT`].
@@ -220,8 +222,9 @@ pub struct HostCtx {
     pub viewer: Option<Viewer>,
     /// How long `ai-complete` may run for this call.
     pub ai_window: AiWindow,
-    /// When the host will stop this call, for `call-budget-ms`.
-    pub call_deadline: Option<std::time::Instant>,
+    /// This call's clock (guest time and host time apart), for `call-budget-ms` and for capping each import's
+    /// bound at what is left of the call's wall ceiling. `None` answers 0 and leaves the bounds as they are.
+    pub call_clock: Option<CallTimer>,
     /// The call's budget: an extended task counts every quota (reads,
     /// writes, fetches, fetched bytes, model calls) on its own budget.
     pub budget: TaskBudget,
@@ -232,7 +235,8 @@ const EPOCH_TICK_MILLIS: u64 = 50;
 
 /// How long a call may wait in host calls beyond its own guest budget: an ordinary call (a page render, a
 /// request) at most 8 s more, an extended task one minute more. The wall-clock ceiling is the guest budget plus
-/// this; past it the call stops however its time was spent.
+/// this. Past it the call stops when guest code next runs (an import still waiting is not cut by the ceiling, only
+/// by its own bound, which [`HostCtx::bound`] caps at what is left of the ceiling).
 const fn host_wait_allowance(budget: TaskBudget) -> std::time::Duration {
     match budget {
         TaskBudget::Ordinary => std::time::Duration::from_secs(8),
@@ -246,8 +250,54 @@ struct CallClock {
     started: std::time::Instant,
     /// Time spent in finished host calls.
     in_host: std::time::Duration,
-    /// When the host call now running began.
+    /// When the outermost host call now running began.
     host_since: Option<std::time::Instant>,
+    /// How many host calls are open. wasmtime brackets libcalls (`new_epoch`, `memory.grow`) in the same
+    /// `CallingHost` / `ReturningFromHost` hooks as imports, and they run inside an import while it lowers its
+    /// reply into the guest (`cabi_realloc`), so only the outermost pair starts and stops the host clock.
+    depth: u32,
+}
+
+/// One call's clock, shared by the epoch check (which stops the call) and the imports (which read it).
+#[derive(Debug, Clone)]
+pub struct CallTimer {
+    clock: std::sync::Arc<std::sync::Mutex<CallClock>>,
+    guest_budget: std::time::Duration,
+    wall_ceiling: std::time::Duration,
+}
+
+impl CallTimer {
+    /// Starts a call's clock now: `guest_budget` of the guest's own time, `wall_ceiling` in all.
+    #[must_use]
+    pub fn start(guest_budget: std::time::Duration, wall_ceiling: std::time::Duration) -> Self {
+        Self {
+            clock: std::sync::Arc::new(std::sync::Mutex::new(CallClock {
+                started: std::time::Instant::now(),
+                in_host: std::time::Duration::ZERO,
+                host_since: None,
+                depth: 0,
+            })),
+            guest_budget,
+            wall_ceiling,
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, CallClock> {
+        self.clock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// How long the call may still run before the host stops it, or `None` once it is due to stop.
+    fn left(&self, now: std::time::Instant) -> Option<std::time::Duration> {
+        deadline_update(&self.lock(), now, self.guest_budget, self.wall_ceiling)
+    }
+
+    /// What is left of the wall ceiling: no import may wait longer, since the call stops as the guest resumes.
+    fn wall_left(&self, now: std::time::Instant) -> std::time::Duration {
+        self.wall_ceiling
+            .saturating_sub(now.saturating_duration_since(self.lock().started))
+    }
 }
 
 /// The longest one host import of each kind may take. A database or a remote that is slow for everyone (live,
@@ -314,45 +364,47 @@ fn deadline_update(
 /// check fires as the guest resumes: on a slow database every `kv_get` or `put_entry` that took a while ended in an
 /// `interrupt` trap in `cabi_realloc` (live, 2026-11-29), three of them switched the plugin off. A call hook now
 /// times each host call, and when the deadline comes the call runs on for the guest time it has left.
-fn charge_guest_time_only(store: &mut WasmStore<HostCtx>, ticks: u64, budget: TaskBudget) {
+fn charge_guest_time_only<T: 'static>(
+    store: &mut WasmStore<T>,
+    ticks: u64,
+    budget: TaskBudget,
+) -> CallTimer {
     let guest_budget = std::time::Duration::from_millis(EPOCH_TICK_MILLIS.saturating_mul(ticks));
-    let wall_ceiling = guest_budget + host_wait_allowance(budget);
-    let clock = std::sync::Arc::new(std::sync::Mutex::new(CallClock {
-        started: std::time::Instant::now(),
-        in_host: std::time::Duration::ZERO,
-        host_since: None,
-    }));
-    let hooked = std::sync::Arc::clone(&clock);
+    let timer = CallTimer::start(guest_budget, guest_budget + host_wait_allowance(budget));
+    let hooked = timer.clone();
     store.call_hook(move |_, hook| {
-        let mut c = hooked
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut c = hooked.lock();
         match hook {
-            wasmtime::CallHook::CallingHost => c.host_since = Some(std::time::Instant::now()),
+            wasmtime::CallHook::CallingHost => {
+                if c.depth == 0 {
+                    c.host_since = Some(std::time::Instant::now());
+                }
+                c.depth = c.depth.saturating_add(1);
+            }
             wasmtime::CallHook::ReturningFromHost => {
-                if let Some(t) = c.host_since.take() {
-                    c.in_host += t.elapsed();
+                c.depth = c.depth.saturating_sub(1);
+                if c.depth == 0 {
+                    if let Some(t) = c.host_since.take() {
+                        c.in_host += t.elapsed();
+                    }
                 }
             }
             wasmtime::CallHook::CallingWasm | wasmtime::CallHook::ReturningFromWasm => {}
         }
         Ok(())
     });
+    let checked = timer.clone();
     store.epoch_deadline_callback(move |_| {
-        let c = clock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Ok(
-            match deadline_update(&c, std::time::Instant::now(), guest_budget, wall_ceiling) {
-                None => wasmtime::UpdateDeadline::Interrupt,
-                Some(left) => wasmtime::UpdateDeadline::Continue(
-                    u64::try_from(left.as_millis() / u128::from(EPOCH_TICK_MILLIS))
-                        .unwrap_or(u64::MAX)
-                        .max(1),
-                ),
-            },
-        )
+        Ok(match checked.left(std::time::Instant::now()) {
+            None => wasmtime::UpdateDeadline::Interrupt,
+            Some(left) => wasmtime::UpdateDeadline::Continue(
+                u64::try_from(left.as_millis() / u128::from(EPOCH_TICK_MILLIS))
+                    .unwrap_or(u64::MAX)
+                    .max(1),
+            ),
+        })
     });
+    timer
 }
 
 /// Broker + pool accessor bundle shared across host calls.
@@ -411,6 +463,14 @@ impl HostCtx {
     fn extended_budget(&self) -> bool {
         self.budget == TaskBudget::Extended
     }
+
+    /// An import's bound, capped at what is left of the call's wall ceiling: an import that answered after the
+    /// ceiling would end in an `interrupt` trap as the guest resumes, so it gets [`HOST_CALL_TIMEOUT`] instead.
+    fn bound(&self, limit: Duration) -> Duration {
+        self.call_clock
+            .as_ref()
+            .map_or(limit, |t| limit.min(t.wall_left(std::time::Instant::now())))
+    }
 }
 
 impl wasmtime_wasi::WasiView for HostCtx {
@@ -448,7 +508,7 @@ impl host::Host for HostCtx {
     }
 
     async fn get_post(&mut self, id: u64) -> Result<host::PostSummary, String> {
-        bounded("get_post", HOST_READ_LIMIT, async move {
+        bounded("get_post", self.bound(HOST_READ_LIMIT), async move {
             self.data_ctx()
                 .allow_read(crate::capabilities::Capability::DbReadPosts)
                 .await?;
@@ -491,36 +551,39 @@ impl host::Host for HostCtx {
         filter_post_type: Option<String>,
         limit: u32,
     ) -> Result<Vec<host::PostSummary>, String> {
-        self.data_ctx()
-            .allow_read(crate::capabilities::Capability::DbReadPosts)
-            .await?;
-        let lim = i64::from(limit.clamp(1, 100));
-        let rows = sqlx::query_as::<_, (i64, String, String, String, String)>(
-            "SELECT id, type::text, slug, title, COALESCE(excerpt,'') FROM posts \
-             WHERE status = 'published' AND ($1::text IS NULL OR type::text = $1) \
-             ORDER BY published_at DESC NULLS LAST LIMIT $2",
-        )
-        .bind(filter_post_type)
-        .bind(lim)
-        .fetch_all(&self.dest)
+        bounded("query_posts", self.bound(HOST_READ_LIMIT), async move {
+            self.data_ctx()
+                .allow_read(crate::capabilities::Capability::DbReadPosts)
+                .await?;
+            let lim = i64::from(limit.clamp(1, 100));
+            let rows = sqlx::query_as::<_, (i64, String, String, String, String)>(
+                "SELECT id, type::text, slug, title, COALESCE(excerpt,'') FROM posts \
+                 WHERE status = 'published' AND ($1::text IS NULL OR type::text = $1) \
+                 ORDER BY published_at DESC NULLS LAST LIMIT $2",
+            )
+            .bind(filter_post_type)
+            .bind(lim)
+            .fetch_all(&self.dest)
+            .await
+            .map_err(|e| e.to_string())?;
+            Ok(rows
+                .into_iter()
+                .map(|(id, ptype, slug, title, excerpt)| host::PostSummary {
+                    id: u64::try_from(id).unwrap_or(0),
+                    post_type: ptype,
+                    slug,
+                    title,
+                    excerpt,
+                    author_id: 0,
+                    published_at: None,
+                })
+                .collect())
+        })
         .await
-        .map_err(|e| e.to_string())?;
-        Ok(rows
-            .into_iter()
-            .map(|(id, ptype, slug, title, excerpt)| host::PostSummary {
-                id: u64::try_from(id).unwrap_or(0),
-                post_type: ptype,
-                slug,
-                title,
-                excerpt,
-                author_id: 0,
-                published_at: None,
-            })
-            .collect())
     }
 
     async fn get_option(&mut self, key: String) -> Result<Option<String>, String> {
-        bounded("get_option", HOST_READ_LIMIT, async move {
+        bounded("get_option", self.bound(HOST_READ_LIMIT), async move {
             self.data_ctx()
                 .allow_read(crate::capabilities::Capability::DbReadOptions)
                 .await?;
@@ -582,7 +645,7 @@ impl host::Host for HostCtx {
     }
 
     async fn fetch(&mut self, url: String) -> Result<String, String> {
-        bounded("fetch", HOST_NET_LIMIT, async move {
+        bounded("fetch", self.bound(HOST_NET_LIMIT), async move {
             // https only: `check_fetch` cannot parse anything else, and a
             // plaintext request from inside the sandbox is never what an
             // operator meant to grant.
@@ -621,28 +684,28 @@ impl host::Host for HostCtx {
     }
 
     async fn kv_get(&mut self, key: String) -> Result<Option<String>, String> {
-        bounded("kv_get", HOST_READ_LIMIT, async move {
+        bounded("kv_get", self.bound(HOST_READ_LIMIT), async move {
             crate::hostdata::kv_get(&self.data_ctx(), key).await
         })
         .await
     }
 
     async fn kv_set(&mut self, key: String, value: String) -> Result<(), String> {
-        bounded("kv_set", HOST_WRITE_LIMIT, async move {
+        bounded("kv_set", self.bound(HOST_WRITE_LIMIT), async move {
             crate::hostdata::kv_set(&self.data_ctx(), key, value).await
         })
         .await
     }
 
     async fn kv_delete(&mut self, key: String) -> Result<(), String> {
-        bounded("kv_delete", HOST_WRITE_LIMIT, async move {
+        bounded("kv_delete", self.bound(HOST_WRITE_LIMIT), async move {
             crate::hostdata::kv_delete(&self.data_ctx(), key).await
         })
         .await
     }
 
     async fn kv_list(&mut self, prefix: String, limit: u32) -> Result<Vec<String>, String> {
-        bounded("kv_list", HOST_READ_LIMIT, async move {
+        bounded("kv_list", self.bound(HOST_READ_LIMIT), async move {
             crate::hostdata::kv_list(&self.data_ctx(), prefix, limit).await
         })
         .await
@@ -653,7 +716,7 @@ impl host::Host for HostCtx {
         post_id: u64,
         limit: u32,
     ) -> Result<Vec<host::CommentSummary>, String> {
-        bounded("list_comments", HOST_READ_LIMIT, async move {
+        bounded("list_comments", self.bound(HOST_READ_LIMIT), async move {
             let rows = crate::hostdata::list_comments(&self.data_ctx(), post_id, limit).await?;
             Ok(rows
                 .into_iter()
@@ -670,7 +733,7 @@ impl host::Host for HostCtx {
     }
 
     async fn create_post(&mut self, input: host::NewPost) -> Result<u64, String> {
-        bounded("create_post", HOST_WRITE_LIMIT, async move {
+        bounded("create_post", self.bound(HOST_WRITE_LIMIT), async move {
             crate::hostdata::create_post(
                 &self.data_ctx(),
                 crate::hostdata::NewPost {
@@ -688,7 +751,7 @@ impl host::Host for HostCtx {
     }
 
     async fn update_post(&mut self, id: u64, patch: host::PostPatch) -> Result<(), String> {
-        bounded("update_post", HOST_WRITE_LIMIT, async move {
+        bounded("update_post", self.bound(HOST_WRITE_LIMIT), async move {
             crate::hostdata::update_post(
                 &self.data_ctx(),
                 id,
@@ -705,7 +768,7 @@ impl host::Host for HostCtx {
     }
 
     async fn current_viewer(&mut self) -> Result<Option<host::Viewer>, String> {
-        bounded("current_viewer", HOST_READ_LIMIT, async move {
+        bounded("current_viewer", self.bound(HOST_READ_LIMIT), async move {
             if self
                 .broker
                 .check_capability(self.plugin_id, &crate::capabilities::Capability::ViewerRead)
@@ -724,7 +787,7 @@ impl host::Host for HostCtx {
     }
 
     async fn get_post_meta(&mut self, post_id: u64, key: String) -> Result<Option<String>, String> {
-        bounded("get_post_meta", HOST_READ_LIMIT, async move {
+        bounded("get_post_meta", self.bound(HOST_READ_LIMIT), async move {
             crate::hostdata::get_post_meta(&self.data_ctx(), &self.plugin_name, post_id, key).await
         })
         .await
@@ -736,12 +799,16 @@ impl host::Host for HostCtx {
         key: String,
         value: String,
     ) -> Result<(), String> {
-        crate::hostdata::set_post_meta(&self.data_ctx(), &self.plugin_name, post_id, key, value)
-            .await
+        // One statement at the end, so a cut at the bound leaves nothing half-written.
+        bounded("set_post_meta", self.bound(HOST_WRITE_LIMIT), async move {
+            crate::hostdata::set_post_meta(&self.data_ctx(), &self.plugin_name, post_id, key, value)
+                .await
+        })
+        .await
     }
 
     async fn fetch_with(&mut self, req: host::FetchRequest) -> Result<host::FetchResponse, String> {
-        bounded("fetch_with", HOST_NET_LIMIT, async move {
+        bounded("fetch_with", self.bound(HOST_NET_LIMIT), async move {
             if !req.url.starts_with("https://") {
                 return Err(String::from("only https:// URLs may be fetched"));
             }
@@ -782,38 +849,39 @@ impl host::Host for HostCtx {
         .await
     }
 
+    // Not under `bounded`: `hostdata::put_entry`'s create path is several statements on their own connections
+    // (the post, `plugin_posts`, SEO, the managed row). Cut between the first and the last, the post exists with
+    // no managed row, and the guest's retry makes a second page at `<slug>-2` that no later sync updates or
+    // prunes. A slow one is still bounded by the pool's statement timeout and, once it returns, the wall ceiling.
     async fn put_entry(&mut self, input: host::EntryInput) -> Result<host::PutResult, String> {
-        bounded("put_entry", HOST_WRITE_LIMIT, async move {
-            let out = crate::hostdata::put_entry(
-                &self.data_ctx(),
-                crate::hostdata::EntryInput {
-                    post_type: input.post_type,
-                    key: input.key,
-                    parent_key: input.parent_key,
-                    slug: input.slug,
-                    title: input.title,
-                    excerpt: input.excerpt,
-                    blocks_json: input.blocks_json,
-                    position: input.position,
-                    status: input.status,
-                    terms: input.terms,
-                    fields_json: input.fields_json,
-                    seo_json: input.seo_json,
-                    source_hash: input.source_hash,
-                    edit_url: input.edit_url,
-                },
-            )
-            .await?;
-            Ok(host::PutResult {
-                id: out.id,
-                outcome: out.outcome,
-            })
+        let out = crate::hostdata::put_entry(
+            &self.data_ctx(),
+            crate::hostdata::EntryInput {
+                post_type: input.post_type,
+                key: input.key,
+                parent_key: input.parent_key,
+                slug: input.slug,
+                title: input.title,
+                excerpt: input.excerpt,
+                blocks_json: input.blocks_json,
+                position: input.position,
+                status: input.status,
+                terms: input.terms,
+                fields_json: input.fields_json,
+                seo_json: input.seo_json,
+                source_hash: input.source_hash,
+                edit_url: input.edit_url,
+            },
+        )
+        .await?;
+        Ok(host::PutResult {
+            id: out.id,
+            outcome: out.outcome,
         })
-        .await
     }
 
     async fn list_managed(&mut self, post_type: String) -> Result<Vec<host::ManagedEntry>, String> {
-        bounded("list_managed", HOST_READ_LIMIT, async move {
+        bounded("list_managed", self.bound(HOST_READ_LIMIT), async move {
             Ok(crate::hostdata::list_managed(&self.data_ctx(), post_type)
                 .await?
                 .into_iter()
@@ -828,7 +896,7 @@ impl host::Host for HostCtx {
     }
 
     async fn delete_entry(&mut self, key: String) -> Result<(), String> {
-        bounded("delete_entry", HOST_WRITE_LIMIT, async move {
+        bounded("delete_entry", self.bound(HOST_WRITE_LIMIT), async move {
             crate::hostdata::delete_entry(&self.data_ctx(), key).await
         })
         .await
@@ -841,25 +909,23 @@ impl host::Host for HostCtx {
     }
 
     async fn call_budget_ms(&mut self) -> u32 {
-        self.call_deadline.map_or(0, |deadline| {
-            u32::try_from(
-                deadline
-                    .saturating_duration_since(std::time::Instant::now())
-                    .as_millis(),
-            )
-            .unwrap_or(u32::MAX)
-        })
+        self.call_clock
+            .as_ref()
+            .and_then(|t| t.left(std::time::Instant::now()))
+            .map_or(0, |left| {
+                u32::try_from(left.as_millis()).unwrap_or(u32::MAX)
+            })
     }
 
     async fn send_mail(&mut self, to: String, subject: String, body: String) -> Result<(), String> {
-        bounded("send_mail", HOST_NET_LIMIT, async move {
+        bounded("send_mail", self.bound(HOST_NET_LIMIT), async move {
             crate::hostdata::send_mail(&self.data_ctx(), &self.plugin_name, to, subject, body).await
         })
         .await
     }
 
     async fn ai_complete(&mut self, system: String, user: String) -> Result<String, String> {
-        bounded("ai_complete", HOST_NET_LIMIT, async move {
+        bounded("ai_complete", self.bound(HOST_NET_LIMIT), async move {
             // Refusals that need no grant come first, so they spend no quota.
             if self.ai_window == AiWindow::Forbidden {
                 return Err(String::from(
@@ -1150,7 +1216,9 @@ impl WasmtimeHost {
 
     /// Moves the plugin's `degraded` mark `by` into the past, as if that much time had passed since the trap;
     /// `false` when there is no mark (or the clock cannot go back that far). For tests that need the strike window
-    /// to pass without sleeping through it, so a slow machine cannot run out of the window by accident.
+    /// to pass without sleeping through it, so a slow machine cannot run out of the window by accident. Built only
+    /// for tests (the crate's own and, through the `testing` feature, its integration tests), never in a release.
+    #[cfg(any(test, feature = "testing"))]
     #[doc(hidden)]
     pub fn backdate_degrade_mark(&self, plugin_id: i64, by: Duration) -> bool {
         let mut all = self
@@ -1295,10 +1363,7 @@ impl WasmtimeHost {
                 fetch: self.fetch.read().ok().and_then(|g| g.clone()),
                 viewer: env.viewer.clone(),
                 ai_window: AiWindow::Unbounded,
-                call_deadline: Some(
-                    std::time::Instant::now()
-                        + std::time::Duration::from_millis(EPOCH_TICK_MILLIS.saturating_mul(ticks)),
-                ),
+                call_clock: None,
                 budget: env.budget,
             },
         );
@@ -1311,7 +1376,8 @@ impl WasmtimeHost {
                 .unwrap_or_else(|| unreachable!("limits set at instantiation"))
         });
         store.set_epoch_deadline(ticks);
-        charge_guest_time_only(&mut store, ticks, env.budget);
+        let timer = charge_guest_time_only(&mut store, ticks, env.budget);
+        store.data_mut().call_clock = Some(timer);
         store
     }
 
@@ -2268,6 +2334,7 @@ mod guest_time_tests {
             started,
             in_host,
             host_since,
+            depth: u32::from(host_since.is_some()),
         }
     }
 
@@ -2350,5 +2417,81 @@ mod host_call_bound_tests {
         // An extended task's ceiling is its guest budget + 60 s; one import never takes all of it.
         assert!(HOST_NET_LIMIT < host_wait_allowance(TaskBudget::Extended));
         assert!(HOST_READ_LIMIT < HOST_WRITE_LIMIT && HOST_WRITE_LIMIT < HOST_NET_LIMIT);
+    }
+}
+
+#[cfg(test)]
+mod call_hook_tests {
+    //! The call hook on a real store: wasmtime brackets the epoch check (`new_epoch`) in the same host-call hooks
+    //! as an import, and the check runs inside an import that calls back into the guest (a reply lowered through
+    //! `cabi_realloc`). A core module stands in for the component: its import sleeps past the deadline and then
+    //! calls the guest's `realloc`, whose entry check is where the deadline comes due.
+    use super::{charge_guest_time_only, TaskBudget, EPOCH_TICK_MILLIS};
+    use std::time::Duration;
+    use wasmtime::{Caller, Config, Engine, Linker, Module, Store, Trap};
+
+    const GUEST: &str = r#"(module
+        (import "host" "slow" (func $slow))
+        (func (export "realloc") (result i32) i32.const 0)
+        (func (export "run") call $slow)
+        (func (export "spin") (loop br 0)))"#;
+
+    /// Runs `export` with a guest budget of 4 ticks (200 ms) while a thread ticks the epoch.
+    fn call(export: &str) -> wasmtime::Result<()> {
+        let mut config = Config::new();
+        config.epoch_interruption(true);
+        let engine = Engine::new(&config)?;
+        let module = Module::new(&engine, GUEST)?;
+        let mut linker = Linker::new(&engine);
+        linker.func_wrap(
+            "host",
+            "slow",
+            |mut caller: Caller<'_, ()>| -> wasmtime::Result<()> {
+                // A slow database read, longer than the guest's whole budget, then the reply's lowering.
+                std::thread::sleep(Duration::from_millis(500));
+                let realloc = caller
+                    .get_export("realloc")
+                    .and_then(wasmtime::Extern::into_func)
+                    .ok_or_else(|| wasmtime::Error::msg("no realloc"))?
+                    .typed::<(), i32>(&caller)?;
+                realloc.call(&mut caller, ())?;
+                Ok(())
+            },
+        )?;
+        let mut store = Store::new(&engine, ());
+        let ticks = 4;
+        store.set_epoch_deadline(ticks);
+        charge_guest_time_only(&mut store, ticks, TaskBudget::Ordinary);
+        let instance = linker.instantiate(&mut store, &module)?;
+        let run = instance.get_typed_func::<(), ()>(&mut store, export)?;
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ticker = {
+            let (engine, done) = (engine.clone(), std::sync::Arc::clone(&done));
+            std::thread::spawn(move || {
+                while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(EPOCH_TICK_MILLIS));
+                    engine.increment_epoch();
+                }
+            })
+        };
+        let out = run.call(&mut store, ());
+        done.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = ticker.join();
+        out
+    }
+
+    #[test]
+    fn a_slow_import_that_lowers_a_reply_is_not_charged_to_the_guest() {
+        call("run").expect("the 500 ms in the import is host time, not the guest's 200 ms");
+    }
+
+    #[test]
+    fn a_guest_that_spins_is_still_interrupted() {
+        let err = call("spin").expect_err("a spinning guest runs out of its budget");
+        assert_eq!(
+            err.downcast_ref::<Trap>(),
+            Some(&Trap::Interrupt),
+            "{err:?}"
+        );
     }
 }
