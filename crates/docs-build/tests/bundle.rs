@@ -70,6 +70,7 @@ fn fixture(name: &str) -> (PathBuf, tool::Options) {
         latest: "1.2".into(),
         latest_label: "1.2 (latest)".into(),
         out: tmp.join("out"),
+        link_products: Vec::new(),
     };
     (tmp, options)
 }
@@ -131,7 +132,10 @@ fn a_small_tree_gives_the_expected_bundle() {
 
     // The product's display name, not its path segment, titles the root and the nav.
     assert_eq!(read(dir.join("nav.json"))["title"], "Krishiv Engine 1.2");
-    assert_eq!(read(dir.join("pages/_root.json"))["title"], "Krishiv Engine 1.2");
+    assert_eq!(
+        read(dir.join("pages/_root.json"))["title"],
+        "Krishiv Engine 1.2"
+    );
 
     // Links point at the bundle's own pages, and only core block kinds are left.
     let overview = read(dir.join("pages/overview.json"));
@@ -159,9 +163,53 @@ fn a_small_tree_gives_the_expected_bundle() {
         assert!(dir.join(format!("pages/{path}.html")).is_file(), "{path}");
     }
     assert_eq!(read(dir.join("pages/guides/secret.json"))["noindex"], true);
+
+    // Meta around the body, and the page's own source at the commit.
+    assert_eq!(install["source"], "docs/guides/install.md");
+    assert!(install["edit_url"]
+        .as_str()
+        .unwrap()
+        .ends_with("/edit/v1.2.0/docs/guides/install.md"));
+    let crumbs: Vec<&str> = install["breadcrumbs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(crumbs, ["", "guides"]);
+    assert_eq!(install["pager"]["prev"]["path"], "guides");
+    assert!(install["last_updated"].is_string());
+    let md = std::fs::read_to_string(dir.join("pages/guides/install.md")).unwrap();
+    assert!(md.starts_with("---\ntitle: Install\n---\n"), "{md}");
     assert_eq!(
         read(options.out.join("engine/versions.json"))["versions"],
         json!([{ "version": "1.2", "slug": "1-2", "latest": true, "label": "1.2 (latest)" }])
     );
+    std::fs::remove_dir_all(tmp).unwrap();
+}
+
+#[test]
+fn a_broken_link_fails_the_build() {
+    let (tmp, mut options) = fixture("broken");
+    let repo = PathBuf::from(&options.repo);
+    std::fs::write(
+        repo.join("docs/guides/bad.md"),
+        "# Bad\n\n[gone](/docs/engine/1-2/nope) and [other](/docs/sarathi/x).\n",
+    )
+    .unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "bad"]);
+    git(&repo, &["tag", "-f", "v1.2.0"]);
+    let err = tool::build(&options).unwrap_err();
+    assert!(err.starts_with("broken links:\n"), "{err}");
+    assert!(err.contains("/docs/engine/1-2/nope is not a page"), "{err}");
+    assert!(
+        err.contains("/docs/sarathi/x links to docs of an unknown product"),
+        "{err}"
+    );
+    // An allowed product is not broken; the missing page still is.
+    options.link_products = vec!["sarathi".into()];
+    let err = tool::build(&options).unwrap_err();
+    assert!(!err.contains("sarathi"), "{err}");
     std::fs::remove_dir_all(tmp).unwrap();
 }

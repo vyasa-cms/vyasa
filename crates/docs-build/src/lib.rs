@@ -7,15 +7,18 @@
 //!
 //! ```text
 //! cargo run --release -p vyasa-docs-build -- --product engine --title 'Krishiv Engine' --repo DIR --folder docs --ref v0.3.0 \
-//!     --version 0.3 --repo-url https://github.com/OWNER/NAME --latest 0.3 --latest-label '0.3 (latest)' --out OUT
+//!     --version 0.3 --repo-url https://github.com/OWNER/NAME --latest 0.3 --latest-label '0.3 (latest)' --out OUT \
+//!     [--link-products platform,sarathi]
 //! ```
 //!
-//! Writes `OUT/PRODUCT/VERSION/{manifest.json,nav.json,pages/**.json}` and `OUT/PRODUCT/versions.json`. The same
+//! Writes `OUT/PRODUCT/VERSION/{manifest.json,nav.json,pages/**.{json,html,md}}` and `OUT/PRODUCT/versions.json`. The same
 //! source gives the same bytes: keys are sorted and nothing depends on the time or the machine.
 
+pub mod checks;
+pub mod meta;
 pub mod render;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -30,6 +33,9 @@ struct Local {
     raw: String,
     kv: BTreeMap<String, String>,
     entries: Vec<Entry>,
+    /// The commit's time: the importer's "today" (a page's last-updated date without one of its own), so the bundle
+    /// does not depend on the day it is built.
+    now_ms: u64,
 }
 
 fn git(dir: &str, args: &[&str]) -> Result<Vec<u8>, String> {
@@ -121,9 +127,7 @@ impl Env for Local {
         Err(format!("unexpected url {url}"))
     }
     fn now_ms(&self) -> u64 {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(0))
+        self.now_ms
     }
     fn kv_get(&mut self, key: &str) -> Result<Option<String>, String> {
         Ok(self.kv.get(key).cloned())
@@ -258,6 +262,8 @@ pub struct Options {
     pub latest_label: String,
     /// The output folder.
     pub out: PathBuf,
+    /// Other products this version's pages may link to (`/docs/<product>/...`); its own product always may.
+    pub link_products: Vec<String>,
 }
 
 /// Object keys in order, at every depth.
@@ -340,6 +346,11 @@ pub fn build(o: &Options) -> Result<usize, String> {
         ],
     )?;
     let commit = String::from_utf8_lossy(&commit).trim().to_owned();
+    let committed = git(&o.repo, &["show", "-s", "--format=%ct", &commit])?;
+    let committed: u64 = String::from_utf8_lossy(&committed)
+        .trim()
+        .parse()
+        .map_err(|e| format!("commit time of {commit}: {e}"))?;
     let settings = Settings::from_json(
         &json!({ "repo_url": o.repo_url, "branch": o.git_ref, "folder": "", "latest_version": o.latest,
                  "sections": format!("{}/{} = {} {} | {} @ {}", o.product, o.version, o.title, o.version, o.folder, o.git_ref) })
@@ -353,6 +364,7 @@ pub fn build(o: &Options) -> Result<usize, String> {
         raw: format!("https://raw.githubusercontent.com/{slug}"),
         kv: BTreeMap::new(),
         entries: Vec::new(),
+        now_ms: committed.saturating_mul(1000),
     };
     let budget = Budget {
         deadline_ms: u64::MAX,
@@ -404,11 +416,46 @@ pub fn build(o: &Options) -> Result<usize, String> {
     if pages.first().is_none_or(|p| !p.path.is_empty()) {
         return Err(format!("no pages under {} at {}", o.folder, o.git_ref));
     }
+    checks::paths(pages.iter().map(|p| p.path.as_str()))?;
+    let page_paths: BTreeSet<String> = pages.iter().map(|p| p.path.clone()).collect();
+    let mut products: BTreeSet<String> = o.link_products.iter().cloned().collect();
+    products.insert(o.product.clone());
+    let links = checks::Links {
+        base: &base,
+        pages: &page_paths,
+        products: &products,
+    };
+    let mut broken = Vec::new();
 
     let dir = o.out.join(&o.product).join(&version_slug);
     if dir.exists() {
         std::fs::remove_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
+    let title_of = |p: &Page| {
+        if p.path.is_empty() {
+            format!("{} {}", o.title, o.version)
+        } else {
+            p.entry.title.clone()
+        }
+    };
+    let nodes: Vec<meta::Node> = pages
+        .iter()
+        .map(|p| {
+            let fields: Value = serde_json::from_str(&p.entry.fields_json).unwrap_or_default();
+            meta::Node {
+                path: p.path.clone(),
+                parent: p.parent.clone(),
+                title: title_of(p),
+                url: url(&base, &p.path),
+                order: p.entry.position,
+                hide: p.hide,
+                cards: fields["cards"] == true,
+            }
+        })
+        .collect();
+    let order = meta::reading_order(&nodes);
+    // A page's source file in the repository, read back from its edit link (generated pages have none).
+    let edit_prefix = vyasa_docs::github::edit_url(&cfg.repo, &o.git_ref, "");
     let mut listed = Vec::new();
     for p in &pages {
         let blocks: Value = serde_json::from_str(&p.entry.blocks_json)
@@ -421,27 +468,47 @@ pub fn build(o: &Options) -> Result<usize, String> {
             flat.clear();
         }
         let seo: Value = serde_json::from_str(&p.entry.seo_json).unwrap_or_default();
-        let title = if p.path.is_empty() {
-            format!("{} {}", o.title, o.version)
-        } else {
-            p.entry.title.clone()
-        };
+        let title = title_of(p);
+        let rendered = render::render(&flat).map_err(|e| format!("{}: {e}", p.entry.key))?;
+        let stem = if p.path.is_empty() { "_root" } else { &p.path };
+        let source = p
+            .entry
+            .edit_url
+            .strip_prefix(&edit_prefix)
+            .filter(|s| !s.is_empty())
+            .map(percent_decode);
+        if let Some(source) = &source {
+            let md = git(
+                &o.repo,
+                &["cat-file", "blob", &format!("{commit}:{source}")],
+            )?;
+            let md = String::from_utf8(md).map_err(|e| format!("{source}: {e}"))?;
+            write(&dir.join(format!("pages/{stem}.md")), &md)?;
+        }
+        let edit_url = (!p.entry.edit_url.is_empty()).then_some(&p.entry.edit_url);
         // The root is "hidden" to the importer's sidebar, not to search engines.
         let noindex = seo["noindex"] == true;
         let body = bytes_of(json!({
             "path": p.path, "url": url(&base, &p.path), "parent": p.parent, "slug": p.entry.slug,
             "title": title, "excerpt": p.entry.excerpt, "order": p.entry.position, "hidden": p.hide,
             "noindex": noindex, "content": { "schema_version": 1, "blocks": flat },
+            "toc": rendered.toc, "breadcrumbs": meta::breadcrumbs(&nodes, &p.path),
+            "pager": meta::pager(&order, &p.path), "edit_url": edit_url, "source": source,
+            "last_updated": fields.get("last_updated"),
         }))?;
-        let stem = if p.path.is_empty() { "_root" } else { &p.path };
         let file = format!("pages/{stem}.json");
         listed.push(json!({
             "path": p.path, "url": url(&base, &p.path), "title": title, "parent": p.parent,
             "order": p.entry.position, "file": file, "sha256": hex(&Sha256::digest(body.as_bytes())),
         }));
         write(&dir.join(&file), &body)?;
-        let html = render::render(&flat).map_err(|e| format!("{}: {e}", p.entry.key))?;
-        write(&dir.join(format!("pages/{stem}.html")), &html)?;
+        write(&dir.join(format!("pages/{stem}.html")), &rendered.html)?;
+        if let Err(e) = links.check(&url(&base, &p.path), &rendered.html) {
+            broken.push(e);
+        }
+    }
+    if !broken.is_empty() {
+        return Err(format!("broken links:\n{}", broken.join("\n")));
     }
     warnings.sort();
     let label = if o.version == o.latest {
@@ -464,8 +531,33 @@ pub fn build(o: &Options) -> Result<usize, String> {
             json!({ "url": base, "title": format!("{} {}", o.title, o.version), "children": nav("", &pages, &base) }),
         )?,
     )?;
+    let (files, bytes) = du(&dir)?;
+    let nav_links = pages
+        .iter()
+        .filter(|p| !p.hide && !p.path.is_empty())
+        .count();
+    checks::sizes(files, bytes, nav_links)?;
     write_versions(o)?;
     Ok(pages.len())
+}
+
+/// Files and bytes below `dir`.
+fn du(dir: &Path) -> Result<(usize, u64), String> {
+    let err = |e: std::io::Error| format!("{}: {e}", dir.display());
+    let (mut files, mut bytes) = (0, 0);
+    for item in std::fs::read_dir(dir).map_err(err)? {
+        let item = item.map_err(err)?;
+        let kind = item.file_type().map_err(err)?;
+        if kind.is_dir() {
+            let (f, b) = du(&item.path())?;
+            files += f;
+            bytes += b;
+        } else {
+            files += 1;
+            bytes += item.metadata().map_err(err)?.len();
+        }
+    }
+    Ok((files, bytes))
 }
 
 /// `versions.json`: every version present in the product's folder, the latest first, then newest first.
@@ -537,6 +629,16 @@ pub fn options(args: &[String]) -> Result<Options, String> {
         latest: take("latest")?,
         latest_label: take("latest-label")?,
         out: PathBuf::from(take("out")?),
+        link_products: given
+            .remove("link-products")
+            .map(|v| {
+                v.split(',')
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty())
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default(),
     };
     match given.keys().next() {
         Some(extra) => Err(format!("unknown argument --{extra}")),

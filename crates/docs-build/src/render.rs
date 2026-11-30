@@ -7,7 +7,15 @@
 
 use serde_json::Value;
 use vyasa_core::{Block, BlockKind};
-use vyasa_themes::renderer::blocks::render_blocks;
+use vyasa_themes::renderer::blocks::{render_blocks, toc_from_blocks};
+
+/// A page's body HTML and its headings (`level`, `anchor`, `text`), in the renderer's own anchor numbering.
+pub struct Rendered {
+    /// The body HTML.
+    pub html: String,
+    /// The headings, level 2 to 6, in document order.
+    pub toc: Vec<Value>,
+}
 
 /// Finds a block the bundle cannot hold, at any depth: its path of kinds, for the error.
 fn refused(blocks: &[Block], trail: &str) -> Option<String> {
@@ -28,11 +36,11 @@ fn refused(blocks: &[Block], trail: &str) -> Option<String> {
     })
 }
 
-/// Renders flattened block JSON to body HTML.
+/// Renders flattened block JSON to body HTML and its contents list.
 ///
 /// # Errors
 /// A block that does not parse, a `timed` or plugin block, or a block the renderer refuses.
-pub fn render(blocks: &[Value]) -> Result<String, String> {
+pub fn render(blocks: &[Value]) -> Result<Rendered, String> {
     let blocks: Vec<Block> = blocks
         .iter()
         .map(|b| serde_json::from_value(b.clone()).map_err(|e| format!("block: {e}")))
@@ -40,7 +48,12 @@ pub fn render(blocks: &[Value]) -> Result<String, String> {
     if let Some(why) = refused(&blocks, "") {
         return Err(why);
     }
-    render_blocks(&blocks).map_err(|e| e.to_string())
+    let html = render_blocks(&blocks).map_err(|e| e.to_string())?;
+    let toc = toc_from_blocks(&blocks)
+        .into_iter()
+        .map(|t| serde_json::json!({ "level": t.level, "anchor": t.anchor, "text": t.text }))
+        .collect();
+    Ok(Rendered { html, toc })
 }
 
 #[cfg(test)]
@@ -50,21 +63,37 @@ mod tests {
 
     #[test]
     fn renders_core_blocks() {
-        let html = render(&[json!({ "kind": "paragraph", "attrs": { "text": "Hello" }, "children": [] })]);
-        assert!(html.is_ok_and(|h| h.contains("Hello")));
+        let html =
+            render(&[json!({ "kind": "paragraph", "attrs": { "text": "Hello" }, "children": [] })]);
+        assert!(html.is_ok_and(|h| h.html.contains("Hello") && h.toc.is_empty()));
+    }
+
+    #[test]
+    fn lists_headings_with_the_renderer_anchors() {
+        let h = |t: &str| json!({ "kind": "heading", "attrs": { "level": 2, "text": t }, "children": [] });
+        let r = render(&[h("One"), h("Two")])
+            .map(|r| r.toc)
+            .unwrap_or_default();
+        assert_eq!(r.len(), 2);
+        assert_eq!(
+            (r[1]["anchor"].as_str(), r[1]["text"].as_str()),
+            (Some("#vy-h-2"), Some("Two"))
+        );
     }
 
     #[test]
     fn refuses_a_nested_timed_block() {
         let timed = json!({ "kind": "timed", "attrs": { "until": "2030-01-01T00:00:00Z" }, "children": [] });
-        let callout = json!({ "kind": "callout", "attrs": { "tone": "info" }, "children": [timed] });
-        let err = render(&[callout]).err().unwrap_or_default();
+        let callout =
+            json!({ "kind": "callout", "attrs": { "tone": "info" }, "children": [timed] });
+        let err = render(&[callout]).map(|r| r.html).err().unwrap_or_default();
         assert!(err.starts_with("callout > timed:"), "{err}");
     }
 
     #[test]
     fn refuses_a_plugin_block() {
         let err = render(&[json!({ "kind": "docs/tabs", "attrs": {}, "children": [] })])
+            .map(|r| r.html)
             .err()
             .unwrap_or_default();
         assert!(err.starts_with("docs/tabs:"), "{err}");
