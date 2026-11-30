@@ -7,6 +7,8 @@ follows [semantic versioning](https://semver.org) as described in
 
 ## [Unreleased]
 
+## [0.4.7] - 2026-11-30
+
 ### Security
 - `curve25519-dalek` 5.0.0 -> 5.1.0 (RUSTSEC-2026-0620: wrong results from the AVX-512 backend; lockfile only).
 
