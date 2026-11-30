@@ -234,7 +234,7 @@ impl Acceptance for Explained {
     }
 
     fn accepts(&self, brief: &Brief, out: &HarnessOutput) -> bool {
-        match self.0.check(out) {
+        match self.0.check(brief, out) {
             Ok(()) => true,
             Err(why) => {
                 eprintln!("refused: brief {}: {why}", brief.id);

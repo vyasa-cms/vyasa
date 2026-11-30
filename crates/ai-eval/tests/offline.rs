@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 
 use sarathi_eval::brief::{write_brief_set, Brief, Split};
 use sarathi_eval::runner::{Harness as _, HarnessOutput};
-use sarathi_eval::structural::Structural;
+use sarathi_eval::structural::{Proposal, Structural};
 use serde_json::{json, Value};
 use vyasa_ai::agent::AgentStep;
 use vyasa_ai::harness::Harness;
@@ -214,6 +214,7 @@ fn brief(id: &str, context: &str, fault: Option<&str>) -> Brief {
         allowed_models: vec!["strong".into()],
         acceptance: "structural".into(),
         fault: fault.map(Into::into),
+        no_change_ok: false,
     }
 }
 
@@ -418,8 +419,97 @@ fn every_starter_passes_the_structural_check_before_any_edit() {
             valid_ops: 1,
             ..HarnessOutput::default()
         };
-        let checked = Structural::default().check(&out);
+        let checked = Structural::default().check(&brief("b", LAW, None), &out);
         assert!(checked.is_ok(), "{starter:?}: {checked:?}");
+    }
+}
+
+/// An agent that edits nothing and answers why, in the form each arm asks for.
+fn no_change_reply(body: &str) -> Value {
+    let why = "The home page already has a pricing table; nothing to change.";
+    let content = if is_old_arm(body) {
+        json!([{"type": "tool_use", "id": "t", "name": "emit_result",
+                "input": {"thought": "done", "tool": "done", "input": {}, "reply": why}}])
+    } else if !body.contains("toolu_plan") {
+        let plan = json!({"criteria": [{"id": "p", "text": "a pricing table", "kind": "look"}]});
+        json!([{"type": "tool_use", "id": "toolu_plan", "name": "plan", "input": plan}])
+    } else if !body.contains("toolu_look") {
+        json!([{"type": "tool_use", "id": "toolu_look", "name": "look", "input": {"path": "/"}}])
+    } else {
+        json!([{"type": "text", "text": why}])
+    };
+    let stop = if content[0]["type"] == "text" {
+        "end_turn"
+    } else {
+        "tool_use"
+    };
+    json!({"id": "msg", "type": "message", "role": "assistant", "model": "claude-test",
+           "content": content, "stop_reason": stop, "usage": usage()})
+}
+
+/// An agent that never finishes: on the old arm it calls `look` until the
+/// step cap; on Sarathi's it answers without the plan Sarathi asks for, until
+/// its step cap, so the run ends with Sarathi's stock reply.
+fn endless(body: &str) -> Value {
+    let (content, stop) = if is_old_arm(body) {
+        let step = json!({"thought": "again", "tool": "look", "input": {"path": "/"}, "reply": ""});
+        (
+            json!([{"type": "tool_use", "id": "t", "name": "emit_result", "input": step}]),
+            "tool_use",
+        )
+    } else {
+        (json!([{"type": "text", "text": "Looks fine."}]), "end_turn")
+    };
+    json!({"id": "msg", "type": "message", "role": "assistant", "model": "claude-test",
+           "content": content, "stop_reason": stop, "usage": usage()})
+}
+
+#[test]
+fn a_run_that_ran_out_gives_no_no_change_reason() {
+    for harness in [Harness::Vyasa, Harness::Sarathi] {
+        let (url, _) = stub_with(|_, body, _| endless(body).to_string());
+        let dir = scratch(&format!("ran-out-{harness:?}"));
+        let mut allowed = brief("no-change-02", LAW, None);
+        allowed.no_change_ok = true;
+        let out = arm(harness, &url, &dir)
+            .run(&allowed, "claude-test", 0)
+            .unwrap();
+        assert_eq!(out.total_ops, 0, "{harness:?}");
+        let p: Proposal = serde_json::from_str(&out.artifact).unwrap();
+        assert_eq!(p.no_change_reason, None, "{harness:?}");
+        assert!(
+            Structural::default().check(&allowed, &out).is_err(),
+            "{harness:?}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[test]
+fn a_run_without_an_operation_reports_its_reply_as_the_no_change_reason() {
+    for harness in [Harness::Vyasa, Harness::Sarathi] {
+        let (url, _) = stub_with(|_, body, _| no_change_reply(body).to_string());
+        let dir = scratch(&format!("no-change-{harness:?}"));
+        let mut allowed = brief("no-change-01", LAW, None);
+        allowed.no_change_ok = true;
+        let out = arm(harness, &url, &dir)
+            .run(&allowed, "claude-test", 0)
+            .unwrap();
+        assert_eq!((out.valid_ops, out.total_ops), (0, 0), "{harness:?}");
+        let p: Proposal = serde_json::from_str(&out.artifact).unwrap();
+        assert_eq!(
+            p.no_change_reason.as_deref(),
+            Some("The home page already has a pricing table; nothing to change."),
+            "{harness:?}"
+        );
+        let check = Structural::default();
+        assert!(check.check(&allowed, &out).is_ok(), "{harness:?}");
+        // The same answer on a brief that wants an edit is refused.
+        assert!(
+            check.check(&brief("plain-01", LAW, None), &out).is_err(),
+            "{harness:?}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
 
