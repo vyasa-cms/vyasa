@@ -23,7 +23,11 @@ pub struct TestServer {
     port: u16,
     child: Child,
     work_dir: PathBuf,
+    stderr: StderrTail,
 }
+
+/// The last lines the server wrote to stderr, filled by a reader thread.
+type StderrTail = Arc<Mutex<VecDeque<String>>>;
 
 /// Configures a [`TestServer`] before starting it.
 #[derive(Debug)]
@@ -108,6 +112,17 @@ impl Drop for TestServer {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        // A failing test shows what the server said: an assertion on the
+        // database or a response rarely says why on its own.
+        if std::thread::panicking() {
+            // Let the reader drain the pipe before reporting.
+            std::thread::sleep(Duration::from_millis(100));
+            eprintln!(
+                "server on {}, last stderr:\n{}",
+                self.base,
+                render(&self.stderr)
+            );
+        }
         let _ = std::fs::remove_dir_all(&self.work_dir);
     }
 }
@@ -193,12 +208,13 @@ impl TestServerBuilder {
             let outcome = self.attempt(port, deadline);
             drop(reservation.take());
             match outcome {
-                Attempt::Ready(child) => {
+                Attempt::Ready(child, stderr) => {
                     return TestServer {
                         base,
                         port,
                         child,
                         work_dir: self.work_dir,
+                        stderr,
                     }
                 }
                 Attempt::Exited(status, stderr)
@@ -273,7 +289,7 @@ impl TestServerBuilder {
                 return Attempt::Exited(status, render(&tail));
             }
             if connected {
-                return Attempt::Ready(child);
+                return Attempt::Ready(child, tail);
             }
             if Instant::now() > deadline {
                 let _ = child.kill();
@@ -287,7 +303,7 @@ impl TestServerBuilder {
 
 /// How one spawn of the server ended.
 enum Attempt {
-    Ready(Child),
+    Ready(Child, StderrTail),
     Exited(std::process::ExitStatus, String),
     TimedOut(String),
 }

@@ -826,3 +826,50 @@ async fn a_managed_entry_is_read_only_until_detached() {
     );
     assert_eq!(status, 200, "{body}");
 }
+
+#[tokio::test]
+async fn the_redirect_list_pages_and_says_the_total() {
+    let (db, server, a) = site().await;
+    let base = server.base();
+    for (i, from) in ["/old/a", "/old/b", "/old/c"].iter().enumerate() {
+        sqlx::query(
+            "INSERT INTO redirects (from_path, to_path, created_at)
+             VALUES ($1, '/new', now() - make_interval(mins => $2))",
+        )
+        .bind(from)
+        .bind(i32::try_from(i).unwrap())
+        .execute(db.pool())
+        .await
+        .unwrap();
+    }
+    let page = |q: &str| {
+        let resp = http(
+            ureq::get(&format!("{base}/api/v1/redirects{q}"))
+                .set("cookie", &a)
+                .call(),
+        );
+        let total = resp.header("x-total-count").map(str::to_owned);
+        let rows: Vec<String> = json_of(resp)
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["from_path"].as_str().unwrap().to_owned())
+            .collect();
+        (total, rows)
+    };
+    assert_eq!(
+        page(""),
+        (
+            Some("3".into()),
+            vec!["/old/a".into(), "/old/b".into(), "/old/c".into()]
+        )
+    );
+    assert_eq!(
+        page("?limit=2"),
+        (Some("3".into()), vec!["/old/a".into(), "/old/b".into()])
+    );
+    assert_eq!(
+        page("?limit=2&offset=2"),
+        (Some("3".into()), vec!["/old/c".into()])
+    );
+}
