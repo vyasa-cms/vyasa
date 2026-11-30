@@ -298,6 +298,14 @@ impl CallTimer {
         self.wall_ceiling
             .saturating_sub(now.saturating_duration_since(self.lock().started))
     }
+
+    /// An import's `limit`, capped to end [`HOST_CALL_MARGIN`] before the wall ceiling: the guest resumes with time
+    /// left to take the [`HOST_CALL_TIMEOUT`] error. Cut at the ceiling itself, the epoch check would stop the call
+    /// as the error is lowered into the guest, and the guest would never see it. Zero once the margin is all
+    /// that is left.
+    fn cap(&self, limit: Duration, now: std::time::Instant) -> Duration {
+        limit.min(self.wall_left(now).saturating_sub(HOST_CALL_MARGIN))
+    }
 }
 
 /// The longest one host import of each kind may take. A database or a remote that is slow for everyone (live,
@@ -313,25 +321,67 @@ const HOST_NET_LIMIT: Duration = Duration::from_secs(30);
 /// The error text a guest gets when a host import ran past its bound.
 pub const HOST_CALL_TIMEOUT: &str = "host-call-timeout";
 
-/// Runs one host import, giving up after `limit` with [`HOST_CALL_TIMEOUT`] (an `Err` to the guest, not a trap).
+/// How long before a call's wall ceiling a capped import gives up (see [`CallTimer::cap`]).
+const HOST_CALL_MARGIN: Duration = Duration::from_millis(500);
+
+/// One import's bound: its kind's `nominal` limit, and the `limit` it gets in this call (capped near the ceiling).
+#[derive(Debug, Clone, Copy)]
+struct Bound {
+    nominal: Duration,
+    limit: Duration,
+}
+
+impl From<Duration> for Bound {
+    fn from(limit: Duration) -> Self {
+        Self {
+            nominal: limit,
+            limit,
+        }
+    }
+}
+
+/// A bound as the guest reads it: whole seconds, or milliseconds below one second or off the second.
+fn bound_text(d: Duration) -> String {
+    if d >= Duration::from_secs(1) && d.subsec_millis() == 0 {
+        format!("{} s", d.as_secs())
+    } else {
+        format!("{} ms", d.as_millis())
+    }
+}
+
+/// Runs one host import, giving up after its bound with [`HOST_CALL_TIMEOUT`] (an `Err` to the guest, not a trap).
 /// The import's future is dropped at the bound: a database transaction in it rolls back, but a write whose commit
-/// was already sent may still have been applied, which the message says.
+/// was already sent may still have been applied, which the message says. A zero bound (the call is at its ceiling's
+/// margin) answers at once without starting the import.
 async fn bounded<T>(
     import: &'static str,
-    limit: Duration,
+    bound: impl Into<Bound>,
     call: impl std::future::Future<Output = Result<T, String>>,
 ) -> Result<T, String> {
+    let Bound { nominal, limit } = bound.into();
+    if limit.is_zero() {
+        tracing::warn!(
+            import,
+            nominal_ms = nominal.as_millis(),
+            "plugin host call not started: the call is out of time"
+        );
+        return Err(format!(
+            "{HOST_CALL_TIMEOUT}: {import} not started, the call is out of time"
+        ));
+    }
     if let Ok(out) = tokio::time::timeout(limit, call).await {
         return out;
     }
+    // A limit below the nominal one means the call was already near its ceiling, not that the import was slow.
     tracing::warn!(
         import,
         limit_ms = limit.as_millis(),
+        nominal_ms = nominal.as_millis(),
         "plugin host call timed out"
     );
     Err(format!(
-        "{HOST_CALL_TIMEOUT}: {import} took longer than {} s (a write may or may not have been applied)",
-        limit.as_secs()
+        "{HOST_CALL_TIMEOUT}: {import} took longer than {} (a write may or may not have been applied)",
+        bound_text(limit)
     ))
 }
 
@@ -464,12 +514,17 @@ impl HostCtx {
         self.budget == TaskBudget::Extended
     }
 
-    /// An import's bound, capped at what is left of the call's wall ceiling: an import that answered after the
-    /// ceiling would end in an `interrupt` trap as the guest resumes, so it gets [`HOST_CALL_TIMEOUT`] instead.
-    fn bound(&self, limit: Duration) -> Duration {
-        self.call_clock
-            .as_ref()
-            .map_or(limit, |t| limit.min(t.wall_left(std::time::Instant::now())))
+    /// An import's bound in this call: `limit`, capped to end [`HOST_CALL_MARGIN`] before the call's wall ceiling
+    /// ([`CallTimer::cap`]), so the guest gets [`HOST_CALL_TIMEOUT`] with time to handle it instead of an
+    /// `interrupt` trap as it resumes.
+    fn bound(&self, limit: Duration) -> Bound {
+        Bound {
+            nominal: limit,
+            limit: self
+                .call_clock
+                .as_ref()
+                .map_or(limit, |t| t.cap(limit, std::time::Instant::now())),
+        }
     }
 }
 
@@ -852,7 +907,8 @@ impl host::Host for HostCtx {
     // Not under `bounded`: `hostdata::put_entry`'s create path is several statements on their own connections
     // (the post, `plugin_posts`, SEO, the managed row). Cut between the first and the last, the post exists with
     // no managed row, and the guest's retry makes a second page at `<slug>-2` that no later sync updates or
-    // prunes. A slow one is still bounded by the pool's statement timeout and, once it returns, the wall ceiling.
+    // prunes. Nothing cuts a slow one: each statement waits at most the pool's acquire timeout for a connection,
+    // and the database sets no statement timeout, so it runs until it returns; the wall ceiling then stops the call.
     async fn put_entry(&mut self, input: host::EntryInput) -> Result<host::PutResult, String> {
         let out = crate::hostdata::put_entry(
             &self.data_ctx(),
@@ -2396,6 +2452,49 @@ mod host_call_bound_tests {
         let err = out.expect_err("a slow import must give up at its bound");
         assert!(err.starts_with(HOST_CALL_TIMEOUT), "{err}");
         assert!(err.contains("kv_get"), "{err}");
+        // A bound below one second reads in milliseconds, not "0 s".
+        assert!(err.contains("took longer than 20 ms"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_zero_bound_answers_at_once_without_starting_the_import() {
+        let started = std::sync::atomic::AtomicBool::new(false);
+        let out = bounded("kv_set", Duration::ZERO, async {
+            started.store(true, std::sync::atomic::Ordering::Relaxed);
+            Ok::<u32, String>(1)
+        })
+        .await;
+        let err = out.expect_err("no time is left for the import");
+        assert!(err.starts_with(HOST_CALL_TIMEOUT), "{err}");
+        assert!(err.contains("not started"), "{err}");
+        assert!(!started.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    /// Review f2923b3e9: an import capped at exactly the wall ceiling was cut there, and the epoch check then
+    /// stopped the call as the error was lowered into the guest. Capped HOST_CALL_MARGIN earlier, the guest
+    /// resumes with time left.
+    #[test]
+    fn an_import_cut_at_its_capped_bound_leaves_the_guest_time_to_take_the_error() {
+        let t = CallTimer::start(Duration::from_millis(200), Duration::from_secs(10));
+        let t0 = t.lock().started;
+        {
+            // The guest is inside an import from the start.
+            let mut c = t.lock();
+            c.host_since = Some(t0);
+            c.depth = 1;
+        }
+        let cut = t.cap(Duration::from_secs(30), t0);
+        assert_eq!(cut, Duration::from_millis(9_500));
+        // Where the import is cut, the call still has time: the guest gets the error, not an interrupt.
+        assert!(t.left(t0 + cut).is_some());
+        // At the ceiling itself it would not have.
+        assert!(t.left(t0 + Duration::from_secs(10)).is_none());
+        // A shorter bound is not changed, and inside the margin no import starts.
+        assert_eq!(t.cap(Duration::from_secs(5), t0), Duration::from_secs(5));
+        assert_eq!(
+            t.cap(Duration::from_secs(5), t0 + Duration::from_millis(9_600)),
+            Duration::ZERO
+        );
     }
 
     #[tokio::test]
