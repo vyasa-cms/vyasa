@@ -6,7 +6,7 @@
 //! kinds are rewritten to core ones, so a site can serve the pages without the plugin.
 //!
 //! ```text
-//! cargo run --release -p vyasa-docs-build -- --product engine --title 'Krishiv Engine' --repo DIR --folder docs --ref v0.3.0 \
+//! cargo run --release -p vyasa-docs-build -- --product engine --title 'Acme Engine' --repo DIR --folder docs --ref v0.3.0 \
 //!     --version 0.3 --repo-url https://github.com/OWNER/NAME --latest 0.3 --latest-label '0.3 (latest)' --out OUT \
 //!     [--link-products platform,sarathi]
 //! ```
@@ -245,7 +245,7 @@ pub const FORMAT: &str = "vyasa-docs-bundle/2";
 pub struct Options {
     /// The product, the first path segment below `/docs` (`engine`).
     pub product: String,
-    /// The product's display name (`Krishiv Engine`): the root page, nav, manifest and sections line show
+    /// The product's display name (`Acme Engine`): the root page, nav, manifest and sections line show
     /// `<title> <version>`.
     pub title: String,
     /// The local checkout the docs are read from.

@@ -8,7 +8,7 @@ inputs:
     description: The product, the path segment below /docs (engine)
     required: true
   title:
-    description: The product's display name (Krishiv Engine)
+    description: The product's display name (Acme Engine)
     required: true
   folder:
     description: The docs folder in the repository

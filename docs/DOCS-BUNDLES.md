@@ -8,8 +8,8 @@ vyasa-internal `specs/2026-11-30-docs-bundles-design.md`.
 
 ```bash
 cargo run --manifest-path crates/docs-build/Cargo.toml -- \
-  --product engine --title "Krishiv Engine" \
-  --repo ../krishiv-engine --repo-url https://github.com/KrishivAI/krishiv-engine \
+  --product engine --title "Acme Engine" \
+  --repo ../acme-engine --repo-url https://github.com/example/acme-engine \
   --folder docs --ref v0.3.0 --version 0.3 --latest 0.3 --latest-label "0.3 (latest)" \
   --out out [--link-products platform,sarathi]
 ```

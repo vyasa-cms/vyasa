@@ -63,7 +63,7 @@ fn fixture(name: &str) -> (PathBuf, tool::Options) {
     git(&repo, &["tag", "v1.2.0"]);
     let options = tool::Options {
         product: "engine".into(),
-        title: "Krishiv Engine".into(),
+        title: "Acme Engine".into(),
         repo: repo.to_string_lossy().into_owned(),
         repo_url: "https://github.com/o/r".into(),
         folder: "docs".into(),
@@ -102,7 +102,7 @@ fn a_small_tree_gives_the_expected_bundle() {
     let manifest = read(dir.join("manifest.json"));
     assert_eq!(manifest["format"], "vyasa-docs-bundle/2");
     assert_eq!(manifest["page_count"], 5);
-    assert_eq!(manifest["title"], "Krishiv Engine");
+    assert_eq!(manifest["title"], "Acme Engine");
     assert_eq!(manifest["source"]["commit"].as_str().unwrap().len(), 40);
     let paths: Vec<&str> = manifest["pages"]
         .as_array()
@@ -133,10 +133,10 @@ fn a_small_tree_gives_the_expected_bundle() {
     );
 
     // The product's display name, not its path segment, titles the root and the nav.
-    assert_eq!(read(dir.join("nav.json"))["title"], "Krishiv Engine 1.2");
+    assert_eq!(read(dir.join("nav.json"))["title"], "Acme Engine 1.2");
     assert_eq!(
         read(dir.join("pages/_root.json"))["title"],
-        "Krishiv Engine 1.2"
+        "Acme Engine 1.2"
     );
 
     // Links point at the bundle's own pages, and only core block kinds are left.
