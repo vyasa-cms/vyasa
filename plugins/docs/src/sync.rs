@@ -771,14 +771,13 @@ pub fn run<E: Env>(
         }
         Err(e) => return Err(e),
     };
-    if held.is_some_and(|until| now < until) {
+    // A lease further ahead than one run can hold it was set before the clock stepped back: lapsed.
+    if held.is_some_and(|until| now < until && until <= now.saturating_add(LEASE_MS)) {
         cx.report.overlapped = true;
         return Ok(cx.report);
     }
-    match cx
-        .env
-        .kv_set(LEASE_KEY, &now.saturating_add(LEASE_MS).to_string())
-    {
+    let until = now.saturating_add(LEASE_MS);
+    match cx.env.kv_set(LEASE_KEY, &until.to_string()) {
         Ok(()) => {}
         Err(e) if e.starts_with(QUOTA_EXCEEDED) => {
             cx.report.throttled = true;
@@ -787,7 +786,13 @@ pub fn run<E: Env>(
         Err(e) => return Err(e),
     }
     let outcome = sync(&mut cx, hint_commit);
-    cx.env.kv_delete(LEASE_KEY);
+    // Before `until` no other run can have taken the lease, so it is given back without a read. A run that
+    // outlived it (stuck in a host call) gives it back only if it is still its own, not a newer run's.
+    if cx.env.now_ms() < until
+        || matches!(cx.env.kv_get(LEASE_KEY), Ok(Some(v)) if v == until.to_string())
+    {
+        cx.env.kv_delete(LEASE_KEY);
+    }
     match outcome {
         Ok(()) => {
             cx.report.finished = true;
@@ -1251,6 +1256,12 @@ fn sync<E: Env>(cx: &mut Ctx<E>, hint: Option<&str>) -> Result<(), Stop> {
                 source_hash: fallback_hash,
                 ..fallback
             };
+            // The refused put took time too: the simpler form starts only with room for it and the list's
+            // save, like any other write. Nothing is recorded before the stop; the next run is refused again
+            // and writes the simpler form with time to spare.
+            if cx.out_of_time() {
+                return Err(Stop::Budget);
+            }
             problems.set(key, &name, simpler, &refusal);
             problems.save(cx.env)?;
             match cx.timed(|env| env.put_entry(&fallback)) {
@@ -2184,6 +2195,8 @@ mod tests {
         delete_ms: u64,
         /// Milliseconds one `put_entry` takes (a write on a busy database).
         put_ms: u64,
+        /// A lease value another run sets while a `put_entry` is under way.
+        lease_on_put: Option<String>,
         /// Every `delete_entry` call, repeats included.
         deletes: u32,
     }
@@ -2398,6 +2411,9 @@ mod tests {
         fn put_entry(&mut self, e: &Entry) -> Result<Put, String> {
             let mut f = self.0.borrow_mut();
             f.now += f.put_ms;
+            if let Some(lease) = f.lease_on_put.take() {
+                f.kv.borrow_mut().insert(LEASE_KEY.into(), lease);
+            }
             if f.refusing_writes.get() && f.quota_after_put.is_some() {
                 return Err(QUOTA_EXCEEDED.to_owned());
             }
@@ -3594,6 +3610,93 @@ mod tests {
             }
             assert!(runs < 400, "the sync never finished");
         }
+    }
+
+    /// Review of 0.1.18: the simpler form's write after a refused put started without a clock check, so a slow
+    /// refused put inside the reserve was followed by a fallback put that could end past the host's limit.
+    #[test]
+    fn a_refused_put_inside_the_reserve_writes_no_simpler_form_until_the_next_run() {
+        let f = fake_with(repo_one());
+        f.borrow_mut().refuse_kinds = vec!["callout"];
+        let b = budget(&f);
+        assert!(run(&mut Wrap(&f), &cfg(), None, b).unwrap().finished);
+        // Only the refused page changes, and a write now takes 10 s.
+        {
+            let mut fk = f.borrow_mut();
+            let mut files = fk.commits[SHA1].clone();
+            files.insert(
+                "docs/guides/install.md".into(),
+                "# Install\n\n<Callout type=\"tip\">Faster.</Callout>".into(),
+            );
+            fk.commits.insert(SHA2.into(), files);
+            fk.head = SHA2.into();
+            fk.put_ms = 10_000;
+        }
+        let start = f.borrow().now;
+        // Room for the first put (nothing slow seen yet), none for two more 10 s calls after it.
+        let b = Budget {
+            deadline_ms: start + 25_000,
+            max_requests: 250,
+            max_writes: 500,
+        };
+        let r = run(&mut Wrap(&f), &cfg(), None, b).unwrap();
+        assert!(!r.finished, "{r:?}");
+        // One 10 s put (the refused one) and the requests at 1 ms each; a second put would be 20 s or more.
+        let took = f.borrow().now - start;
+        assert!(
+            (10_000..11_000).contains(&took),
+            "one put, the refused one: {took} ms"
+        );
+        let written = |f: &RefCell<Fake>| {
+            f.borrow().entries["main:guides/install.md"]
+                .0
+                .blocks_json
+                .contains("Faster.")
+        };
+        assert!(!written(&f), "no simpler form started inside the reserve");
+        // The next run has the time: refused again, and the simpler form is written.
+        f.borrow_mut().now += 60_000;
+        let b = budget(&f);
+        let r = run(&mut Wrap(&f), &cfg(), None, b).unwrap();
+        assert!(r.finished, "{r:?}");
+        assert!(written(&f));
+    }
+
+    /// A lease that lapsed while its run was stuck is given back only by its own run; and a lease further ahead
+    /// than a run holds one (the clock stepped back) counts as lapsed.
+    #[test]
+    fn the_lease_is_given_back_only_by_its_own_run_and_a_far_future_one_has_lapsed() {
+        let f = fake_with(repo_one());
+        let now = f.borrow().now;
+        f.borrow()
+            .kv
+            .borrow_mut()
+            .insert(LEASE_KEY.into(), (now + LEASE_MS + 60_000).to_string());
+        let b = budget(&f);
+        let r = run(&mut Wrap(&f), &cfg(), None, b).unwrap();
+        assert!(!r.overlapped && r.finished, "{r:?}");
+        assert!(!f.borrow().kv.borrow().contains_key(LEASE_KEY));
+        // A run whose own lease lapsed while it was stuck in a 200 s write (before host 0.4.7), while a newer
+        // run took the lease: the newer run's lease stays.
+        {
+            let mut fk = f.borrow_mut();
+            fk.now += 60_000;
+            fk.put_ms = 200_000;
+            let mut files = fk.commits[SHA1].clone();
+            files.insert("docs/intro.md".into(), "# Intro\n\nChanged.\n".into());
+            fk.commits.insert(SHA2.into(), files);
+            fk.head = SHA2.into();
+        }
+        let newer = (f.borrow().now + 200_000 + LEASE_MS).to_string();
+        f.borrow_mut().lease_on_put = Some(newer.clone());
+        let b = budget(&f);
+        let r = run(&mut Wrap(&f), &cfg(), None, b).unwrap();
+        assert!(r.created + r.updated == 1, "{r:?}");
+        assert_eq!(
+            f.borrow().kv.borrow().get(LEASE_KEY),
+            Some(&newer),
+            "a newer run's lease is not dropped"
+        );
     }
 
     /// Before host 0.4.7 the host starts the task every minute even while the last run is still in a host call;

@@ -1,8 +1,14 @@
 //! Test-only heap accounting: the peak number of bytes the current thread
 //! holds while a closure runs. The guest gets 64 MiB of linear memory
 //! (`HostLimits::max_memory_bytes`); a call that needs a large share of it
-//! traps out of memory in `cabi_realloc` (live, 2026-11-29). Native peaks
-//! overstate the guest's, since the test's fakes live in the same heap.
+//! traps out of memory in `cabi_realloc` (live, 2026-11-29).
+//!
+//! The number is live heap bytes on the 64-bit test host. It overstates the
+//! guest's (pointers are half the size in wasm32, and the test's fakes live
+//! in the same heap), but it leaves out dlmalloc's fragmentation and that
+//! linear memory never shrinks over an instance's life, so it is not a
+//! bound on `memory.grow`. The tests' margins (a run within 1/4 of the
+//! guest's memory, a render within 1/8) are there to cover that.
 //!
 //! Counted per thread, so tests running in parallel do not see each other.
 
@@ -46,10 +52,14 @@ unsafe impl GlobalAlloc for Counting {
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        add(new_size);
-        sub(layout.size());
         // SAFETY: the caller upholds `GlobalAlloc::realloc`'s contract.
-        unsafe { System.realloc(ptr, layout, new_size) }
+        let moved = unsafe { System.realloc(ptr, layout, new_size) };
+        // On failure the old block stays as it was: nothing to count.
+        if !moved.is_null() {
+            add(new_size);
+            sub(layout.size());
+        }
+        moved
     }
 }
 
