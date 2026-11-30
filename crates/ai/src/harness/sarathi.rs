@@ -84,6 +84,12 @@ pub struct SarathiModel {
     /// answers one JSON step at a time, with the tools described in the
     /// system prompt. Registry models use native tools.
     pub native_tools: bool,
+    /// Whether Sarathi's prompt cache is on (Anthropic only): a cache
+    /// breakpoint after the tools and system prompt, and automatic caching
+    /// of the conversation. On for Anthropic registry models since the
+    /// phase B measurement (PB1, 2026-11-30) passed; the OpenAI wire has no
+    /// cache markers.
+    pub prompt_cache: bool,
 }
 
 /// Never prints the key.
@@ -95,6 +101,7 @@ impl std::fmt::Debug for SarathiModel {
             .field("model", &self.model)
             .field("base_url", &self.base_url)
             .field("native_tools", &self.native_tools)
+            .field("prompt_cache", &self.prompt_cache)
             .finish_non_exhaustive()
     }
 }
@@ -103,14 +110,7 @@ impl SarathiModel {
     /// The run's model from a resolved registry row.
     #[must_use]
     pub fn from_resolved(m: &ResolvedModel) -> Self {
-        let wire = match m.provider {
-            ProviderId::Anthropic => Wire::Anthropic,
-            ProviderId::OpenAi
-            | ProviderId::OpenRouter
-            | ProviderId::Gemini
-            | ProviderId::Mistral
-            | ProviderId::Custom => Wire::OpenAi,
-        };
+        let wire = wire_of(m.provider);
         let max_tokens = m.row.settings["max_tokens"]
             .as_u64()
             .and_then(|n| u32::try_from(n).ok())
@@ -123,6 +123,7 @@ impl SarathiModel {
             api_key: m.api_key.clone(),
             max_tokens,
             native_tools: true,
+            prompt_cache: caches_prompt(wire),
         }
     }
 
@@ -156,6 +157,24 @@ impl SarathiModel {
         Chain::new(vec![Slot::new(self.provider, client, self.model.clone())])
             .map_err(|e| external(&e.to_string()))
     }
+}
+
+/// How Sarathi talks to a registry provider.
+const fn wire_of(provider: ProviderId) -> Wire {
+    match provider {
+        ProviderId::Anthropic => Wire::Anthropic,
+        ProviderId::OpenAi
+        | ProviderId::OpenRouter
+        | ProviderId::Gemini
+        | ProviderId::Mistral
+        | ProviderId::Custom => Wire::OpenAi,
+    }
+}
+
+/// Whether a registry model gets Sarathi's prompt cache: every Anthropic
+/// model (PB1 measured it on the strong and the cheap model alike).
+const fn caches_prompt(wire: Wire) -> bool {
+    matches!(wire, Wire::Anthropic)
 }
 
 /// Runs one agent on Sarathi against `model`.
@@ -208,8 +227,13 @@ pub async fn run_wrapped<W: WrapCaller>(
     let profile = model.profile();
     match model.wire {
         Wire::Anthropic => {
-            let caller = sarathi_core::anthropic::AnthropicCaller::new(chain, model.max_tokens)
+            let mut caller = sarathi_core::anthropic::AnthropicCaller::new(chain, model.max_tokens)
                 .map_err(|e| external(&e.detail))?;
+            if model.prompt_cache {
+                caller = caller
+                    .with_prompt_cache()
+                    .map_err(|e| external(&e.detail))?;
+            }
             let caller = wrap.wrap(caller);
             run_with(caller, profile, model.provider, sink, spec, toolbox, true).await
         }
@@ -1042,6 +1066,23 @@ mod tests {
     }
 
     #[test]
+    fn anthropic_registry_rows_get_the_prompt_cache() {
+        for provider in ProviderId::ALL {
+            let wire = wire_of(provider);
+            assert_eq!(
+                wire == Wire::Anthropic,
+                provider == ProviderId::Anthropic,
+                "{provider:?}"
+            );
+            assert_eq!(
+                caches_prompt(wire),
+                provider == ProviderId::Anthropic,
+                "{provider:?}"
+            );
+        }
+    }
+
+    #[test]
     fn registry_rows_map_to_sarathi_targets() {
         let model = |wire, base: &str| SarathiModel {
             provider: "p",
@@ -1051,6 +1092,7 @@ mod tests {
             api_key: "k".to_owned(),
             max_tokens: 1,
             native_tools: true,
+            prompt_cache: false,
         };
         let base = |t: Target| match t {
             Target::Provider { kind, base_url, .. } => (kind.as_str(), base_url),

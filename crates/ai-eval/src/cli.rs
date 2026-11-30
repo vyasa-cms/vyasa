@@ -10,10 +10,9 @@ use sarathi_eval::measure::{CostTolerance, Judging};
 use sarathi_eval::pass::{Pass, PassKind, Summary};
 use sarathi_eval::runner::{Acceptance, Harness as EvalHarness, HarnessError, HarnessOutput};
 use sarathi_eval::structural::Structural;
-use vyasa_ai::harness::Harness;
 use vyasa_core::ai_models::ProviderId;
 
-use crate::harness::{arm_label, check_briefs, Arm, Target};
+use crate::harness::{check_briefs, Arm, Target, HARNESSES};
 
 /// How to call the program.
 pub const USAGE: &str = "\
@@ -25,6 +24,8 @@ usage: ai-eval <smoke | tune ROUND | measure> --config FILE --briefs FILE
   --cost-tolerance T         measure, required: old-spread, a fraction such as 0.05, or none
                              (no old/new kill line: a row judged from report.json)
   --deviations N             measure: deviations from the plan, recorded in the report
+  --compare OLD,NEW          measure: the two harnesses the kill line compares (default old,new;
+                             harnesses: old, new, new-cache)
   --base-url PROVIDER=URL    anthropic, openai or gemini somewhere else
   --live                     call the providers. Without it nothing is called: the plan is printed
 Keys: VYASA_AI_ANTHROPIC_KEY, VYASA_AI_OPENAI_KEY, VYASA_AI_GEMINI_KEY, or the same name with _FILE
@@ -49,6 +50,10 @@ pub enum Command {
     Measure {
         /// The cost side of the kill line.
         cost: Cost,
+        /// The baseline harness the kill line judges against.
+        old: &'static str,
+        /// The harness it judges.
+        new: &'static str,
     },
 }
 
@@ -87,6 +92,26 @@ pub struct Options {
     pub live: bool,
     /// Base URLs by provider name.
     pub base_urls: BTreeMap<String, String>,
+}
+
+/// The two harnesses a measurement compares, `old,new` unless named.
+fn compare(text: Option<String>) -> Result<(&'static str, &'static str), String> {
+    let Some(text) = text else {
+        return Ok(("old", "new"));
+    };
+    let name = |n: &str| {
+        HARNESSES
+            .iter()
+            .map(|(name, ..)| *name)
+            .find(|name| *name == n)
+            .ok_or_else(|| format!("unknown harness `{n}` in --compare"))
+    };
+    let (old, new) = text.split_once(',').ok_or("--compare takes OLD,NEW")?;
+    let (old, new) = (name(old.trim())?, name(new.trim())?);
+    if old == new {
+        return Err(format!("--compare names `{old}` twice"));
+    }
+    Ok((old, new))
 }
 
 /// The measurement's cost tolerance: it has no default.
@@ -170,6 +195,7 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
             "--slot",
             "--cost-tolerance",
             "--deviations",
+            "--compare",
             "--base-url",
         ];
         if !known.contains(&flag.as_str()) {
@@ -198,9 +224,11 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
     let command = match (name.as_str(), round) {
         ("smoke", _) => Command::Smoke,
         ("tune", Some(round)) => Command::Tune { round },
-        ("measure", _) => Command::Measure {
-            cost: cost_tolerance(take("--cost-tolerance"))?,
-        },
+        ("measure", _) => {
+            let cost = cost_tolerance(take("--cost-tolerance"))?;
+            let (old, new) = compare(take("--compare"))?;
+            Command::Measure { cost, old, new }
+        }
         (other, _) => return Err(format!("unknown command `{other}`")),
     };
     let slot = take("--slot");
@@ -358,13 +386,14 @@ fn build_arms(
             .map(|to| target_of(&to).map(|(t, _)| (to, t)))
             .transpose()?;
         for name in &config.harnesses {
-            let harness = [Harness::Vyasa, Harness::Sarathi]
-                .into_iter()
-                .find(|h| arm_label(*h) == name)
-                .ok_or_else(|| format!("unknown harness `{name}`: `old` or `new`"))?;
+            let (_, harness, prompt_cache) = *HARNESSES
+                .iter()
+                .find(|(n, ..)| n == name)
+                .ok_or_else(|| format!("unknown harness `{name}`: `old`, `new` or `new-cache`"))?;
             let then = strong.as_ref().map(|(to, t)| {
                 Box::new(Arm {
                     harness,
+                    prompt_cache,
                     target: t.clone(),
                     slot: format!("{}-{to}", slot.slot),
                     artifacts: options.artifacts.join(pass),
@@ -375,6 +404,7 @@ fn build_arms(
                 name.clone(),
                 Arm {
                     harness,
+                    prompt_cache,
                     target: target.clone(),
                     slot: slot.slot.clone(),
                     artifacts: options.artifacts.join(pass),
@@ -400,9 +430,9 @@ pub fn execute(
     let config = RunConfig::from_json(&read(&options.config)?).map_err(|e| e.to_string())?;
     let briefs = parse_brief_set(&read(&options.briefs)?).map_err(|e| e.to_string())?;
     check_briefs(&briefs)?;
-    let judging = |cost| Judging {
-        old: arm_label(Harness::Vyasa),
-        new: arm_label(Harness::Sarathi),
+    let judging = |old, new, cost| Judging {
+        old,
+        new,
         strong_slot: STRONG,
         cost,
     };
@@ -420,12 +450,12 @@ pub fn execute(
             },
             format!("tune-{round}"),
         ),
-        Command::Measure { cost } => (
+        Command::Measure { cost, old, new } => (
             PassKind::Measure {
                 judging: match cost {
                     Cost::Unjudged => None,
-                    Cost::OldSpread => Some(judging(CostTolerance::OldSpread)),
-                    Cost::Fraction(f) => Some(judging(CostTolerance::Fraction(*f))),
+                    Cost::OldSpread => Some(judging(old, new, CostTolerance::OldSpread)),
+                    Cost::Fraction(f) => Some(judging(old, new, CostTolerance::Fraction(*f))),
                 },
             },
             "measure".to_owned(),
