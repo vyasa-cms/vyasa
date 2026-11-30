@@ -65,15 +65,12 @@ fn percent_decode(s: &str) -> String {
             .then(|| s.get(i + 1..i + 3))
             .flatten()
             .and_then(|h| u8::from_str_radix(h, 16).ok());
-        match hex {
-            Some(v) => {
-                out.push(v);
-                i += 3;
-            }
-            None => {
-                out.push(b[i]);
-                i += 1;
-            }
+        if let Some(v) = hex {
+            out.push(v);
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
         }
     }
     String::from_utf8_lossy(&out).into_owned()
@@ -159,12 +156,12 @@ impl Env for Local {
     }
 }
 
-fn paragraph(text: String) -> Value {
+fn paragraph(text: &str) -> Value {
     json!({ "kind": "paragraph", "attrs": { "text": text }, "children": [] })
 }
 
 fn label(text: &str) -> Value {
-    paragraph(format!(
+    paragraph(&format!(
         "<strong>{}</strong>",
         vyasa_docs::blocks::esc(text)
     ))
@@ -297,7 +294,12 @@ fn write(path: &Path, text: &str) -> Result<(), String> {
 }
 
 fn hex(b: &[u8]) -> String {
-    b.iter().map(|x| format!("{x:02x}")).collect()
+    use std::fmt::Write as _;
+    b.iter()
+        .fold(String::with_capacity(b.len() * 2), |mut s, x| {
+            let _ = write!(s, "{x:02x}");
+            s
+        })
 }
 
 /// A page of the version being built.
@@ -332,11 +334,17 @@ fn url(base: &str, path: &str) -> String {
     }
 }
 
-/// Builds one version's bundle and rewrites the product's `versions.json`. Returns the number of pages.
-///
-/// # Errors
-/// A git, import or file error.
-pub fn build(o: &Options) -> Result<usize, String> {
+/// What the importer made of the docs at the commit.
+struct Imported {
+    commit: String,
+    pages: Vec<Page>,
+    warnings: Vec<String>,
+    /// A page's edit link starts with this; the rest is its source path in the repository.
+    edit_prefix: String,
+}
+
+/// Runs the importer against the checkout and orders its entries into pages, the root first.
+fn import(o: &Options) -> Result<Imported, String> {
     let commit = git(
         &o.repo,
         &[
@@ -375,12 +383,10 @@ pub fn build(o: &Options) -> Result<usize, String> {
     if !report.finished {
         return Err(format!("the import did not finish: {report:?}"));
     }
-    let mut warnings = report.warnings.clone();
+    let warnings = report.warnings.clone();
 
     // The importer also makes the product's own root: a site builds that one from versions.json.
-    let version_slug = o.version.replace('.', "-");
     let root_key = format!("@section/{}/{}", o.product, o.version);
-    let base = format!("/{BASE}/{}/{version_slug}", o.product);
     let mut paths: BTreeMap<String, String> = BTreeMap::new();
     let mut pages: Vec<Page> = Vec::new();
     for entry in env.entries {
@@ -416,6 +422,82 @@ pub fn build(o: &Options) -> Result<usize, String> {
     if pages.first().is_none_or(|p| !p.path.is_empty()) {
         return Err(format!("no pages under {} at {}", o.folder, o.git_ref));
     }
+    let edit_prefix = vyasa_docs::github::edit_url(&cfg.repo, &o.git_ref, "");
+    Ok(Imported {
+        commit,
+        pages,
+        warnings,
+        edit_prefix,
+    })
+}
+
+/// The title a page shows: the root's is the product's with its version.
+fn title_of(o: &Options, p: &Page) -> String {
+    if p.path.is_empty() {
+        format!("{} {}", o.title, o.version)
+    } else {
+        p.entry.title.clone()
+    }
+}
+
+/// The pages as meta sees them.
+fn meta_nodes(o: &Options, pages: &[Page], base: &str) -> Vec<meta::Node> {
+    pages
+        .iter()
+        .map(|p| {
+            let fields: Value = serde_json::from_str(&p.entry.fields_json).unwrap_or_default();
+            meta::Node {
+                path: p.path.clone(),
+                parent: p.parent.clone(),
+                title: title_of(o, p),
+                url: url(base, &p.path),
+                order: p.entry.position,
+                hide: p.hide,
+                cards: fields["cards"] == true,
+            }
+        })
+        .collect()
+}
+
+/// Writes a page's source file at the commit to `to` and returns its path in the repository. The path is read back
+/// from the page's edit link; a generated page has none, and no source.
+fn write_source(
+    o: &Options,
+    commit: &str,
+    edit_prefix: &str,
+    entry: &Entry,
+    to: &Path,
+) -> Result<Option<String>, String> {
+    let Some(source) = entry
+        .edit_url
+        .strip_prefix(edit_prefix)
+        .filter(|s| !s.is_empty())
+        .map(percent_decode)
+    else {
+        return Ok(None);
+    };
+    let md = git(
+        &o.repo,
+        &["cat-file", "blob", &format!("{commit}:{source}")],
+    )?;
+    let md = String::from_utf8(md).map_err(|e| format!("{source}: {e}"))?;
+    write(to, &md)?;
+    Ok(Some(source))
+}
+
+/// Builds one version's bundle and rewrites the product's `versions.json`. Returns the number of pages.
+///
+/// # Errors
+/// A git, import or file error.
+pub fn build(o: &Options) -> Result<usize, String> {
+    let Imported {
+        commit,
+        pages,
+        mut warnings,
+        edit_prefix,
+    } = import(o)?;
+    let version_slug = o.version.replace('.', "-");
+    let base = format!("/{BASE}/{}/{version_slug}", o.product);
     checks::paths(pages.iter().map(|p| p.path.as_str()))?;
     let page_paths: BTreeSet<String> = pages.iter().map(|p| p.path.clone()).collect();
     let mut products: BTreeSet<String> = o.link_products.iter().cloned().collect();
@@ -431,31 +513,8 @@ pub fn build(o: &Options) -> Result<usize, String> {
     if dir.exists() {
         std::fs::remove_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
-    let title_of = |p: &Page| {
-        if p.path.is_empty() {
-            format!("{} {}", o.title, o.version)
-        } else {
-            p.entry.title.clone()
-        }
-    };
-    let nodes: Vec<meta::Node> = pages
-        .iter()
-        .map(|p| {
-            let fields: Value = serde_json::from_str(&p.entry.fields_json).unwrap_or_default();
-            meta::Node {
-                path: p.path.clone(),
-                parent: p.parent.clone(),
-                title: title_of(p),
-                url: url(&base, &p.path),
-                order: p.entry.position,
-                hide: p.hide,
-                cards: fields["cards"] == true,
-            }
-        })
-        .collect();
+    let nodes = meta_nodes(o, &pages, &base);
     let order = meta::reading_order(&nodes);
-    // A page's source file in the repository, read back from its edit link (generated pages have none).
-    let edit_prefix = vyasa_docs::github::edit_url(&cfg.repo, &o.git_ref, "");
     let mut listed = Vec::new();
     for p in &pages {
         let blocks: Value = serde_json::from_str(&p.entry.blocks_json)
@@ -468,23 +527,16 @@ pub fn build(o: &Options) -> Result<usize, String> {
             flat.clear();
         }
         let seo: Value = serde_json::from_str(&p.entry.seo_json).unwrap_or_default();
-        let title = title_of(p);
+        let title = title_of(o, p);
         let rendered = render::render(&flat).map_err(|e| format!("{}: {e}", p.entry.key))?;
         let stem = if p.path.is_empty() { "_root" } else { &p.path };
-        let source = p
-            .entry
-            .edit_url
-            .strip_prefix(&edit_prefix)
-            .filter(|s| !s.is_empty())
-            .map(percent_decode);
-        if let Some(source) = &source {
-            let md = git(
-                &o.repo,
-                &["cat-file", "blob", &format!("{commit}:{source}")],
-            )?;
-            let md = String::from_utf8(md).map_err(|e| format!("{source}: {e}"))?;
-            write(&dir.join(format!("pages/{stem}.md")), &md)?;
-        }
+        let source = write_source(
+            o,
+            &commit,
+            &edit_prefix,
+            &p.entry,
+            &dir.join(format!("pages/{stem}.md")),
+        )?;
         let edit_url = (!p.entry.edit_url.is_empty()).then_some(&p.entry.edit_url);
         // The root is "hidden" to the importer's sidebar, not to search engines.
         let noindex = seo["noindex"] == true;

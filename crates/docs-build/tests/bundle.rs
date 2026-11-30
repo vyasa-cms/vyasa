@@ -1,4 +1,5 @@
 //! `vyasa-docs-build`, built from a small git tree.
+#![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use vyasa_docs_build as tool;
 
@@ -116,8 +117,7 @@ fn a_small_tree_gives_the_expected_bundle() {
         let body = std::fs::read(dir.join(page["file"].as_str().unwrap())).unwrap();
         let sum: String = sha2::Sha256::digest(&body)
             .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
+            .fold(String::new(), |s, b| s + &format!("{b:02x}"));
         assert_eq!(page["sha256"], sum.as_str());
     }
 

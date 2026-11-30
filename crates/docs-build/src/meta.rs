@@ -76,11 +76,10 @@ pub fn pager(order: &[&Node], path: &str) -> Value {
 pub fn breadcrumbs(nodes: &[Node], path: &str) -> Vec<Value> {
     let by_path = |p: &str| nodes.iter().find(|n| n.path == p);
     let mut out = Vec::new();
-    let mut at = by_path(path).and_then(|n| n.parent.clone());
-    while let Some(p) = at {
-        let Some(n) = by_path(&p) else { break };
+    let mut at = by_path(path).and_then(|n| n.parent.as_deref());
+    while let Some(n) = at.and_then(by_path) {
         out.push(link(n));
-        at = n.parent.clone();
+        at = n.parent.as_deref();
     }
     out.reverse();
     out
