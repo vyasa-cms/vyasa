@@ -15,7 +15,7 @@ use vyasa_ai::agent::AgentStep;
 use vyasa_ai::harness::Harness;
 use vyasa_ai::theme_studio::StudioEyes;
 use vyasa_ai_eval::cli::{execute, parse, Command, Cost};
-use vyasa_ai_eval::harness::{check_briefs, Arm, Target};
+use vyasa_ai_eval::harness::{arm_label, check_briefs, Arm, Target};
 use vyasa_ai_eval::site::{count_ops, proposal, OfflineEyes, Starter};
 use vyasa_core::ai_models::ProviderId;
 
@@ -230,6 +230,7 @@ fn arm(harness: Harness, url: &str, artifacts: &Path) -> Arm {
         },
         slot: "strong".into(),
         artifacts: artifacts.into(),
+        then: None,
     }
 }
 
@@ -514,6 +515,62 @@ fn a_run_without_an_operation_reports_its_reply_as_the_no_change_reason() {
 }
 
 #[test]
+fn a_ladder_escalates_a_no_change_answer_and_keeps_both_rungs() {
+    // The cheap rung makes no edit (with a reason); at runtime that escalates,
+    // even on a brief that allows no change. The strong rung makes the edit.
+    for harness in [Harness::Vyasa, Harness::Sarathi] {
+        let (cheap_url, cheap_seen) = stub_with(|_, body, _| no_change_reply(body).to_string());
+        let (strong_url, strong_seen) = stub(usage());
+        let dir = scratch(&format!("ladder-{harness:?}"));
+        let mut first = arm(harness, &cheap_url, &dir);
+        first.target.model = "claude-cheap".into();
+        first.slot = "ladder".into();
+        let mut then = arm(harness, &strong_url, &dir);
+        then.slot = "ladder-strong".into();
+        first.then = Some(Box::new(then));
+        let mut allowed = brief("no-change-01", LAW, None);
+        allowed.no_change_ok = true;
+        let out = first.run(&allowed, "claude-cheap", 0).unwrap();
+        assert!(!cheap_seen.lock().unwrap().is_empty(), "{harness:?}");
+        assert!(!strong_seen.lock().unwrap().is_empty(), "{harness:?}");
+        assert!(out.valid_ops > 0, "{harness:?}: the strong rung's edit");
+        let e = out.escalation.as_deref().unwrap();
+        assert_eq!(e.model, "claude-test", "{harness:?}");
+        assert!(e.steps > 0 && e.usage.input_tokens > 0, "{harness:?}");
+        assert!(out.steps > 0 && out.usage.input_tokens > 0, "{harness:?}");
+        assert!(
+            Structural::default().check(&allowed, &out).is_ok(),
+            "{harness:?}"
+        );
+        // Each rung's output is saved apart.
+        let label = arm_label(harness);
+        for rung in ["ladder", "ladder-strong"] {
+            let saved = dir
+                .join(format!("{label}.{rung}"))
+                .join("no-change-01-0.json");
+            assert!(saved.exists(), "{harness:?}: {}", saved.display());
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[test]
+fn a_ladder_keeps_a_passing_cheap_rung_and_never_calls_the_strong_one() {
+    let (cheap_url, _) = stub(usage());
+    let (strong_url, strong_seen) = stub(usage());
+    let dir = scratch("ladder-kept");
+    let mut first = arm(Harness::Sarathi, &cheap_url, &dir);
+    first.target.model = "claude-cheap".into();
+    first.then = Some(Box::new(arm(Harness::Sarathi, &strong_url, &dir)));
+    let out = first
+        .run(&brief("plain-01", LAW, None), "claude-cheap", 0)
+        .unwrap();
+    assert!(out.escalation.is_none());
+    assert!(strong_seen.lock().unwrap().is_empty());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn a_removed_home_section_and_unreadable_text_are_seen() {
     let before = Starter::Blog.draft().unwrap();
     let mut after = before.clone();
@@ -585,6 +642,7 @@ fn the_measurement_states_its_cost_tolerance_first() {
     for (text, cost) in [
         ("old-spread", Cost::OldSpread),
         ("0.05", Cost::Fraction(0.05)),
+        ("none", Cost::Unjudged),
     ] {
         let mut args = measure.clone();
         args.extend(["--cost-tolerance".to_owned(), text.to_owned()]);

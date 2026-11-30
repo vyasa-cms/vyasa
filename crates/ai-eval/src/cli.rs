@@ -22,7 +22,8 @@ usage: ai-eval <smoke | tune ROUND | measure> --config FILE --briefs FILE
   --root DIR                 the pass records and reports; every record there counts towards the caps
   --artifacts DIR            each run's proposal and steps, outside --root
   --slot NAME                tune: the slot (default strong)
-  --cost-tolerance T         measure, required: old-spread, or a fraction such as 0.05
+  --cost-tolerance T         measure, required: old-spread, a fraction such as 0.05, or none
+                             (no old/new kill line: a row judged from report.json)
   --deviations N             measure: deviations from the plan, recorded in the report
   --base-url PROVIDER=URL    anthropic, openai or gemini somewhere else
   --live                     call the providers. Without it nothing is called: the plan is printed
@@ -58,6 +59,9 @@ pub enum Cost {
     OldSpread,
     /// A fixed fraction.
     Fraction(f64),
+    /// No old/new kill line: a measurement whose rule compares arms of one
+    /// harness (a ladder against the strong slot), applied to `report.json`.
+    Unjudged,
 }
 
 /// A parsed command line.
@@ -87,10 +91,14 @@ pub struct Options {
 
 /// The measurement's cost tolerance: it has no default.
 fn cost_tolerance(text: Option<String>) -> Result<Cost, String> {
-    let text = text
-        .ok_or("measure needs --cost-tolerance (old-spread or a fraction), fixed before the run")?;
+    let text = text.ok_or(
+        "measure needs --cost-tolerance (old-spread, a fraction or none), fixed before the run",
+    )?;
     if text == "old-spread" {
         return Ok(Cost::OldSpread);
+    }
+    if text == "none" {
+        return Ok(Cost::Unjudged);
     }
     text.parse::<f64>()
         .ok()
@@ -317,15 +325,15 @@ fn build_arms(
     pass: &str,
     env: &dyn Fn(&str) -> Option<String>,
 ) -> Result<Vec<(String, Arm)>, String> {
-    let mut arms = Vec::new();
-    for slot in &summary.slots {
+    let target_of = |name: &str| -> Result<(Target, Option<String>), String> {
         let Some(SlotConfig {
             native_tools,
             model,
+            escalate_to,
             ..
-        }) = config.slot(&slot.slot)
+        }) = config.slot(name)
         else {
-            return Err(format!("slot `{}` is not configured", slot.slot));
+            return Err(format!("slot `{name}` is not configured"));
         };
         let provider = provider_of(model)?;
         let target = Target {
@@ -339,11 +347,30 @@ fn build_arms(
             api_key: key_of(provider, env)?,
             native_tools: *native_tools,
         };
+        Ok((target, escalate_to.clone()))
+    };
+    let mut arms = Vec::new();
+    for slot in &summary.slots {
+        let (target, escalate_to) = target_of(&slot.slot)?;
+        // A ladder slot's strong rung: the slot it names (the configuration
+        // refuses a chain), saved apart from the cheap rung.
+        let strong = escalate_to
+            .map(|to| target_of(&to).map(|(t, _)| (to, t)))
+            .transpose()?;
         for name in &config.harnesses {
             let harness = [Harness::Vyasa, Harness::Sarathi]
                 .into_iter()
                 .find(|h| arm_label(*h) == name)
                 .ok_or_else(|| format!("unknown harness `{name}`: `old` or `new`"))?;
+            let then = strong.as_ref().map(|(to, t)| {
+                Box::new(Arm {
+                    harness,
+                    target: t.clone(),
+                    slot: format!("{}-{to}", slot.slot),
+                    artifacts: options.artifacts.join(pass),
+                    then: None,
+                })
+            });
             arms.push((
                 name.clone(),
                 Arm {
@@ -351,6 +378,7 @@ fn build_arms(
                     target: target.clone(),
                     slot: slot.slot.clone(),
                     artifacts: options.artifacts.join(pass),
+                    then,
                 },
             ));
         }
@@ -372,6 +400,12 @@ pub fn execute(
     let config = RunConfig::from_json(&read(&options.config)?).map_err(|e| e.to_string())?;
     let briefs = parse_brief_set(&read(&options.briefs)?).map_err(|e| e.to_string())?;
     check_briefs(&briefs)?;
+    let judging = |cost| Judging {
+        old: arm_label(Harness::Vyasa),
+        new: arm_label(Harness::Sarathi),
+        strong_slot: STRONG,
+        cost,
+    };
     let (kind, pass_name) = match &options.command {
         Command::Smoke => (
             PassKind::Smoke {
@@ -388,14 +422,10 @@ pub fn execute(
         ),
         Command::Measure { cost } => (
             PassKind::Measure {
-                judging: Judging {
-                    old: arm_label(Harness::Vyasa),
-                    new: arm_label(Harness::Sarathi),
-                    strong_slot: STRONG,
-                    cost: match cost {
-                        Cost::OldSpread => CostTolerance::OldSpread,
-                        Cost::Fraction(f) => CostTolerance::Fraction(*f),
-                    },
+                judging: match cost {
+                    Cost::Unjudged => None,
+                    Cost::OldSpread => Some(judging(CostTolerance::OldSpread)),
+                    Cost::Fraction(f) => Some(judging(CostTolerance::Fraction(*f))),
                 },
             },
             "measure".to_owned(),
