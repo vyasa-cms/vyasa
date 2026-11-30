@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use sarathi_eval::brief::Brief;
+use sarathi_eval::ladder::{Ladder, RuntimeCheck};
 use sarathi_eval::runner::{Harness as EvalHarness, HarnessError, HarnessOutput};
 use serde_json::json;
 use vyasa_ai::agent::{AgentOutcome, AgentSpec};
@@ -70,6 +71,19 @@ pub struct Arm {
     pub slot: String,
     /// Where each run's output is saved for a person to read.
     pub artifacts: PathBuf,
+    /// The strong rung, when the slot is a ladder (`escalate_to`): the same
+    /// harness on the slot it names, run from the starter when this arm's
+    /// output fails the runtime check (Sarathi phase B, PB3).
+    pub then: Option<Box<Arm>>,
+}
+
+/// One rung of an arm, run on its own model.
+struct Rung<'a>(&'a Arm);
+
+impl EvalHarness for Rung<'_> {
+    fn run(&self, brief: &Brief, model: &str, run: u32) -> Result<HarnessOutput, HarnessError> {
+        self.0.run_rung(brief, model, run)
+    }
 }
 
 /// Refuses a brief set this crate cannot run as written: an unknown fault or
@@ -237,6 +251,27 @@ fn chain(t: &Target, probe: &Arc<Probe>) -> Result<FailoverProvider, String> {
 
 impl EvalHarness for Arm {
     fn run(&self, brief: &Brief, model: &str, run: u32) -> Result<HarnessOutput, HarnessError> {
+        match &self.then {
+            None => self.run_rung(brief, model, run),
+            Some(then) => Ladder {
+                first: &Rung(self),
+                then: &Rung(then),
+                then_model: then.target.model.clone(),
+                trigger: &RuntimeCheck::default(),
+            }
+            .run(brief, model, run),
+        }
+    }
+}
+
+impl Arm {
+    /// One run of this arm's own model, without escalation.
+    fn run_rung(
+        &self,
+        brief: &Brief,
+        model: &str,
+        run: u32,
+    ) -> Result<HarnessOutput, HarnessError> {
         if model != self.target.model {
             return Err(HarnessError::new(format!(
                 "this arm runs `{}`, not `{model}`",
@@ -275,6 +310,7 @@ impl EvalHarness for Arm {
             usage: sink.usage(),
             steps: sink.calls(),
             wall_ms,
+            escalation: None,
         };
         let failure = match &done.outcome {
             // The loop may have gone on past it; the cost is still unknown.
