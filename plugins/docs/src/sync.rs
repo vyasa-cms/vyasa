@@ -512,6 +512,11 @@ pub const REFUSED_KEY: &str = "sync/refused";
 /// more (the host may accept it now), and deletes the key once it has looked
 /// at the whole plan.
 pub const RETRY_SIMPLER_KEY: &str = "sync/retry-simpler";
+/// Pages whose full form the host refused at this version in a run that then
+/// stopped before their simpler form (no time left for it): the next run
+/// writes the simpler form first, so a slow refusal cannot stop every run at
+/// the same page.
+pub const SIMPLER_DUE_KEY: &str = "sync/simpler-due";
 /// Most refused entries remembered (16 hex characters each).
 const MAX_REFUSED: usize = 2_500;
 
@@ -560,6 +565,11 @@ impl Refused {
             self.note(digest);
         }
         known
+    }
+
+    /// Whether this entry is in the set, without keeping it for the next run.
+    fn knows(&self, digest: &str) -> bool {
+        self.before.contains(digest) || self.now.contains(digest)
     }
 
     /// Past [`MAX_REFUSED`] the rest are not remembered and are offered
@@ -655,6 +665,10 @@ pub const LEASE_KEY: &str = "sync/lease";
 
 /// How long a lease lasts: three times the host's one-minute task limit.
 pub const LEASE_MS: u64 = 180_000;
+
+/// How far ahead of this host's clock another host's lease may be and still
+/// hold: two hosts' clocks a few seconds apart do not make a lease look lapsed.
+const LEASE_SLACK_MS: u64 = 5_000;
 
 impl From<String> for Stop {
     fn from(s: String) -> Self {
@@ -771,8 +785,11 @@ pub fn run<E: Env>(
         }
         Err(e) => return Err(e),
     };
-    // A lease further ahead than one run can hold it was set before the clock stepped back: lapsed.
-    if held.is_some_and(|until| now < until && until <= now.saturating_add(LEASE_MS)) {
+    // A lease further ahead than one run can hold it (with a few seconds' slack for another host's clock) was set
+    // before the clock stepped back: lapsed.
+    if held
+        .is_some_and(|until| now < until && until <= now.saturating_add(LEASE_MS + LEASE_SLACK_MS))
+    {
         cx.report.overlapped = true;
         return Ok(cx.report);
     }
@@ -1092,6 +1109,8 @@ fn sync<E: Env>(cx: &mut Ctx<E>, hint: Option<&str>) -> Result<(), Stop> {
     let retry_stored = cx.env.kv_get(RETRY_SIMPLER_KEY)?;
     let retry = retry_stored.is_some();
     let mut retried = Refused::from_stored(RETRY_SIMPLER_KEY, retry_stored.as_deref());
+    let due_stored = cx.env.kv_get(SIMPLER_DUE_KEY)?;
+    let mut due = Refused::from_stored(SIMPLER_DUE_KEY, due_stored.as_deref());
     // Entries the site does not have after this run: their children are
     // refused too, so they are listed without being read or offered.
     let mut absent: BTreeSet<String> = BTreeSet::new();
@@ -1231,14 +1250,20 @@ fn sync<E: Env>(cx: &mut Ctx<E>, hint: Option<&str>) -> Result<(), Stop> {
             };
             // A page the host refuses is imported in a simpler form, or left
             // out, and listed; it never stops the rest of the sync.
-            let refusal = match cx.timed(|env| env.put_entry(&entry)) {
-                Ok(put) => {
-                    cx.report.count(put);
-                    problems.clear(key);
-                    continue;
+            // A run that was refused the full form at this version and stopped before the simpler one
+            // left it due: straight to the simpler form, or a slow refusal would stop every run here.
+            let refusal = if fallback.is_some() && due.knows(&digest) {
+                "refused at this version".to_owned()
+            } else {
+                match cx.timed(|env| env.put_entry(&entry)) {
+                    Ok(put) => {
+                        cx.report.count(put);
+                        problems.clear(key);
+                        continue;
+                    }
+                    Err(e) if is_refusal(&e) => e,
+                    Err(e) => return Err(e.into()),
                 }
-                Err(e) if is_refusal(&e) => e,
-                Err(e) => return Err(e.into()),
             };
             let Some(fallback) = fallback else {
                 refused.note(&digest);
@@ -1257,9 +1282,10 @@ fn sync<E: Env>(cx: &mut Ctx<E>, hint: Option<&str>) -> Result<(), Stop> {
                 ..fallback
             };
             // The refused put took time too: the simpler form starts only with room for it and the list's
-            // save, like any other write. Nothing is recorded before the stop; the next run is refused again
-            // and writes the simpler form with time to spare.
+            // save, like any other write. The page is left due, so the next run skips the full put and
+            // writes the simpler form first.
             if cx.out_of_time() {
+                due.note(&digest);
                 return Err(Stop::Budget);
             }
             problems.set(key, &name, simpler, &refusal);
@@ -1290,6 +1316,7 @@ fn sync<E: Env>(cx: &mut Ctx<E>, hint: Option<&str>) -> Result<(), Stop> {
     // that is not offered again is always named.
     if problems.save(cx.env).is_ok() {
         refused.save(cx.env, wrote.is_ok());
+        due.save(cx.env, wrote.is_ok());
         if retry && wrote.is_ok() {
             cx.env.kv_delete(RETRY_SIMPLER_KEY);
         } else if retry {
@@ -3660,6 +3687,54 @@ mod tests {
         let r = run(&mut Wrap(&f), &cfg(), None, b).unwrap();
         assert!(r.finished, "{r:?}");
         assert!(written(&f));
+    }
+
+    /// A refused put so slow that no run has room for the simpler form after it: the run that stops leaves the
+    /// page due, and the next run writes the simpler form without offering the full one again. Before, every run
+    /// was refused at the same page and stopped there, and the sync never finished.
+    #[test]
+    fn a_slow_refused_put_leaves_the_simpler_form_due_and_the_next_run_writes_it() {
+        let f = fake_with(repo_one());
+        f.borrow_mut().refuse_kinds = vec!["callout"];
+        let b = budget(&f);
+        assert!(run(&mut Wrap(&f), &cfg(), None, b).unwrap().finished);
+        {
+            let mut fk = f.borrow_mut();
+            let mut files = fk.commits[SHA1].clone();
+            files.insert(
+                "docs/guides/install.md".into(),
+                "# Install\n\n<Callout type=\"tip\">Faster.</Callout>".into(),
+            );
+            fk.commits.insert(SHA2.into(), files);
+            fk.head = SHA2.into();
+            fk.put_ms = 17_000;
+        }
+        // The host's 60 s task with its reserve: 48 s usable. A 17 s refused put leaves no room for two more.
+        let usable = |f: &RefCell<Fake>| Budget {
+            deadline_ms: f.borrow().now + usable_ms(60_000),
+            max_requests: 250,
+            max_writes: 500,
+        };
+        let written = |f: &RefCell<Fake>| {
+            f.borrow().entries["main:guides/install.md"]
+                .0
+                .blocks_json
+                .contains("Faster.")
+        };
+        let r = run(&mut Wrap(&f), &cfg(), None, usable(&f)).unwrap();
+        assert!(!r.finished, "{r:?}");
+        assert!(!written(&f));
+        assert!(f.borrow().kv.borrow().contains_key(SIMPLER_DUE_KEY));
+        // The next run skips the refused full put: one 17 s put, the simpler form, and the sync ends.
+        f.borrow_mut().now += 60_000;
+        let start = f.borrow().now;
+        let r = run(&mut Wrap(&f), &cfg(), None, usable(&f)).unwrap();
+        assert!(r.finished, "{r:?}");
+        assert!(written(&f));
+        let took = f.borrow().now - start;
+        assert!((17_000..18_000).contains(&took), "one put: {took} ms");
+        // Written in its simpler form, the page is no longer due.
+        assert!(!f.borrow().kv.borrow().contains_key(SIMPLER_DUE_KEY));
     }
 
     /// A lease that lapsed while its run was stuck is given back only by its own run; and a lease further ahead
