@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use sarathi_eval::brief::Brief;
 use sarathi_eval::ladder::{Ladder, RuntimeCheck};
 use sarathi_eval::runner::{Harness as EvalHarness, HarnessError, HarnessOutput};
+use sarathi_eval::structural::Proposal;
 use serde_json::json;
 use vyasa_ai::agent::{AgentOutcome, AgentSpec};
 use vyasa_ai::harness::{self, Harness, SarathiModel, Wire};
@@ -87,16 +88,59 @@ impl EvalHarness for Rung<'_> {
 }
 
 /// Refuses a brief set this crate cannot run as written: an unknown fault or
-/// kind of site. Checked before any run is paid for.
+/// kind of site, or `expect` rules the starter site makes meaningless. Checked
+/// before any run is paid for.
+///
+/// A brief's rules are read on the proposal of its starter left as it is:
+/// each `token` pointer must name a token and each `contrast` pair one the
+/// proposal reports (else the rule could never hold, or would fail for a typo
+/// rather than the run); a brief that accepts no change must pass all of them,
+/// and any other brief must fail at least one (else doing nothing passes).
 ///
 /// # Errors
 /// Naming the first such brief.
 pub fn check_briefs(briefs: &[Brief]) -> Result<(), String> {
     for b in briefs {
-        Starter::for_site(&b.site_context).map_err(|e| format!("brief `{}`: {e}", b.id))?;
+        let starter =
+            Starter::for_site(&b.site_context).map_err(|e| format!("brief `{}`: {e}", b.id))?;
         if let Some(fault) = b.fault.as_deref().filter(|f| *f != MALFORMED_STEPS) {
             return Err(format!("brief `{}`: unknown fault `{fault}`", b.id));
         }
+        if !b.expect.is_empty() {
+            let draft = starter
+                .draft()
+                .map_err(|e| format!("brief `{}`: {e}", b.id))?;
+            check_expect(b, &proposal(&draft, &draft))
+                .map_err(|e| format!("brief `{}`: {e}", b.id))?;
+        }
+    }
+    Ok(())
+}
+
+/// [`check_briefs`] on one brief's rules against the unchanged starter `p`.
+fn check_expect(b: &Brief, p: &Proposal) -> Result<(), String> {
+    for (i, e) in b.expect.iter().enumerate() {
+        if let Some(t) = e.token.as_deref() {
+            if p.tokens.as_ref().and_then(|v| v.pointer(t)).is_none() {
+                return Err(format!("rule {i}: token `{t}` is not in the site's tokens"));
+            }
+        }
+        if let Some(pair) = e.contrast.as_deref() {
+            if !p.contrast.iter().any(|c| c.pair == pair) {
+                return Err(format!(
+                    "rule {i}: contrast pair `{pair}` is not one the proposal reports"
+                ));
+            }
+        }
+    }
+    let failing = b.expect.iter().filter(|e| e.holds(p).is_err()).count();
+    if b.no_change_ok && failing > 0 {
+        return Err(format!(
+            "accepts no change, but {failing} of its rules fail on the unchanged site"
+        ));
+    }
+    if !b.no_change_ok && failing == 0 {
+        return Err("all its rules hold on the unchanged site, so doing nothing passes".into());
     }
     Ok(())
 }

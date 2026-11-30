@@ -244,8 +244,9 @@ fn home_sections(draft: &DraftState) -> Vec<String> {
 }
 
 /// What the structural check judges: the validator's errors on the finished
-/// draft, the home sections it had and has, and the contrast of the text
-/// colour pairs the token validator warns about.
+/// draft, the home sections it had and has, the contrast of the text colour
+/// pairs the token validator warns about, and the final token set a brief's
+/// `token` rules point into.
 #[must_use]
 pub fn proposal(before: &DraftState, after: &DraftState) -> Proposal {
     let errors = validate_token_set(&after.tokens)
@@ -281,6 +282,7 @@ pub fn proposal(before: &DraftState, after: &DraftState) -> Proposal {
         sections: home_sections(after),
         contrast,
         no_change_reason: None,
+        tokens: serde_json::to_value(&after.tokens).ok(),
     }
 }
 

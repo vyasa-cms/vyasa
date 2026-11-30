@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use sarathi_eval::brief::{write_brief_set, Brief, Split};
+use sarathi_eval::expect::Expect;
 use sarathi_eval::runner::{Harness as _, HarnessOutput};
 use sarathi_eval::structural::{Proposal, Structural};
 use serde_json::{json, Value};
@@ -215,6 +216,7 @@ fn brief(id: &str, context: &str, fault: Option<&str>) -> Brief {
         acceptance: "structural".into(),
         fault: fault.map(Into::into),
         no_change_ok: false,
+        expect: Vec::new(),
     }
 }
 
@@ -593,6 +595,82 @@ fn a_site_context_names_its_starter_and_an_unknown_one_is_refused() {
     assert!(check_briefs(&[bad.clone()]).is_ok());
     bad.fault = Some("fire".into());
     assert!(check_briefs(&[bad]).is_err());
+}
+
+#[test]
+fn a_proposal_carries_the_final_tokens() {
+    let before = Starter::for_site(LAW).unwrap().draft().unwrap();
+    let p = proposal(&before, &before);
+    let tokens = p.tokens.expect("tokens");
+    assert_eq!(tokens, serde_json::to_value(&before.tokens).unwrap());
+    assert!(
+        tokens.pointer("/colors/primary/light").is_some(),
+        "{tokens}"
+    );
+}
+
+/// A `token` rule on the law starter's light primary colour.
+fn primary(equals: bool) -> Expect {
+    let before = Starter::for_site(LAW).unwrap().draft().unwrap();
+    let value = proposal(&before, &before).tokens.unwrap()["colors"]["primary"]["light"].clone();
+    let mut e = Expect {
+        token: Some("/colors/primary/light".into()),
+        ..Expect::default()
+    };
+    if equals {
+        e.equals = Some(value);
+    } else {
+        e.none_of = Some(vec![value]);
+    }
+    e
+}
+
+#[test]
+fn a_change_brief_whose_rules_all_hold_on_the_starter_is_refused() {
+    let mut b = brief("x", LAW, None);
+    b.expect = vec![primary(true)];
+    let e = check_briefs(&[b.clone()]).unwrap_err();
+    assert!(e.contains("doing nothing passes"), "{e}");
+    b.expect.push(primary(false));
+    assert_eq!(check_briefs(&[b]), Ok(()));
+}
+
+#[test]
+fn a_no_change_brief_whose_rules_fail_on_the_starter_is_refused() {
+    let mut b = brief("x", LAW, None);
+    b.no_change_ok = true;
+    b.expect = vec![primary(true), primary(false)];
+    let e = check_briefs(&[b.clone()]).unwrap_err();
+    assert!(e.contains("1 of its rules fail"), "{e}");
+    b.expect.pop();
+    assert_eq!(check_briefs(&[b]), Ok(()));
+}
+
+#[test]
+fn a_rule_on_a_token_or_pair_the_site_lacks_is_refused() {
+    let mut b = brief("x", LAW, None);
+    b.expect = vec![
+        primary(false),
+        Expect {
+            token: Some("/colors/primry/light".into()),
+            equals: Some(json!("#000000")),
+            ..Expect::default()
+        },
+    ];
+    let e = check_briefs(&[b.clone()]).unwrap_err();
+    assert!(e.contains("rule 1: token `/colors/primry/light`"), "{e}");
+    b.expect[1] = Expect {
+        contrast: Some("light text on nothing".into()),
+        at_least: Some(4.into()),
+        ..Expect::default()
+    };
+    let e = check_briefs(&[b.clone()]).unwrap_err();
+    assert!(
+        e.contains("rule 1: contrast pair `light text on nothing`"),
+        "{e}"
+    );
+    b.expect[1].contrast = Some("light text on bg".into());
+    assert_eq!(check_briefs(&[b]), Ok(()));
 }
 
 #[test]
