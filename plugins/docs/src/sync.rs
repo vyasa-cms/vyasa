@@ -1149,6 +1149,13 @@ fn sync<E: Env>(cx: &mut Ctx<E>, hint: Option<&str>) -> Result<(), Stop> {
         for pe in &p.entries {
             let key = &pe.planned.key;
             let hash_basis = match &pe.source {
+                // A page of an unreleased version is `noindex`; the flag is
+                // in its hash, only where set, so releasing the version
+                // rewrites its pages without it (and every other page keeps
+                // the hash it had).
+                Source::Page(f) if cx.cfg.unreleased.contains(&pe.version) => {
+                    format!("{FORMAT}:{}:{sig}|unreleased", f.sha)
+                }
                 Source::Page(f) => format!("{FORMAT}:{}:{sig}", f.sha),
                 Source::Generated => {
                     let mut basis = generated_basis(pe, &p.entries, &infos);
@@ -4635,7 +4642,13 @@ mod tests {
         assert!(f.borrow().entries.contains_key("v:next:newer.md"));
         // `next` is released: its root and pages are written again without
         // `noindex` (the host then drops the key, as seo-json is the whole set).
+        // Saving the settings changes their signature, and `init` then marks
+        // the sync unfinished (guest.rs), so the same commits are planned again.
         c.unreleased.clear();
+        f.borrow()
+            .kv
+            .borrow_mut()
+            .insert("sync/complete".into(), "0".into());
         let b = budget(&f);
         let report = run(&mut Wrap(&f), &c, None, b).unwrap();
         assert!(report.finished, "{report:?}");
