@@ -9,6 +9,7 @@ pub mod audit;
 pub mod comments;
 pub mod content_fields;
 pub mod content_types;
+pub mod docs_bundles;
 pub mod managed;
 pub mod media;
 pub mod menus;
@@ -37,6 +38,7 @@ pub use content_fields::{ContentFieldRow, ContentFieldUpdate, ContentFieldsRepo,
 pub use content_types::{
     ContentTypeRow, ContentTypeUpdate, ContentTypesRepo, NewContentType, TypeDeletion,
 };
+pub use docs_bundles::{Activation, DocsBundleRow, DocsBundlesRepo, DocsChannelRow, NewDocsBundle};
 pub use managed::{ManagedInfoRow, ManagedRepo, ManagedRow};
 pub use media::{MediaFilter, MediaRepo, MediaStats, NewMedia};
 pub use menus::{MenuItemPatch, MenuItemRow, MenuRow, MenusRepo, NewMenuItem};
