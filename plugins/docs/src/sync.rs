@@ -23,6 +23,12 @@ use crate::plan::{self, Kind, Meta, PageInfo, Planned, Root};
 /// host that now repairs a wrong stored status (a draft root) then does so
 /// for entries whose source did not change.
 pub const FORMAT: &str = "f3";
+/// What a finished sync records as the importer that ran it: [`FORMAT`]
+/// plus a plan revision. Bump the revision when the plan changes for some
+/// entries only (0.1.19: the product root is `noindex`): an unchanged
+/// commit is planned again once, and only the entries whose hash changed
+/// are written, where a FORMAT bump rewrites every entry.
+pub const RUN_FORMAT: &str = "f3.1";
 /// Largest page the importer reads.
 pub const MAX_PAGE_BYTES: u64 = 512 * 1024;
 /// Page text kept between the scan and the write of one run.
@@ -841,7 +847,7 @@ fn sync<E: Env>(cx: &mut Ctx<E>, hint: Option<&str>) -> Result<(), Stop> {
     // Done means done by this importer: after an upgrade that
     // changes what pages are made of, the same commit syncs again.
     let done = cx.env.kv_get("sync/complete")?.as_deref() == Some("1")
-        && cx.env.kv_get("sync/format")?.as_deref() == Some(FORMAT);
+        && cx.env.kv_get("sync/format")?.as_deref() == Some(RUN_FORMAT);
     let mut heads: Vec<String> = Vec::new();
     let mut all_unchanged = true;
     for (i, r) in refs.iter().enumerate() {
@@ -1120,7 +1126,13 @@ fn sync<E: Env>(cx: &mut Ctx<E>, hint: Option<&str>) -> Result<(), Stop> {
             let hash_basis = match &pe.source {
                 Source::Page(f) => format!("{FORMAT}:{}:{sig}", f.sha),
                 Source::Generated => {
-                    format!("{FORMAT}:{}", generated_basis(pe, &p.entries, &infos))
+                    let mut basis = generated_basis(pe, &p.entries, &infos);
+                    // Only where it is set, so the hash of every other
+                    // generated entry stays as it was and is not rewritten.
+                    if generated_noindex(cx.cfg, pe) {
+                        basis.push_str("|noindex");
+                    }
+                    format!("{FORMAT}:{basis}")
                 }
             };
             let hash = hex(&Sha256::digest(hash_basis.as_bytes()));
@@ -1241,9 +1253,9 @@ fn sync<E: Env>(cx: &mut Ctx<E>, hint: Option<&str>) -> Result<(), Stop> {
                     // Without the overview it is a list of cards.
                     let fallback = overview
                         .is_some()
-                        .then(|| build_generated_entry(pe, &p, &hash, &infos, None));
+                        .then(|| build_generated_entry(cx.cfg, pe, &p, &hash, &infos, None));
                     (
-                        build_generated_entry(pe, &p, &hash, &infos, overview),
+                        build_generated_entry(cx.cfg, pe, &p, &hash, &infos, overview),
                         fallback,
                     )
                 }
@@ -1367,7 +1379,7 @@ fn sync<E: Env>(cx: &mut Ctx<E>, hint: Option<&str>) -> Result<(), Stop> {
         }
     }
     cx.env.kv_set("sync/complete", "1")?;
-    cx.env.kv_set("sync/format", FORMAT)?;
+    cx.env.kv_set("sync/format", RUN_FORMAT)?;
     cx.env
         .kv_set("sync/last-ok-ms", &cx.env.now_ms().to_string())?;
     Ok(())
@@ -1488,6 +1500,8 @@ struct PlannedEntry {
     version: String,
     kind_version_root: bool,
     kind_section_root: bool,
+    /// The generated `product` parent of `product/version` sections.
+    product_root: bool,
 }
 
 struct FullPlan {
@@ -1592,6 +1606,7 @@ fn make_plan(
                     version: version.clone(),
                     kind_version_root: false,
                     kind_section_root: true,
+                    product_root: true,
                 });
             }
         }
@@ -1613,6 +1628,7 @@ fn make_plan(
                 version: version.clone(),
                 kind_version_root: section.is_none(),
                 kind_section_root: section.is_some(),
+                product_root: false,
             });
         }
         let infos_for: Vec<PageInfo> = pages
@@ -1681,6 +1697,7 @@ fn make_plan(
                 version: version.clone(),
                 kind_version_root: false,
                 kind_section_root: false,
+                product_root: false,
             });
         }
     }
@@ -2081,7 +2098,17 @@ fn card_blocks(
 }
 
 /// `overview`: the blocks of the tree's top-level index page, when the root has one.
+/// A generated entry search engines are asked to skip: the product parent
+/// of `product/version` sections (`/docs/engine`, a near-empty page that
+/// only holds the versions), and any entry of an unreleased version, as its
+/// pages are. Version and section roots are `hide` too, but only to keep
+/// them out of the sidebar: they are landing pages and stay indexed.
+fn generated_noindex(cfg: &Config, pe: &PlannedEntry) -> bool {
+    pe.product_root || cfg.unreleased.contains(&pe.version)
+}
+
 fn build_generated_entry(
+    cfg: &Config,
     pe: &PlannedEntry,
     p: &FullPlan,
     hash: &str,
@@ -2117,7 +2144,11 @@ fn build_generated_entry(
             }
             f.to_string()
         },
-        seo_json: "{}".to_owned(),
+        seo_json: if generated_noindex(cfg, pe) {
+            r#"{"noindex":true}"#.to_owned()
+        } else {
+            "{}".to_owned()
+        },
         source_hash: hash.to_owned(),
         edit_url: String::new(),
     }
@@ -2636,7 +2667,7 @@ mod tests {
                 .borrow()
                 .get("sync/format")
                 .map(String::as_str),
-            Some(FORMAT)
+            Some(RUN_FORMAT)
         );
     }
 
@@ -4146,6 +4177,60 @@ mod tests {
         assert_eq!(calls.terms, ["doc-section:engine-0-2"]);
     }
 
+    /// The generated product parent (`/docs/engine`) is a near-empty page
+    /// kept out of the sidebar; it is kept out of the sitemap and search
+    /// too. The section root and its pages stay indexed, and a rerun of an
+    /// unchanged repository writes nothing (the flag is in the hash).
+    #[test]
+    fn the_generated_product_root_asks_search_engines_to_skip_it() {
+        let mut files = repo_one();
+        files.insert("api/index.md".into(), "# API\n".into());
+        files.insert("api/calls.md".into(), "# Calls\n".into());
+        let (f, c) = engine_section(files);
+        let b = budget(&f);
+        assert!(run(&mut Wrap(&f), &c, None, b).unwrap().finished);
+        {
+            let fk = f.borrow();
+            let noindex = |key: &str| fk.entries[key].0.seo_json.contains("\"noindex\":true");
+            assert!(noindex("@section/engine"));
+            assert!(!noindex("@section/engine/0.2"));
+            assert!(!noindex("s:engine/0.2:calls.md"));
+            assert!(!noindex("main:intro.md"));
+        }
+        let b = budget(&f);
+        let again = run(&mut Wrap(&f), &c, None, b).unwrap();
+        assert!(again.finished);
+        assert_eq!((again.created, again.updated), (0, 0), "{again:?}");
+    }
+
+    /// A site synced before generated entries carried the flag: its product
+    /// root is rewritten once with it; no other entry is.
+    #[test]
+    fn a_product_root_stored_without_the_flag_is_rewritten_once() {
+        let mut files = repo_one();
+        files.insert("api/index.md".into(), "# API\n".into());
+        files.insert("api/calls.md".into(), "# Calls\n".into());
+        let (f, c) = engine_section(files);
+        let b = budget(&f);
+        assert!(run(&mut Wrap(&f), &c, None, b).unwrap().finished);
+        {
+            // What an older plugin stored: the hash without `|noindex`.
+            let mut fk = f.borrow_mut();
+            let e = fk.entries.get_mut("@section/engine").unwrap();
+            e.0.seo_json = "{}".into();
+            e.1 = "an older hash".into();
+            // ... and the run marker it recorded, on the same commit.
+            fk.kv.borrow_mut().insert("sync/format".into(), FORMAT.into());
+        }
+        let b = budget(&f);
+        let again = run(&mut Wrap(&f), &c, None, b).unwrap();
+        assert_eq!((again.created, again.updated), (0, 1), "{again:?}");
+        assert!(f.borrow().entries["@section/engine"]
+            .0
+            .seo_json
+            .contains("\"noindex\":true"));
+    }
+
     fn engine_section(files: Files) -> (RefCell<Fake>, Config) {
         let f = fake_with(files);
         let mut c = cfg();
@@ -4401,6 +4486,17 @@ mod tests {
                     .contains("\"noindex\":true"),
                 "an unreleased version stays out of search engines"
             );
+            assert!(
+                fk.entries["@version/next"]
+                    .0
+                    .seo_json
+                    .contains("\"noindex\":true"),
+                "so does its generated version root"
+            );
+            assert!(!fk.entries["main:intro.md"]
+                .0
+                .seo_json
+                .contains("noindex"));
             assert!(
                 fk.entries.contains_key("v:next:new.md"),
                 "{:?}",

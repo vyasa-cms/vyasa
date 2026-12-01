@@ -6,6 +6,13 @@ use axum::response::{IntoResponse, Response};
 
 use crate::state::AppState;
 
+/// Whether a published entry is listed in the sitemap and the llms files:
+/// not password-protected, and not marked `noindex` (`seo_noindex` in its
+/// meta), the same rule the site's own search applies.
+fn advertised(p: &vyasa_db::content_models::PostRow) -> bool {
+    p.password_hash.is_none() && !crate::search_indexer::asks_noindex(&p.meta)
+}
+
 /// The site's absolute base URL.
 ///
 /// Both documents here are consumed by machines that follow the URLs they
@@ -87,8 +94,9 @@ pub async fn sitemap(State(state): State<AppState>, headers: HeaderMap) -> Respo
 
     for p in &rows {
         // A protected entry is `noindex` when fetched, so listing it only
-        // sends a crawler to a page that then refuses to be indexed.
-        if p.password_hash.is_some() {
+        // sends a crawler to a page that then refuses to be indexed; so is
+        // one that asks for it (a hidden docs page, an unreleased version).
+        if !advertised(p) {
             continue;
         }
         // The one permalink rule, not a second copy of it. The copy here
@@ -182,8 +190,10 @@ pub async fn llms_txt(State(state): State<AppState>, headers: HeaderMap) -> Resp
     let mut defs = crate::entry_fields::Definitions::default();
     for p in rows.iter().filter(|p| public_custom.opens(p.post_type)) {
         // Protected entries are password-gated on the HTML route and 404
-        // on the mirror; advertising them here would be a leak.
-        if p.password_hash.is_some() {
+        // on the mirror; advertising them here would be a leak. An entry
+        // that asks search engines to skip it is not offered to models
+        // either.
+        if !advertised(p) {
             continue;
         }
         let path = pattern.path_for(p);
@@ -257,7 +267,7 @@ pub async fn llms_full_txt(State(state): State<AppState>, headers: HeaderMap) ->
     }
     let public_custom = crate::policy::PublicTypes::load(&state.plugin_surface, &state.pool).await;
     for p in rows.iter().filter(|p| public_custom.opens(p.post_type)) {
-        if p.password_hash.is_some() {
+        if !advertised(p) {
             continue;
         }
         let doc: vyasa_core::BlockDocument = serde_json::from_value(p.content.clone())
