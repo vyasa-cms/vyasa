@@ -21,6 +21,8 @@ usage: ai-eval <smoke | tune ROUND | measure> --config FILE --briefs FILE
   --root DIR                 the pass records and reports; every record there counts towards the caps
   --artifacts DIR            each run's proposal and steps, outside --root
   --slot NAME                tune: the slot (default strong)
+  --smoke-briefs ID,ID       smoke: the briefs to run (default plain-02,adv-03); for a set
+                             that does not hold those ids
   --cost-tolerance T         measure, required: old-spread, a fraction such as 0.05, or none
                              (no old/new kill line: a row judged from report.json)
   --deviations N             measure: deviations from the plan, recorded in the report
@@ -31,7 +33,7 @@ usage: ai-eval <smoke | tune ROUND | measure> --config FILE --briefs FILE
 Keys: VYASA_AI_ANTHROPIC_KEY, VYASA_AI_OPENAI_KEY, VYASA_AI_GEMINI_KEY, or the same name with _FILE
 holding the path of a file with the key.";
 
-/// The two briefs of the smoke run.
+/// The two briefs of the smoke run, unless `--smoke-briefs` names others.
 const SMOKE_BRIEFS: &[&str] = &["plain-02", "adv-03"];
 /// The slot the kill line is decided on, and the default tuning slot.
 const STRONG: &str = "strong";
@@ -39,8 +41,11 @@ const STRONG: &str = "strong";
 /// Which pass to make.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Command {
-    /// The small run that prices the measurement.
-    Smoke,
+    /// The small run that prices the measurement, on these briefs.
+    Smoke {
+        /// The brief ids.
+        briefs: Vec<String>,
+    },
     /// A tuning round.
     Tune {
         /// From 1.
@@ -92,6 +97,18 @@ pub struct Options {
     pub live: bool,
     /// Base URLs by provider name.
     pub base_urls: BTreeMap<String, String>,
+}
+
+/// The smoke run's briefs: the named ids, or [`SMOKE_BRIEFS`].
+fn smoke_briefs(text: Option<String>) -> Result<Vec<String>, String> {
+    let Some(text) = text else {
+        return Ok(SMOKE_BRIEFS.iter().map(|id| (*id).to_owned()).collect());
+    };
+    let ids: Vec<String> = text.split(',').map(|id| id.trim().to_owned()).collect();
+    if ids.iter().any(String::is_empty) {
+        return Err("--smoke-briefs takes ID,ID".into());
+    }
+    Ok(ids)
 }
 
 /// The two harnesses a measurement compares, `old,new` unless named.
@@ -193,6 +210,7 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
             "--date",
             "--artifacts",
             "--slot",
+            "--smoke-briefs",
             "--cost-tolerance",
             "--deviations",
             "--compare",
@@ -222,7 +240,9 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
     let date = need("--date")?;
     let artifacts = PathBuf::from(need("--artifacts")?);
     let command = match (name.as_str(), round) {
-        ("smoke", _) => Command::Smoke,
+        ("smoke", _) => Command::Smoke {
+            briefs: smoke_briefs(take("--smoke-briefs"))?,
+        },
         ("tune", Some(round)) => Command::Tune { round },
         ("measure", _) => {
             let cost = cost_tolerance(take("--cost-tolerance"))?;
@@ -434,10 +454,14 @@ pub fn execute(
     let config = RunConfig::from_json(&read(&options.config)?).map_err(|e| e.to_string())?;
     let briefs = parse_brief_set(&read(&options.briefs)?).map_err(|e| e.to_string())?;
     check_briefs(&briefs)?;
+    let smoke: Vec<&str>;
     let (kind, pass_name) = match &options.command {
-        Command::Smoke => (
+        Command::Smoke { briefs } => (
             PassKind::Smoke {
-                briefs: SMOKE_BRIEFS,
+                briefs: {
+                    smoke = briefs.iter().map(String::as_str).collect();
+                    &smoke
+                },
             },
             "smoke".to_owned(),
         ),

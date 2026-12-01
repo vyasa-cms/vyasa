@@ -873,6 +873,42 @@ fn the_measurement_states_its_cost_tolerance_first() {
 }
 
 #[test]
+fn a_smoke_pass_runs_the_briefs_it_is_given() {
+    let dir = scratch("smoke-briefs");
+    let smoke = files(&dir, &["smoke"], "http://127.0.0.1:1/v1");
+    let briefs = |extra: &[&str]| {
+        let mut args = smoke.clone();
+        args.extend(extra.iter().map(|a| (*a).to_owned()));
+        parse(&args).map(|o| o.command)
+    };
+    let ids = |ids: &[&str]| Command::Smoke {
+        briefs: ids.iter().map(|id| (*id).to_owned()).collect(),
+    };
+    assert_eq!(briefs(&[]), Ok(ids(&["plain-02", "adv-03"])));
+    assert_eq!(
+        briefs(&["--smoke-briefs", "plain-02, needs-input-01"]),
+        Ok(ids(&["plain-02", "needs-input-01"]))
+    );
+    assert!(briefs(&["--smoke-briefs", "plain-02,,adv-03"]).is_err());
+    assert!(briefs(&["--smoke-briefs", ""]).is_err());
+    let mut tune = files(&dir, &["tune", "1"], "http://127.0.0.1:1/v1");
+    tune.extend(["--smoke-briefs".to_owned(), "plain-02".to_owned()]);
+    assert!(parse(&tune).unwrap_err().contains("not for"));
+
+    // Live: only the named brief runs, on both arms.
+    let (url, seen) = stub(usage());
+    let mut args = files(&dir, &["smoke"], &url);
+    args.extend(["--smoke-briefs", "plain-02", "--live"].map(str::to_owned));
+    execute(&parse(&args).unwrap(), &key, &mut Vec::new()).unwrap();
+    let seen = seen.lock().unwrap();
+    // One brief: three calls on Vyasa's loop, four behind Sarathi's gate.
+    assert_eq!(seen.iter().filter(|b| is_old_arm(b)).count(), 3);
+    assert_eq!(seen.iter().filter(|b| !is_old_arm(b)).count(), 4);
+    drop(seen);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn run_outputs_may_not_go_into_the_pass_root_and_flags_are_checked() {
     let dir = scratch("flags");
     let good = files(&dir, &["tune", "1"], "http://127.0.0.1:1/v1");
