@@ -877,7 +877,8 @@ async fn the_redirect_list_pages_and_says_the_total() {
 /// An entry that asks search engines to skip it (`seo_noindex`, set by the
 /// docs plugin on a hidden page, an unreleased version or the product root
 /// of its sections) is left out of both llms files, as it is left out of the
-/// site's own search. (The sitemap's rule is #149's.)
+/// site's own search; so is one whose canonical is another page (an older
+/// docs version), by the sitemap's rule. A self canonical stays listed.
 #[tokio::test]
 async fn a_noindex_entry_is_not_listed_in_the_llms_files() {
     let (db, server, a) = site().await;
@@ -886,6 +887,18 @@ async fn a_noindex_entry_is_not_listed_in_the_llms_files() {
     let skipped = post(base, &a, "guide", "Skipped guide", None);
     sqlx::query("UPDATE posts SET meta = COALESCE(meta, '{}'::jsonb) || '{\"seo_noindex\":true}'::jsonb WHERE id = $1")
         .bind(skipped.parse::<i64>().unwrap())
+        .execute(db.pool())
+        .await
+        .unwrap();
+    let older = post(base, &a, "guide", "Older guide", None);
+    sqlx::query("UPDATE posts SET meta = COALESCE(meta, '{}'::jsonb) || '{\"seo_canonical_path\":\"/guide/shown-guide\"}'::jsonb WHERE id = $1")
+        .bind(older.parse::<i64>().unwrap())
+        .execute(db.pool())
+        .await
+        .unwrap();
+    let selfc = post(base, &a, "guide", "Self guide", None);
+    sqlx::query("UPDATE posts SET meta = COALESCE(meta, '{}'::jsonb) || '{\"seo_canonical_path\":\"/guide/self-guide\"}'::jsonb WHERE id = $1")
+        .bind(selfc.parse::<i64>().unwrap())
         .execute(db.pool())
         .await
         .unwrap();
@@ -899,6 +912,14 @@ async fn a_noindex_entry_is_not_listed_in_the_llms_files() {
         assert!(
             !body.contains("skipped-guide") && !body.contains("Skipped guide"),
             "{path}: {body}"
+        );
+        assert!(
+            !body.contains("Older guide"),
+            "{path}: canonical elsewhere: {body}"
+        );
+        assert!(
+            body.contains("Self guide"),
+            "{path}: a self canonical stays: {body}"
         );
     }
 }

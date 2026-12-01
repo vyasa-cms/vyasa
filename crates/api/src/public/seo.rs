@@ -7,10 +7,14 @@ use axum::response::{IntoResponse, Response};
 use crate::state::AppState;
 
 /// Whether a published entry is listed in the llms files: not
-/// password-protected, and not marked `noindex` (`seo_noindex` in its
-/// meta), the same rule the site's own search applies.
-fn advertised(p: &vyasa_db::content_models::PostRow) -> bool {
-    p.password_hash.is_none() && !crate::search_indexer::asks_noindex(&p.meta)
+/// password-protected, not marked `noindex` (`seo_noindex` in its meta, the
+/// rule the site's own search applies), and not pointing at another address
+/// as its canonical (an older docs version, whose text the latest already
+/// carries), the rule the sitemap applies. `own_path` is the entry's path.
+fn advertised(p: &vyasa_db::content_models::PostRow, base: &str, own_path: &str) -> bool {
+    p.password_hash.is_none()
+        && !crate::search_indexer::asks_noindex(&p.meta)
+        && !crate::public::page_meta::canonical_is_elsewhere(&p.meta, base, own_path)
 }
 
 /// The site's absolute base URL.
@@ -201,11 +205,11 @@ pub async fn llms_txt(State(state): State<AppState>, headers: HeaderMap) -> Resp
         // Protected entries are password-gated on the HTML route and 404
         // on the mirror; advertising them here would be a leak. An entry
         // that asks search engines to skip it is not offered to models
-        // either.
-        if !advertised(p) {
+        // either, nor one whose canonical is another page.
+        let path = pattern.path_for(p);
+        if !advertised(p, &base, &path) {
             continue;
         }
-        let path = pattern.path_for(p);
         let excerpt = p.excerpt.as_deref().unwrap_or("").trim().to_owned();
         let mut line = if excerpt.is_empty() {
             format!("- [{}]({base}{path}.md)", p.title)
@@ -276,7 +280,8 @@ pub async fn llms_full_txt(State(state): State<AppState>, headers: HeaderMap) ->
     }
     let public_custom = crate::policy::PublicTypes::load(&state.plugin_surface, &state.pool).await;
     for p in rows.iter().filter(|p| public_custom.opens(p.post_type)) {
-        if !advertised(p) {
+        let path = pattern.path_for(p);
+        if !advertised(p, &base, &path) {
             continue;
         }
         let doc: vyasa_core::BlockDocument = serde_json::from_value(p.content.clone())
@@ -286,7 +291,7 @@ pub async fn llms_full_txt(State(state): State<AppState>, headers: HeaderMap) ->
             out,
             "\n---\n\n## {}\n\nSource: {base}{}\n\n{}\n",
             p.title,
-            pattern.path_for(p),
+            path,
             body.trim()
         );
     }
