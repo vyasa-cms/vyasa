@@ -39,8 +39,9 @@ use vyasa_db::repo::PostFilter;
 /// to a page that points elsewhere wastes the visit. A canonical equal to the
 /// entry's own address, or one the head ignores, leaves it listed.
 fn kept_out_of_sitemap(meta: &serde_json::Value, base: &str, own_path: &str) -> bool {
-    let noindex = meta.get("seo_noindex").and_then(serde_json::Value::as_bool) == Some(true);
-    noindex || crate::public::page_meta::canonical_is_elsewhere(meta, base, own_path)
+    // One noindex rule for the sitemap, search and the llms files.
+    crate::search_indexer::asks_noindex(meta)
+        || crate::public::page_meta::canonical_is_elsewhere(meta, base, own_path)
 }
 
 /// `GET /sitemap.xml` — published posts and pages.

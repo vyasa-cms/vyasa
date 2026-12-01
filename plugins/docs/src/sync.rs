@@ -3703,7 +3703,7 @@ mod tests {
                 over.push(documents);
             }
         }
-        // The ceiling must be at or below every size that passed.
+        // Every size that went over the margin must be above the ceiling.
         assert!(
             over.iter().all(|&d| d > MAX_PAGES_CEILING),
             "the ceiling {MAX_PAGES_CEILING} is at or above a size that held too much: {over:?}"
