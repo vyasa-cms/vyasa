@@ -1,0 +1,246 @@
+//! The cache folder `$DATA/docs-cache/`: one folder per unpacked bundle, named by its `bundle_id`, and page lookup
+//! in it. A bundle's page set and `redirects.json` are read once and kept (a few MB for 30,000 pages); page bodies
+//! are read from disk on each request.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use vyasa_common::AppError;
+
+use super::manifest::Manifest;
+use super::unpack::safe_segments;
+
+/// A page read from a bundle.
+#[derive(Debug, Clone)]
+pub struct Page {
+    /// The content body (`pages/<path>.html`): sanitized block HTML, no layout.
+    pub html: String,
+    /// Its metadata (`pages/<path>.json`): title, toc, pager, breadcrumbs, edit URL, noindex.
+    pub meta: serde_json::Value,
+}
+
+/// What a path below a version root is.
+#[derive(Debug, Clone)]
+pub enum Lookup {
+    /// A page of the bundle.
+    Page(Box<Page>),
+    /// An old path of this version: redirect to the page at this path.
+    Redirect(String),
+    /// Not in the bundle.
+    Missing,
+}
+
+/// What Vyasa keeps in memory for one unpacked bundle.
+#[derive(Debug)]
+pub struct Index {
+    /// The manifest.
+    pub manifest: Manifest,
+    pages: HashSet<String>,
+    redirects: BTreeMap<String, String>,
+}
+
+impl Index {
+    /// Whether the bundle has a page at `path` (below the version root; empty for the root).
+    #[must_use]
+    pub fn has_page(&self, path: &str) -> bool {
+        self.pages.contains(path)
+    }
+}
+
+/// The cache folder and the indexes of the bundles read so far.
+#[derive(Debug)]
+pub struct Cache {
+    dir: PathBuf,
+    indexes: Mutex<HashMap<String, Arc<Index>>>,
+}
+
+fn io(what: &Path, e: &std::io::Error) -> AppError {
+    AppError::internal_msg(format!("docs cache: {}: {e}", what.display()))
+}
+
+/// Whether `id` is a bundle id (64 lower-case hex digits), so it is safe as a folder name.
+fn is_bundle_id(id: &str) -> bool {
+    id.len() == 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+impl Cache {
+    /// The cache at `dir` (created on the first unpack).
+    #[must_use]
+    pub fn new(dir: impl Into<PathBuf>) -> Self {
+        Self {
+            dir: dir.into(),
+            indexes: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// The cache folder.
+    #[must_use]
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Whether `bundle_id` is unpacked here. The folder appears by one rename, so it is whole when it exists.
+    #[must_use]
+    pub fn is_unpacked(&self, bundle_id: &str) -> bool {
+        is_bundle_id(bundle_id) && self.dir.join(bundle_id).join("manifest.json").is_file()
+    }
+
+    /// The index of an unpacked bundle, read on first use.
+    ///
+    /// # Errors
+    /// Not found when the bundle is not unpacked; internal when its files cannot be read.
+    pub fn index(&self, bundle_id: &str) -> Result<Arc<Index>, AppError> {
+        if let Some(i) = self.lock().get(bundle_id) {
+            return Ok(Arc::clone(i));
+        }
+        if !self.is_unpacked(bundle_id) {
+            return Err(AppError::NotFound {
+                resource: "docs bundle",
+                ident: bundle_id.to_owned(),
+            });
+        }
+        let root = self.dir.join(bundle_id);
+        let path = root.join("manifest.json");
+        let manifest = Manifest::parse(&std::fs::read(&path).map_err(|e| io(&path, &e))?)?;
+        let path = root.join("redirects.json");
+        let redirects = match std::fs::read(&path) {
+            Ok(b) => serde_json::from_slice(&b).map_err(|e| {
+                AppError::internal_msg(format!("docs cache: {}: {e}", path.display()))
+            })?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
+            Err(e) => return Err(io(&path, &e)),
+        };
+        let pages = manifest.pages.iter().map(|p| p.path.clone()).collect();
+        let index = Arc::new(Index {
+            manifest,
+            pages,
+            redirects,
+        });
+        self.lock().insert(bundle_id.to_owned(), Arc::clone(&index));
+        Ok(index)
+    }
+
+    /// Forgets the indexes of bundles not in `keep` (after a channel change).
+    pub fn retain(&self, keep: &HashSet<&str>) {
+        self.lock().retain(|id, _| keep.contains(id.as_str()));
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Arc<Index>>> {
+        // A panic while holding the lock leaves the map whole (inserts and retains only).
+        self.indexes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Looks `path` up in an unpacked bundle: `path` is below the version root, without leading or trailing `/`,
+    /// empty for the root. An unsafe path is `Missing`, never a file outside the bundle.
+    ///
+    /// # Errors
+    /// Not found when the bundle is not unpacked; internal when a listed page cannot be read.
+    pub fn lookup(&self, bundle_id: &str, path: &str) -> Result<Lookup, AppError> {
+        let index = self.index(bundle_id)?;
+        if !index.has_page(path) {
+            return Ok(index
+                .redirects
+                .get(path)
+                .map_or(Lookup::Missing, |to| Lookup::Redirect(to.clone())));
+        }
+        let stem = if path.is_empty() {
+            "_root"
+        } else if safe_segments(path).is_some() {
+            path
+        } else {
+            return Ok(Lookup::Missing);
+        };
+        let pages = self.dir.join(bundle_id).join("pages");
+        let html = pages.join(format!("{stem}.html"));
+        let meta = pages.join(format!("{stem}.json"));
+        let html = std::fs::read_to_string(&html).map_err(|e| io(&html, &e))?;
+        let bytes = std::fs::read(&meta).map_err(|e| io(&meta, &e))?;
+        let meta = serde_json::from_slice(&bytes)
+            .map_err(|e| AppError::internal_msg(format!("docs cache: {}: {e}", meta.display())))?;
+        Ok(Lookup::Page(Box::new(Page { html, meta })))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::docs_bundles::test_bundle::bundle;
+    use crate::docs_bundles::unpack::unpack;
+
+    fn cache_with(files: &[(&str, &str)]) -> (tempfile::TempDir, Cache, String) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (id, bytes) = bundle("0-3", files);
+        unpack(bytes.as_slice(), dir.path(), Some(&id)).expect("unpacks");
+        let cache = Cache::new(dir.path());
+        (dir, cache, id)
+    }
+
+    const FILES: &[(&str, &str)] = &[
+        ("pages/_root.html", "<p>root</p>"),
+        ("pages/_root.json", r#"{"title":"Root"}"#),
+        ("pages/guides/install.html", "<p>install</p>"),
+        ("pages/guides/install.json", r#"{"title":"Install"}"#),
+        ("redirects.json", r#"{"setup":"guides/install"}"#),
+    ];
+
+    #[test]
+    fn finds_pages_and_redirects() {
+        let (_d, cache, id) = cache_with(FILES);
+        assert!(cache.is_unpacked(&id));
+        let Lookup::Page(root) = cache.lookup(&id, "").expect("lookup") else {
+            panic!("root is a page");
+        };
+        assert_eq!(root.html, "<p>root</p>");
+        assert_eq!(root.meta["title"], "Root");
+        let Lookup::Page(p) = cache.lookup(&id, "guides/install").expect("lookup") else {
+            panic!("a page");
+        };
+        assert_eq!(p.meta["title"], "Install");
+        assert!(
+            matches!(cache.lookup(&id, "setup").expect("lookup"), Lookup::Redirect(to) if to == "guides/install")
+        );
+        for missing in ["nope", "guides", "../x", "_root", "guides/install.html"] {
+            assert!(
+                matches!(cache.lookup(&id, missing).expect("lookup"), Lookup::Missing),
+                "{missing}"
+            );
+        }
+        assert!(cache.index(&id).expect("index").has_page("guides/install"));
+    }
+
+    #[test]
+    fn a_bundle_without_redirects_has_none() {
+        let (_d, cache, id) = cache_with(&FILES[..4]);
+        assert!(matches!(
+            cache.lookup(&id, "setup").expect("lookup"),
+            Lookup::Missing
+        ));
+    }
+
+    #[test]
+    fn an_unknown_or_malformed_id_is_not_found() {
+        let (_d, cache, _) = cache_with(FILES);
+        assert!(!cache.is_unpacked("../etc"));
+        assert!(!cache.is_unpacked(&"a".repeat(64)));
+        assert!(matches!(
+            cache.lookup(&"a".repeat(64), ""),
+            Err(AppError::NotFound { .. })
+        ));
+    }
+
+    #[test]
+    fn retain_forgets_other_indexes() {
+        let (_d, cache, id) = cache_with(FILES);
+        cache.index(&id).expect("index");
+        cache.retain(&HashSet::new());
+        assert!(cache.lock().is_empty());
+        // Read again on the next use.
+        assert!(cache.index(&id).is_ok());
+    }
+}

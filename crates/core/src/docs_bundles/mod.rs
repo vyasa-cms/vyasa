@@ -1,0 +1,19 @@
+//! Docs bundles: versioned docs built in CI (`vyasa-docs-bundle/2`) and served by lookup (docs bundles stage 2a).
+//!
+//! A bundle is a verified `tar.zst` kept in media storage under `docs-bundles/<bundle_id>.tar.zst` and unpacked once
+//! into the node's cache folder. The `docs_channels` table says which bundle each served version of a product shows;
+//! [`channels::Channels`] keeps it in memory and reloads it when its version counter moves. The public routes are in
+//! `vyasa-api`, behind the `VYASA_DOCS_BUNDLES` flag.
+
+pub mod cache;
+pub mod channels;
+pub mod manifest;
+pub mod unpack;
+pub mod warm;
+
+#[cfg(test)]
+pub(crate) mod test_bundle;
+
+pub use cache::{Cache, Lookup, Page};
+pub use channels::{Channel, ChannelMap, Channels, Resolve};
+pub use manifest::Manifest;
