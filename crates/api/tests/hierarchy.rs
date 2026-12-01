@@ -876,10 +876,10 @@ async fn the_redirect_list_pages_and_says_the_total() {
 
 /// An entry that asks search engines to skip it (`seo_noindex`, set by the
 /// docs plugin on a hidden page, an unreleased version or the product root
-/// of its sections) is left out of the sitemap and both llms files, as it
-/// is left out of the site's own search.
+/// of its sections) is left out of both llms files, as it is left out of the
+/// site's own search. (The sitemap's rule is #149's.)
 #[tokio::test]
-async fn a_noindex_entry_is_not_listed_in_the_sitemap_or_the_llms_files() {
+async fn a_noindex_entry_is_not_listed_in_the_llms_files() {
     let (db, server, a) = site().await;
     let base = server.base();
     post(base, &a, "guide", "Shown guide", None);
@@ -889,7 +889,7 @@ async fn a_noindex_entry_is_not_listed_in_the_sitemap_or_the_llms_files() {
         .execute(db.pool())
         .await
         .unwrap();
-    for path in ["/sitemap.xml", "/llms.txt", "/llms-full.txt"] {
+    for path in ["/llms.txt", "/llms-full.txt"] {
         let (status, body) = get_public(base, path);
         assert_eq!(status, 200, "{path}");
         assert!(

@@ -6,8 +6,8 @@ use axum::response::{IntoResponse, Response};
 
 use crate::state::AppState;
 
-/// Whether a published entry is listed in the sitemap and the llms files:
-/// not password-protected, and not marked `noindex` (`seo_noindex` in its
+/// Whether a published entry is listed in the llms files: not
+/// password-protected, and not marked `noindex` (`seo_noindex` in its
 /// meta), the same rule the site's own search applies.
 fn advertised(p: &vyasa_db::content_models::PostRow) -> bool {
     p.password_hash.is_none() && !crate::search_indexer::asks_noindex(&p.meta)
@@ -94,9 +94,8 @@ pub async fn sitemap(State(state): State<AppState>, headers: HeaderMap) -> Respo
 
     for p in &rows {
         // A protected entry is `noindex` when fetched, so listing it only
-        // sends a crawler to a page that then refuses to be indexed; so is
-        // one that asks for it (a hidden docs page, an unreleased version).
-        if !advertised(p) {
+        // sends a crawler to a page that then refuses to be indexed.
+        if p.password_hash.is_some() {
             continue;
         }
         // The one permalink rule, not a second copy of it. The copy here

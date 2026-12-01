@@ -8,7 +8,7 @@ follows [semantic versioning](https://semver.org) as described in
 ## [Unreleased]
 
 ### Fixed
-- The sitemap, `llms.txt` and `llms-full.txt` leave out entries marked `noindex` (`seo_noindex`), as the site's own search already did, so a hidden docs page, a page of an unreleased docs version or a near-empty group page no longer sends crawlers and models to a page that asks not to be indexed.
+- `llms.txt` and `llms-full.txt` leave out entries marked `noindex` (`seo_noindex`), as the site's own search already did, so a hidden docs page, a page of an unreleased docs version or a near-empty group page is no longer offered to models.
 - Docs plugin 0.1.19: the generated product page of `product/version` sections (`/docs/engine`, which only holds the versions and is kept out of the sidebar) is marked `noindex`, and so is a generated page of an unreleased version, as that version's pages already were. Version and section roots stay indexed. The first sync after the upgrade plans the same commit again and writes only those pages, not every page.
 
 ## [0.4.7] - 2026-11-30
