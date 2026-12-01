@@ -7,6 +7,13 @@ follows [semantic versioning](https://semver.org) as described in
 
 ## [Unreleased]
 
+### Fixed
+
+- Creating an entry of a hierarchical type (a docs page) no longer reads the whole live tree of the type: the depth check walks only the parent's ancestors and the default position reads only the siblings' top position (both on the existing `posts_parent_position_idx`). A sync creating pages in a 2,600-entry tree read the whole tree once per page.
+- Site options are read from a cache instead of the database on every lookup (the most frequent query on a public page): a request's first option read costs one query, the rest none. The cache is checked against a counter that a trigger on the `options` table bumps on every write, by any instance or tool (migration `0056_options_version`), so a request sees every option write committed before its first option read; a request that sees a lower counter than the cache (a database restored to an earlier point) reads the database. A restore with triggers disabled needs the instances restarted, or any option saved. It does not rely on the cross-instance events, which a transaction pooler does not deliver. Jobs and other work outside a request read the database as before.
+- Saving a hierarchical entry (a docs page) with the slug, parent and position it already has no longer reads and checks the type's whole tree; a docs sync re-puts every page that way.
+- `db.statement_timeout_secs` (`VYASA_DB__STATEMENT_TIMEOUT_SECS`, default 30, `0` = off): PostgreSQL cancels a statement on a pooled connection after that long, so a runaway query frees its connection instead of holding one of the pool's few. Vyasa sends it as the `statement_timeout` startup parameter. A pooler that refuses it (PgBouncer, so Neon's pooled URL) gets a warning and a pool without it; set `ALTER ROLE <role> SET statement_timeout = '30s'` there. Migrations open a connection of their own with the limit off (no `SET` on a pooled session).
+
 ## [0.4.7] - 2026-11-30
 
 ### Security

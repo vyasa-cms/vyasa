@@ -39,7 +39,8 @@ fn announceable(site_url: &str) -> bool {
 /// option so `/indexnow.txt` and every ping agree forever.
 async fn ensure_key(state: &AppState) -> Option<String> {
     use rand::Rng as _;
-    if let Ok(v) = state.options.get(KEY_OPTION).await {
+    // Fresh, not cached: a key minted elsewhere must not be minted again.
+    if let Ok(v) = state.options.get_fresh(KEY_OPTION).await {
         if let Some(key) = v.as_str().filter(|k| !k.is_empty()) {
             return Some(key.to_owned());
         }
