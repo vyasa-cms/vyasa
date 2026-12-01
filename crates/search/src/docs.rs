@@ -262,7 +262,7 @@ mod tests {
         corpus(
             dir,
             &[
-                serde_json::json!({"id": "", "url": "/docs/engine/0-3", "title": "Krishiv", "headings": [], "body": "An engine for batch and streaming."}),
+                serde_json::json!({"id": "", "url": "/docs/engine/0-3", "title": "Overview", "headings": [], "body": "An engine for batch and streaming."}),
                 serde_json::json!({"id": "guides/install", "url": "/docs/engine/0-3/guides/install", "title": "Install", "headings": ["From PyPI"], "body": "Install the wheel with pip. Then start a session."}),
                 serde_json::json!({"id": "guides/joins", "url": "/docs/engine/0-3/guides/joins", "title": "Joins", "headings": ["Install-free joins"], "body": "A hash join builds a table <b>in memory</b>."}),
             ],
