@@ -592,7 +592,11 @@ async fn term_ids_for(pool: &PgPool, terms: &[String]) -> Result<Vec<i64>, Strin
     Ok(ids)
 }
 
-/// Applies the `seo-json` keys to a meta object.
+/// Applies the `seo-json` keys to a meta object. `seo-json` is the whole set
+/// of plugin-owned SEO keys of the entry: a mapped key it does not carry is
+/// removed, so a page that stops being `noindex` (a docs version that is
+/// released) or stops pointing elsewhere does not keep the old value.
+/// Other meta keys are left alone.
 fn apply_seo(
     meta: &mut serde_json::Map<String, serde_json::Value>,
     seo: &serde_json::Map<String, serde_json::Value>,
@@ -603,8 +607,13 @@ fn apply_seo(
         ("title", "seo_title"),
         ("description", "seo_description"),
     ] {
-        if let Some(v) = seo.get(from) {
-            meta.insert(to.to_owned(), v.clone());
+        match seo.get(from) {
+            Some(v) => {
+                meta.insert(to.to_owned(), v.clone());
+            }
+            None => {
+                meta.remove(to);
+            }
         }
     }
 }

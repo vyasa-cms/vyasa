@@ -2097,7 +2097,6 @@ fn card_blocks(
     vec![serde_json::json!({"kind": "list", "attrs": {"ordered": false}, "children": items})]
 }
 
-/// `overview`: the blocks of the tree's top-level index page, when the root has one.
 /// A generated entry search engines are asked to skip: the product parent
 /// of `product/version` sections (`/docs/engine`, a near-empty page that
 /// only holds the versions), and any entry of an unreleased version, as its
@@ -2107,6 +2106,7 @@ fn generated_noindex(cfg: &Config, pe: &PlannedEntry) -> bool {
     pe.product_root || cfg.unreleased.contains(&pe.version)
 }
 
+/// `overview`: the blocks of the tree's top-level index page, when the root has one.
 fn build_generated_entry(
     cfg: &Config,
     pe: &PlannedEntry,
@@ -4530,6 +4530,20 @@ mod tests {
         let report = run(&mut Wrap(&f), &c, None, b).unwrap();
         assert!(!report.up_to_date && report.finished, "{report:?}");
         assert!(f.borrow().entries.contains_key("v:next:newer.md"));
+        // `next` is released: its root and pages are written again without
+        // `noindex` (the host then drops the key, as seo-json is the whole set).
+        c.unreleased.clear();
+        let b = budget(&f);
+        let report = run(&mut Wrap(&f), &c, None, b).unwrap();
+        assert!(report.finished, "{report:?}");
+        let fk = f.borrow();
+        for key in ["@version/next", "v:next:new.md"] {
+            assert!(
+                !fk.entries[key].0.seo_json.contains("noindex"),
+                "{key} still noindex after the release: {}",
+                fk.entries[key].0.seo_json
+            );
+        }
     }
 
     #[test]
