@@ -61,8 +61,7 @@ fn dummy_config() -> VyasaConfig {
         trust_cf_connecting_ip: false,
         csp_cloudflare_web_analytics: false,
         social_card_cache_bytes: vyasa_common::config::DEFAULT_SOCIAL_CARD_CACHE_BYTES,
-        docs_bundles: false,
-        docs_cache_dir: std::path::PathBuf::from("docs-cache"),
+        docs_bundles: None,
         demo: vyasa_common::config::DemoConfig::default(),
     }
 }

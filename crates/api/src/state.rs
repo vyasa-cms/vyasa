@@ -257,9 +257,9 @@ impl AppState {
         let social_cards = std::sync::Arc::new(crate::social_card::SocialCards::new(
             config.social_card_cache_bytes,
         ));
-        let docs_bundles = config.docs_bundles.then(|| {
+        let docs_bundles = config.docs_bundles.clone().map(|cache_dir| {
             Arc::new(crate::public::docs_bundles::DocsBundles::new(
-                config.docs_cache_dir.clone(),
+                cache_dir,
                 vyasa_db::repo::docs_bundles::DocsBundlesRepo::new(pool.clone()),
             ))
         });
