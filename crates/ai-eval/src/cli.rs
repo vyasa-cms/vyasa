@@ -25,7 +25,7 @@ usage: ai-eval <smoke | tune ROUND | measure> --config FILE --briefs FILE
                              (no old/new kill line: a row judged from report.json)
   --deviations N             measure: deviations from the plan, recorded in the report
   --compare OLD,NEW          measure: the two harnesses the kill line compares (default old,new;
-                             harnesses: old, new, new-cache)
+                             harnesses: old, new, new-cache, new-cache-met)
   --base-url PROVIDER=URL    anthropic, openai or gemini somewhere else
   --live                     call the providers. Without it nothing is called: the plan is printed
 Keys: VYASA_AI_ANTHROPIC_KEY, VYASA_AI_OPENAI_KEY, VYASA_AI_GEMINI_KEY, or the same name with _FILE
@@ -386,14 +386,17 @@ fn build_arms(
             .map(|to| target_of(&to).map(|(t, _)| (to, t)))
             .transpose()?;
         for name in &config.harnesses {
-            let (_, harness, prompt_cache) = *HARNESSES
-                .iter()
-                .find(|(n, ..)| n == name)
-                .ok_or_else(|| format!("unknown harness `{name}`: `old`, `new` or `new-cache`"))?;
+            let (_, harness, prompt_cache, already_met) =
+                *HARNESSES.iter().find(|(n, ..)| n == name).ok_or_else(|| {
+                    format!(
+                        "unknown harness `{name}`: `old`, `new`, `new-cache` or `new-cache-met`"
+                    )
+                })?;
             let then = strong.as_ref().map(|(to, t)| {
                 Box::new(Arm {
                     harness,
                     prompt_cache,
+                    already_met,
                     target: t.clone(),
                     slot: format!("{}-{to}", slot.slot),
                     artifacts: options.artifacts.join(pass),
@@ -405,6 +408,7 @@ fn build_arms(
                 Arm {
                     harness,
                     prompt_cache,
+                    already_met,
                     target: target.clone(),
                     slot: slot.slot.clone(),
                     artifacts: options.artifacts.join(pass),

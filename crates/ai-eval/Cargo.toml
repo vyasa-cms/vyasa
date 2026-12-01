@@ -17,10 +17,10 @@ vyasa-ai = { path = "../ai" }
 vyasa-core = { path = "../core" }
 vyasa-themes = { path = "../themes" }
 # Sarathi, pinned to the same commit as vyasa-ai's.
-sarathi-core = { git = "https://github.com/KrishivAI/sarathi", rev = "9bd7642d7583d7fdfc5e72900b54a1d738c9c0fb" }
-sarathi-eval = { git = "https://github.com/KrishivAI/sarathi", rev = "9bd7642d7583d7fdfc5e72900b54a1d738c9c0fb" }
-sarathi-log = { git = "https://github.com/KrishivAI/sarathi", rev = "9bd7642d7583d7fdfc5e72900b54a1d738c9c0fb" }
-sarathi-protocol = { git = "https://github.com/KrishivAI/sarathi", rev = "9bd7642d7583d7fdfc5e72900b54a1d738c9c0fb" }
+sarathi-core = { git = "https://github.com/KrishivAI/sarathi", rev = "1272970d4f5e4a259c41b53fa7fb750faf28c85a" }
+sarathi-eval = { git = "https://github.com/KrishivAI/sarathi", rev = "1272970d4f5e4a259c41b53fa7fb750faf28c85a" }
+sarathi-log = { git = "https://github.com/KrishivAI/sarathi", rev = "1272970d4f5e4a259c41b53fa7fb750faf28c85a" }
+sarathi-protocol = { git = "https://github.com/KrishivAI/sarathi", rev = "1272970d4f5e4a259c41b53fa7fb750faf28c85a" }
 
 [dev-dependencies]
 tokio = { version = "1.53.1", features = ["macros", "rt", "net", "io-util"] }

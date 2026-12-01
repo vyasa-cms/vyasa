@@ -283,6 +283,7 @@ pub fn proposal(before: &DraftState, after: &DraftState) -> Proposal {
         contrast,
         no_change_reason: None,
         tokens: tokens_json(&after.tokens),
+        no_change_kind: None,
     }
 }
 

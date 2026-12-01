@@ -10,13 +10,13 @@ use std::sync::{Arc, Mutex};
 use sarathi_eval::brief::{write_brief_set, Brief, Split};
 use sarathi_eval::expect::Expect;
 use sarathi_eval::runner::{Harness as _, HarnessOutput};
-use sarathi_eval::structural::{Proposal, Structural};
+use sarathi_eval::structural::{NoChangeKind, Proposal, Structural, PROPOSAL_VERSION};
 use serde_json::{json, Value};
 use vyasa_ai::agent::AgentStep;
 use vyasa_ai::harness::Harness;
 use vyasa_ai::theme_studio::StudioEyes;
 use vyasa_ai_eval::cli::{execute, parse, Command, Cost};
-use vyasa_ai_eval::harness::{arm_label, check_briefs, Arm, Target};
+use vyasa_ai_eval::harness::{arm_label, check_briefs, Arm, Target, HARNESSES};
 use vyasa_ai_eval::site::{count_ops, proposal, OfflineEyes, Starter};
 use vyasa_core::ai_models::ProviderId;
 
@@ -224,6 +224,7 @@ fn arm(harness: Harness, url: &str, artifacts: &Path) -> Arm {
     Arm {
         harness,
         prompt_cache: false,
+        already_met: false,
         target: Target {
             provider: ProviderId::Anthropic,
             model: "claude-test".into(),
@@ -451,6 +452,38 @@ fn no_change_reply(body: &str) -> Value {
            "content": content, "stop_reason": stop, "usage": usage()})
 }
 
+/// A run that changes nothing and declares `kind` through the `no_change`
+/// tool before it answers.
+fn declared_reply(body: &str, kind: &str) -> Value {
+    let why = "The home page already has a pricing table; nothing to change.";
+    let declare = json!({"kind": kind, "reason": why});
+    let declared = body.contains("Recorded. Now answer the person directly.");
+    let content = if is_old_arm(body) {
+        let step = if declared {
+            json!({"thought": "done", "tool": "done", "input": {}, "reply": why})
+        } else {
+            json!({"thought": "declare", "tool": "no_change", "input": declare, "reply": ""})
+        };
+        json!([{"type": "tool_use", "id": "t", "name": "emit_result", "input": step}])
+    } else if !body.contains("toolu_plan") {
+        let plan = json!({"criteria": [{"id": "p", "text": "a pricing table", "kind": "look"}]});
+        json!([{"type": "tool_use", "id": "toolu_plan", "name": "plan", "input": plan}])
+    } else if !body.contains("toolu_look") {
+        json!([{"type": "tool_use", "id": "toolu_look", "name": "look", "input": {"path": "/"}}])
+    } else if !body.contains("toolu_none") {
+        json!([{"type": "tool_use", "id": "toolu_none", "name": "no_change", "input": declare}])
+    } else {
+        json!([{"type": "text", "text": why}])
+    };
+    let stop = if content[0]["type"] == "text" {
+        "end_turn"
+    } else {
+        "tool_use"
+    };
+    json!({"id": "msg", "type": "message", "role": "assistant", "model": "claude-test",
+           "content": content, "stop_reason": stop, "usage": usage()})
+}
+
 /// An agent that never finishes: on the old arm it calls `look` until the
 /// step cap; on Sarathi's it answers without the plan Sarathi asks for, until
 /// its step cap, so the run ends with Sarathi's stock reply.
@@ -546,7 +579,7 @@ fn a_ladder_escalates_a_no_change_answer_and_keeps_both_rungs() {
             "{harness:?}"
         );
         // Each rung's output is saved apart.
-        let label = arm_label(harness, false);
+        let label = arm_label(harness, false, false);
         for rung in ["ladder", "ladder-strong"] {
             let saved = dir
                 .join(format!("{label}.{rung}"))
@@ -554,6 +587,90 @@ fn a_ladder_escalates_a_no_change_answer_and_keeps_both_rungs() {
             assert!(saved.exists(), "{harness:?}: {}", saved.display());
         }
         let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[test]
+fn a_run_records_the_no_change_kind_it_declared() {
+    for harness in [Harness::Vyasa, Harness::Sarathi] {
+        let (url, _) = stub_with(|_, body, _| declared_reply(body, "needs_input").to_string());
+        let dir = scratch(&format!("declared-{harness:?}"));
+        let mut allowed = brief("no-change-01", LAW, None);
+        allowed.no_change_ok = true;
+        let out = arm(harness, &url, &dir)
+            .run(&allowed, "claude-test", 0)
+            .unwrap();
+        assert_eq!((out.valid_ops, out.total_ops), (0, 0), "{harness:?}");
+        let p: Proposal = serde_json::from_str(&out.artifact).unwrap();
+        assert_eq!(p.proposal, PROPOSAL_VERSION, "{harness:?}");
+        assert_eq!(
+            p.no_change_kind,
+            Some(NoChangeKind::NeedsInput),
+            "{harness:?}"
+        );
+        assert!(p.no_change_reason.is_some(), "{harness:?}");
+        // The saved run shows the declaration.
+        let saved = dir
+            .join(format!("{}.strong", arm_label(harness, false, false)))
+            .join("no-change-01-0.json");
+        let saved: Value = serde_json::from_str(&std::fs::read_to_string(saved).unwrap()).unwrap();
+        assert_eq!(saved["no_change"]["kind"], "needs_input", "{harness:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    // A run that answers without declaring has no kind.
+    let (url, _) = stub_with(|_, body, _| no_change_reply(body).to_string());
+    let dir = scratch("undeclared");
+    let out = arm(Harness::Sarathi, &url, &dir)
+        .run(&brief("no-change-01", LAW, None), "claude-test", 0)
+        .unwrap();
+    let p: Proposal = serde_json::from_str(&out.artifact).unwrap();
+    assert_eq!(p.no_change_kind, None);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn the_met_ladder_keeps_only_a_declared_already_met_no_op() {
+    // (harness setting, declared kind, whether the strong rung runs)
+    let cases = [
+        (true, "already_met", false),
+        (true, "needs_input", true),
+        (true, "declined", true),
+        (false, "already_met", true),
+    ];
+    for (already_met, kind, escalates) in cases {
+        let (cheap_url, _) = stub_with(move |_, body, _| declared_reply(body, kind).to_string());
+        let (strong_url, strong_seen) = stub(usage());
+        let dir = scratch(&format!("met-{already_met}-{kind}"));
+        let mut first = arm(Harness::Sarathi, &cheap_url, &dir);
+        first.prompt_cache = true;
+        first.already_met = already_met;
+        first.target.model = "claude-cheap".into();
+        first.slot = "ladder".into();
+        let mut then = arm(Harness::Sarathi, &strong_url, &dir);
+        then.prompt_cache = true;
+        then.already_met = already_met;
+        then.slot = "ladder-strong".into();
+        first.then = Some(Box::new(then));
+        let mut allowed = brief("no-change-01", LAW, None);
+        allowed.no_change_ok = true;
+        let out = first.run(&allowed, "claude-cheap", 0).unwrap();
+        let case = format!("{already_met} {kind}");
+        assert_eq!(out.escalation.is_some(), escalates, "{case}");
+        assert_eq!(!strong_seen.lock().unwrap().is_empty(), escalates, "{case}");
+        let label = if already_met {
+            "new-cache-met"
+        } else {
+            "new-cache"
+        };
+        assert!(dir.join(format!("{label}.ladder")).exists(), "{case}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[test]
+fn every_harness_name_has_its_own_label() {
+    for (name, harness, prompt_cache, already_met) in HARNESSES {
+        assert_eq!(arm_label(harness, prompt_cache, already_met), name);
     }
 }
 

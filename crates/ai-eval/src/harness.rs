@@ -6,14 +6,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use sarathi_eval::brief::Brief;
-use sarathi_eval::ladder::{Ladder, RuntimeCheck};
+use sarathi_eval::ladder::{AlreadyMetCheck, Ladder, RuntimeCheck, Trigger};
 use sarathi_eval::runner::{Harness as EvalHarness, HarnessError, HarnessOutput};
-use sarathi_eval::structural::Proposal;
+use sarathi_eval::structural::{NoChangeKind, Proposal};
 use serde_json::json;
 use vyasa_ai::agent::{AgentOutcome, AgentSpec};
 use vyasa_ai::harness::{self, Harness, SarathiModel, Wire};
 use vyasa_ai::theme_studio::{
-    request_allows_script, system_prompt, user_prompt, AssistInput, StudioToolbox,
+    self as studio, request_allows_script, system_prompt, user_prompt, AssistInput, StudioToolbox,
 };
 use vyasa_ai::{CircuitBreaker, FailoverProvider, ModelSlot, ProviderSlot};
 use vyasa_core::ai_models::ProviderId;
@@ -64,8 +64,14 @@ impl std::fmt::Debug for Target {
 pub struct Arm {
     /// Vyasa's loop, or Sarathi.
     pub harness: Harness,
-    /// Whether Sarathi's prompt cache is on (the `new-cache` harness).
+    /// Whether Sarathi's prompt cache is on (the `new-cache` and
+    /// `new-cache-met` harnesses).
     pub prompt_cache: bool,
+    /// Whether a ladder keeps a first rung's no-op that declares the
+    /// request already met (the `new-cache-met` harness,
+    /// [`AlreadyMetCheck`]); otherwise every no-op escalates
+    /// ([`RuntimeCheck`]). Sarathi phase B, PB3b.
+    pub already_met: bool,
     /// The slot's model.
     pub target: Target,
     /// The slot's name, for the saved outputs.
@@ -244,7 +250,7 @@ impl Arm {
     fn save(&self, brief: &Brief, run: u32, document: &serde_json::Value) {
         let arm = format!(
             "{}.{}",
-            arm_label(self.harness, self.prompt_cache),
+            arm_label(self.harness, self.prompt_cache, self.already_met),
             self.slot
         );
         let dir = self.artifacts.join(arm);
@@ -257,21 +263,35 @@ impl Arm {
     }
 }
 
-/// The harnesses a run configuration can name: the name, the loop, and
-/// whether Sarathi's prompt cache is on. Vyasa's loop has no prompt cache.
-pub const HARNESSES: [(&str, Harness, bool); 3] = [
-    ("old", Harness::Vyasa, false),
-    ("new", Harness::Sarathi, false),
-    ("new-cache", Harness::Sarathi, true),
+/// The harnesses a run configuration can name: the name, the loop,
+/// whether Sarathi's prompt cache is on, and whether a ladder keeps a
+/// declared `already_met` no-op. Vyasa's loop has no prompt cache.
+pub const HARNESSES: [(&str, Harness, bool, bool); 4] = [
+    ("old", Harness::Vyasa, false, false),
+    ("new", Harness::Sarathi, false, false),
+    ("new-cache", Harness::Sarathi, true, false),
+    ("new-cache-met", Harness::Sarathi, true, true),
 ];
 
-/// The name a run configuration gives a harness.
+/// The name a run configuration gives a harness: the [`HARNESSES`] row
+/// with these settings, else the nearest one (Vyasa's loop has neither
+/// setting).
 #[must_use]
-pub fn arm_label(harness: Harness, prompt_cache: bool) -> &'static str {
-    match (harness, prompt_cache) {
-        (Harness::Vyasa, _) => "old",
-        (Harness::Sarathi, false) => "new",
-        (Harness::Sarathi, true) => "new-cache",
+pub fn arm_label(harness: Harness, prompt_cache: bool, already_met: bool) -> &'static str {
+    match (harness, prompt_cache, already_met) {
+        (Harness::Vyasa, ..) => "old",
+        (Harness::Sarathi, false, _) => "new",
+        (Harness::Sarathi, true, false) => "new-cache",
+        (Harness::Sarathi, true, true) => "new-cache-met",
+    }
+}
+
+/// The run's declared no-change kind, in the proposal's terms.
+fn kind_of(kind: studio::NoChangeKind) -> NoChangeKind {
+    match kind {
+        studio::NoChangeKind::AlreadyMet => NoChangeKind::AlreadyMet,
+        studio::NoChangeKind::NeedsInput => NoChangeKind::NeedsInput,
+        studio::NoChangeKind::Declined => NoChangeKind::Declined,
     }
 }
 
@@ -297,13 +317,20 @@ impl EvalHarness for Arm {
     fn run(&self, brief: &Brief, model: &str, run: u32) -> Result<HarnessOutput, HarnessError> {
         match &self.then {
             None => self.run_rung(brief, model, run),
-            Some(then) => Ladder {
-                first: &Rung(self),
-                then: &Rung(then),
-                then_model: then.target.model.clone(),
-                trigger: &RuntimeCheck::default(),
+            Some(then) => {
+                let trigger: &dyn Trigger = if self.already_met {
+                    &AlreadyMetCheck::default()
+                } else {
+                    &RuntimeCheck::default()
+                };
+                Ladder {
+                    first: &Rung(self),
+                    then: &Rung(then),
+                    then_model: then.target.model.clone(),
+                    trigger,
+                }
+                .run(brief, model, run)
             }
-            .run(brief, model, run),
         }
     }
 }
@@ -344,6 +371,14 @@ impl Arm {
                 .filter(|o| !o.ran_out)
                 .map(|o| o.reply.trim().to_owned())
                 .filter(|r| !r.is_empty());
+            // The kind the run declared through `no_change`, when it gave a
+            // reason the check reads.
+            judged.no_change_kind = done
+                .toolbox
+                .no_change
+                .as_ref()
+                .filter(|_| judged.no_change_reason.is_some())
+                .map(|n| kind_of(n.kind));
         }
         let mut out = HarnessOutput {
             artifact: judged
@@ -384,6 +419,10 @@ impl Arm {
                 "ran_out": outcome.map(|o| o.ran_out),
                 "steps": outcome.map(|o| &o.steps),
                 "changes": done.toolbox.changes,
+                "no_change": done.toolbox.no_change.as_ref().map(|n| json!({
+                    "kind": judged.no_change_kind,
+                    "reason": n.reason,
+                })),
                 "menus": done.toolbox.menus,
                 "tokens": after.tokens_json(),
                 "layout": after.layout_json(),
