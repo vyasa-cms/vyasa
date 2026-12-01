@@ -70,3 +70,18 @@ The root page is `pages/_root.*`; a page path never starts with `_`.
 - Over 2 GB, 200,000 files or 1,500 sidebar links.
 
 Constructs the importer degrades (unknown components and the like) are listed in `manifest.json` `warnings`.
+
+## Serving (behind `docs_bundles`)
+
+With `docs_bundles = true` (`VYASA_DOCS_BUNDLES=true`) Vyasa serves `/docs/<product>/<slug>/…` from the bundle the
+channel `<product>/<slug>` points at, unpacked under `docs_cache_dir` as `<bundle_id>/`. A path with no channel, an
+inactive one, or a bundle not unpacked yet falls through to the site's own handler. Until the import job lands, a
+bundle unpacked on the node is put live with
+
+```sh
+vyasa docs activate engine/0-3 <bundle_id> --latest
+```
+
+The slug must be the bundle's `version_slug` (its pages link there). The first activation creates the channel (label
+from the manifest, position 0); `--label`, `--position` and `--latest` change an existing one. The channel's previous
+bundle is kept as last-good; a frozen channel refuses a new bundle.

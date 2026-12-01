@@ -122,6 +122,11 @@ enum Command {
         #[command(subcommand)]
         command: AdminCommand,
     },
+    /// Docs bundles: versioned docs served by lookup (needs `docs_bundles = true`).
+    Docs {
+        #[command(subcommand)]
+        command: DocsCommand,
+    },
     /// Write the site's content as a Vyasa JSON archive or WordPress WXR.
     Export {
         /// `json` or `wxr`.
@@ -336,6 +341,28 @@ enum AdminCommand {
     },
 }
 
+/// Docs bundle subcommands.
+#[derive(Subcommand)]
+enum DocsCommand {
+    /// Point a channel at a bundle already unpacked in this node's docs cache,
+    /// creating the channel when it does not exist.
+    Activate {
+        /// The channel, `<product>/<slug>`; the slug is the bundle's version slug.
+        channel: String,
+        /// The bundle id (64 hex digits; the folder name in the docs cache).
+        bundle_id: String,
+        /// The switcher label (a new channel takes the bundle's own).
+        #[arg(long)]
+        label: Option<String>,
+        /// The switcher position (ascending; a new channel takes 0).
+        #[arg(long)]
+        position: Option<i32>,
+        /// Make it the product's latest channel, where `/docs/<product>` goes.
+        #[arg(long)]
+        latest: bool,
+    },
+}
+
 /// `vyasa theme …`: no database, no configuration file.
 fn run_theme_command(command: &ThemeCommand) -> ExitCode {
     let ThemeCommand::Pack { dir, out, key } = command;
@@ -440,6 +467,7 @@ fn main() -> ExitCode {
             Command::Import { command } => cmd_import(&config, command).await,
             Command::Search { command } => cmd_search(&config, command).await,
             Command::Admin { command } => cmd_admin(&config, command).await,
+            Command::Docs { command } => cmd_docs(&config, command).await,
             Command::Setup { answers, print } => cmd_setup(&config, answers, print).await,
             Command::Export { format, out } => cmd_export(&config, &format, out).await,
             Command::Dev { command } => cmd_dev(&config, command).await,
@@ -639,6 +667,55 @@ async fn load_content_types(state: &AppState) {
 }
 
 /// Rebuilds the search index from stored content.
+async fn cmd_docs(config: &VyasaConfig, command: DocsCommand) -> ExitCode {
+    let DocsCommand::Activate {
+        channel,
+        bundle_id,
+        label,
+        position,
+        latest,
+    } = command;
+    let Some((product, slug)) = channel.split_once('/') else {
+        eprintln!("vyasa docs activate: the channel is <product>/<slug>, got {channel:?}");
+        return ExitCode::FAILURE;
+    };
+    let Some(dir) = config.docs_bundles.as_ref() else {
+        eprintln!("vyasa docs activate: docs bundles are off (set docs_bundles = true)");
+        return ExitCode::FAILURE;
+    };
+    let pg_pool = match pool(config).await {
+        Ok(pg_pool) => pg_pool,
+        Err(err) => {
+            eprintln!("vyasa docs activate: database unavailable: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let repo = vyasa_db::repo::DocsBundlesRepo::new(pg_pool);
+    let cache = vyasa_core::docs_bundles::Cache::new(dir);
+    let req = vyasa_core::docs_bundles::ActivateRequest {
+        product,
+        slug,
+        bundle_id: &bundle_id,
+        label: label.as_deref(),
+        position,
+        latest,
+    };
+    match vyasa_core::docs_bundles::activate_unpacked(&repo, &cache, &req).await {
+        Ok(vyasa_db::repo::Activation::Activated) => {
+            println!("vyasa docs activate: {product}/{slug} serves {bundle_id}");
+            ExitCode::SUCCESS
+        }
+        Ok(vyasa_db::repo::Activation::Unchanged) => {
+            println!("vyasa docs activate: {product}/{slug} already serves {bundle_id}");
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("vyasa docs activate: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 async fn cmd_search(config: &VyasaConfig, command: SearchCommand) -> ExitCode {
     let SearchCommand::Reindex = command;
     let pg_pool = match pool(config).await {

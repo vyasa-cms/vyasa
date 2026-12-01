@@ -5,6 +5,7 @@
 //! [`channels::Channels`] keeps it in memory and reloads it when its version counter moves. The public routes are in
 //! `vyasa-api`, behind the `VYASA_DOCS_BUNDLES` flag.
 
+pub mod activate;
 pub mod cache;
 pub mod channels;
 pub mod manifest;
@@ -14,6 +15,7 @@ pub mod warm;
 #[cfg(test)]
 pub(crate) mod test_bundle;
 
+pub use activate::{activate_unpacked, check_unpacked, ActivateRequest};
 pub use cache::{Cache, Lookup, Page};
 pub use channels::{Channel, ChannelMap, Channels, Resolve};
 pub use manifest::Manifest;
