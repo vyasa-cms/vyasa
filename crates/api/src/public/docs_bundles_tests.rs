@@ -147,10 +147,13 @@ fn a_frozen_inactive_channel_hands_off() {
 /// Every route of an active channel: frozen or not, it serves its bundle.
 fn serves_everywhere(w: &World) {
     assert!(matches!(at(w, None, "", false), Decision::Found(to) if to == "/docs/engine/0-3"));
-    let Decision::Page { slug, page } = at(w, Some("0-3"), "", false) else {
+    let Decision::Page {
+        slug, path, page, ..
+    } = at(w, Some("0-3"), "", false)
+    else {
         panic!("the version root is a page");
     };
-    assert_eq!(slug, "0-3");
+    assert_eq!((slug.as_str(), path.as_str()), ("0-3", ""));
     assert_eq!(page.html, "<p>root</p>");
     assert!(
         matches!(at(w, Some("0-3"), "", true), Decision::Moved(to) if to == "/docs/engine/0-3")
@@ -248,18 +251,34 @@ fn the_product_root_goes_to_the_latest_active_channel_only() {
 }
 
 #[test]
-fn a_page_title_is_escaped_and_assets_have_their_type() {
-    let page = Page {
-        html: "<p>x</p>".into(),
-        meta: json!({"title": "A <b> & \"c\""}),
+fn a_page_gets_its_chrome_from_the_bundle_and_the_channels() {
+    let w = world(|id| vec![row("0-3", true, Some(id), false)]);
+    let Decision::Page {
+        slug,
+        bundle_id,
+        path,
+        page,
+    } = at(&w, Some("0-3"), "guides/install", false)
+    else {
+        panic!("a page");
     };
-    let r = page_response("0-3", &page);
-    assert_eq!(
-        r.headers()[header::CONTENT_TYPE],
-        "text/html; charset=utf-8"
+    let (chrome, body) =
+        chrome_of(&w.cache, &w.map, "engine", &slug, &bundle_id, &path, &page).expect("chrome");
+    assert_eq!(body, "<p>install</p>");
+    assert_eq!(chrome.title, "Install <it>");
+    assert!(chrome
+        .breadcrumbs
+        .contains("<h1 class=\"docs-title\">Install &lt;it&gt;</h1>"));
+    assert!(chrome.banner.is_empty() && chrome.switcher.is_empty());
+    assert!(
+        chrome_of(&w.cache, &w.map, "engine", "9-9", &bundle_id, &path, &page).is_err(),
+        "a channel the map does not hold"
     );
+}
+
+#[test]
+fn assets_have_their_type() {
     assert_eq!(content_type("PNG"), "image/png");
     assert_eq!(content_type("svg"), "image/svg+xml");
     assert_eq!(content_type("html"), "application/octet-stream");
-    assert_eq!(escape("A <b> & \"c\""), "A &lt;b&gt; &amp; &quot;c&quot;");
 }

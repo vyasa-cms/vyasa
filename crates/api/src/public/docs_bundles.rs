@@ -14,9 +14,14 @@ use std::sync::Arc;
 use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
-use vyasa_core::docs_bundles::{warm, Cache, ChannelMap, Channels, Lookup, Page, Resolve};
+use vyasa_core::docs_bundles::chrome::address;
+use vyasa_core::docs_bundles::{
+    warm, Cache, ChannelMap, Channels, Chrome, Context, Lookup, Page, Resolve,
+};
 use vyasa_db::repo::docs_bundles::DocsBundlesRepo;
+use vyasa_themes::{PageContext, TemplateType};
 
+use super::page_meta;
 use super::routes::{self, EntryParams};
 use crate::state::AppState;
 
@@ -61,6 +66,10 @@ pub enum Decision {
     Page {
         /// The channel's slug.
         slug: String,
+        /// The bundle the channel serves.
+        bundle_id: String,
+        /// The page's path below the version root.
+        path: String,
         /// The page.
         page: Box<Page>,
     },
@@ -136,20 +145,13 @@ pub fn decide(
     Ok(match cache.lookup(bundle_id, path)? {
         Lookup::Page(page) => Decision::Page {
             slug: channel.slug.clone(),
+            bundle_id: bundle_id.to_owned(),
+            path: path.to_owned(),
             page,
         },
         Lookup::Redirect(to) => Decision::Moved(address(product, slug, &to)),
         Lookup::Missing => Decision::Missing,
     })
-}
-
-/// `/docs/{product}/{slug}` or `/docs/{product}/{slug}/{path}`.
-fn address(product: &str, slug: &str, path: &str) -> String {
-    if path.is_empty() {
-        format!("/docs/{product}/{slug}")
-    } else {
-        format!("/docs/{product}/{slug}/{path}")
-    }
 }
 
 /// `GET /docs/{product}`.
@@ -270,7 +272,20 @@ async fn serve(
         }
         Ok(Ok(Decision::Found(to))) => redirect(StatusCode::FOUND, &to),
         Ok(Ok(Decision::Moved(to))) => redirect(StatusCode::MOVED_PERMANENTLY, &to),
-        Ok(Ok(Decision::Page { slug, page })) => page_response(&slug, &page),
+        Ok(Ok(Decision::Page {
+            slug,
+            bundle_id,
+            path,
+            page,
+        })) => {
+            let at = Served {
+                product: addr.product.to_owned(),
+                slug,
+                bundle_id,
+                path,
+            };
+            Box::pin(page_response(&state, &docs, &map, at, *page, &headers)).await
+        }
         Ok(Ok(Decision::Asset(file))) => asset_response(file).await,
         Ok(Ok(Decision::Missing)) => routes::missing(&state).await,
         Ok(Err(e)) => {
@@ -348,30 +363,113 @@ fn redirect(status: StatusCode, to: &str) -> Response {
     }
 }
 
-/// The page in a bare document. Step 4 of stage 2a replaces this with the theme's docs layout.
-fn page_response(slug: &str, page: &Page) -> Response {
-    let title = page.meta["title"].as_str().unwrap_or(slug);
-    let html = format!(
-        "<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\"><title>{}</title></head>\
-         <body><main class=\"docs-page\">{}</main></body></html>\n",
-        escape(title),
-        page.html
-    );
-    (
-        [(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("text/html; charset=utf-8"),
-        )],
-        html,
-    )
-        .into_response()
+/// Where a bundled page is served.
+struct Served {
+    product: String,
+    slug: String,
+    bundle_id: String,
+    path: String,
 }
 
-fn escape(raw: &str) -> String {
-    raw.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
+/// A bundled page in the active theme's docs layout (`page-docs.html`, which a theme may override), through the
+/// render cache: keyed on the theme version, the bundle, the page and the channel map's version (the switcher and the
+/// banner read the channels), with a strong ETag over the body and `304` on `If-None-Match`. A change to the site's
+/// options empties the render cache, as for every other page.
+async fn page_response(
+    state: &AppState,
+    docs: &Arc<DocsBundles>,
+    map: &Arc<ChannelMap>,
+    at: Served,
+    page: Page,
+    headers: &HeaderMap,
+) -> Response {
+    let Ok(theme) = routes::load_bundle(state).await else {
+        return crate::public::errors::internal_error();
+    };
+    let key = format!(
+        "{}docs:{}/{}:{}:{}:c{}",
+        vyasa_themes::keys::version_prefix(theme.version()),
+        at.product,
+        at.slug,
+        at.bundle_id,
+        at.path,
+        map.version.unwrap_or_default()
+    );
+    let origin = crate::feeds::origin_from_headers(headers);
+    let render = async {
+        let chrome = {
+            let (cache, map) = (Arc::clone(&docs.cache), Arc::clone(map));
+            let url = address(&at.product, &at.slug, &at.path);
+            let Served {
+                product,
+                slug,
+                bundle_id,
+                path,
+            } = at;
+            tokio::task::spawn_blocking(move || {
+                chrome_of(&cache, &map, &product, &slug, &bundle_id, &path, &page)
+            })
+            .await
+            .map_err(routes::internal)?
+            .map(|(chrome, html)| (chrome, html, url))
+            .map_err(routes::internal)?
+        };
+        let (chrome, body, url) = chrome;
+        let site = page_meta::SiteContext::load(state, &origin).await;
+        let mut head = page_meta::Head::page(&url, &chrome.title, &chrome.description);
+        head.indexable = !chrome.noindex;
+        head.canonical_path = chrome.canonical_path.clone();
+        let ctx = PageContext {
+            title: chrome.title.clone(),
+            post_title: Some(chrome.title),
+            post_type_slug: Some("docs".to_owned()),
+            regions_extra: vec![
+                ("content".to_owned(), body),
+                ("docsnav".to_owned(), chrome.sidebar),
+                ("docs_switcher".to_owned(), chrome.switcher),
+                ("docs_banner".to_owned(), chrome.banner),
+                ("breadcrumbs".to_owned(), chrome.breadcrumbs),
+                ("toc".to_owned(), chrome.toc),
+                ("docs_edit".to_owned(), chrome.edit),
+                ("pager".to_owned(), chrome.pager),
+            ],
+            head: head.filtered(state).await.render(&site),
+            ..PageContext::default()
+        };
+        routes::do_render(state, &theme, TemplateType::Page, &ctx, None).await
+    };
+    routes::respond_cached(state, headers, Some(key), render).await
+}
+
+/// The chrome of a bundled page and its body.
+fn chrome_of(
+    cache: &Cache,
+    map: &ChannelMap,
+    product: &str,
+    slug: &str,
+    bundle_id: &str,
+    path: &str,
+    page: &Page,
+) -> Result<(Chrome, String), vyasa_common::AppError> {
+    let channels = map.channels(product);
+    let Some(channel) = channels.iter().find(|c| c.slug == slug) else {
+        return Err(vyasa_common::AppError::internal_msg(format!(
+            "docs channel {product}/{slug} left the map it was resolved in"
+        )));
+    };
+    let sidebar = cache.sidebar(bundle_id, path)?;
+    let has_page =
+        |id: &str, p: &str| cache.is_unpacked(id) && cache.index(id).is_ok_and(|i| i.has_page(p));
+    let chrome = vyasa_core::docs_bundles::chrome(&Context {
+        product,
+        channel,
+        channels,
+        path,
+        page,
+        sidebar: &sidebar,
+        has_page: &has_page,
+    });
+    Ok((chrome, page.html.clone()))
 }
 
 /// An asset: content-addressed, so cached for a year. An SVG gets the media route's sandbox headers.

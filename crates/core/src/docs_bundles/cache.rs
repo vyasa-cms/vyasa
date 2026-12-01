@@ -3,6 +3,7 @@
 //! are read from disk on each request.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -39,6 +40,24 @@ pub struct Index {
     pages: HashSet<String>,
     assets: HashSet<String>,
     redirects: BTreeMap<String, String>,
+    scopes: Vec<Scope>,
+}
+
+/// A top-level section of a version (`nav/index.json`): its sidebar is `nav/<path>.html`.
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct Scope {
+    /// The top-level page's path, a single segment (`guides`).
+    #[serde(rename = "scope")]
+    pub path: String,
+    /// Its title.
+    pub title: String,
+    /// Its URL.
+    pub url: String,
+}
+
+#[derive(serde::Deserialize)]
+struct NavIndex {
+    scopes: Vec<Scope>,
 }
 
 impl Index {
@@ -52,6 +71,12 @@ impl Index {
     #[must_use]
     pub fn has_asset(&self, name: &str) -> bool {
         self.assets.contains(name)
+    }
+
+    /// The version's top-level sections, in sidebar order.
+    #[must_use]
+    pub fn scopes(&self) -> &[Scope] {
+        &self.scopes
     }
 }
 
@@ -121,6 +146,18 @@ impl Cache {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
             Err(e) => return Err(io(&path, &e)),
         };
+        let path = root.join("nav/index.json");
+        let scopes = match std::fs::read(&path) {
+            Ok(b) => {
+                serde_json::from_slice::<NavIndex>(&b)
+                    .map_err(|e| {
+                        AppError::internal_msg(format!("docs cache: {}: {e}", path.display()))
+                    })?
+                    .scopes
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => return Err(io(&path, &e)),
+        };
         let pages = manifest.pages.iter().map(|p| p.path.clone()).collect();
         let assets = manifest
             .files
@@ -134,6 +171,7 @@ impl Cache {
             pages,
             assets,
             redirects,
+            scopes,
         });
         self.lock().insert(bundle_id.to_owned(), Arc::clone(&index));
         Ok(index)
@@ -160,6 +198,43 @@ impl Cache {
         Ok(index
             .has_asset(name)
             .then(|| self.dir.join(bundle_id).join("assets").join(name)))
+    }
+
+    /// The sidebar of the page at `path`, unmarked: its scope's prerendered `nav/<scope>.html`, or for a page in no
+    /// scope (the version root, a hidden top-level page) the list of scopes in the same markup. Every link ends in
+    /// `data-p="<path>">`, which [`super::chrome`] marks.
+    ///
+    /// # Errors
+    /// As [`Cache::index`]; internal when a listed scope's file cannot be read.
+    pub fn sidebar(&self, bundle_id: &str, path: &str) -> Result<String, AppError> {
+        let index = self.index(bundle_id)?;
+        let top = path.split('/').next().unwrap_or_default();
+        if let Some(scope) = index
+            .scopes
+            .iter()
+            .find(|s| !top.is_empty() && s.path == top)
+        {
+            if safe_segments(&scope.path).is_some() && !scope.path.contains('/') {
+                let file = self
+                    .dir
+                    .join(bundle_id)
+                    .join("nav")
+                    .join(format!("{}.html", scope.path));
+                return std::fs::read_to_string(&file).map_err(|e| io(&file, &e));
+            }
+        }
+        let mut html = String::from("<nav class=\"vy-docs-nav\"><ul>");
+        for s in &index.scopes {
+            let _ = write!(
+                html,
+                "<li><a href=\"{}\" data-p=\"{}\">{}</a></li>",
+                super::chrome::escape(&s.url),
+                super::chrome::escape(&s.path),
+                super::chrome::escape(&s.title)
+            );
+        }
+        html.push_str("</ul></nav>");
+        Ok(html)
     }
 
     /// Looks `path` up in an unpacked bundle: `path` is below the version root, without leading or trailing `/`,
@@ -205,6 +280,38 @@ mod tests {
         unpack(bytes.as_slice(), dir.path(), Some(&id)).expect("unpacks");
         let cache = Cache::new(dir.path());
         (dir, cache, id)
+    }
+
+    #[test]
+    fn the_sidebar_is_the_scope_file_or_the_scope_list() {
+        let (_d, cache, id) = cache_with(&[
+            ("pages/_root.html", "<p>root</p>"),
+            ("pages/_root.json", r#"{"title":"Root"}"#),
+            ("pages/guides.html", "<p>g</p>"),
+            ("pages/guides.json", r#"{"title":"Guides"}"#),
+            ("nav/guides.html", "<nav>guides</nav>"),
+            (
+                "nav/index.json",
+                r#"{"scopes":[{"scope":"guides","title":"G & co","url":"/docs/e/0-3/guides"}]}"#,
+            ),
+        ]);
+        assert_eq!(
+            cache.sidebar(&id, "guides").expect("sidebar"),
+            "<nav>guides</nav>"
+        );
+        assert_eq!(
+            cache.sidebar(&id, "guides/deep/page").expect("sidebar"),
+            "<nav>guides</nav>"
+        );
+        assert_eq!(
+            cache.sidebar(&id, "").expect("sidebar"),
+            "<nav class=\"vy-docs-nav\"><ul><li><a href=\"/docs/e/0-3/guides\" data-p=\"guides\">G &amp; co</a></li></ul></nav>"
+        );
+        let (_d, bare, id) = cache_with(FILES);
+        assert_eq!(
+            bare.sidebar(&id, "guides/install").expect("no nav files"),
+            "<nav class=\"vy-docs-nav\"><ul></ul></nav>"
+        );
     }
 
     const FILES: &[(&str, &str)] = &[

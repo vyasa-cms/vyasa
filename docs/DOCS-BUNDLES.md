@@ -35,7 +35,7 @@ engine/0-3/
 ├── nav.json              the whole sidebar tree
 ├── nav/index.json        the scopes: scope, title, url, prefix, file, html
 ├── nav/<scope>.json      one scope's tree: a visible top-level page and what it holds
-├── nav/<scope>.html      the same tree as nested lists of links
+├── nav/<scope>.html      the same tree as nested lists of links; each link ends in data-p="<path>">
 ├── search/docs.jsonl     one search document per page, sorted by id: id, url, title, headings, body
 ├── assets/<sha256>.<ext> images the pages show from their own repository, served at <version url>/_assets/
 └── redirects.json        old path -> page path inside this version
@@ -85,3 +85,17 @@ vyasa docs activate engine/0-3 <bundle_id> --latest
 The slug must be the bundle's `version_slug` (its pages link there). The first activation creates the channel (label
 from the manifest, position 0); `--label`, `--position` and `--latest` change an existing one. The channel's previous
 bundle is kept as last-good; a frozen channel refuses a new bundle.
+
+A page is drawn in the active theme's `page-docs.html` (a built-in a theme may override): the theme's header and
+footer, the bundle's body in `regions.content`, and beside it, built at serve time:
+
+| Region | What |
+| --- | --- |
+| `docsnav` | the page's scope (`nav/<scope>.html`; the scope list on the version root), the page marked `is-current`, its ancestors `is-open` |
+| `docs_switcher` | every served version of the product, each linking the same page when its bundle has it, else its root |
+| `docs_banner` | on a version that is not the latest: a note linking the latest version's page (the canonical points there too when it exists) |
+| `breadcrumbs`, `toc`, `pager`, `docs_edit` | from the page's `.json`: the trail and the page heading, "On this page" (h2, h3), previous/next, "Edit this page" |
+
+The markup and classes are the docs plugin's, so a theme styled for its pages styles these. Rendered pages go through
+the render cache, keyed on the theme version, the bundle, the page and the channels' version; each has a strong ETag
+and answers `If-None-Match` with `304`.

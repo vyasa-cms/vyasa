@@ -843,7 +843,7 @@ mod tests {
             .collect();
         let registry = crate::dynblocks::builtin_registry();
         assert_eq!(kinds, registry.kinds());
-        assert_eq!(schema["template_files"].as_array().unwrap().len(), 7);
+        assert_eq!(schema["template_files"].as_array().unwrap().len(), 8);
         assert!(schema["token_schema"]["properties"]["colors"].is_object());
     }
 

@@ -54,6 +54,13 @@ pub struct CardSource {
 
 type R = Response;
 
+impl ThemeBundle {
+    /// The active theme's version: the first part of every render cache key.
+    pub(super) fn version(&self) -> &str {
+        &self.version
+    }
+}
+
 /// Builds a bundle from stored documents. Templates are installed as one
 /// set, so an override that `include`s a sibling is checked against that
 /// sibling — the same atomic rule the package installer applies.
@@ -130,7 +137,7 @@ impl BundleCache {
     }
 }
 
-async fn load_bundle(state: &AppState) -> Result<std::sync::Arc<ThemeBundle>, R> {
+pub(super) async fn load_bundle(state: &AppState) -> Result<std::sync::Arc<ThemeBundle>, R> {
     match active_bundle(state).await? {
         Some(bundle) => Ok(bundle),
         None => Err((StatusCode::SERVICE_UNAVAILABLE, "no theme activated").into_response()),
@@ -241,7 +248,7 @@ pub(crate) async fn load_card(
     Ok(Some(loaded))
 }
 
-fn internal(e: impl std::fmt::Display) -> R {
+pub(super) fn internal(e: impl std::fmt::Display) -> R {
     tracing::error!("public render failed: {e}");
     crate::public::errors::internal_error()
 }
@@ -629,7 +636,7 @@ fn html_response(page: &CachedPage, cache_control: &str) -> R {
         .into_response()
 }
 
-async fn respond_cached(
+pub(super) async fn respond_cached(
     state: &AppState,
     headers: &HeaderMap,
     key: Option<String>,
@@ -814,7 +821,7 @@ async fn filtered_page(state: &AppState, page: &PageContext) -> Option<PageConte
     })
 }
 
-async fn do_render(
+pub(super) async fn do_render(
     state: &AppState,
     bundle: &ThemeBundle,
     template: TemplateType,
