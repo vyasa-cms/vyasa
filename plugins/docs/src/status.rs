@@ -2,7 +2,7 @@
 
 use serde_json::{json, Value};
 
-use crate::sync::Report;
+use crate::sync::{Report, NEAR_LIMIT_PERCENT};
 
 /// Where the last status is kept.
 pub const STATUS_KEY: &str = "sync/status";
@@ -29,6 +29,10 @@ pub struct Status {
     pub problems: Vec<String>,
     /// More pages were refused than `problems` holds.
     pub more_problems: bool,
+    /// Documents the last run that listed the repository found; 0 for never.
+    pub documents: u64,
+    /// The "Maximum docs pages" limit that run had; 0 for never.
+    pub max_pages: u64,
 }
 
 impl Status {
@@ -53,13 +57,23 @@ impl Status {
                 })
                 .unwrap_or_default(),
             more_problems: v["more_problems"].as_bool().unwrap_or(false),
+            documents: v["documents"].as_u64().unwrap_or(0),
+            max_pages: v["max_pages"].as_u64().unwrap_or(0),
         }
+    }
+
+    /// The last listing reached [`NEAR_LIMIT_PERCENT`] of the limit.
+    #[must_use]
+    pub fn near_limit(&self) -> bool {
+        self.max_pages > 0
+            && self.documents.saturating_mul(100)
+                >= self.max_pages.saturating_mul(NEAR_LIMIT_PERCENT as u64)
     }
 
     /// The stored form.
     #[must_use]
     pub fn to_json(&self) -> String {
-        json!({"at_ms": self.at_ms, "pages": self.pages, "complete": self.complete, "error": self.error, "problems": self.problems, "more_problems": self.more_problems})
+        json!({"at_ms": self.at_ms, "pages": self.pages, "complete": self.complete, "error": self.error, "problems": self.problems, "more_problems": self.more_problems, "documents": self.documents, "max_pages": self.max_pages})
             .to_string()
     }
 
@@ -85,6 +99,14 @@ impl Status {
                 } else {
                     prev.more_problems
                 },
+                // A run that listed nothing keeps the last count, but the
+                // limit is the one in force now.
+                documents: r.documents.map_or(prev.documents, u64::from),
+                max_pages: if r.max_pages > 0 {
+                    u64::from(r.max_pages)
+                } else {
+                    prev.max_pages
+                },
             },
             Err(e) => Self {
                 at_ms: now_ms,
@@ -93,6 +115,8 @@ impl Status {
                 error: e.chars().take(300).collect(),
                 problems: prev.problems.clone(),
                 more_problems: prev.more_problems,
+                documents: prev.documents,
+                max_pages: prev.max_pages,
             },
         }
     }
@@ -121,6 +145,14 @@ impl Status {
             self.pages,
             if self.complete { "yes" } else { "no" },
         );
+        if self.near_limit() {
+            line.push_str(&format!(
+                " Warning: the repository holds {} documents, {}% of the {} allowed; raise \"Maximum docs pages\" before a sync stops at the limit.",
+                self.documents,
+                self.documents.saturating_mul(100) / self.max_pages,
+                self.max_pages,
+            ));
+        }
         if !self.problems.is_empty() {
             let shown = self.problems.iter().take(SHOWN_PROBLEMS);
             let more = self.problems.len().saturating_sub(SHOWN_PROBLEMS);
@@ -142,7 +174,7 @@ impl Status {
     /// The public, secret-free view served at `GET status`.
     #[must_use]
     pub fn public_json(&self) -> String {
-        json!({"last_sync_ms": self.at_ms, "pages": self.pages, "complete": self.complete, "ok": self.error.is_empty(), "refused_pages": self.problems.len()})
+        json!({"last_sync_ms": self.at_ms, "pages": self.pages, "complete": self.complete, "ok": self.error.is_empty(), "refused_pages": self.problems.len(), "documents": self.documents, "max_pages": self.max_pages, "near_limit": self.near_limit()})
             .to_string()
     }
 }
@@ -251,10 +283,51 @@ mod tests {
             error: "x".into(),
             problems: vec!["a.md: imported as plain text (why)".into()],
             more_problems: true,
+            documents: 3,
+            max_pages: 100,
         };
         assert_eq!(Status::parse(Some(&s.to_json())), s);
         assert_eq!(Status::parse(Some("not json")), Status::default());
         assert!(Status::parse(None).line(1).starts_with("Last sync: never."));
+    }
+
+    #[test]
+    fn the_status_warns_at_eighty_percent_of_the_limit() {
+        let listed = |documents: Option<u32>, max_pages: u32| Report {
+            documents,
+            max_pages,
+            ..report(true)
+        };
+        let s = Status::after(&Status::default(), 9, Ok(&listed(Some(3_999), 5_000)));
+        assert!(!s.near_limit());
+        assert!(!s.line(9).contains("Maximum docs pages"));
+        assert!(s.public_json().contains("\"near_limit\":false"));
+        let s = Status::after(&s, 10, Ok(&listed(Some(4_000), 5_000)));
+        assert!(s.near_limit());
+        let line = s.line(10);
+        assert!(
+            line.contains("4000 documents, 80% of the 5000 allowed")
+                && line.contains("raise \"Maximum docs pages\""),
+            "{line}"
+        );
+        let public = s.public_json();
+        assert!(
+            public.contains("\"documents\":4000")
+                && public.contains("\"max_pages\":5000")
+                && public.contains("\"near_limit\":true"),
+            "{public}"
+        );
+        // An up-to-date run lists nothing: the count stays, the limit is the new one.
+        let s = Status::after(&s, 11, Ok(&listed(None, 10_000)));
+        assert_eq!(
+            (s.documents, s.max_pages, s.near_limit()),
+            (4_000, 10_000, false)
+        );
+        // A failed run keeps both.
+        let f = Status::after(&s, 12, Err("boom"));
+        assert_eq!((f.documents, f.max_pages), (4_000, 10_000));
+        // Never synced: no limit known, no warning.
+        assert!(!Status::default().near_limit());
     }
 
     #[test]
@@ -266,6 +339,8 @@ mod tests {
             error: String::new(),
             problems: Vec::new(),
             more_problems: false,
+            documents: 629,
+            max_pages: 5_000,
         };
         assert_eq!(
             s.line(1_000 + 120_000),

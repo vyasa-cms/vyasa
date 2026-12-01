@@ -33,11 +33,24 @@ pub const RUN_FORMAT: &str = "f3.1";
 pub const MAX_PAGE_BYTES: u64 = 512 * 1024;
 /// Page text kept between the scan and the write of one run.
 const MAX_KEPT_BODIES: usize = 8 * 1024 * 1024;
-/// Most documents one sync may list, over the main tree and every section
-/// together. 2,000 stopped a site with three sections of 650 pages plus its
-/// main tree (2,672) before any write; each run is limited by its request and
-/// write budgets anyway, so the cap only guards against a wrong folder.
-pub const MAX_PAGES: usize = 5000;
+/// Default for the "Maximum docs pages" setting: most documents one sync may
+/// list, over the main tree and every section together. 2,000 stopped a site
+/// with three sections of 650 pages plus its main tree (2,672) before any
+/// write; each run is limited by its request and write budgets anyway, so the
+/// cap only guards against a wrong folder.
+pub const DEFAULT_MAX_PAGES: usize = 5000;
+/// Smallest value the setting takes.
+pub const MIN_MAX_PAGES: usize = 100;
+/// Largest value the setting takes, set by two limits that agree. Memory
+/// (`measured_page_ceilings`, 2026-12-01, the task's real budgets): a sync of
+/// 5,000 documents peaks at 12,265 KiB in one run (36 runs), inside the
+/// test's margin of a quarter of the guest's 64 MiB; 10,000 peak at 24,593
+/// KiB (71 runs), past it. And the host serves a docs sidebar of at most
+/// 5,000 entries (Vyasa 0.4.7, `MAX_TREE_NODES`), so more pages would import
+/// and fall out of the sidebar. Raising it needs both changed.
+pub const MAX_PAGES_CEILING: usize = 5000;
+/// Share of the limit, in percent, past which the status warns.
+pub const NEAR_LIMIT_PERCENT: usize = 80;
 /// Key prefix of the commit an unfinished sync works on, per ref: its hash
 /// and GitHub's etag for it, one value, so a 304 names the right commit.
 const WORKING_PREFIX: &str = "sync/working/";
@@ -173,6 +186,8 @@ pub struct Config {
     pub unreleased: Vec<String>,
     /// Doc sections: own folder (and ref), served below `/docs/<slug>`.
     pub sections: Vec<crate::settings::SectionDef>,
+    /// Most documents one sync may list (the "Maximum docs pages" setting).
+    pub max_pages: usize,
 }
 
 /// An HTTP answer, reduced to what the importer reads.
@@ -321,6 +336,11 @@ pub struct Report {
     pub more_problems: bool,
     /// Another run still held the lease ([`LEASE_KEY`]): this one did nothing.
     pub overlapped: bool,
+    /// Documents this run listed, over every tree; `None` when it listed
+    /// none (up to date, or stopped first).
+    pub documents: Option<u32>,
+    /// The limit in force (the "Maximum docs pages" setting).
+    pub max_pages: u32,
 }
 
 impl Report {
@@ -777,7 +797,10 @@ pub fn run<E: Env>(
         env,
         cfg,
         budget,
-        report: Report::default(),
+        report: Report {
+            max_pages: u32::try_from(cfg.max_pages).unwrap_or(u32::MAX),
+            ..Report::default()
+        },
         slowest_ms: 0,
     };
     // One run at a time. A run held up in a slow host call outlives the minute, and the host (before 0.4.7)
@@ -988,12 +1011,14 @@ fn sync<E: Env>(cx: &mut Ctx<E>, hint: Option<&str>) -> Result<(), Stop> {
             });
         }
     }
-    if files.len() > MAX_PAGES {
+    if files.len() > cx.cfg.max_pages {
         return Err(Stop::Fail(format!(
-            "{} documents found; the importer reads at most {MAX_PAGES}",
-            files.len()
+            "{} documents found; the importer reads at most {} (raise \"Maximum docs pages\" in the plugin settings, up to {MAX_PAGES_CEILING})",
+            files.len(),
+            cx.cfg.max_pages
         )));
     }
+    cx.report.documents = Some(u32::try_from(files.len()).unwrap_or(u32::MAX));
 
     // 3. Phase A: read every page's front matter and title (cached by blob).
     let mut infos: BTreeMap<String, Scan> = BTreeMap::new();
@@ -2540,6 +2565,7 @@ mod tests {
             version_refs: BTreeMap::new(),
             unreleased: Vec::new(),
             sections: Vec::new(),
+            max_pages: DEFAULT_MAX_PAGES,
         }
     }
 
@@ -3627,6 +3653,67 @@ mod tests {
         eprintln!("3,000-page sync: {runs} runs, peak {} KiB", worst / 1024);
     }
 
+    /// Scheduled runs a sync of `documents` (main tree plus three sections)
+    /// takes to finish, and the most heap one of them held at once.
+    fn measure_sync(documents: usize) -> (usize, usize) {
+        let (f, mut c) = three_versions_of(documents / 4);
+        c.max_pages = documents;
+        f.borrow_mut().read_quota = None;
+        let mut runs = 0;
+        let mut worst = 0;
+        loop {
+            runs += 1;
+            assert!(runs <= 1000, "{documents}: no finish in 1,000 runs");
+            let b = task_budget(&f);
+            let (r, peak) =
+                crate::memtest::peak_during(|| run(&mut Wrap(&f), &c, None, b).unwrap());
+            assert!(!r.throttled, "run {runs} was throttled: {r:?}");
+            worst = worst.max(peak);
+            f.borrow_mut().now += 60_000;
+            if r.finished {
+                break;
+            }
+        }
+        (runs, worst)
+    }
+
+    /// The measurement behind [`MAX_PAGES_CEILING`] (0.1.19): 10,000,
+    /// 25,000 and 50,000 documents with the task's real budgets, each run
+    /// held to a quarter of the guest's 64 MiB like the 3,000-page test.
+    /// Slow (minutes), so run by hand: `cargo test --lib -- --ignored
+    /// --nocapture measured_page_ceilings`.
+    #[test]
+    #[ignore = "slow measurement; run by hand when the ceiling changes"]
+    fn measured_page_ceilings() {
+        let mut over = Vec::new();
+        for documents in [5_000, 10_000, 25_000, 50_000] {
+            let (runs, peak) = measure_sync(documents);
+            eprintln!(
+                "{documents} documents: {runs} runs, peak {} KiB",
+                peak / 1024
+            );
+            if peak >= crate::memtest::GUEST_MEMORY / 4 {
+                over.push(documents);
+            }
+        }
+        // The ceiling must be at or below every size that passed.
+        assert!(
+            over.iter().all(|&d| d > MAX_PAGES_CEILING),
+            "the ceiling {MAX_PAGES_CEILING} is at or above a size that held too much: {over:?}"
+        );
+    }
+
+    /// The ceiling itself, in the ordinary test run.
+    #[test]
+    fn a_sync_at_the_ceiling_stays_inside_the_guests_memory() {
+        let (_, peak) = measure_sync(MAX_PAGES_CEILING);
+        assert!(
+            peak < crate::memtest::GUEST_MEMORY / 4,
+            "a run held {} KiB",
+            peak / 1024
+        );
+    }
+
     /// Live 2026-11-29 (0.1.17): on a busy database one `put_entry` took many seconds, a run went past the host's
     /// one-minute limit and trapped as the write returned (`cabi_realloc <- put_entry`); three of those turned the
     /// plugin off. With writes of 20 s, 0.1.17 started a third write at 40 s (its fixed reserve ends at 48 s) and
@@ -3860,13 +3947,30 @@ mod tests {
 
     #[test]
     fn more_documents_than_the_cap_are_refused_with_the_count() {
-        let (f, c) = three_versions_of(MAX_PAGES / 4 + 1);
+        let (f, c) = three_versions_of(DEFAULT_MAX_PAGES / 4 + 1);
         let b = task_budget(&f);
         let e = run(&mut Wrap(&f), &c, None, b).unwrap_err();
         assert!(
-            e.contains("documents found") && e.contains(&MAX_PAGES.to_string()),
+            e.contains("documents found")
+                && e.contains(&DEFAULT_MAX_PAGES.to_string())
+                && e.contains("Maximum docs pages"),
             "{e}"
         );
+    }
+
+    #[test]
+    fn the_limit_is_the_setting_and_a_run_reports_what_it_listed() {
+        let (f, mut c) = three_versions_of(50);
+        f.borrow_mut().read_quota = None;
+        c.max_pages = 199;
+        let e = run(&mut Wrap(&f), &c, None, task_budget(&f)).unwrap_err();
+        assert!(
+            e.starts_with("200 documents found") && e.contains("at most 199"),
+            "{e}"
+        );
+        c.max_pages = 200;
+        let r = run(&mut Wrap(&f), &c, None, task_budget(&f)).unwrap();
+        assert_eq!((r.documents, r.max_pages), (Some(200), 200));
     }
 
     /// The listing of a folder of a thousand pages is more than the
@@ -4220,7 +4324,9 @@ mod tests {
             e.0.seo_json = "{}".into();
             e.1 = "an older hash".into();
             // ... and the run marker it recorded, on the same commit.
-            fk.kv.borrow_mut().insert("sync/format".into(), FORMAT.into());
+            fk.kv
+                .borrow_mut()
+                .insert("sync/format".into(), FORMAT.into());
         }
         let b = budget(&f);
         let again = run(&mut Wrap(&f), &c, None, b).unwrap();
@@ -4493,10 +4599,7 @@ mod tests {
                     .contains("\"noindex\":true"),
                 "so does its generated version root"
             );
-            assert!(!fk.entries["main:intro.md"]
-                .0
-                .seo_json
-                .contains("noindex"));
+            assert!(!fk.entries["main:intro.md"].0.seo_json.contains("noindex"));
             assert!(
                 fk.entries.contains_key("v:next:new.md"),
                 "{:?}",
