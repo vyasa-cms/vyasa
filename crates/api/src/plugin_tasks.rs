@@ -89,17 +89,41 @@ pub fn spawn_runner(state: AppState) {
                     // disabled or is being refreshed): running it with the
                     // ordinary budget would trap a task that needs the
                     // extended one. The next due time retries it.
-                    tracing::debug!(plugin_id, task = %name, "claimed task has no declaration; skipped");
+                    tracing::warn!(plugin_id, task = %name, "claimed task has no declaration; skipped");
                     continue;
                 };
                 let extended = decl.extended;
                 if extended {
                     // A minute-long run must not hold back every other
-                    // plugin's tasks; the claim already stops this one
-                    // from starting twice.
+                    // plugin's tasks. The claim alone did not stop a second
+                    // run: it is due again a minute later, and a run waiting
+                    // in a slow host call outlives its deadline (the epoch
+                    // check fires only once the guest runs again). Runs
+                    // then piled up, each holding a database connection,
+                    // until every plugin call waited on the pool.
+                    let Some(guard) = InFlight::start(plugin_id, &name) else {
+                        tracing::warn!(plugin_id, task = %name, "previous run still going; this one skipped");
+                        continue;
+                    };
                     let state = state.clone();
                     tokio::spawn(async move {
-                        run_one(&state, plugin_id, &name, true).await;
+                        // The epoch deadline cannot end a run parked in a host call that never returns, and
+                        // without an end the guard would skip this task every minute until a restart.
+                        if tokio::time::timeout(
+                            EXTENDED_RUN_CEILING,
+                            run_one(&state, plugin_id, &name, true),
+                        )
+                        .await
+                        .is_err()
+                        {
+                            // `run_one` was dropped before it wrote the result: write it here, or the task list
+                            // keeps showing the previous run's status.
+                            let reason = dropped_after(EXTENDED_RUN_CEILING);
+                            tracing::warn!(plugin_id, task = %name, "{reason}");
+                            state.metrics.inc_plugin_failure();
+                            record_result(&state, plugin_id, &name, "failed", Some(&reason)).await;
+                        }
+                        drop(guard);
                     });
                 } else {
                     run_one(&state, plugin_id, &name, false).await;
@@ -107,6 +131,41 @@ pub fn spawn_runner(state: AppState) {
             }
         }
     });
+}
+
+/// The longest an extended run may take in all, host calls included: five times its one-minute guest budget.
+const EXTENDED_RUN_CEILING: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// Extended runs going now, by plugin and task name.
+///
+/// This is per process. Across replicas the database claim in [`claim_due`] is the only guard: another server can
+/// start the same task once it is due again while this one still runs it.
+static IN_FLIGHT: std::sync::Mutex<Vec<(i64, String)>> = std::sync::Mutex::new(Vec::new());
+
+/// One extended run of a task; at most one at a time. Dropping it ends the run.
+struct InFlight(i64, String);
+
+impl InFlight {
+    /// `None` while a run of the same task is still going.
+    fn start(plugin_id: i64, name: &str) -> Option<Self> {
+        let mut all = IN_FLIGHT
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if all.iter().any(|(p, n)| *p == plugin_id && n == name) {
+            return None;
+        }
+        all.push((plugin_id, name.to_owned()));
+        Some(Self(plugin_id, name.to_owned()))
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        IN_FLIGHT
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|(p, n)| !(*p == self.0 && *n == self.1));
+    }
 }
 
 /// Claims every task that is due, marking it run before running it.
@@ -164,6 +223,22 @@ async fn run_one(state: &AppState, plugin_id: i64, name: &str, extended: bool) {
             "task ran"
         );
     }
+    record_result(state, plugin_id, name, status, error.as_deref()).await;
+}
+
+/// The error a run dropped at the ceiling records.
+fn dropped_after(ceiling: std::time::Duration) -> String {
+    format!("run still going after {}s; dropped", ceiling.as_secs())
+}
+
+/// Writes a run's outcome to its task row (the admin task list reads it); the error is kept to 500 characters.
+async fn record_result(
+    state: &AppState,
+    plugin_id: i64,
+    name: &str,
+    status: &str,
+    error: Option<&str>,
+) {
     let recorded = sqlx::query(
         "UPDATE plugin_tasks SET last_status = $3, last_error = $4
          WHERE plugin_id = $1 AND name = $2",
@@ -171,14 +246,41 @@ async fn run_one(state: &AppState, plugin_id: i64, name: &str, extended: bool) {
     .bind(plugin_id)
     .bind(name)
     .bind(status)
-    .bind(
-        error
-            .as_deref()
-            .map(|e| e.chars().take(500).collect::<String>()),
-    )
+    .bind(error.map(|e| e.chars().take(500).collect::<String>()))
     .execute(&state.pool)
     .await;
     if let Err(e) = recorded {
         tracing::warn!(plugin_id, task = name, "could not record task result: {e}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{dropped_after, InFlight, EXTENDED_RUN_CEILING};
+
+    #[test]
+    fn a_dropped_run_names_the_ceiling() {
+        assert_eq!(
+            dropped_after(EXTENDED_RUN_CEILING),
+            "run still going after 300s; dropped"
+        );
+    }
+
+    #[test]
+    fn a_task_runs_once_at_a_time() {
+        let first = InFlight::start(-1, "sync").expect("first run");
+        assert!(
+            InFlight::start(-1, "sync").is_none(),
+            "second run while the first goes"
+        );
+        assert!(
+            InFlight::start(-1, "other").is_some(),
+            "another task is free"
+        );
+        drop(first);
+        assert!(
+            InFlight::start(-1, "sync").is_some(),
+            "free again once it ends"
+        );
     }
 }
