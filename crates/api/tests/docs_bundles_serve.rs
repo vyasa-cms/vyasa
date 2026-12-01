@@ -1,6 +1,6 @@
 //! Docs bundles on a running server (`VYASA_DOCS_BUNDLES`): a bundled page in the theme's docs layout, with the
 //! sidebar marked, the switcher and older-version banner built from the channels, a canonical to the latest version's
-//! page, and a strong ETag answered with `304`.
+//! page, and a strong ETag answered with `304`; the version search (`_search`) and `GET /api/v1/docs/status`.
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::too_many_lines)]
 
 mod common;
@@ -204,4 +204,162 @@ async fn a_bundled_page_is_themed_versioned_and_revalidated() {
     );
     assert!(latest_page
         .contains("docs-versions__link is-current\" href=\"/docs/engine/0-4/guides/install\""));
+}
+
+/// `files` of `engine/<slug>` with the search corpus the builder writes: one document per page.
+fn searchable(dir: &Path, slug: &str) -> String {
+    let base = format!("/docs/engine/{slug}");
+    let corpus = [
+        json!({"id": "", "url": base, "title": "Engine", "headings": [], "body": "root"}),
+        json!({"id": "guides", "url": format!("{base}/guides"), "title": "Guides", "headings": [], "body": "guides"}),
+        json!({"id": "guides/install", "url": format!("{base}/guides/install"), "title": "Install",
+               "headings": ["One"], "body": "Install the wheel with pip, then <start> a session."}),
+    ]
+    .iter()
+    .map(|d| d.to_string() + "\n")
+    .collect::<String>();
+    let mut owned = files(slug, true);
+    owned.push(("search/docs.jsonl".to_owned(), corpus));
+    let borrowed: Vec<(&str, &str)> = owned
+        .iter()
+        .map(|(p, t)| (p.as_str(), t.as_str()))
+        .collect();
+    unpacked(dir, slug, &borrowed)
+}
+
+fn status(base: &str) -> Value {
+    http(ureq::get(&format!("{base}/api/v1/docs/status")).call())
+        .into_json()
+        .expect("status json")
+}
+
+#[tokio::test]
+async fn a_version_is_searched_alone_or_with_the_others_and_the_status_says_so() {
+    let db = TestDb::new().await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = Cache::new(dir.path());
+    let repo = DocsBundlesRepo::new(db.pool().clone());
+    let latest = searchable(dir.path(), "0-4");
+    let older = searchable(dir.path(), "0-3");
+    // No corpus: its index is refused (no document for any of its pages).
+    let broken = bundle(dir.path(), "0-2", true);
+    activate(&repo, &cache, "0-4", &latest, 0, true).await;
+    activate(&repo, &cache, "0-3", &older, 1, false).await;
+    activate(&repo, &cache, "0-2", &broken, 2, false).await;
+
+    let server = TestServer::builder(common::BIN, &db)
+        .env("VYASA_DOCS_BUNDLES", "true")
+        .env("VYASA_DOCS_CACHE_DIR", dir.path().display().to_string())
+        .start();
+    let base = server.base();
+
+    // The boot builds the indexes in the background.
+    let mut report = status(base);
+    for _ in 0..300 {
+        let settled = report["channels"]
+            .as_array()
+            .expect("channels")
+            .iter()
+            .all(|c| c["search"] == "ready" || c["search"] == "failed");
+        if settled {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        report = status(base);
+    }
+    assert_eq!(report["enabled"], true);
+    let channels = report["channels"].as_array().expect("channels");
+    assert_eq!(channels.len(), 3);
+    let by_slug = |s: &str| {
+        channels
+            .iter()
+            .find(|c| c["slug"] == s)
+            .unwrap_or_else(|| panic!("channel {s}: {report}"))
+    };
+    let c = by_slug("0-4");
+    assert_eq!(c["product"], "engine");
+    assert_eq!(c["bundle_id"], latest.as_str());
+    assert_eq!(c["commit"], "c");
+    assert_eq!(c["pages"], 3);
+    assert_eq!(c["latest"], true);
+    assert_eq!(c["unpacked"], true);
+    assert_eq!(c["unpacking"], false);
+    assert_eq!(c["search"], "ready", "{report}");
+    assert_eq!(by_slug("0-3")["search"], "ready");
+    assert_eq!(by_slug("0-2")["search"], "failed");
+
+    let res = http(
+        ureq::get(&format!(
+            "{base}/docs/engine/0-4/_search?q=install&format=json"
+        ))
+        .call(),
+    );
+    assert_eq!(res.status(), 200);
+    let found: Value = res.into_json().expect("json");
+    assert_eq!(found["format"], "vyasa-docs-search/1");
+    assert_eq!(found["version"], "0-4");
+    assert_eq!(found["commit"], "c");
+    let results = found["results"].as_array().expect("results");
+    assert_eq!(results.len(), 1, "{found}");
+    assert_eq!(results[0]["url"], "/docs/engine/0-4/guides/install");
+    assert_eq!(results[0]["version"], "0-4");
+
+    let all: Value = http(
+        ureq::get(&format!("{base}/docs/engine/0-4/_search?q=install&all=1"))
+            .set("Accept", "application/json")
+            .call(),
+    )
+    .into_json()
+    .expect("json");
+    let mut versions: Vec<&str> = all["results"]
+        .as_array()
+        .expect("results")
+        .iter()
+        .map(|r| r["version"].as_str().expect("version"))
+        .collect();
+    versions.sort_unstable();
+    assert_eq!(versions, ["0-3", "0-4"], "{all}");
+
+    let page = http(ureq::get(&format!("{base}/docs/engine/0-3/_search?q=start")).call());
+    assert_eq!(page.status(), 200);
+    assert_eq!(page.header("cache-control"), Some("no-store"));
+    let html = page.into_string().expect("html");
+    assert!(html.contains("class=\"docs-search\""), "{html}");
+    assert!(
+        html.contains("href=\"/docs/engine/0-3/guides/install\">Install</a>"),
+        "{html}"
+    );
+    assert!(
+        html.contains("&lt;<mark>start</mark>&gt;"),
+        "escaped body, marked word: {html}"
+    );
+    assert!(
+        html.contains("noindex"),
+        "a result page is not indexed: {html}"
+    );
+
+    let long = "a".repeat(257);
+    let res = http(
+        ureq::get(&format!(
+            "{base}/docs/engine/0-4/_search?q={long}&format=json"
+        ))
+        .call(),
+    );
+    assert_eq!(res.status(), 400);
+
+    let res = http(ureq::get(&format!("{base}/docs/engine/0-2/_search?q=install")).call());
+    assert_eq!(res.status(), 503);
+    assert_eq!(res.header("retry-after"), Some("10"));
+
+    // Not a bundle address: the site answers, and `_search` of a product without channels is not taken.
+    let res = http(ureq::get(&format!("{base}/docs/other/0-1/_search?q=x")).call());
+    assert_eq!(res.status(), 404);
+}
+
+#[tokio::test]
+async fn the_status_of_a_site_without_docs_bundles() {
+    let db = TestDb::new().await;
+    let server = TestServer::builder(common::BIN, &db).start();
+    let report = status(server.base());
+    assert_eq!(report, json!({"enabled": false, "channels": []}));
 }

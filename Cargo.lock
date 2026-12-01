@@ -6051,6 +6051,8 @@ dependencies = [
 name = "vyasa-search"
 version = "0.4.7"
 dependencies = [
+ "serde",
+ "serde_json",
  "tantivy",
  "tempfile",
  "tracing",

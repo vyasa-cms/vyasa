@@ -99,3 +99,27 @@ footer, the bundle's body in `regions.content`, and beside it, built at serve ti
 The markup and classes are the docs plugin's, so a theme styled for its pages styles these. Rendered pages go through
 the render cache, keyed on the theme version, the bundle, the page and the channels' version; each has a strong ETag
 and answers `If-None-Match` with `304`.
+
+### Search
+
+`/docs/<product>/<slug>/_search?q=` searches that version: the title weighs most, then the headings, then the body.
+Each bundle gets a Tantivy index of its own, built from `search/docs.jsonl` once it is unpacked (on boot, the latest
+channels first, one at a time) into `docs_cache_dir/.search/v<schema>/<bundle_id>/` and opened read-only. A Vyasa
+with a new index schema finds no folder for it and builds one from the same corpus; no index is ever built while a
+query waits. A corpus whose document count is not the bundle's page count is refused, and the version's search
+answers `503` until the node restarts; so does a version whose index is still being built (`Retry-After: 10`).
+
+- HTML by default: the active theme's page with a search form (it works without JS), the results and the version's
+  sidebar, `noindex`.
+- JSON with `?format=json` or `Accept: application/json`: `{format: "vyasa-docs-search/1", product, version, commit,
+  query, results: [{version, path, url, title, snippet, score}]}`. `snippet` is escaped HTML with `<mark>` around
+  the matched words.
+- `?all=1` searches every active version of the product, best results first; `limit` is 1 to 25 (default 10).
+- `q` is at most 256 bytes (`400` above). The route is in the site's `global` rate-limit bucket, as `/search` is.
+
+### Status
+
+`GET /api/v1/docs/status` (public, `no-store`) lists every channel with its active bundle, the bundle's commit and
+page count, and this node's view of it: `unpacked`, `unpacking`, and `search` (`ready`, `building`, `missing` or
+`failed`). A docs monitor tells a cold node (`unpacking: true`) from a broken one this way. Without `docs_bundles` it
+answers `{"enabled": false, "channels": []}`.

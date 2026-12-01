@@ -8,6 +8,7 @@
 pub mod cacheable;
 pub mod comment_form;
 pub mod docs_bundles;
+pub mod docs_search;
 mod errors;
 pub mod form_submit;
 pub mod health;

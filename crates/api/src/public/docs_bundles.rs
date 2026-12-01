@@ -21,6 +21,7 @@ use vyasa_core::docs_bundles::{
 use vyasa_db::repo::docs_bundles::DocsBundlesRepo;
 use vyasa_themes::{PageContext, TemplateType};
 
+use super::docs_search::{self, DocsSearch, SearchParams, Searched};
 use super::page_meta;
 use super::routes::{self, EntryParams};
 use crate::state::AppState;
@@ -36,6 +37,8 @@ pub struct DocsBundles {
     pub unpacking: Arc<warm::Unpacking>,
     /// The two tables.
     pub repo: DocsBundlesRepo,
+    /// The bundles' search indexes.
+    pub search: DocsSearch,
 }
 
 impl DocsBundles {
@@ -43,6 +46,7 @@ impl DocsBundles {
     #[must_use]
     pub fn new(cache_dir: PathBuf, repo: DocsBundlesRepo) -> Self {
         Self {
+            search: DocsSearch::new(DocsSearch::root_of(&cache_dir)),
             cache: Arc::new(Cache::new(cache_dir)),
             channels: Channels::new(),
             unpacking: Arc::new(warm::Unpacking::default()),
@@ -75,6 +79,13 @@ pub enum Decision {
     },
     /// An asset file of the bundle.
     Asset(PathBuf),
+    /// The version's search (`_search`; no page path starts with `_`).
+    Search {
+        /// The channel's slug.
+        slug: String,
+        /// The bundle the channel serves.
+        bundle_id: String,
+    },
     /// Below an active version root, but not in its bundle: the themed 404.
     Missing,
 }
@@ -137,6 +148,12 @@ pub fn decide(
             trimmed.trim_end_matches('/'),
         )));
     }
+    if path == "_search" {
+        return Ok(Decision::Search {
+            slug: channel.slug.clone(),
+            bundle_id: bundle_id.to_owned(),
+        });
+    }
     if let Some(name) = path.strip_prefix("_assets/") {
         return Ok(cache
             .asset(bundle_id, name)?
@@ -167,7 +184,7 @@ pub async fn product_root(
         path: "",
         trailing: false,
     };
-    serve(state, addr, product.clone(), query, headers).await
+    serve(state, addr, product.clone(), query, None, headers).await
 }
 
 /// `GET /docs/{product}/{slug}`.
@@ -184,7 +201,7 @@ pub async fn version_root(
         trailing: false,
     };
     let rest = format!("{product}/{slug}");
-    serve(state, addr, rest, query, headers).await
+    serve(state, addr, rest, query, None, headers).await
 }
 
 /// `GET /docs/{product}/{slug}/`.
@@ -201,14 +218,15 @@ pub async fn version_root_slash(
         trailing: true,
     };
     let rest = format!("{product}/{slug}/");
-    serve(state, addr, rest, query, headers).await
+    serve(state, addr, rest, query, None, headers).await
 }
 
-/// `GET /docs/{product}/{slug}/{*path}`.
+/// `GET /docs/{product}/{slug}/{*path}`, `_search` included.
 pub async fn page(
     State(state): State<AppState>,
     Path((product, slug, path)): Path<(String, String, String)>,
     query: Query<EntryParams>,
+    search: Result<Query<SearchParams>, axum::extract::rejection::QueryRejection>,
     headers: HeaderMap,
 ) -> Response {
     let addr = Address {
@@ -218,7 +236,8 @@ pub async fn page(
         trailing: false,
     };
     let rest = format!("{product}/{slug}/{path}");
-    serve(state, addr, rest, query, headers).await
+    let search = search.map(|Query(p)| p).unwrap_or_default();
+    serve(state, addr, rest, query, Some(search), headers).await
 }
 
 /// Carries out [`decide`]; `rest` is the address below `/docs/` for the hand-off.
@@ -227,6 +246,7 @@ async fn serve(
     addr: Address<'_>,
     rest: String,
     query: Query<EntryParams>,
+    search: Option<SearchParams>,
     headers: HeaderMap,
 ) -> Response {
     let Some(docs) = state.docs_bundles.clone() else {
@@ -287,6 +307,18 @@ async fn serve(
             Box::pin(page_response(&state, &docs, &map, at, *page, &headers)).await
         }
         Ok(Ok(Decision::Asset(file))) => asset_response(file).await,
+        Ok(Ok(Decision::Search { slug, bundle_id })) => {
+            let at = Searched {
+                product: addr.product,
+                slug: &slug,
+                bundle_id: &bundle_id,
+            };
+            let params = search.unwrap_or_default();
+            Box::pin(docs_search::respond(
+                &state, &docs, &map, at, params, &headers,
+            ))
+            .await
+        }
         Ok(Ok(Decision::Missing)) => routes::missing(&state).await,
         Ok(Err(e)) => {
             tracing::error!(error = %e, "docs bundle read failed");
@@ -330,13 +362,29 @@ pub fn warm_on_boot(state: &AppState) {
                 return;
             }
         };
+        let order = map.active_bundles();
         warm::warm(
-            map.active_bundles(),
+            order.clone(),
             storage,
             Arc::clone(&docs.cache),
             Arc::clone(&docs.unpacking),
         )
         .await;
+        // Then the search indexes, one at a time, the latest channels first: a new index schema rebuilds here.
+        for id in order {
+            let docs = Arc::clone(&docs);
+            let built = tokio::task::spawn_blocking(move || {
+                if docs.cache.is_unpacked(&id) {
+                    if let Err(e) = docs.search.ensure(&docs.cache, &id) {
+                        tracing::warn!(bundle_id = %id, error = %e, "docs search index not built");
+                    }
+                }
+            })
+            .await;
+            if let Err(e) = built {
+                tracing::warn!(error = %e, "docs search index task failed");
+            }
+        }
     });
 }
 
@@ -348,12 +396,77 @@ fn unpack_in_background(state: &AppState, docs: &Arc<DocsBundles>, bundle_id: St
     let storage = Arc::clone(&state.media_storage);
     let docs = Arc::clone(docs);
     tokio::spawn(async move {
-        if let Err(e) =
-            warm::ensure(&bundle_id, storage.as_ref(), &docs.cache, &docs.unpacking).await
-        {
-            tracing::warn!(bundle_id = %bundle_id, error = %e, "docs bundle did not unpack");
+        match warm::ensure(&bundle_id, storage.as_ref(), &docs.cache, &docs.unpacking).await {
+            Ok(()) => docs_search::build_in_background(&docs, bundle_id),
+            Err(e) => {
+                tracing::warn!(bundle_id = %bundle_id, error = %e, "docs bundle did not unpack");
+            }
         }
     });
+}
+
+/// `GET /api/v1/docs/status`: per channel the bundle it serves, the commit and page count, and whether this node has
+/// it unpacked, is unpacking it, and has its search index, so the docs monitor tells a cold node from a broken one.
+/// Public: it says nothing the docs pages do not.
+pub async fn status(State(state): State<AppState>) -> Response {
+    let Some(docs) = state.docs_bundles.clone() else {
+        return axum::Json(serde_json::json!({ "enabled": false, "channels": [] })).into_response();
+    };
+    let map = match docs.channels.current(&docs.repo).await {
+        Ok(map) => map,
+        Err(e) => {
+            tracing::warn!(error = %e, "docs channels could not be read");
+            return crate::public::errors::internal_error();
+        }
+    };
+    let report = tokio::task::spawn_blocking(move || status_of(&docs, &map)).await;
+    match report {
+        Ok(body) => {
+            let mut r = axum::Json(body).into_response();
+            r.headers_mut()
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            r
+        }
+        Err(e) => {
+            tracing::error!(error = %e, "docs status task failed");
+            crate::public::errors::internal_error()
+        }
+    }
+}
+
+/// The status body of [`status`].
+#[must_use]
+pub fn status_of(docs: &DocsBundles, map: &ChannelMap) -> serde_json::Value {
+    let mut products: Vec<&str> = map.products().collect();
+    products.sort_unstable();
+    let mut channels = Vec::new();
+    for product in products {
+        for c in map.channels(product) {
+            let bundle = c.active_bundle.as_deref();
+            let unpacked = bundle.is_some_and(|id| docs.cache.is_unpacked(id));
+            let manifest = bundle
+                .filter(|_| unpacked)
+                .and_then(|id| docs.cache.index(id).ok());
+            channels.push(serde_json::json!({
+                "product": product,
+                "slug": c.slug,
+                "label": c.label,
+                "latest": c.latest,
+                "frozen": c.frozen,
+                "bundle_id": bundle,
+                "commit": manifest.as_ref().map(|i| i.manifest.source.commit.clone()),
+                "pages": manifest.as_ref().map(|i| i.manifest.page_count),
+                "unpacked": unpacked,
+                "unpacking": bundle.is_some_and(|id| docs.unpacking.contains(id)),
+                "search": bundle.map(|id| docs.search.state(id)),
+            }));
+        }
+    }
+    serde_json::json!({
+        "enabled": true,
+        "channels_version": map.version,
+        "channels": channels,
+    })
 }
 
 fn redirect(status: StatusCode, to: &str) -> Response {
