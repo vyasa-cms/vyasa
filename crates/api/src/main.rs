@@ -1384,6 +1384,10 @@ async fn cmd_serve(config: &VyasaConfig) -> ExitCode {
     // when it does not match the database.
     search_indexer::converge_on_boot(&state);
 
+    // A cold node unpacks the active docs bundles in the background, the
+    // latest channels first; the rest of the site serves meanwhile.
+    public::docs_bundles::warm_on_boot(&state);
+
     // Purges cached pages when content changes.
     cache_invalidator::spawn(&state);
 

@@ -393,6 +393,15 @@ pub struct VyasaConfig {
     /// `vyasa-docs:task_reads=20000`); see [`crate::plugin_quota`].
     #[serde(default)]
     pub plugin_quotas: Vec<crate::plugin_quota::PluginQuotaOverride>,
+    /// Serve `/docs/<product>/<version>/…` from docs bundles
+    /// (`VYASA_DOCS_BUNDLES=true`). Off by default: the routes are not
+    /// registered, and those addresses stay the site's own.
+    #[serde(default)]
+    pub docs_bundles: bool,
+    /// Where docs bundles are unpacked (`VYASA_DOCS_CACHE_DIR`, default
+    /// `./docs-cache`). Node-local: a new node re-creates it from the
+    /// media storage.
+    pub docs_cache_dir: PathBuf,
 }
 
 /// Default [`VyasaConfig::social_card_cache_bytes`]: 32 MiB.
@@ -490,6 +499,8 @@ struct RawConfig {
     demo: Option<DemoConfig>,
     social_card_cache_bytes: Option<u64>,
     plugin_quotas: Option<String>,
+    docs_bundles: Option<bool>,
+    docs_cache_dir: Option<PathBuf>,
 }
 
 impl TryFrom<RawConfig> for VyasaConfig {
@@ -584,6 +595,10 @@ impl TryFrom<RawConfig> for VyasaConfig {
             social_card_cache_bytes,
             plugin_quotas,
             demo: raw.demo.unwrap_or_default(),
+            docs_bundles: raw.docs_bundles.unwrap_or(false),
+            docs_cache_dir: raw
+                .docs_cache_dir
+                .unwrap_or_else(|| PathBuf::from("docs-cache")),
         })
     }
 }
@@ -700,6 +715,20 @@ mod tests {
         .expect("write config");
         let _env = env_lock();
         VyasaConfig::load_from_file(&path)
+    }
+
+    #[test]
+    fn docs_bundles_are_off_by_default_and_switch_on() {
+        let cfg = config_from("", "docs-default").expect("load");
+        assert!(!cfg.docs_bundles);
+        assert_eq!(cfg.docs_cache_dir, std::path::PathBuf::from("docs-cache"));
+        let cfg = config_from(
+            "docs_bundles = true\ndocs_cache_dir = \"/data/docs\"\n",
+            "docs-on",
+        )
+        .expect("load");
+        assert!(cfg.docs_bundles);
+        assert_eq!(cfg.docs_cache_dir, std::path::PathBuf::from("/data/docs"));
     }
 
     #[test]

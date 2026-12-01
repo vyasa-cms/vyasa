@@ -126,6 +126,8 @@ pub struct AppState {
     pub ai_models: vyasa_core::ai_models::AiModelsService,
     /// Notifier to nudge the scheduled publisher.
     pub publisher_notify: Arc<Notify>,
+    /// Docs served from bundles; `None` unless `VYASA_DOCS_BUNDLES` is on.
+    pub docs_bundles: Option<Arc<crate::public::docs_bundles::DocsBundles>>,
 }
 
 /// Local disk, with object storage active when the environment configures
@@ -255,8 +257,15 @@ impl AppState {
         let social_cards = std::sync::Arc::new(crate::social_card::SocialCards::new(
             config.social_card_cache_bytes,
         ));
+        let docs_bundles = config.docs_bundles.then(|| {
+            Arc::new(crate::public::docs_bundles::DocsBundles::new(
+                config.docs_cache_dir.clone(),
+                vyasa_db::repo::docs_bundles::DocsBundlesRepo::new(pool.clone()),
+            ))
+        });
         Self {
             cdn: crate::cdn::from_config(&config),
+            docs_bundles,
             config,
             audience: vyasa_db::repo::AudienceRepo::new(pool.clone()),
             translations: vyasa_db::repo::TranslationsRepo::new(pool.clone()),

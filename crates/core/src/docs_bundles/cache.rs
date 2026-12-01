@@ -37,6 +37,7 @@ pub struct Index {
     /// The manifest.
     pub manifest: Manifest,
     pages: HashSet<String>,
+    assets: HashSet<String>,
     redirects: BTreeMap<String, String>,
 }
 
@@ -45,6 +46,12 @@ impl Index {
     #[must_use]
     pub fn has_page(&self, path: &str) -> bool {
         self.pages.contains(path)
+    }
+
+    /// Whether the bundle has the asset `name` (`<sha256>.<ext>`, the file `assets/<name>`).
+    #[must_use]
+    pub fn has_asset(&self, name: &str) -> bool {
+        self.assets.contains(name)
     }
 }
 
@@ -115,9 +122,17 @@ impl Cache {
             Err(e) => return Err(io(&path, &e)),
         };
         let pages = manifest.pages.iter().map(|p| p.path.clone()).collect();
+        let assets = manifest
+            .files
+            .iter()
+            .filter_map(|f| f.path.strip_prefix("assets/"))
+            .filter(|name| !name.contains('/'))
+            .map(str::to_owned)
+            .collect();
         let index = Arc::new(Index {
             manifest,
             pages,
+            assets,
             redirects,
         });
         self.lock().insert(bundle_id.to_owned(), Arc::clone(&index));
@@ -134,6 +149,17 @@ impl Cache {
         self.indexes
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The file of the asset `name` of an unpacked bundle, when the manifest lists it.
+    ///
+    /// # Errors
+    /// As [`Cache::index`].
+    pub fn asset(&self, bundle_id: &str, name: &str) -> Result<Option<PathBuf>, AppError> {
+        let index = self.index(bundle_id)?;
+        Ok(index
+            .has_asset(name)
+            .then(|| self.dir.join(bundle_id).join("assets").join(name)))
     }
 
     /// Looks `path` up in an unpacked bundle: `path` is below the version root, without leading or trailing `/`,
@@ -187,6 +213,7 @@ mod tests {
         ("pages/guides/install.html", "<p>install</p>"),
         ("pages/guides/install.json", r#"{"title":"Install"}"#),
         ("redirects.json", r#"{"setup":"guides/install"}"#),
+        ("assets/ab12.png", "png"),
     ];
 
     #[test]
@@ -212,6 +239,22 @@ mod tests {
             );
         }
         assert!(cache.index(&id).expect("index").has_page("guides/install"));
+    }
+
+    #[test]
+    fn serves_only_listed_assets() {
+        let (_d, cache, id) = cache_with(FILES);
+        let path = cache
+            .asset(&id, "ab12.png")
+            .expect("index")
+            .expect("listed");
+        assert_eq!(std::fs::read(path).expect("read"), b"png");
+        for missing in ["nope.png", "../manifest.json", "", "ab12.png/x"] {
+            assert!(
+                cache.asset(&id, missing).expect("index").is_none(),
+                "{missing}"
+            );
+        }
     }
 
     #[test]
