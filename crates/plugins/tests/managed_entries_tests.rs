@@ -481,3 +481,31 @@ async fn a_scheduled_or_private_entry_is_never_repaired_to_published_or_draft() 
         }
     }
 }
+
+#[tokio::test]
+async fn deleting_a_page_already_in_the_trash_spends_no_quota_and_writes_no_audit_row() {
+    let e = setup().await;
+    let c = ctx(&e, e.plugin);
+    hostdata::put_entry(&c, entry("a.md", None, "A", "h1"))
+        .await
+        .unwrap();
+    let deletes = || async {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM plugin_audit WHERE plugin_id = $1 AND detail = 'delete-entry a.md'",
+        )
+        .bind(e.plugin)
+        .fetch_one(&e.pool)
+        .await
+        .unwrap()
+    };
+    hostdata::delete_entry(&c, "a.md".into()).await.unwrap();
+    let after_first = deletes().await;
+    assert_eq!(after_first, 1, "the first delete is a write");
+    // A resumed prune deletes the same key again.
+    hostdata::delete_entry(&c, "a.md".into()).await.unwrap();
+    assert_eq!(
+        deletes().await,
+        after_first,
+        "a page already in the trash costs nothing"
+    );
+}
