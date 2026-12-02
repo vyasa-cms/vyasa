@@ -15,6 +15,7 @@ tracing = "0.1"
 vyasa-common = { path = "../common" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+tokio = { version = "1", features = ["rt"] }
 chrono = { version = "0.4", default-features = false, features = ["serde", "clock"] }
 sqlx = { version = "0.9", default-features = false, features = [
     "runtime-tokio",
