@@ -20,4 +20,4 @@ pub use activate::{activate_unpacked, check_unpacked, ActivateRequest};
 pub use cache::{Cache, Lookup, Page, Scope};
 pub use channels::{Channel, ChannelMap, Channels, Resolve};
 pub use chrome::{chrome, Chrome, Context};
-pub use manifest::Manifest;
+pub use manifest::{Header, Manifest};

@@ -16,7 +16,11 @@ vyasa-common = { path = "../common" }
 vyasa-core = { path = "../core" }
 
 [dev-dependencies]
+hex = "0.4"
+sha2 = "0.11"
+tar = { version = "0.4", default-features = false }
 tempfile = "3"
+zstd = { version = "0.13", default-features = false }
 
 [lints]
 workspace = true

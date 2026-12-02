@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 
 use vyasa_common::AppError;
 
-use super::manifest::Manifest;
+use super::manifest::{read_listing, Header};
 use super::unpack::safe_segments;
 
 /// A page read from a bundle.
@@ -35,8 +35,8 @@ pub enum Lookup {
 /// What Vyasa keeps in memory for one unpacked bundle.
 #[derive(Debug)]
 pub struct Index {
-    /// The manifest.
-    pub manifest: Manifest,
+    /// The manifest's header (its page and file lists are the sets below, not kept).
+    pub manifest: Header,
     pages: HashSet<String>,
     assets: HashSet<String>,
     redirects: BTreeMap<String, String>,
@@ -137,7 +137,8 @@ impl Cache {
         }
         let root = self.dir.join(bundle_id);
         let path = root.join("manifest.json");
-        let manifest = Manifest::parse(&std::fs::read(&path).map_err(|e| io(&path, &e))?)?;
+        let (manifest, page_paths, file_paths) =
+            read_listing(&std::fs::read(&path).map_err(|e| io(&path, &e))?)?;
         let path = root.join("redirects.json");
         let redirects = match std::fs::read(&path) {
             Ok(b) => serde_json::from_slice(&b).map_err(|e| {
@@ -158,11 +159,10 @@ impl Cache {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
             Err(e) => return Err(io(&path, &e)),
         };
-        let pages = manifest.pages.iter().map(|p| p.path.clone()).collect();
-        let assets = manifest
-            .files
+        let pages = page_paths.into_iter().collect();
+        let assets = file_paths
             .iter()
-            .filter_map(|f| f.path.strip_prefix("assets/"))
+            .filter_map(|f| f.strip_prefix("assets/"))
             .filter(|name| !name.contains('/'))
             .map(str::to_owned)
             .collect();

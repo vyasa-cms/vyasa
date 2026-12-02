@@ -6051,13 +6051,17 @@ dependencies = [
 name = "vyasa-search"
 version = "0.4.7"
 dependencies = [
+ "hex",
  "serde",
  "serde_json",
+ "sha2 0.11.2",
  "tantivy",
+ "tar",
  "tempfile",
  "tracing",
  "vyasa-common",
  "vyasa-core",
+ "zstd 0.13.4",
 ]
 
 [[package]]

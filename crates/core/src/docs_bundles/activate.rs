@@ -12,6 +12,7 @@ use vyasa_common::AppError;
 use vyasa_db::repo::{Activation, DocsBundlesRepo, NewDocsBundle};
 
 use super::cache::{Cache, Index};
+use super::manifest::Manifest;
 
 /// What to activate.
 #[derive(Debug, Clone)]
@@ -42,8 +43,12 @@ pub fn check_unpacked(cache: &Cache, req: &ActivateRequest<'_>) -> Result<Arc<In
             format!("{} in {}", req.bundle_id, cache.dir().display()),
         ));
     }
-    let index = cache.index(req.bundle_id)?;
-    let m = &index.manifest;
+    // Serving reads the manifest without recomputing its id; an activation does, so a manifest changed after the
+    // unpack is refused here.
+    let path = cache.dir().join(req.bundle_id).join("manifest.json");
+    let bytes = std::fs::read(&path)
+        .map_err(|e| AppError::internal_msg(format!("docs cache: {}: {e}", path.display())))?;
+    let m = Manifest::parse(&bytes)?;
     if m.bundle_id != req.bundle_id {
         return Err(AppError::validation(format!(
             "the bundle folder {} holds bundle {}",
@@ -62,7 +67,7 @@ pub fn check_unpacked(cache: &Cache, req: &ActivateRequest<'_>) -> Result<Arc<In
             req.bundle_id, m.version, m.version_slug, m.product, m.version_slug, req.slug
         )));
     }
-    Ok(index)
+    cache.index(req.bundle_id)
 }
 
 /// Records the unpacked bundle, creates or updates the channel, and activates the bundle on it.
@@ -168,6 +173,18 @@ mod tests {
         let (_d, cache, id) = unpacked();
         let index = check_unpacked(&cache, &req("engine", "0-3", &id)).expect("fits");
         assert_eq!(index.manifest.version, "0.3");
+    }
+
+    #[test]
+    fn a_manifest_changed_after_the_unpack_is_refused() {
+        let (_d, cache, id) = unpacked();
+        let path = cache.dir().join(&id).join("manifest.json");
+        let text = std::fs::read_to_string(&path).expect("read");
+        let changed = text.replace("0-3", "0-4");
+        assert_ne!(text, changed);
+        std::fs::write(&path, changed).expect("write");
+        let err = check_unpacked(&cache, &req("engine", "0-4", &id)).expect_err("changed");
+        assert!(err.to_string().contains("bundle_id"), "{err}");
     }
 
     #[test]

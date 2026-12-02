@@ -78,6 +78,95 @@ pub struct FileEntry {
     pub size: u64,
 }
 
+/// A manifest without its page and file lists: what a serving node keeps for each bundle it serves.
+#[derive(Debug, Clone)]
+pub struct Header {
+    /// The sha256 of the manifest with this field empty.
+    pub bundle_id: String,
+    /// The product, the first path segment below `/docs` (`engine`).
+    pub product: String,
+    /// The product's display name.
+    pub title: String,
+    /// The docs version (`0.3`).
+    pub version: String,
+    /// The version's address segment (`0-3`).
+    pub version_slug: String,
+    /// The switcher label the builder suggests.
+    pub label: String,
+    /// Where the pages came from.
+    pub source: Source,
+    /// The number of pages.
+    pub page_count: u64,
+    /// The bytes of every file but the manifest.
+    pub total_bytes: u64,
+}
+
+/// A page or file entry read for its path only.
+#[derive(Deserialize)]
+struct PathOnly {
+    path: String,
+}
+
+/// The manifest as a serving node reads it: typed straight from the bytes (no `Value` tree), paths only.
+#[derive(Deserialize)]
+struct Listing {
+    format: String,
+    bundle_id: String,
+    product: String,
+    #[serde(default)]
+    title: String,
+    version: String,
+    version_slug: String,
+    #[serde(default)]
+    label: String,
+    source: Source,
+    page_count: u64,
+    total_bytes: u64,
+    pages: Vec<PathOnly>,
+    files: Vec<PathOnly>,
+}
+
+/// The header, page paths and file paths of a manifest that was verified when its bundle was unpacked.
+///
+/// The manifest of a 30,000-page bundle has about 120,000 entries; [`Manifest::parse`] builds a `Value` tree of it
+/// to check the `bundle_id`, which costs a serving node over 100 MiB the allocator keeps. This reads only what
+/// serving needs and checks the format and the page count, not the id: the unpack checked it, and the activation
+/// checks it again.
+///
+/// # Errors
+/// A validation error when the manifest does not parse, is another format, or its page count is wrong.
+pub fn read_listing(bytes: &[u8]) -> Result<(Header, Vec<String>, Vec<String>), AppError> {
+    let l: Listing =
+        serde_json::from_slice(bytes).map_err(|e| refused(format!("manifest.json: {e}")))?;
+    if l.format != FORMAT {
+        return Err(refused(format!(
+            "format {:?}, this Vyasa serves {FORMAT}",
+            l.format
+        )));
+    }
+    let pages = u64::try_from(l.pages.len()).unwrap_or(u64::MAX);
+    if l.page_count != pages {
+        return Err(refused(format!(
+            "page_count {} but {pages} pages listed",
+            l.page_count
+        )));
+    }
+    let header = Header {
+        bundle_id: l.bundle_id,
+        product: l.product,
+        title: l.title,
+        version: l.version,
+        version_slug: l.version_slug,
+        label: l.label,
+        source: l.source,
+        page_count: l.page_count,
+        total_bytes: l.total_bytes,
+    };
+    let pages = l.pages.into_iter().map(|p| p.path).collect();
+    let files = l.files.into_iter().map(|f| f.path).collect();
+    Ok((header, pages, files))
+}
+
 fn refused(message: impl std::fmt::Display) -> AppError {
     AppError::validation(format!("docs bundle refused: {message}"))
 }
@@ -202,5 +291,31 @@ mod tests {
         assert!(err.to_string().contains("page_count"), "{err}");
         assert!(Manifest::parse(b"[]").is_err());
         assert!(Manifest::parse(b"not json").is_err());
+    }
+
+    #[test]
+    fn the_listing_reads_the_header_and_paths_and_checks_format_and_count() {
+        let mut v = minimal();
+        v["files"] = json!([
+            { "path": "pages/index.html", "sha256": "ab", "size": 3 },
+            { "path": "assets/x.png", "sha256": "cd", "size": 4 },
+        ]);
+        let (h, pages, files) = read_listing(&with_id(v.clone())).expect("valid");
+        assert_eq!(h.product, "engine");
+        assert_eq!(h.version_slug, "0-3");
+        assert_eq!(h.source.commit, "c");
+        assert_eq!((h.page_count, h.bundle_id.len()), (1, 64));
+        assert_eq!(pages, vec![String::new()]);
+        assert_eq!(files, vec!["pages/index.html", "assets/x.png"]);
+
+        let mut bad = v.clone();
+        bad["format"] = json!("vyasa-docs-bundle/1");
+        let err = read_listing(&with_id(bad)).expect_err("format /1");
+        assert!(err.to_string().contains("format"), "{err}");
+        let mut bad = v;
+        bad["page_count"] = json!(2);
+        let err = read_listing(&with_id(bad)).expect_err("count");
+        assert!(err.to_string().contains("page_count"), "{err}");
+        assert!(read_listing(b"not json").is_err());
     }
 }
