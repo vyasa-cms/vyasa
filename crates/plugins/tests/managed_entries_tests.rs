@@ -240,25 +240,54 @@ async fn publishing_needs_the_publish_capability() {
     );
 }
 
+async fn status_of(pool: &sqlx::PgPool, id: u64) -> String {
+    sqlx::query_scalar::<_, String>("SELECT status FROM posts WHERE id = $1")
+        .bind(i64::try_from(id).unwrap())
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
 #[tokio::test]
-async fn delete_trashes_and_a_changed_put_restores_an_unchanged_one_does_not() {
+async fn a_key_the_plugin_deleted_comes_back_when_put_again_even_unchanged() {
     let e = setup().await;
     let c = ctx(&e, e.plugin);
     let a = hostdata::put_entry(&c, entry("a.md", None, "A", "h1"))
         .await
         .unwrap();
     hostdata::delete_entry(&c, "a.md".into()).await.unwrap();
-    let status = |id: u64| {
-        let pool = e.pool.clone();
-        async move {
-            sqlx::query_scalar::<_, String>("SELECT status FROM posts WHERE id = $1")
-                .bind(i64::try_from(id).unwrap())
-                .fetch_one(&pool)
-                .await
-                .unwrap()
-        }
-    };
-    assert_eq!(status(a.id).await, "trash");
+    assert_eq!(status_of(&e.pool, a.id).await, "trash");
+    // A docs group the plan dropped and wants again has the same hash: it
+    // must not stay in the trash under its live pages.
+    assert_eq!(
+        hostdata::put_entry(&c, entry("a.md", None, "A", "h1"))
+            .await
+            .unwrap()
+            .outcome,
+        "updated"
+    );
+    assert_eq!(status_of(&e.pool, a.id).await, "published");
+    assert_eq!(
+        hostdata::put_entry(&c, entry("a.md", None, "A", "h1"))
+            .await
+            .unwrap()
+            .outcome,
+        "unchanged",
+        "the rewrite stored the hash again"
+    );
+}
+
+#[tokio::test]
+async fn an_entry_an_author_trashed_stays_until_its_source_changes() {
+    let e = setup().await;
+    let c = ctx(&e, e.plugin);
+    let a = hostdata::put_entry(&c, entry("a.md", None, "A", "h1"))
+        .await
+        .unwrap();
+    vyasa_core::post::PostService::new(vyasa_db::repo::PostsRepo::new(e.pool.clone()))
+        .trash(i64::try_from(a.id).unwrap())
+        .await
+        .unwrap();
     assert_eq!(
         hostdata::put_entry(&c, entry("a.md", None, "A", "h1"))
             .await
@@ -266,7 +295,11 @@ async fn delete_trashes_and_a_changed_put_restores_an_unchanged_one_does_not() {
             .outcome,
         "unchanged"
     );
-    assert_eq!(status(a.id).await, "trash", "the same source stays removed");
+    assert_eq!(
+        status_of(&e.pool, a.id).await,
+        "trash",
+        "the author's removal stands"
+    );
     assert_eq!(
         hostdata::put_entry(&c, entry("a.md", None, "A", "h2"))
             .await
@@ -275,7 +308,7 @@ async fn delete_trashes_and_a_changed_put_restores_an_unchanged_one_does_not() {
         "updated"
     );
     assert_eq!(
-        status(a.id).await,
+        status_of(&e.pool, a.id).await,
         "published",
         "a changed source brings it back"
     );
