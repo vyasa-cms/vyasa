@@ -100,6 +100,69 @@ async fn hello_loads_from_db_and_init_logs() {
     pool.close().await;
 }
 
+/// An eviction (a settings save, a trap) drops the linked instance, not the compile: the reload links the kept
+/// component. Compiling on every eviction grew a 512 MiB site by about 10 MiB each time until the kernel killed it
+/// (krishiv.ai, 2026-11-28). A new artifact of the same plugin is compiled, as before.
+#[tokio::test]
+async fn a_reload_after_eviction_reuses_the_compiled_component() {
+    let bytes = std::fs::read(FIXTURE).expect("fixture: see hello_loads_from_db_and_init_logs");
+    let db = TestDb::new().await;
+    let pool = db.pool().clone();
+    let repo = vyasa_db::repo::PluginsRepo::new(pool.clone());
+    let row = repo
+        .create(
+            "hello",
+            "0.1.0",
+            &bytes,
+            &sha256_hex(&bytes),
+            &serde_json::json!([]),
+        )
+        .await
+        .expect("create");
+    repo.set_enabled(row.id, true).await.expect("enable");
+    let host = vyasa_plugins::host::WasmtimeHost::new(repo.clone()).expect("engine");
+    let env = vyasa_plugins::host::HostEnv::background(
+        std::sync::Arc::new(vyasa_plugins::broker::Broker::new(
+            repo.clone(),
+            pool.clone(),
+        )),
+        pool.clone(),
+    );
+
+    host.load(row.id, &env).await.expect("first load");
+    assert_eq!(host.compile_count(), 1);
+    for _ in 0..3 {
+        host.evict(row.id).await;
+        host.load(row.id, &env).await.expect("reload");
+    }
+    assert_eq!(
+        host.compile_count(),
+        1,
+        "a reload of the same bytes links the kept compile"
+    );
+
+    // The same component with a custom section appended: other bytes, so another sha, so a new compile.
+    let mut upgraded = bytes.clone();
+    upgraded.extend_from_slice(&[0x00, 0x02, 0x01, b'x']);
+    repo.add_version(
+        row.id,
+        "0.1.1",
+        &upgraded,
+        &sha256_hex(&upgraded),
+        &serde_json::json!([]),
+    )
+    .await
+    .expect("upgrade");
+    repo.set_version(row.id, "0.1.1").await.expect("activate");
+    host.evict(row.id).await;
+    host.load(row.id, &env).await.expect("load the upgrade");
+    assert_eq!(host.compile_count(), 2, "an upgrade compiles its own bytes");
+    host.evict(row.id).await;
+    host.load(row.id, &env).await.expect("reload the upgrade");
+    assert_eq!(host.compile_count(), 2);
+    pool.close().await;
+}
+
 // --- Broker: allow/deny/audit/quota matrix -----------------------------------
 
 #[tokio::test]
