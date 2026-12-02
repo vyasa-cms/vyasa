@@ -225,6 +225,7 @@ fn arm(harness: Harness, url: &str, artifacts: &Path) -> Arm {
         harness,
         prompt_cache: false,
         already_met: false,
+        placeholders: false,
         target: Target {
             provider: ProviderId::Anthropic,
             model: "claude-test".into(),
@@ -579,7 +580,7 @@ fn a_ladder_escalates_a_no_change_answer_and_keeps_both_rungs() {
             "{harness:?}"
         );
         // Each rung's output is saved apart.
-        let label = arm_label(harness, false, false);
+        let label = arm_label(harness, false, false, false);
         for rung in ["ladder", "ladder-strong"] {
             let saved = dir
                 .join(format!("{label}.{rung}"))
@@ -611,7 +612,10 @@ fn a_run_records_the_no_change_kind_it_declared() {
         assert!(p.no_change_reason.is_some(), "{harness:?}");
         // The saved run shows the declaration.
         let saved = dir
-            .join(format!("{}.strong", arm_label(harness, false, false)))
+            .join(format!(
+                "{}.strong",
+                arm_label(harness, false, false, false)
+            ))
             .join("no-change-01-0.json");
         let saved: Value = serde_json::from_str(&std::fs::read_to_string(saved).unwrap()).unwrap();
         assert_eq!(saved["no_change"]["kind"], "needs_input", "{harness:?}");
@@ -669,8 +673,11 @@ fn the_met_ladder_keeps_only_a_declared_already_met_no_op() {
 
 #[test]
 fn every_harness_name_has_its_own_label() {
-    for (name, harness, prompt_cache, already_met) in HARNESSES {
-        assert_eq!(arm_label(harness, prompt_cache, already_met), name);
+    for (name, harness, prompt_cache, already_met, placeholders) in HARNESSES {
+        assert_eq!(
+            arm_label(harness, prompt_cache, already_met, placeholders),
+            name
+        );
     }
 }
 
@@ -1130,4 +1137,52 @@ fn the_measurement_compares_the_harnesses_it_is_told_to() {
         assert!(with(bad).is_err(), "{bad}");
     }
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn only_the_placeholder_harness_sends_the_placeholder_rule() {
+    use vyasa_ai::theme_studio::PLACEHOLDER_RULE;
+    // The rule as it reaches the wire: its first words, before any JSON escaping.
+    let marker = &PLACEHOLDER_RULE[2..60];
+    for placeholders in [false, true] {
+        let (url, seen) = stub(usage());
+        let dir = scratch(&format!("ph-{placeholders}"));
+        let mut a = arm(Harness::Sarathi, &url, &dir);
+        a.prompt_cache = true;
+        a.already_met = true;
+        a.placeholders = placeholders;
+        a.run(&brief("plain-02", LAW, None), "claude-test", 0)
+            .unwrap();
+        let seen = seen.lock().unwrap();
+        assert!(!seen.is_empty());
+        assert!(
+            seen.iter().all(|b| b.contains(marker) == placeholders),
+            "placeholders {placeholders}"
+        );
+        let label = if placeholders {
+            "new-cache-met-ph"
+        } else {
+            "new-cache-met"
+        };
+        assert!(dir.join(format!("{label}.strong")).exists(), "{label}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[test]
+fn a_no_change_kind_rule_is_left_out_of_the_starter_check() {
+    let mut b = brief("x", LAW, None);
+    b.no_change_ok = true;
+    let ask = Expect {
+        no_change_kind: Some(NoChangeKind::NeedsInput),
+        ..Expect::default()
+    };
+    b.expect = vec![primary(true), ask.clone()];
+    assert_eq!(check_briefs(&[b.clone()]), Ok(()));
+    // On a change brief it does not count as the rule that fails on the starter.
+    b.no_change_ok = false;
+    let e = check_briefs(&[b.clone()]).unwrap_err();
+    assert!(e.contains("doing nothing passes"), "{e}");
+    b.expect = vec![primary(false), ask];
+    assert_eq!(check_briefs(&[b]), Ok(()));
 }

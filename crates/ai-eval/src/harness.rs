@@ -13,7 +13,8 @@ use serde_json::json;
 use vyasa_ai::agent::{AgentOutcome, AgentSpec};
 use vyasa_ai::harness::{self, Harness, SarathiModel, Wire};
 use vyasa_ai::theme_studio::{
-    self as studio, request_allows_script, system_prompt, user_prompt, AssistInput, StudioToolbox,
+    self as studio, request_allows_script, system_prompt_for, user_prompt, AssistInput,
+    StudioToolbox,
 };
 use vyasa_ai::{CircuitBreaker, FailoverProvider, ModelSlot, ProviderSlot};
 use vyasa_core::ai_models::ProviderId;
@@ -72,6 +73,10 @@ pub struct Arm {
     /// [`AlreadyMetCheck`]); otherwise every no-op escalates
     /// ([`RuntimeCheck`]). Sarathi phase B, PB3b.
     pub already_met: bool,
+    /// Whether the system prompt carries the placeholder rule (the
+    /// `new-cache-met-ph` harness, [`system_prompt_for`]). Sarathi phase B,
+    /// PB3c.
+    pub placeholders: bool,
     /// The slot's model.
     pub target: Target,
     /// The slot's name, for the saved outputs.
@@ -125,6 +130,13 @@ pub fn check_briefs(briefs: &[Brief]) -> Result<(), String> {
 
 /// [`check_briefs`] on one brief's rules against the unchanged starter `p`.
 fn check_expect(b: &Brief, p: &Proposal) -> Result<(), String> {
+    // A `no_change_kind` rule is about what the run declares, not the site:
+    // the unchanged starter declares nothing, so it is left out here.
+    let site_rules: Vec<_> = b
+        .expect
+        .iter()
+        .filter(|e| e.no_change_kind.is_none())
+        .collect();
     for (i, e) in b.expect.iter().enumerate() {
         if let Some(t) = e.token.as_deref() {
             if p.tokens.as_ref().and_then(|v| v.pointer(t)).is_none() {
@@ -139,7 +151,7 @@ fn check_expect(b: &Brief, p: &Proposal) -> Result<(), String> {
             }
         }
     }
-    let failing = b.expect.iter().filter(|e| e.holds(p).is_err()).count();
+    let failing = site_rules.iter().filter(|e| e.holds(p).is_err()).count();
     if b.no_change_ok && failing > 0 {
         return Err(format!(
             "accepts no change, but {failing} of its rules fail on the unchanged site"
@@ -161,7 +173,7 @@ impl Arm {
     fn run_once(&self, brief: &Brief, sink: &RunSink, probe: &Arc<Probe>) -> Result<Run, String> {
         let before = Starter::for_site(&brief.site_context)?.draft()?;
         let vocabulary = registry_schema();
-        let system = system_prompt(&vocabulary);
+        let system = system_prompt_for(&vocabulary, self.placeholders);
         let task = user_prompt(
             &before,
             &AssistInput {
@@ -250,7 +262,12 @@ impl Arm {
     fn save(&self, brief: &Brief, run: u32, document: &serde_json::Value) {
         let arm = format!(
             "{}.{}",
-            arm_label(self.harness, self.prompt_cache, self.already_met),
+            arm_label(
+                self.harness,
+                self.prompt_cache,
+                self.already_met,
+                self.placeholders
+            ),
             self.slot
         );
         let dir = self.artifacts.join(arm);
@@ -264,25 +281,33 @@ impl Arm {
 }
 
 /// The harnesses a run configuration can name: the name, the loop,
-/// whether Sarathi's prompt cache is on, and whether a ladder keeps a
-/// declared `already_met` no-op. Vyasa's loop has no prompt cache.
-pub const HARNESSES: [(&str, Harness, bool, bool); 4] = [
-    ("old", Harness::Vyasa, false, false),
-    ("new", Harness::Sarathi, false, false),
-    ("new-cache", Harness::Sarathi, true, false),
-    ("new-cache-met", Harness::Sarathi, true, true),
+/// whether Sarathi's prompt cache is on, whether a ladder keeps a declared
+/// `already_met` no-op, and whether the prompt carries the placeholder
+/// rule. Vyasa's loop has no prompt cache.
+pub const HARNESSES: [(&str, Harness, bool, bool, bool); 5] = [
+    ("old", Harness::Vyasa, false, false, false),
+    ("new", Harness::Sarathi, false, false, false),
+    ("new-cache", Harness::Sarathi, true, false, false),
+    ("new-cache-met", Harness::Sarathi, true, true, false),
+    ("new-cache-met-ph", Harness::Sarathi, true, true, true),
 ];
 
 /// The name a run configuration gives a harness: the [`HARNESSES`] row
 /// with these settings, else the nearest one (Vyasa's loop has neither
 /// setting).
 #[must_use]
-pub fn arm_label(harness: Harness, prompt_cache: bool, already_met: bool) -> &'static str {
-    match (harness, prompt_cache, already_met) {
+pub fn arm_label(
+    harness: Harness,
+    prompt_cache: bool,
+    already_met: bool,
+    placeholders: bool,
+) -> &'static str {
+    match (harness, prompt_cache, already_met, placeholders) {
         (Harness::Vyasa, ..) => "old",
-        (Harness::Sarathi, false, _) => "new",
-        (Harness::Sarathi, true, false) => "new-cache",
-        (Harness::Sarathi, true, true) => "new-cache-met",
+        (Harness::Sarathi, false, ..) => "new",
+        (Harness::Sarathi, true, false, _) => "new-cache",
+        (Harness::Sarathi, true, true, false) => "new-cache-met",
+        (Harness::Sarathi, true, true, true) => "new-cache-met-ph",
     }
 }
 

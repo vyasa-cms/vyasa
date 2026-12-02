@@ -233,6 +233,47 @@ changed and anything they should know. Plain text, no markdown.";
 /// with exactly the blocks and fields the validator accepts.
 #[must_use]
 pub fn system_prompt(vocabulary: &Value) -> String {
+    system_prompt_for(vocabulary, false)
+}
+
+/// The `needs_input` clause of [`SYSTEM`] that [`PLACEHOLDER_RULE`] narrows.
+const NEEDS_INPUT_CLAUSE: &str = "`needs_input` when you need something from the person first";
+
+/// What [`NEEDS_INPUT_CLAUSE`] becomes when placeholders are on.
+const NEEDS_INPUT_NARROW: &str =
+    "`needs_input` only when nothing useful can be built without the person's answer";
+
+/// The rule a placeholder prompt adds before the no-change rule (Sarathi
+/// phase B, PB3c): a request for content the site does not have is built
+/// with marked placeholders instead of answered with `needs_input`.
+pub const PLACEHOLDER_RULE: &str = "- When the request asks for content the site does not have \
+(names, logos, quotes, figures, links), build what was asked with clearly \
+marked placeholders the person replaces, such as `[Magazine name]`, and \
+say in your reply which placeholders to fill. Copy the site's own content \
+can supply is still real copy, not a placeholder.\n";
+
+/// [`SYSTEM`] with placeholders on: [`PLACEHOLDER_RULE`] before the
+/// no-change rule, whose `needs_input` clause narrows to requests nothing
+/// useful can be built for.
+fn placeholder_system() -> String {
+    SYSTEM
+        .replacen(NEEDS_INPUT_CLAUSE, NEEDS_INPUT_NARROW, 1)
+        .replacen(
+            "- If the request is a question or needs no change",
+            &format!("{PLACEHOLDER_RULE}- If the request is a question or needs no change"),
+            1,
+        )
+}
+
+/// [`system_prompt`], with the placeholder rule when `placeholders` is on
+/// (the `new-cache-met-ph` eval harness; Sarathi phase B, PB3c).
+#[must_use]
+pub fn system_prompt_for(vocabulary: &Value, placeholders: bool) -> String {
+    let head = if placeholders {
+        placeholder_system()
+    } else {
+        SYSTEM.to_owned()
+    };
     let blocks = vocabulary
         .get("blocks")
         .and_then(Value::as_array)
@@ -277,7 +318,7 @@ pub fn system_prompt(vocabulary: &Value) -> String {
         .unwrap_or_default();
     let token_schema = compact(vocabulary.get("token_schema").unwrap_or(&Value::Null));
     format!(
-        "{SYSTEM}\n\nStatic regions:\n{regions}\n\nBlock kinds:\n{blocks}\n\n\
+        "{head}\n\nStatic regions:\n{regions}\n\nBlock kinds:\n{blocks}\n\n\
          Token document JSON Schema:\n{token_schema}"
     )
 }
@@ -1070,6 +1111,27 @@ mod tests {
             prompt.contains("not placeholder text"),
             "nothing steering it away from filler copy"
         );
+    }
+
+    #[test]
+    fn the_placeholder_prompt_adds_the_rule_and_narrows_needs_input_only() {
+        let vocab = vyasa_themes::registry_schema();
+        let plain = system_prompt(&vocab);
+        let ph = system_prompt_for(&vocab, true);
+        assert_eq!(system_prompt_for(&vocab, false), plain);
+        assert!(plain.contains(NEEDS_INPUT_CLAUSE) && !plain.contains(PLACEHOLDER_RULE));
+        assert!(!ph.contains(NEEDS_INPUT_CLAUSE), "needs_input not narrowed");
+        assert!(ph.contains(NEEDS_INPUT_NARROW));
+        assert!(ph.contains(&format!("{PLACEHOLDER_RULE}- If the request is a question")));
+        // Real copy from the site still comes first.
+        assert!(ph.contains("not placeholder text"));
+        // Nothing else moves: the two prompts differ by exactly these edits.
+        let back = ph.replacen(PLACEHOLDER_RULE, "", 1).replacen(
+            NEEDS_INPUT_NARROW,
+            NEEDS_INPUT_CLAUSE,
+            1,
+        );
+        assert_eq!(back, plain);
     }
 
     #[test]
