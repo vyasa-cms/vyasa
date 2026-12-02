@@ -221,8 +221,11 @@ templates that carry the look as well, `index` first, then `archive` and \
 the lead story, a `grid` or `feature-grid` for the rest of the front \
 page, `columns` where a sidebar earns its place, and rules and open \
 space in place of boxes.\n\
-- If the request is a question or needs no change, change nothing and \
-answer the person directly.\n\
+- If the request is a question or needs no change, change nothing: call \
+`no_change` with its kind -- `already_met` when the site already does what \
+was asked (the reason names what shows it), `needs_input` when you need \
+something from the person first, `declined` when you will not do it -- \
+then answer the person directly.\n\
 - When you reply to the author: one to three short sentences, what you \
 changed and anything they should know. Plain text, no markdown.";
 
@@ -230,6 +233,47 @@ changed and anything they should know. Plain text, no markdown.";
 /// with exactly the blocks and fields the validator accepts.
 #[must_use]
 pub fn system_prompt(vocabulary: &Value) -> String {
+    system_prompt_for(vocabulary, false)
+}
+
+/// The `needs_input` clause of [`SYSTEM`] that [`PLACEHOLDER_RULE`] narrows.
+const NEEDS_INPUT_CLAUSE: &str = "`needs_input` when you need something from the person first";
+
+/// What [`NEEDS_INPUT_CLAUSE`] becomes when placeholders are on.
+const NEEDS_INPUT_NARROW: &str =
+    "`needs_input` only when nothing useful can be built without the person's answer";
+
+/// The rule a placeholder prompt adds before the no-change rule (Sarathi
+/// phase B, PB3c): a request for content the site does not have is built
+/// with marked placeholders instead of answered with `needs_input`.
+pub const PLACEHOLDER_RULE: &str = "- When the request asks for content the site does not have \
+(names, logos, quotes, figures, links), build what was asked with clearly \
+marked placeholders the person replaces, such as `[Magazine name]`, and \
+say in your reply which placeholders to fill. Copy the site's own content \
+can supply is still real copy, not a placeholder.\n";
+
+/// [`SYSTEM`] with placeholders on: [`PLACEHOLDER_RULE`] before the
+/// no-change rule, whose `needs_input` clause narrows to requests nothing
+/// useful can be built for.
+fn placeholder_system() -> String {
+    SYSTEM
+        .replacen(NEEDS_INPUT_CLAUSE, NEEDS_INPUT_NARROW, 1)
+        .replacen(
+            "- If the request is a question or needs no change",
+            &format!("{PLACEHOLDER_RULE}- If the request is a question or needs no change"),
+            1,
+        )
+}
+
+/// [`system_prompt`], with the placeholder rule when `placeholders` is on
+/// (the `new-cache-met-ph` eval harness; Sarathi phase B, PB3c).
+#[must_use]
+pub fn system_prompt_for(vocabulary: &Value, placeholders: bool) -> String {
+    let head = if placeholders {
+        placeholder_system()
+    } else {
+        SYSTEM.to_owned()
+    };
     let blocks = vocabulary
         .get("blocks")
         .and_then(Value::as_array)
@@ -274,7 +318,7 @@ pub fn system_prompt(vocabulary: &Value) -> String {
         .unwrap_or_default();
     let token_schema = compact(vocabulary.get("token_schema").unwrap_or(&Value::Null));
     format!(
-        "{SYSTEM}\n\nStatic regions:\n{regions}\n\nBlock kinds:\n{blocks}\n\n\
+        "{head}\n\nStatic regions:\n{regions}\n\nBlock kinds:\n{blocks}\n\n\
          Token document JSON Schema:\n{token_schema}"
     )
 }
@@ -353,6 +397,35 @@ pub trait StudioEyes: Send {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, String>> + Send + 'a>>;
 }
 
+/// What kind of answer a run that changes nothing gives (the `no_change`
+/// tool).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NoChangeKind {
+    /// The site already does what was asked.
+    AlreadyMet,
+    /// The request needs something from the person first.
+    NeedsInput,
+    /// The run will not do what was asked.
+    Declined,
+}
+
+/// A run's declared no-change answer: its kind and why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NoChange {
+    /// The kind of answer.
+    pub kind: NoChangeKind,
+    /// Why, as the run put it (never blank).
+    pub reason: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NoChangeInput {
+    kind: NoChangeKind,
+    reason: String,
+}
+
 /// The studio agent's toolbox: a sandbox `DraftState` and the same
 /// validated ops a person's edits go through. Nothing here persists —
 /// the caller turns the final sandbox into a proposal.
@@ -369,6 +442,9 @@ pub struct StudioToolbox<E> {
     pub menus: Vec<MenuDraft>,
     /// Slugs `edit_menu` touched — only these land in the proposal.
     pub changed_menus: std::collections::BTreeSet<String>,
+    /// The run's declared no-change answer, when it called `no_change`
+    /// and edited nothing after.
+    pub no_change: Option<NoChange>,
     registry: vyasa_themes::DynBlockRegistry,
     eyes: Option<E>,
     /// Whether this run may change the theme script. Off unless the
@@ -395,6 +471,7 @@ impl<E: StudioEyes> StudioToolbox<E> {
             warnings: Vec::new(),
             menus,
             changed_menus: std::collections::BTreeSet::new(),
+            no_change: None,
             registry,
             eyes,
             script_allowed: false,
@@ -518,6 +595,33 @@ impl<E: StudioEyes> StudioToolbox<E> {
             write_menu_items(&mut out, &m.items, 1);
         }
         out
+    }
+
+    /// Records the run's no-change answer. Refused once the draft or a
+    /// menu has changed: the answer would describe a run that did not
+    /// happen.
+    fn declare_no_change(&mut self, input: &Value) -> Result<String, String> {
+        if !self.changes.is_empty() || !self.changed_menus.is_empty() {
+            return Err(
+                "this run has already changed the draft; no_change is for a run that changes nothing"
+                    .to_owned(),
+            );
+        }
+        let parsed: NoChangeInput = serde_json::from_value(input.clone()).map_err(|e| {
+            format!(
+                "no_change takes {{\"kind\": \"already_met\" | \"needs_input\" | \"declined\", \
+                 \"reason\": \"..\"}}: {e}"
+            )
+        })?;
+        let reason = parsed.reason.trim();
+        if reason.is_empty() {
+            return Err("no_change needs a reason".to_owned());
+        }
+        self.no_change = Some(NoChange {
+            kind: parsed.kind,
+            reason: reason.to_owned(),
+        });
+        Ok("Recorded. Now answer the person directly.".to_owned())
     }
 
     fn edit_menu(&mut self, input: &Value) -> Result<String, String> {
@@ -761,6 +865,22 @@ impl<E: StudioEyes> crate::agent::Toolbox for StudioToolbox<E> {
                     "additionalProperties": false
                 }),
             },
+            crate::agent::ToolDef {
+                name: "no_change",
+                description: "Declare that this run changes nothing, and why: the site \
+                              already does what was asked (already_met), the person must \
+                              supply something first (needs_input), or you will not do \
+                              it (declined).",
+                input_schema: serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "kind": {"type": "string", "enum": ["already_met", "needs_input", "declined"]},
+                        "reason": {"type": "string"}
+                    },
+                    "required": ["kind", "reason"],
+                    "additionalProperties": false
+                }),
+            },
         ];
         if self.eyes.is_some() {
             tools.push(crate::agent::ToolDef {
@@ -793,6 +913,9 @@ impl<E: StudioEyes> crate::agent::Toolbox for StudioToolbox<E> {
     {
         match name {
             "edit" => {
+                // An edit, even a refused one, makes an earlier no_change
+                // answer stale.
+                self.no_change = None;
                 let out = self.edit(input);
                 Box::pin(async move { out })
             }
@@ -805,7 +928,12 @@ impl<E: StudioEyes> crate::agent::Toolbox for StudioToolbox<E> {
                 Box::pin(async move { out })
             }
             "edit_menu" => {
+                self.no_change = None;
                 let out = self.edit_menu(input);
+                Box::pin(async move { out })
+            }
+            "no_change" => {
+                let out = self.declare_no_change(input);
                 Box::pin(async move { out })
             }
             "look" => {
@@ -983,6 +1111,27 @@ mod tests {
             prompt.contains("not placeholder text"),
             "nothing steering it away from filler copy"
         );
+    }
+
+    #[test]
+    fn the_placeholder_prompt_adds_the_rule_and_narrows_needs_input_only() {
+        let vocab = vyasa_themes::registry_schema();
+        let plain = system_prompt(&vocab);
+        let ph = system_prompt_for(&vocab, true);
+        assert_eq!(system_prompt_for(&vocab, false), plain);
+        assert!(plain.contains(NEEDS_INPUT_CLAUSE) && !plain.contains(PLACEHOLDER_RULE));
+        assert!(!ph.contains(NEEDS_INPUT_CLAUSE), "needs_input not narrowed");
+        assert!(ph.contains(NEEDS_INPUT_NARROW));
+        assert!(ph.contains(&format!("{PLACEHOLDER_RULE}- If the request is a question")));
+        // Real copy from the site still comes first.
+        assert!(ph.contains("not placeholder text"));
+        // Nothing else moves: the two prompts differ by exactly these edits.
+        let back = ph.replacen(PLACEHOLDER_RULE, "", 1).replacen(
+            NEEDS_INPUT_NARROW,
+            NEEDS_INPUT_CLAUSE,
+            1,
+        );
+        assert_eq!(back, plain);
     }
 
     #[test]
