@@ -163,6 +163,56 @@ async fn a_reload_after_eviction_reuses_the_compiled_component() {
     pool.close().await;
 }
 
+/// An uninstall forgets the compile: a reinstall gets a new id, so an entry kept under the old one would never be
+/// read again and would hold its compiled code until the cap pushed it out.
+#[tokio::test]
+async fn an_uninstall_forgets_the_compiled_component() {
+    let bytes = std::fs::read(FIXTURE).expect("fixture: see hello_loads_from_db_and_init_logs");
+    let db = TestDb::new().await;
+    let pool = db.pool().clone();
+    let repo = vyasa_db::repo::PluginsRepo::new(pool.clone());
+    let sha = sha256_hex(&bytes);
+    let host = vyasa_plugins::host::WasmtimeHost::new(repo.clone()).expect("engine");
+    let env = vyasa_plugins::host::HostEnv::background(
+        std::sync::Arc::new(vyasa_plugins::broker::Broker::new(
+            repo.clone(),
+            pool.clone(),
+        )),
+        pool.clone(),
+    );
+
+    let first = repo
+        .create("hello", "0.1.0", &bytes, &sha, &serde_json::json!([]))
+        .await
+        .expect("create");
+    repo.set_enabled(first.id, true).await.expect("enable");
+    host.load(first.id, &env).await.expect("load");
+    assert!(host.has_compiled(first.id));
+
+    // A disable (evict) keeps it: one per id, and turning the plugin back on is cheap.
+    host.evict(first.id).await;
+    assert!(host.has_compiled(first.id), "evict keeps the compile");
+
+    // The uninstall route: delete the rows, then forget.
+    repo.delete_plugin(first.id).await.expect("delete");
+    host.forget(first.id).await;
+    assert!(
+        !host.has_compiled(first.id),
+        "an uninstall forgets the compile"
+    );
+
+    let again = repo
+        .create("hello", "0.1.0", &bytes, &sha, &serde_json::json!([]))
+        .await
+        .expect("reinstall");
+    assert_ne!(again.id, first.id, "a reinstall gets a new id");
+    repo.set_enabled(again.id, true).await.expect("enable");
+    host.load(again.id, &env).await.expect("load the reinstall");
+    assert_eq!(host.compile_count(), 2);
+    assert!(host.has_compiled(again.id) && !host.has_compiled(first.id));
+    pool.close().await;
+}
+
 // --- Broker: allow/deny/audit/quota matrix -----------------------------------
 
 #[tokio::test]

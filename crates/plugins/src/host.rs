@@ -1265,6 +1265,18 @@ impl WasmtimeHost {
             .remove(&plugin_id);
     }
 
+    /// Forgets the plugin entirely: [`WasmtimeHost::evict`], and its compiled component too. For an uninstall: a
+    /// reinstall gets a new id, so an entry kept under the old one would never be read again and would hold its
+    /// compiled code until [`MAX_COMPILED`] other plugins pushed it out. A disabled or errored plugin keeps its
+    /// compile (one per id, and turning it back on is then cheap).
+    pub async fn forget(&self, plugin_id: i64) {
+        self.evict(plugin_id).await;
+        self.compiled
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&plugin_id);
+    }
+
     /// Drops the cached component and refusal, keeping a `degraded` mark: what a trap does to start the next call
     /// clean.
     async fn drop_cached(&self, plugin_id: i64) {
@@ -1419,14 +1431,37 @@ impl WasmtimeHost {
         let component = Component::from_binary(&self.engine, bytes)?;
         self.compiles
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // Which plugins have a linked instance now: those are the ones in use, so the cap drops another first.
+        // `try_lock`: this runs outside the async lock's holders; when it is busy, any entry may go.
+        let linked: Vec<i64> = self
+            .instances
+            .try_lock()
+            .map(|pool| pool.keys().copied().collect())
+            .unwrap_or_default();
         let mut kept = lock();
         if kept.len() >= MAX_COMPILED && !kept.contains_key(&plugin_id) {
-            if let Some(victim) = kept.keys().copied().next() {
+            let victim = kept
+                .keys()
+                .copied()
+                .find(|id| !linked.contains(id))
+                .or_else(|| kept.keys().copied().next());
+            if let Some(victim) = victim {
                 kept.remove(&victim);
             }
         }
         kept.insert(plugin_id, (sha.to_owned(), component.clone()));
         Ok(component)
+    }
+
+    /// Whether a compiled component is kept for `plugin_id`. For tests.
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn has_compiled(&self, plugin_id: i64) -> bool {
+        self.compiled
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(&plugin_id)
     }
 
     /// How many components this host has compiled (a kept one reused does not count). For tests.
