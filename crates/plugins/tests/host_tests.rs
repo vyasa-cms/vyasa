@@ -102,7 +102,7 @@ async fn hello_loads_from_db_and_init_logs() {
 
 /// An eviction (a settings save, a trap) drops the linked instance, not the compile: the reload links the kept
 /// component. Compiling on every eviction grew a 512 MiB site by about 10 MiB each time until the kernel killed it
-/// (krishiv.ai, 2026-11-28). A new artifact of the same plugin is compiled, as before.
+/// (a docs site, 2026-11-28). A new artifact of the same plugin is compiled, as before.
 #[tokio::test]
 async fn a_reload_after_eviction_reuses_the_compiled_component() {
     let bytes = std::fs::read(FIXTURE).expect("fixture: see hello_loads_from_db_and_init_logs");

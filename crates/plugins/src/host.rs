@@ -1069,7 +1069,7 @@ pub struct WasmtimeHost {
     /// from. An eviction (a settings save, a trap, the admin's settings-form re-read after a slow call) drops the
     /// linked instance only; the reload links this again instead of compiling the same bytes. Compiling the docs
     /// plugin's 1.2 MB component allocated about 10 MiB that the allocator kept, so every eviction grew the
-    /// process: on a 512 MiB site that ended in an OOM kill (krishiv.ai, 2026-11-28).
+    /// process: a docs site with a 512 MiB limit was OOM-killed that way.
     compiled: Arc<std::sync::Mutex<HashMap<i64, (String, Component)>>>,
     /// Components compiled since start (kept ones reused do not count): what the tests read.
     compiles: Arc<std::sync::atomic::AtomicUsize>,
