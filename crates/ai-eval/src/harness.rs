@@ -62,6 +62,7 @@ impl std::fmt::Debug for Target {
 
 /// One harness on one slot.
 #[derive(Debug)]
+#[allow(clippy::struct_excessive_bools)] // each flag is one switch of the eval harness, a column of `HARNESSES`
 pub struct Arm {
     /// Vyasa's loop, or Sarathi.
     pub harness: Harness,
@@ -77,6 +78,11 @@ pub struct Arm {
     /// `new-cache-met-ph` harness, [`system_prompt_for`]). Sarathi phase B,
     /// PB3c.
     pub placeholders: bool,
+    /// Whether the run has the `check` tool and one more turn when it
+    /// finishes on a draft that fails the site's rules (the
+    /// `new-cache-met-ph-chk` harness, [`StudioToolbox::with_self_check`]).
+    /// Sarathi phase B, PB4.
+    pub self_check: bool,
     /// The slot's model.
     pub target: Target,
     /// The slot's name, for the saved outputs.
@@ -194,7 +200,8 @@ impl Arm {
                 context: brief.site_context.clone(),
             }),
         )
-        .allow_script(request_allows_script(&brief.text));
+        .allow_script(request_allows_script(&brief.text))
+        .with_self_check(self.self_check);
         let spec = AgentSpec {
             purpose: PURPOSE,
             model: &self.target.model,
@@ -266,7 +273,8 @@ impl Arm {
                 self.harness,
                 self.prompt_cache,
                 self.already_met,
-                self.placeholders
+                self.placeholders,
+                self.self_check
             ),
             self.slot
         );
@@ -282,32 +290,51 @@ impl Arm {
 
 /// The harnesses a run configuration can name: the name, the loop,
 /// whether Sarathi's prompt cache is on, whether a ladder keeps a declared
-/// `already_met` no-op, and whether the prompt carries the placeholder
-/// rule. Vyasa's loop has no prompt cache.
-pub const HARNESSES: [(&str, Harness, bool, bool, bool); 5] = [
-    ("old", Harness::Vyasa, false, false, false),
-    ("new", Harness::Sarathi, false, false, false),
-    ("new-cache", Harness::Sarathi, true, false, false),
-    ("new-cache-met", Harness::Sarathi, true, true, false),
-    ("new-cache-met-ph", Harness::Sarathi, true, true, true),
+/// `already_met` no-op, whether the prompt carries the placeholder rule,
+/// and whether the run checks its own draft (the `check` tool and one
+/// retry). Vyasa's loop has no prompt cache.
+pub const HARNESSES: [(&str, Harness, bool, bool, bool, bool); 6] = [
+    ("old", Harness::Vyasa, false, false, false, false),
+    ("new", Harness::Sarathi, false, false, false, false),
+    ("new-cache", Harness::Sarathi, true, false, false, false),
+    ("new-cache-met", Harness::Sarathi, true, true, false, false),
+    (
+        "new-cache-met-ph",
+        Harness::Sarathi,
+        true,
+        true,
+        true,
+        false,
+    ),
+    (
+        "new-cache-met-ph-chk",
+        Harness::Sarathi,
+        true,
+        true,
+        true,
+        true,
+    ),
 ];
 
 /// The name a run configuration gives a harness: the [`HARNESSES`] row
 /// with these settings, else the nearest one (Vyasa's loop has neither
 /// setting).
 #[must_use]
+#[allow(clippy::fn_params_excessive_bools)] // the `HARNESSES` columns, matched as one tuple
 pub fn arm_label(
     harness: Harness,
     prompt_cache: bool,
     already_met: bool,
     placeholders: bool,
+    self_check: bool,
 ) -> &'static str {
-    match (harness, prompt_cache, already_met, placeholders) {
+    match (harness, prompt_cache, already_met, placeholders, self_check) {
         (Harness::Vyasa, ..) => "old",
         (Harness::Sarathi, false, ..) => "new",
-        (Harness::Sarathi, true, false, _) => "new-cache",
-        (Harness::Sarathi, true, true, false) => "new-cache-met",
-        (Harness::Sarathi, true, true, true) => "new-cache-met-ph",
+        (Harness::Sarathi, true, false, ..) => "new-cache",
+        (Harness::Sarathi, true, true, false, _) => "new-cache-met",
+        (Harness::Sarathi, true, true, true, false) => "new-cache-met-ph",
+        (Harness::Sarathi, true, true, true, true) => "new-cache-met-ph-chk",
     }
 }
 
@@ -448,6 +475,14 @@ impl Arm {
                     "kind": judged.no_change_kind,
                     "reason": n.reason,
                 })),
+                "self_check": self.self_check.then(|| {
+                    let f = done.toolbox.finish_state();
+                    json!({
+                        "checks": done.toolbox.checks,
+                        "retried": f.retried,
+                        "fails_at_end": f.failure,
+                    })
+                }),
                 "menus": done.toolbox.menus,
                 "tokens": after.tokens_json(),
                 "layout": after.layout_json(),

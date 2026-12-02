@@ -15,6 +15,7 @@ use serde_json::Value;
 use vyasa_core::menu::{MenuDraft, MenuDraftItem};
 use vyasa_themes::{DraftState, StudioOp, TokenDiagnostic};
 
+use crate::agent::{FinishCheck, FinishState};
 use crate::provider::Attachment;
 
 /// A template source longer than this is summarised rather than shown.
@@ -445,6 +446,15 @@ pub struct StudioToolbox<E> {
     /// The run's declared no-change answer, when it called `no_change`
     /// and edited nothing after.
     pub no_change: Option<NoChange>,
+    /// How many times the run called `check`.
+    pub checks: u32,
+    /// The draft as the run found it: the sections the check keeps.
+    before: DraftState,
+    /// Whether the run has the `check` tool (the acceptance check on its
+    /// own draft) and one more turn when it finishes on a draft that fails.
+    self_check: bool,
+    /// The check on the draft after each edit, for that turn.
+    finish: FinishCheck,
     registry: vyasa_themes::DynBlockRegistry,
     eyes: Option<E>,
     /// Whether this run may change the theme script. Off unless the
@@ -472,9 +482,63 @@ impl<E: StudioEyes> StudioToolbox<E> {
             menus,
             changed_menus: std::collections::BTreeSet::new(),
             no_change: None,
+            checks: 0,
+            before: state.clone(),
+            self_check: false,
+            finish: FinishCheck::default(),
             registry,
             eyes,
             script_allowed: false,
+        }
+    }
+
+    /// Gives this run the `check` tool (the acceptance check on its own
+    /// draft, the site's rules only) and, through
+    /// [`crate::agent::Toolbox::finish_check`],
+    /// one more turn when it finishes with edits on a draft that fails it.
+    #[must_use]
+    pub fn with_self_check(mut self, on: bool) -> Self {
+        self.self_check = on;
+        self
+    }
+
+    /// The site's own rules on the current draft ([`crate::site_check::check_site`]).
+    ///
+    /// # Errors
+    /// The first rule the draft breaks.
+    pub fn site_check(&self) -> Result<(), sarathi_eval::structural::Rejection> {
+        crate::site_check::check_site(&self.before, &self.sandbox, &self.registry)
+    }
+
+    /// After an edit: what the check says of the draft, or nothing when the
+    /// run has changed nothing yet.
+    fn refresh_finish(&self) {
+        if !self.self_check {
+            return;
+        }
+        let edited = !self.changes.is_empty() || !self.changed_menus.is_empty();
+        let failure = if edited {
+            self.site_check().err().map(|e| e.to_string())
+        } else {
+            None
+        };
+        self.finish.set(failure);
+    }
+
+    /// What the finish check holds now: whether the run was sent back, and
+    /// whether its draft still fails.
+    #[must_use]
+    pub fn finish_state(&self) -> FinishState {
+        self.finish.state()
+    }
+
+    /// The `check` tool's answer: `pass`, or `fail: ` and the first rule
+    /// broken. Nothing else reaches the model.
+    fn check(&mut self) -> String {
+        self.checks = self.checks.saturating_add(1);
+        match self.site_check() {
+            Ok(()) => "pass".to_owned(),
+            Err(e) => format!("fail: {e}"),
         }
     }
 
@@ -802,6 +866,16 @@ fn write_menu_items(out: &mut String, items: &[MenuDraftItem], depth: usize) {
     }
 }
 
+/// The `check` tool a run with the self-check gets.
+fn check_tool() -> crate::agent::ToolDef {
+    crate::agent::ToolDef {
+        name: "check",
+        description: "Run the acceptance check on the current draft: validation, the sections \
+                      the page had, text contrast. Use before you finish.",
+        input_schema: serde_json::json!({"type": "object", "additionalProperties": false}),
+    }
+}
+
 impl<E: StudioEyes> crate::agent::Toolbox for StudioToolbox<E> {
     fn tools(&self) -> Vec<crate::agent::ToolDef> {
         let mut tools = vec![
@@ -882,6 +956,7 @@ impl<E: StudioEyes> crate::agent::Toolbox for StudioToolbox<E> {
                 }),
             },
         ];
+        tools.extend(self.self_check.then(check_tool));
         if self.eyes.is_some() {
             tools.push(crate::agent::ToolDef {
                 name: "look",
@@ -917,6 +992,7 @@ impl<E: StudioEyes> crate::agent::Toolbox for StudioToolbox<E> {
                 // answer stale.
                 self.no_change = None;
                 let out = self.edit(input);
+                self.refresh_finish();
                 Box::pin(async move { out })
             }
             "inspect" => {
@@ -930,10 +1006,19 @@ impl<E: StudioEyes> crate::agent::Toolbox for StudioToolbox<E> {
             "edit_menu" => {
                 self.no_change = None;
                 let out = self.edit_menu(input);
+                self.refresh_finish();
                 Box::pin(async move { out })
             }
             "no_change" => {
                 let out = self.declare_no_change(input);
+                if self.no_change.is_some() {
+                    // A declared no-op is not sent back: the ladder judges it.
+                    self.finish.set(None);
+                }
+                Box::pin(async move { out })
+            }
+            "check" if self.self_check => {
+                let out = Ok(self.check());
                 Box::pin(async move { out })
             }
             "look" => {
@@ -966,6 +1051,10 @@ impl<E: StudioEyes> crate::agent::Toolbox for StudioToolbox<E> {
                 Box::pin(async move { Err(msg) })
             }
         }
+    }
+
+    fn finish_check(&self) -> Option<FinishCheck> {
+        self.self_check.then(|| self.finish.clone())
     }
 }
 

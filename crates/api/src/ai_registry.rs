@@ -127,6 +127,52 @@ pub async fn chain(state: &AppState, kind: ModelKind) -> Result<FailoverProvider
     })
 }
 
+/// Theme Studio's cheap rung ([`vyasa_ai::ladder`]): the chain's model
+/// priced below the default one, as a chain of its own (no failover: a
+/// rung that fails goes up to the default model), with the registry row
+/// for a Sarathi run. `None` when the `ai_ladder` option is false, the
+/// registry cannot be read, or no model is cheaper.
+pub async fn cheap_rung(
+    state: &AppState,
+    kind: ModelKind,
+) -> Option<(FailoverProvider, vyasa_core::ai_models::ResolvedModel)> {
+    let option = state.options.get(vyasa_ai::ladder::OPTION_KEY).await.ok();
+    if !vyasa_ai::ladder::enabled(option.as_ref()) {
+        return None;
+    }
+    let mut models = match state.ai_models.chain(kind).await {
+        Ok(models) => models,
+        Err(e) => {
+            tracing::warn!(error = %e, "the model registry could not be read for the ladder");
+            return None;
+        }
+    };
+    let costs: Vec<Option<f64>> = models.iter().map(|m| m.row.input_cost_per_mtok).collect();
+    let model = models.swap_remove(vyasa_ai::ladder::cheap_rung(&costs)?);
+    let provider = match vyasa_ai::catalog::chat_provider(
+        model.provider,
+        &model.api_key,
+        &model.base_url,
+        &model.row.settings,
+    ) {
+        Ok(provider) => provider,
+        Err(e) => {
+            tracing::warn!(error = %e, model = %model.row.model, "the ladder's cheap rung is unusable");
+            return None;
+        }
+    };
+    let breaker = breaker_for(
+        state,
+        &format!("{}/{}", model.provider.as_str(), model.row.model),
+    );
+    let chain = FailoverProvider::new(vec![ModelSlot {
+        slot: ProviderSlot { provider, breaker },
+        model: model.row.model.clone(),
+    }])
+    .ok()?;
+    Some((chain, model))
+}
+
 /// The text chain, which every current feature uses.
 ///
 /// # Errors

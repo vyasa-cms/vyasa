@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use vyasa_ai::agent::{AgentOutcome, AgentSpec, ToolDef, Toolbox};
+use vyasa_ai::agent::{AgentOutcome, AgentSpec, FinishState, ToolDef, Toolbox};
 use vyasa_ai::harness::{self, Harness, SarathiModel, Wire};
 use vyasa_ai::theme_studio::{StudioEyes, StudioToolbox};
 use vyasa_ai::{AiUsageSink, Completion, LlmProvider, PromptSpec, ProviderError};
@@ -534,4 +534,104 @@ async fn a_model_without_native_tools_runs_on_json_steps() {
     );
     // Four calls, each with the cache read the provider reported.
     assert_eq!(*sink.0.lock().unwrap(), vec![(20, 0, 8); 4]);
+}
+
+/// An edit that drops the light text below AA on its background.
+fn low_contrast(id: &str) -> (&str, &'static str, Value) {
+    (
+        id,
+        "edit",
+        json!({"ops": [{"op": "patch_tokens", "patch": {"colors": {"text": {"light": "#c8c4bc"}}}}]}),
+    )
+}
+
+/// An edit that puts the starter's light text back.
+fn restore(id: &str) -> (&str, &'static str, Value) {
+    (
+        id,
+        "edit",
+        json!({"ops": [{"op": "patch_tokens", "patch": {"colors": {"text": {"light": "#24251f"}}}}]}),
+    )
+}
+
+async fn checked_run(answers: Vec<String>) -> (AgentOutcome, Vec<String>, FinishState) {
+    let state = blog();
+    let mut tools = StudioToolbox::new(
+        &state,
+        vyasa_themes::builtin_registry(),
+        Vec::new(),
+        Some(Eyes),
+    )
+    .with_self_check(true);
+    let (out, bodies, _) = run_on(answers, &mut tools, 12).await;
+    (out, bodies, tools.finish_state())
+}
+
+#[tokio::test]
+async fn a_finish_on_a_draft_that_fails_the_site_check_gets_one_more_turn() {
+    let (out, bodies, state) = checked_run(vec![
+        answer(None, &[plan("c1"), low_contrast("c2"), look("c3")]),
+        finish("Done."),
+        answer(None, &[plan("c4"), restore("c5"), look("c6")]),
+        finish("Fixed the contrast."),
+    ])
+    .await;
+    assert_eq!(out.reply, "Fixed the contrast.");
+    assert!(!out.ran_out);
+    assert_eq!(bodies.len(), 4);
+    let sent = "The acceptance check fails: contrast of light text on bg is ";
+    assert!(!bodies[1].contains(sent));
+    assert!(bodies[2].contains(sent), "{}", bodies[2]);
+    assert!(bodies[2].contains("Fix it, or say why it cannot be fixed."));
+    assert_eq!(
+        state,
+        FinishState {
+            failure: None,
+            retried: true
+        }
+    );
+    // Both turns' steps are the run's steps.
+    let tools: Vec<_> = out.steps.iter().map(|s| s.tool.as_str()).collect();
+    assert_eq!(tools, ["plan", "edit", "look", "plan", "edit", "look"]);
+}
+
+#[tokio::test]
+async fn a_second_failure_ends_the_run_as_it_is() {
+    let (out, bodies, state) = checked_run(vec![
+        answer(None, &[plan("c1"), low_contrast("c2"), look("c3")]),
+        finish("Done."),
+        finish("The pale text is the brand; it stays."),
+    ])
+    .await;
+    assert_eq!(out.reply, "The pale text is the brand; it stays.");
+    assert!(!out.ran_out);
+    // No third turn: the stub would refuse a fourth call.
+    assert_eq!(bodies.len(), 3);
+    assert!(state.retried);
+    assert!(state.failure.is_some());
+}
+
+#[tokio::test]
+async fn a_passing_draft_and_a_run_without_the_self_check_get_no_extra_turn() {
+    let (out, bodies, state) = checked_run(vec![
+        answer(None, &[plan("c1"), edit("c2"), look("c3")]),
+        finish("Done."),
+    ])
+    .await;
+    assert_eq!(out.reply, "Done.");
+    assert_eq!(bodies.len(), 2);
+    assert_eq!(state, FinishState::default());
+    // The same failing draft without the self-check finishes at once, and
+    // the model is never offered `check`.
+    let (out, bodies) = studio_run(
+        vec![
+            answer(None, &[plan("c1"), low_contrast("c2"), look("c3")]),
+            finish("Done."),
+        ],
+        12,
+    )
+    .await;
+    assert_eq!(out.reply, "Done.");
+    assert_eq!(bodies.len(), 2);
+    assert!(tools_of(&bodies[0]).iter().all(|t| t["name"] != "check"));
 }

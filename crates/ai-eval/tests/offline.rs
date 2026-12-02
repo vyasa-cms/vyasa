@@ -226,6 +226,7 @@ fn arm(harness: Harness, url: &str, artifacts: &Path) -> Arm {
         prompt_cache: false,
         already_met: false,
         placeholders: false,
+        self_check: false,
         target: Target {
             provider: ProviderId::Anthropic,
             model: "claude-test".into(),
@@ -580,7 +581,7 @@ fn a_ladder_escalates_a_no_change_answer_and_keeps_both_rungs() {
             "{harness:?}"
         );
         // Each rung's output is saved apart.
-        let label = arm_label(harness, false, false, false);
+        let label = arm_label(harness, false, false, false, false);
         for rung in ["ladder", "ladder-strong"] {
             let saved = dir
                 .join(format!("{label}.{rung}"))
@@ -614,7 +615,7 @@ fn a_run_records_the_no_change_kind_it_declared() {
         let saved = dir
             .join(format!(
                 "{}.strong",
-                arm_label(harness, false, false, false)
+                arm_label(harness, false, false, false, false)
             ))
             .join("no-change-01-0.json");
         let saved: Value = serde_json::from_str(&std::fs::read_to_string(saved).unwrap()).unwrap();
@@ -673,9 +674,9 @@ fn the_met_ladder_keeps_only_a_declared_already_met_no_op() {
 
 #[test]
 fn every_harness_name_has_its_own_label() {
-    for (name, harness, prompt_cache, already_met, placeholders) in HARNESSES {
+    for (name, harness, prompt_cache, already_met, placeholders, self_check) in HARNESSES {
         assert_eq!(
-            arm_label(harness, prompt_cache, already_met, placeholders),
+            arm_label(harness, prompt_cache, already_met, placeholders, self_check),
             name
         );
     }
@@ -1185,4 +1186,133 @@ fn a_no_change_kind_rule_is_left_out_of_the_starter_check() {
     assert!(e.contains("doing nothing passes"), "{e}");
     b.expect = vec![primary(false), ask];
     assert_eq!(check_briefs(&[b]), Ok(()));
+}
+
+/// An agent that drops the light text below AA, calls `check`, looks and
+/// finishes; sent back, it restores the text, looks again and finishes.
+fn self_check_reply(body: &str) -> Value {
+    let call = |id: &str, name: &str, input: &Value| json!([{"type": "tool_use", "id": id, "name": name, "input": input}]);
+    let text = |light: &str| json!({"ops": [{"op": "patch_tokens", "patch": {"colors": {"text": {"light": light}}}}]});
+    let look = json!({"path": "/"});
+    let content = if !body.contains("toolu_plan") {
+        let plan = json!({"criteria": [{"id": "t", "text": "paler text", "kind": "look"}]});
+        call("toolu_plan", "plan", &plan)
+    } else if !body.contains("toolu_edit") {
+        call("toolu_edit", "edit", &text("#c8c4bc"))
+    } else if !body.contains("toolu_check") {
+        call("toolu_check", "check", &json!({}))
+    } else if !body.contains("toolu_look") {
+        call("toolu_look", "look", &look)
+    } else if !body.contains("The acceptance check fails") {
+        json!([{"type": "text", "text": "Made the text paler."}])
+    } else if !body.contains("toolu_fix") {
+        call("toolu_fix", "edit", &text("#24251f"))
+    } else if !body.contains("toolu_again") {
+        call("toolu_again", "look", &look)
+    } else {
+        json!([{"type": "text", "text": "Put the text back: the paler grey was unreadable."}])
+    };
+    let stop = if content[0]["type"] == "text" {
+        "end_turn"
+    } else {
+        "tool_use"
+    };
+    json!({"id": "msg", "type": "message", "role": "assistant", "model": "claude-test",
+           "content": content, "stop_reason": stop, "usage": usage()})
+}
+
+/// The text of every `tool_result` for `id` in a Messages request body.
+fn tool_results(body: &str, id: &str) -> Vec<String> {
+    let v: Value = serde_json::from_str(body).unwrap();
+    let mut out = Vec::new();
+    for m in v["messages"].as_array().into_iter().flatten() {
+        for block in m["content"].as_array().into_iter().flatten() {
+            if block["type"] == "tool_result" && block["tool_use_id"] == id {
+                let c = &block["content"];
+                out.push(match c.as_str() {
+                    Some(s) => s.to_owned(),
+                    None => c
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|b| b["text"].as_str())
+                        .collect::<Vec<_>>()
+                        .join(""),
+                });
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn the_self_check_harness_sends_back_a_failing_draft_once_and_never_a_brief_rule() {
+    let (url, seen) = stub_with(|_, body, _| self_check_reply(body).to_string());
+    let dir = scratch("chk");
+    let mut a = arm(Harness::Sarathi, &url, &dir);
+    a.prompt_cache = true;
+    a.already_met = true;
+    a.placeholders = true;
+    a.self_check = true;
+    let mut b = brief("fragile-x", LAW, None);
+    // A rule value the brief text does not hold: it must never reach the model.
+    b.expect = vec![serde_json::from_value(
+        json!({"token": "/colors/primary/light", "none_of": ["#5a1d7e"]}),
+    )
+    .unwrap()];
+    let out = a.run(&b, "claude-test", 0).unwrap();
+    assert!(Structural::default().check(&b, &out).is_ok());
+    let seen = seen.lock().unwrap().clone();
+    // plan, edit, check, look, finish; the retry turn: fix, look, finish.
+    assert_eq!(seen.len(), 8);
+    for body in &seen {
+        for leak in [
+            "#5a1d7e",
+            "none_of",
+            "\"expect\"",
+            "of the brief does not hold",
+            "fragile-x",
+        ] {
+            assert!(!body.contains(leak), "a request carries {leak}");
+        }
+    }
+    let check = tool_results(&seen[3], "toolu_check");
+    assert_eq!(check.len(), 1);
+    assert!(
+        check[0].starts_with("fail: contrast of light text on bg is ")
+            && check[0].lines().count() == 1,
+        "{}",
+        check[0]
+    );
+    assert!(!seen[4].contains("The acceptance check fails"));
+    assert!(seen[5].contains("The acceptance check fails: contrast of light text on bg is "));
+    // The saved run says what the self-check did.
+    let saved = dir
+        .join("new-cache-met-ph-chk.strong")
+        .join("fragile-x-0.json");
+    let saved: Value = serde_json::from_str(&std::fs::read_to_string(saved).unwrap()).unwrap();
+    assert_eq!(
+        saved["self_check"],
+        json!({"checks": 1, "retried": true, "fails_at_end": null})
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_harness_without_the_self_check_offers_no_check_tool() {
+    let (url, seen) = stub(usage());
+    let dir = scratch("no-chk");
+    let mut a = arm(Harness::Sarathi, &url, &dir);
+    a.prompt_cache = true;
+    a.already_met = true;
+    a.placeholders = true;
+    a.run(&brief("plain-02", LAW, None), "claude-test", 0)
+        .unwrap();
+    let seen = seen.lock().unwrap();
+    assert!(!seen.is_empty());
+    assert!(seen.iter().all(|b| !b.contains("\"name\":\"check\"")));
+    let saved = dir.join("new-cache-met-ph.strong").join("plain-02-0.json");
+    let saved: Value = serde_json::from_str(&std::fs::read_to_string(saved).unwrap()).unwrap();
+    assert!(saved["self_check"].is_null());
+    let _ = std::fs::remove_dir_all(dir);
 }

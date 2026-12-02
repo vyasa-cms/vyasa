@@ -450,3 +450,57 @@ async fn large_assets_can_be_read_without_truncating_the_source() {
     }
     assert_eq!(restored, state.assets.css);
 }
+
+/// An edit whose light text sits on its background below AA.
+fn low_contrast_edit() -> serde_json::Value {
+    serde_json::json!({"ops": [{"op": "patch_tokens", "patch": {"colors": {"text": {"light": "#c8c4bc"}}}}]})
+}
+
+#[tokio::test]
+async fn the_check_tool_is_offered_only_with_the_self_check() {
+    use vyasa_ai::agent::Toolbox;
+    let state = blog();
+    let off = toolbox(&state);
+    assert!(off.tools().iter().all(|t| t.name != "check"));
+    assert!(off.finish_check().is_none());
+    let on = toolbox(&state).with_self_check(true);
+    assert!(on.tools().iter().any(|t| t.name == "check"));
+    assert!(on.finish_check().is_some());
+    // Without the self-check the name is no tool at all.
+    let mut off = toolbox(&state);
+    assert!(off
+        .call("check", &serde_json::json!({}))
+        .await
+        .unwrap_err()
+        .contains("no tool named"));
+}
+
+#[tokio::test]
+async fn the_check_tool_says_pass_or_the_first_broken_site_rule_and_nothing_else() {
+    use vyasa_ai::agent::Toolbox;
+    let state = blog();
+    let mut tools = toolbox(&state).with_self_check(true);
+    let empty = serde_json::json!({});
+    assert_eq!(tools.call("check", &empty).await.unwrap(), "pass");
+    // Nothing edited yet: nothing for the finish check to send back.
+    assert_eq!(tools.finish_state().failure, None);
+
+    let applied = tools.call("edit", &low_contrast_edit()).await.unwrap();
+    assert!(applied.starts_with("Applied"), "{applied}");
+    let fail = tools.call("check", &empty).await.unwrap();
+    assert!(
+        fail.starts_with("fail: contrast of light text on bg is "),
+        "{fail}"
+    );
+    assert_eq!(fail.lines().count(), 1, "{fail}");
+    assert_eq!(tools.checks, 2);
+    let failure = tools.finish_state().failure.expect("the edit is judged");
+    assert_eq!(format!("fail: {failure}"), fail);
+    assert!(!tools.finish_state().retried);
+
+    // An edit that restores the contrast clears it.
+    let fix = serde_json::json!({"ops": [{"op": "patch_tokens", "patch": {"colors": {"text": {"light": "#24251f"}}}}]});
+    tools.call("edit", &fix).await.unwrap();
+    assert_eq!(tools.call("check", &empty).await.unwrap(), "pass");
+    assert_eq!(tools.finish_state().failure, None);
+}

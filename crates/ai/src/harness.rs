@@ -106,7 +106,7 @@ pub async fn run<P: LlmProvider>(
 pub const LOOK_EVIDENCE: &str = "look";
 
 /// Tools that change nothing, by name, across Vyasa's surfaces.
-const READ_ONLY_TOOLS: &[&str] = &["inspect", "look", "menus", "content", "no_change"];
+const READ_ONLY_TOOLS: &[&str] = &["inspect", "look", "menus", "content", "no_change", "check"];
 
 /// Tools that edit the sandbox draft, by name, across Vyasa's surfaces.
 const EDIT_TOOLS: &[&str] = &["edit", "edit_menu"];

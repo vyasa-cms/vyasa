@@ -41,7 +41,7 @@ use vyasa_common::AppError;
 use vyasa_core::ai_models::{ProviderId, ResolvedModel};
 
 use super::SarathiToolbox;
-use crate::agent::{AgentOutcome, AgentSpec, AgentStep, Toolbox, MAX_STEPS_CEILING};
+use crate::agent::{AgentOutcome, AgentSpec, AgentStep, FinishCheck, Toolbox, MAX_STEPS_CEILING};
 use crate::provider::Attachment;
 use crate::usage::AiUsageSink;
 
@@ -262,6 +262,9 @@ pub async fn run_with<C: ModelCaller>(
     toolbox: &mut dyn Toolbox,
     images: bool,
 ) -> Result<AgentOutcome, AppError> {
+    // Taken before the run borrows the toolbox: the toolbox updates it as
+    // the run edits, and it is read when the run finishes.
+    let finish = toolbox.finish_check();
     let tools = ToolboxTools::new(
         SarathiToolbox::new(toolbox),
         // Every tool runs, as on Vyasa's loop: the run works a sandbox and
@@ -302,41 +305,47 @@ pub async fn run_with<C: ModelCaller>(
     // The answers' views by the seq of the assistant message they became;
     // their ranges point into the response bodies the log keeps.
     let mut views: HashMap<u64, ResponseView> = HashMap::new();
-    let end = driver
-        .run_turn(op, &mut |event| match event {
-            Event::ModelCall { model, .. } => model_name = model.into(),
-            Event::AssistantMessage { seq, view } => {
-                views.insert(seq.0, view);
-            }
-            Event::Usage { usage, .. } => {
-                let prompt = usage
-                    .input_tokens
-                    .saturating_add(usage.cache_creation_input_tokens)
-                    .saturating_add(usage.cache_read_input_tokens);
-                sink.log_success(
-                    provider,
-                    &model_name,
-                    spec.purpose,
-                    clamp_u32(prompt),
-                    clamp_u32(usage.output_tokens),
-                );
-                sink.log_cache(
-                    provider,
-                    &model_name,
-                    spec.purpose,
-                    clamp_u32(usage.cache_creation_input_tokens),
-                    clamp_u32(usage.cache_read_input_tokens),
-                );
-            }
-            Event::Error { kind, detail } => {
-                sink.log_failure(provider, &model_name, spec.purpose, &detail);
-                last_error = Some(format!("{}: {detail}", kind.as_str()));
-            }
-            _ => {}
-        })
+    let mut on_event = |event: Event| match event {
+        Event::ModelCall { model, .. } => model_name = model.into(),
+        Event::AssistantMessage { seq, view } => {
+            views.insert(seq.0, view);
+        }
+        Event::Usage { usage, .. } => {
+            let prompt = usage
+                .input_tokens
+                .saturating_add(usage.cache_creation_input_tokens)
+                .saturating_add(usage.cache_read_input_tokens);
+            sink.log_success(
+                provider,
+                &model_name,
+                spec.purpose,
+                clamp_u32(prompt),
+                clamp_u32(usage.output_tokens),
+            );
+            sink.log_cache(
+                provider,
+                &model_name,
+                spec.purpose,
+                clamp_u32(usage.cache_creation_input_tokens),
+                clamp_u32(usage.cache_read_input_tokens),
+            );
+        }
+        Event::Error { kind, detail } => {
+            sink.log_failure(provider, &model_name, spec.purpose, &detail);
+            last_error = Some(format!("{}: {detail}", kind.as_str()));
+        }
+        _ => {}
+    };
+    let mut end = driver
+        .run_turn(op, &mut on_event)
         .await
         .map_err(|e| driver_error(&e))?;
-
+    if let Some(op) = retry_op(finish.as_ref(), end.outcome) {
+        end = driver
+            .run_turn(op, &mut on_event)
+            .await
+            .map_err(|e| driver_error(&e))?;
+    }
     // A refusal is an answer (its reply says so); an interrupt cannot
     // happen (no one holds the handle), so anything else is a failure.
     if !matches!(
@@ -365,6 +374,26 @@ pub async fn run_with<C: ModelCaller>(
         steps,
         ran_out,
     })
+}
+
+/// One more turn when the run finished on a result the surface's own check
+/// refuses: never after a stop on limits or a refusal, and only once (the
+/// check records it). The turn runs under the same per-turn step cap.
+fn retry_op(finish: Option<&FinishCheck>, outcome: Outcome) -> Option<Op> {
+    let f = finish.filter(|_| outcome == Outcome::Finished)?;
+    let state = f.state();
+    let failure = state.failure.filter(|_| !state.retried)?;
+    f.mark_retried();
+    Some(Op::UserMessage {
+        content: RawJson::string(&retry_message(&failure)),
+    })
+}
+
+/// The turn a run gets when it finished on a result its surface's own check
+/// refuses: the failure, and nothing of how it is judged beyond it.
+#[must_use]
+pub fn retry_message(failure: &str) -> String {
+    format!("The acceptance check fails: {failure}. Fix it, or say why it cannot be fixed.")
 }
 
 /// The reply of a run that stopped on its limits before a finish was
