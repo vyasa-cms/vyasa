@@ -227,6 +227,7 @@ fn arm(harness: Harness, url: &str, artifacts: &Path) -> Arm {
         already_met: false,
         placeholders: false,
         self_check: false,
+        vague: false,
         target: Target {
             provider: ProviderId::Anthropic,
             model: "claude-test".into(),
@@ -581,7 +582,7 @@ fn a_ladder_escalates_a_no_change_answer_and_keeps_both_rungs() {
             "{harness:?}"
         );
         // Each rung's output is saved apart.
-        let label = arm_label(harness, false, false, false, false);
+        let label = arm_label(harness, false, false, false, false, false);
         for rung in ["ladder", "ladder-strong"] {
             let saved = dir
                 .join(format!("{label}.{rung}"))
@@ -615,7 +616,7 @@ fn a_run_records_the_no_change_kind_it_declared() {
         let saved = dir
             .join(format!(
                 "{}.strong",
-                arm_label(harness, false, false, false, false)
+                arm_label(harness, false, false, false, false, false)
             ))
             .join("no-change-01-0.json");
         let saved: Value = serde_json::from_str(&std::fs::read_to_string(saved).unwrap()).unwrap();
@@ -674,9 +675,16 @@ fn the_met_ladder_keeps_only_a_declared_already_met_no_op() {
 
 #[test]
 fn every_harness_name_has_its_own_label() {
-    for (name, harness, prompt_cache, already_met, placeholders, self_check) in HARNESSES {
+    for (name, harness, prompt_cache, already_met, placeholders, self_check, vague) in HARNESSES {
         assert_eq!(
-            arm_label(harness, prompt_cache, already_met, placeholders, self_check),
+            arm_label(
+                harness,
+                prompt_cache,
+                already_met,
+                placeholders,
+                self_check,
+                vague
+            ),
             name
         );
     }
@@ -1164,6 +1172,39 @@ fn only_the_placeholder_harness_sends_the_placeholder_rule() {
             "new-cache-met-ph"
         } else {
             "new-cache-met"
+        };
+        assert!(dir.join(format!("{label}.strong")).exists(), "{label}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[test]
+fn only_the_vague_harness_sends_the_vague_policy() {
+    use vyasa_ai::theme_studio::{VAGUE_RULE, WHOLE_LOOK_RULE};
+    // Words only each rule has, with nothing JSON escapes.
+    let vague = "A request naming a mood --";
+    let whole = "and `single`. Either way";
+    assert!(VAGUE_RULE.contains(vague) && !WHOLE_LOOK_RULE.contains(vague));
+    assert!(WHOLE_LOOK_RULE.contains(whole) && !VAGUE_RULE.contains(whole));
+    for on in [false, true] {
+        let (url, seen) = stub(usage());
+        let dir = scratch(&format!("vg-{on}"));
+        let mut a = arm(Harness::Sarathi, &url, &dir);
+        a.prompt_cache = true;
+        a.already_met = true;
+        a.placeholders = true;
+        a.vague = on;
+        a.run(&brief("plain-02", LAW, None), "claude-test", 0)
+            .unwrap();
+        let seen = seen.lock().unwrap();
+        assert!(!seen.is_empty());
+        assert!(seen.iter().all(|b| b.contains(vague) == on), "vague {on}");
+        // The policy replaces the whole-look rule; it is not sent beside it.
+        assert!(seen.iter().all(|b| b.contains(whole) != on), "vague {on}");
+        let label = if on {
+            "new-cache-met-ph-vg"
+        } else {
+            "new-cache-met-ph"
         };
         assert!(dir.join(format!("{label}.strong")).exists(), "{label}");
         let _ = std::fs::remove_dir_all(dir);

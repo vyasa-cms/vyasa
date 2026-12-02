@@ -14,7 +14,7 @@ use vyasa_ai::agent::{AgentOutcome, AgentSpec};
 use vyasa_ai::harness::{self, Harness, SarathiModel, Wire};
 use vyasa_ai::theme_studio::{
     self as studio, request_allows_script, system_prompt_for, user_prompt, AssistInput,
-    StudioToolbox,
+    PromptRules, StudioToolbox,
 };
 use vyasa_ai::{CircuitBreaker, FailoverProvider, ModelSlot, ProviderSlot};
 use vyasa_core::ai_models::ProviderId;
@@ -83,6 +83,10 @@ pub struct Arm {
     /// `new-cache-met-ph-chk` harness, [`StudioToolbox::with_self_check`]).
     /// Sarathi phase B, PB4.
     pub self_check: bool,
+    /// Whether the system prompt carries the vague-brief policy (the
+    /// `new-cache-met-ph-vg` harness, [`PromptRules::vague`]). Sarathi phase
+    /// B, PB5.
+    pub vague: bool,
     /// The slot's model.
     pub target: Target,
     /// The slot's name, for the saved outputs.
@@ -179,7 +183,13 @@ impl Arm {
     fn run_once(&self, brief: &Brief, sink: &RunSink, probe: &Arc<Probe>) -> Result<Run, String> {
         let before = Starter::for_site(&brief.site_context)?.draft()?;
         let vocabulary = registry_schema();
-        let system = system_prompt_for(&vocabulary, self.placeholders);
+        let system = system_prompt_for(
+            &vocabulary,
+            PromptRules {
+                placeholders: self.placeholders,
+                vague: self.vague,
+            },
+        );
         let task = user_prompt(
             &before,
             &AssistInput {
@@ -274,7 +284,8 @@ impl Arm {
                 self.prompt_cache,
                 self.already_met,
                 self.placeholders,
-                self.self_check
+                self.self_check,
+                self.vague
             ),
             self.slot
         );
@@ -291,19 +302,37 @@ impl Arm {
 /// The harnesses a run configuration can name: the name, the loop,
 /// whether Sarathi's prompt cache is on, whether a ladder keeps a declared
 /// `already_met` no-op, whether the prompt carries the placeholder rule,
-/// and whether the run checks its own draft (the `check` tool and one
-/// retry). Vyasa's loop has no prompt cache.
-pub const HARNESSES: [(&str, Harness, bool, bool, bool, bool); 6] = [
-    ("old", Harness::Vyasa, false, false, false, false),
-    ("new", Harness::Sarathi, false, false, false, false),
-    ("new-cache", Harness::Sarathi, true, false, false, false),
-    ("new-cache-met", Harness::Sarathi, true, true, false, false),
+/// whether the run checks its own draft (the `check` tool and one
+/// retry), and whether the prompt carries the vague-brief policy. Vyasa's
+/// loop has no prompt cache.
+pub const HARNESSES: [(&str, Harness, bool, bool, bool, bool, bool); 7] = [
+    ("old", Harness::Vyasa, false, false, false, false, false),
+    ("new", Harness::Sarathi, false, false, false, false, false),
+    (
+        "new-cache",
+        Harness::Sarathi,
+        true,
+        false,
+        false,
+        false,
+        false,
+    ),
+    (
+        "new-cache-met",
+        Harness::Sarathi,
+        true,
+        true,
+        false,
+        false,
+        false,
+    ),
     (
         "new-cache-met-ph",
         Harness::Sarathi,
         true,
         true,
         true,
+        false,
         false,
     ),
     (
@@ -312,6 +341,16 @@ pub const HARNESSES: [(&str, Harness, bool, bool, bool, bool); 6] = [
         true,
         true,
         true,
+        true,
+        false,
+    ),
+    (
+        "new-cache-met-ph-vg",
+        Harness::Sarathi,
+        true,
+        true,
+        true,
+        false,
         true,
     ),
 ];
@@ -327,14 +366,25 @@ pub fn arm_label(
     already_met: bool,
     placeholders: bool,
     self_check: bool,
+    vague: bool,
 ) -> &'static str {
-    match (harness, prompt_cache, already_met, placeholders, self_check) {
+    match (
+        harness,
+        prompt_cache,
+        already_met,
+        placeholders,
+        self_check,
+        vague,
+    ) {
         (Harness::Vyasa, ..) => "old",
         (Harness::Sarathi, false, ..) => "new",
         (Harness::Sarathi, true, false, ..) => "new-cache",
-        (Harness::Sarathi, true, true, false, _) => "new-cache-met",
-        (Harness::Sarathi, true, true, true, false) => "new-cache-met-ph",
-        (Harness::Sarathi, true, true, true, true) => "new-cache-met-ph-chk",
+        (Harness::Sarathi, true, true, false, ..) => "new-cache-met",
+        (Harness::Sarathi, true, true, true, false, false) => "new-cache-met-ph",
+        // No row runs the self-check and the vague policy together; the
+        // self-check is the nearer one.
+        (Harness::Sarathi, true, true, true, true, _) => "new-cache-met-ph-chk",
+        (Harness::Sarathi, true, true, true, false, true) => "new-cache-met-ph-vg",
     }
 }
 

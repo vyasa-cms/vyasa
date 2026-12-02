@@ -231,10 +231,31 @@ then answer the person directly.\n\
 changed and anything they should know. Plain text, no markdown.";
 
 /// The system prompt with the vocabulary embedded, so the model composes
-/// with exactly the blocks and fields the validator accepts.
+/// with exactly the blocks and fields the validator accepts: the rules that
+/// passed their measurement ([`PromptRules::SHIPPED`]).
 #[must_use]
 pub fn system_prompt(vocabulary: &Value) -> String {
-    system_prompt_for(vocabulary, false)
+    system_prompt_for(vocabulary, PromptRules::SHIPPED)
+}
+
+/// Rules the eval harnesses switch one by one, so each is measured against
+/// the prompt without it (Sarathi phase B).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)] // each flag is one measured prompt rule
+pub struct PromptRules {
+    /// [`PLACEHOLDER_RULE`] and the narrowed `needs_input` clause (PB3c).
+    pub placeholders: bool,
+    /// [`VAGUE_RULE`] in place of [`WHOLE_LOOK_RULE`] (PB5).
+    pub vague: bool,
+}
+
+impl PromptRules {
+    /// What production runs: the placeholder rule passed its kill line
+    /// (PB3c, 2026-12-02).
+    pub const SHIPPED: Self = Self {
+        placeholders: true,
+        vague: false,
+    };
 }
 
 /// The `needs_input` clause of [`SYSTEM`] that [`PLACEHOLDER_RULE`] narrows.
@@ -266,14 +287,45 @@ fn placeholder_system() -> String {
         )
 }
 
-/// [`system_prompt`], with the placeholder rule when `placeholders` is on
-/// (the `new-cache-met-ph` eval harness; Sarathi phase B, PB3c).
+/// The part of [`SYSTEM`]'s "scale the change" rule that [`VAGUE_RULE`]
+/// replaces.
+pub const WHOLE_LOOK_RULE: &str = "A request naming a whole look -- \"magazine\", \
+\"editorial\", \"brutalist\", \"like a portfolio\" -- is a request to restyle, \
+and type and colour alone will never deliver one: rebuild the layout of the \
+templates that carry the look as well, `index` first, then `archive` and \
+`single`. Either way, do not rewrite what the request did not reach.";
+
+/// The vague-brief policy (Sarathi phase B, PB5): a mood word restyles and
+/// keeps every section, a whole look regroups and never drops one, the
+/// site's description is not a layout, and a two-way request is done one
+/// way and says which.
+pub const VAGUE_RULE: &str = "A request naming a mood -- \"premium\", \
+\"cleaner\", \"bolder\", \"warmer\" -- restyles type, colour, spacing and the \
+stylesheet and keeps every section where it is. A request naming a whole \
+look -- \"magazine\", \"editorial\", \"brutalist\", \"like a portfolio\" -- is a \
+request to restyle, and type and colour alone will never deliver one: \
+rebuild the layout of the templates that carry the look as well, `index` \
+first, then `archive` and `single`, by regrouping the sections the page has; \
+never drop one unless the request asks. Either way, do not rewrite what the \
+request did not reach. The site's title, tagline and brand kit describe the \
+site; they are not a layout to build, so add no section because of them. \
+When a request reads two ways, take the reading the site's content \
+supports, do it, and say in your reply which reading you took.";
+
+/// [`system_prompt`] with the rules `rules` switches on: the placeholder
+/// rule (the `new-cache-met-ph` eval harness, PB3c) and the vague-brief
+/// policy (`new-cache-met-ph-vg`, PB5).
 #[must_use]
-pub fn system_prompt_for(vocabulary: &Value, placeholders: bool) -> String {
-    let head = if placeholders {
+pub fn system_prompt_for(vocabulary: &Value, rules: PromptRules) -> String {
+    let head = if rules.placeholders {
         placeholder_system()
     } else {
         SYSTEM.to_owned()
+    };
+    let head = if rules.vague {
+        head.replacen(WHOLE_LOOK_RULE, VAGUE_RULE, 1)
+    } else {
+        head
     };
     let blocks = vocabulary
         .get("blocks")
@@ -1205,9 +1257,14 @@ mod tests {
     #[test]
     fn the_placeholder_prompt_adds_the_rule_and_narrows_needs_input_only() {
         let vocab = vyasa_themes::registry_schema();
-        let plain = system_prompt(&vocab);
-        let ph = system_prompt_for(&vocab, true);
-        assert_eq!(system_prompt_for(&vocab, false), plain);
+        let plain = system_prompt_for(&vocab, PromptRules::default());
+        let ph = system_prompt_for(
+            &vocab,
+            PromptRules {
+                placeholders: true,
+                vague: false,
+            },
+        );
         assert!(plain.contains(NEEDS_INPUT_CLAUSE) && !plain.contains(PLACEHOLDER_RULE));
         assert!(!ph.contains(NEEDS_INPUT_CLAUSE), "needs_input not narrowed");
         assert!(ph.contains(NEEDS_INPUT_NARROW));
@@ -1221,6 +1278,45 @@ mod tests {
             1,
         );
         assert_eq!(back, plain);
+    }
+
+    #[test]
+    fn production_runs_the_shipped_rules() {
+        // PB3c passed its kill line, so the placeholder rule is what every
+        // production run gets; the vague policy waits for PB5's.
+        let vocab = vyasa_themes::registry_schema();
+        let shipped = system_prompt(&vocab);
+        assert_eq!(shipped, system_prompt_for(&vocab, PromptRules::SHIPPED));
+        assert!(shipped.contains(PLACEHOLDER_RULE));
+        assert!(shipped.contains(WHOLE_LOOK_RULE) && !shipped.contains(VAGUE_RULE));
+    }
+
+    #[test]
+    fn the_vague_prompt_replaces_the_whole_look_rule_only() {
+        let vocab = vyasa_themes::registry_schema();
+        for placeholders in [false, true] {
+            let base = system_prompt_for(
+                &vocab,
+                PromptRules {
+                    placeholders,
+                    vague: false,
+                },
+            );
+            let vg = system_prompt_for(
+                &vocab,
+                PromptRules {
+                    placeholders,
+                    vague: true,
+                },
+            );
+            assert_eq!(base.matches(WHOLE_LOOK_RULE).count(), 1);
+            assert!(!vg.contains(WHOLE_LOOK_RULE) && vg.contains(VAGUE_RULE));
+            assert_eq!(vg.replacen(VAGUE_RULE, WHOLE_LOOK_RULE, 1), base);
+        }
+        // The policy keeps sections and does not build from the site's description.
+        assert!(VAGUE_RULE.contains("keeps every section"));
+        assert!(VAGUE_RULE.contains("never drop one unless the request asks"));
+        assert!(VAGUE_RULE.contains("not a layout to build"));
     }
 
     #[test]

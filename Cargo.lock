@@ -4156,7 +4156,7 @@ dependencies = [
 [[package]]
 name = "sarathi-context"
 version = "0.0.0"
-source = "git+https://github.com/KrishivAI/sarathi?rev=f35ddf17958133ae632a3fef4d16f3c7234499fd#f35ddf17958133ae632a3fef4d16f3c7234499fd"
+source = "git+https://github.com/KrishivAI/sarathi?rev=9bc376d3ae4a2608af5cb3bf99bc74a70b0c199c#9bc376d3ae4a2608af5cb3bf99bc74a70b0c199c"
 dependencies = [
  "sarathi-log",
  "sarathi-protocol",
@@ -4170,7 +4170,7 @@ dependencies = [
 [[package]]
 name = "sarathi-core"
 version = "0.0.0"
-source = "git+https://github.com/KrishivAI/sarathi?rev=f35ddf17958133ae632a3fef4d16f3c7234499fd#f35ddf17958133ae632a3fef4d16f3c7234499fd"
+source = "git+https://github.com/KrishivAI/sarathi?rev=9bc376d3ae4a2608af5cb3bf99bc74a70b0c199c#9bc376d3ae4a2608af5cb3bf99bc74a70b0c199c"
 dependencies = [
  "bytes",
  "sarathi-context",
@@ -4187,7 +4187,7 @@ dependencies = [
 [[package]]
 name = "sarathi-eval"
 version = "0.0.0"
-source = "git+https://github.com/KrishivAI/sarathi?rev=f35ddf17958133ae632a3fef4d16f3c7234499fd#f35ddf17958133ae632a3fef4d16f3c7234499fd"
+source = "git+https://github.com/KrishivAI/sarathi?rev=9bc376d3ae4a2608af5cb3bf99bc74a70b0c199c#9bc376d3ae4a2608af5cb3bf99bc74a70b0c199c"
 dependencies = [
  "sarathi-core",
  "sarathi-log",
@@ -4201,7 +4201,7 @@ dependencies = [
 [[package]]
 name = "sarathi-log"
 version = "0.0.0"
-source = "git+https://github.com/KrishivAI/sarathi?rev=f35ddf17958133ae632a3fef4d16f3c7234499fd#f35ddf17958133ae632a3fef4d16f3c7234499fd"
+source = "git+https://github.com/KrishivAI/sarathi?rev=9bc376d3ae4a2608af5cb3bf99bc74a70b0c199c#9bc376d3ae4a2608af5cb3bf99bc74a70b0c199c"
 dependencies = [
  "sarathi-protocol",
  "serde",
@@ -4215,7 +4215,7 @@ dependencies = [
 [[package]]
 name = "sarathi-protocol"
 version = "0.0.0"
-source = "git+https://github.com/KrishivAI/sarathi?rev=f35ddf17958133ae632a3fef4d16f3c7234499fd#f35ddf17958133ae632a3fef4d16f3c7234499fd"
+source = "git+https://github.com/KrishivAI/sarathi?rev=9bc376d3ae4a2608af5cb3bf99bc74a70b0c199c#9bc376d3ae4a2608af5cb3bf99bc74a70b0c199c"
 dependencies = [
  "serde",
  "serde_json",
@@ -4225,7 +4225,7 @@ dependencies = [
 [[package]]
 name = "sarathi-provider"
 version = "0.0.0"
-source = "git+https://github.com/KrishivAI/sarathi?rev=f35ddf17958133ae632a3fef4d16f3c7234499fd#f35ddf17958133ae632a3fef4d16f3c7234499fd"
+source = "git+https://github.com/KrishivAI/sarathi?rev=9bc376d3ae4a2608af5cb3bf99bc74a70b0c199c#9bc376d3ae4a2608af5cb3bf99bc74a70b0c199c"
 dependencies = [
  "async-stream",
  "bytes",
@@ -4241,7 +4241,7 @@ dependencies = [
 [[package]]
 name = "sarathi-tools"
 version = "0.0.0"
-source = "git+https://github.com/KrishivAI/sarathi?rev=f35ddf17958133ae632a3fef4d16f3c7234499fd#f35ddf17958133ae632a3fef4d16f3c7234499fd"
+source = "git+https://github.com/KrishivAI/sarathi?rev=9bc376d3ae4a2608af5cb3bf99bc74a70b0c199c#9bc376d3ae4a2608af5cb3bf99bc74a70b0c199c"
 dependencies = [
  "sarathi-protocol",
  "serde_json",
