@@ -3068,13 +3068,14 @@ dependencies = [
  "serde",
  "serde_json",
  "sqlx",
+ "tokio",
  "tracing",
  "vyasa-common",
 ]
 
 [[package]]
 name = "vyasa-docs"
-version = "0.1.18"
+version = "0.1.19"
 dependencies = [
  "hmac 0.12.1",
  "pulldown-cmark",
