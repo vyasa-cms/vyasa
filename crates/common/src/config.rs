@@ -298,6 +298,19 @@ pub struct DbConfig {
     /// Seconds to wait when acquiring a connection (includes establishing
     /// new connections) before failing.
     pub acquire_timeout_secs: u64,
+    /// Seconds one SQL statement may run before PostgreSQL cancels it
+    /// (`statement_timeout` on every pooled connection); `0` turns it off.
+    /// Migrations run without it. Default 30: a stuck or runaway query
+    /// frees its connection instead of holding one of the pool's few.
+    ///
+    /// It is sent as a startup parameter after any `options=` in the
+    /// database URL, so it wins over a `-c statement_timeout` there. A
+    /// pooler that refuses it (PgBouncer, Neon's pooled endpoint) gets a
+    /// warning and a pool without it: set
+    /// `ALTER ROLE <role> SET statement_timeout = '30s'` there. The longest
+    /// single request statement today is a full export's read of every
+    /// comment of one status (up to 100,000 rows), seconds on a large site.
+    pub statement_timeout_secs: u64,
 }
 
 impl Default for DbConfig {
@@ -305,6 +318,7 @@ impl Default for DbConfig {
         Self {
             max_connections: 10,
             acquire_timeout_secs: 5,
+            statement_timeout_secs: 30,
         }
     }
 }
@@ -929,6 +943,7 @@ mod tests {
         assert_eq!(cfg.jobs.workers, 2);
         assert_eq!(cfg.db.max_connections, 10);
         assert_eq!(cfg.db.acquire_timeout_secs, 5);
+        assert_eq!(cfg.db.statement_timeout_secs, 30);
         assert!((cfg.ai.monthly_budget_usd - 25.0).abs() < 1e-9);
         assert!(cfg.smtp.is_none());
         assert!(!cfg.demo.enabled, "demo mode is off unless asked for");

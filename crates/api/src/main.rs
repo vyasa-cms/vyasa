@@ -1612,6 +1612,9 @@ fn app_router(state: &AppState) -> axum::Router {
             state.clone(),
             middleware::demo::discourage_indexing,
         ))
+        // Around every layer that reads an option (demo, indexing, the
+        // handlers): one cache check per request.
+        .layer(axum::middleware::from_fn(middleware::option_reads))
         // Outermost so the recorded duration is what the client actually
         // waited, including time spent in the layers below.
         .layer(axum::middleware::from_fn_with_state(

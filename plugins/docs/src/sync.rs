@@ -23,15 +23,34 @@ use crate::plan::{self, Kind, Meta, PageInfo, Planned, Root};
 /// host that now repairs a wrong stored status (a draft root) then does so
 /// for entries whose source did not change.
 pub const FORMAT: &str = "f3";
+/// What a finished sync records as the importer that ran it: [`FORMAT`]
+/// plus a plan revision. Bump the revision when the plan changes for some
+/// entries only (0.1.19: the product root is `noindex`): an unchanged
+/// commit is planned again once, and only the entries whose hash changed
+/// are written, where a FORMAT bump rewrites every entry.
+pub const RUN_FORMAT: &str = "f3.1";
 /// Largest page the importer reads.
 pub const MAX_PAGE_BYTES: u64 = 512 * 1024;
 /// Page text kept between the scan and the write of one run.
 const MAX_KEPT_BODIES: usize = 8 * 1024 * 1024;
-/// Most documents one sync may list, over the main tree and every section
-/// together. 2,000 stopped a site with three sections of 650 pages plus its
-/// main tree (2,672) before any write; each run is limited by its request and
-/// write budgets anyway, so the cap only guards against a wrong folder.
-pub const MAX_PAGES: usize = 5000;
+/// Default for the "Maximum docs pages" setting: most documents one sync may
+/// list, over the main tree and every section together. 2,000 stopped a site
+/// with three sections of 650 pages plus its main tree (2,672) before any
+/// write; each run is limited by its request and write budgets anyway, so the
+/// cap only guards against a wrong folder.
+pub const DEFAULT_MAX_PAGES: usize = 5000;
+/// Smallest value the setting takes.
+pub const MIN_MAX_PAGES: usize = 100;
+/// Largest value the setting takes, set by two limits that agree. Memory
+/// (`measured_page_ceilings`, 2026-12-01, the task's real budgets): a sync of
+/// 5,000 documents peaks at 12,265 KiB in one run (36 runs), inside the
+/// test's margin of a quarter of the guest's 64 MiB; 10,000 peak at 24,593
+/// KiB (71 runs), past it. And the host serves a docs sidebar of at most
+/// 5,000 entries (Vyasa 0.4.7, `MAX_TREE_NODES`), so more pages would import
+/// and fall out of the sidebar. Raising it needs both changed.
+pub const MAX_PAGES_CEILING: usize = 5000;
+/// Share of the limit, in percent, past which the status warns.
+pub const NEAR_LIMIT_PERCENT: usize = 80;
 /// Key prefix of the commit an unfinished sync works on, per ref: its hash
 /// and GitHub's etag for it, one value, so a 304 names the right commit.
 const WORKING_PREFIX: &str = "sync/working/";
@@ -167,6 +186,8 @@ pub struct Config {
     pub unreleased: Vec<String>,
     /// Doc sections: own folder (and ref), served below `/docs/<slug>`.
     pub sections: Vec<crate::settings::SectionDef>,
+    /// Most documents one sync may list (the "Maximum docs pages" setting).
+    pub max_pages: usize,
 }
 
 /// An HTTP answer, reduced to what the importer reads.
@@ -315,6 +336,11 @@ pub struct Report {
     pub more_problems: bool,
     /// Another run still held the lease ([`LEASE_KEY`]): this one did nothing.
     pub overlapped: bool,
+    /// Documents this run listed, over every tree; `None` when it listed
+    /// none (up to date, or stopped first).
+    pub documents: Option<u32>,
+    /// The limit in force (the "Maximum docs pages" setting).
+    pub max_pages: u32,
 }
 
 impl Report {
@@ -771,7 +797,10 @@ pub fn run<E: Env>(
         env,
         cfg,
         budget,
-        report: Report::default(),
+        report: Report {
+            max_pages: u32::try_from(cfg.max_pages).unwrap_or(u32::MAX),
+            ..Report::default()
+        },
         slowest_ms: 0,
     };
     // One run at a time. A run held up in a slow host call outlives the minute, and the host (before 0.4.7)
@@ -841,7 +870,7 @@ fn sync<E: Env>(cx: &mut Ctx<E>, hint: Option<&str>) -> Result<(), Stop> {
     // Done means done by this importer: after an upgrade that
     // changes what pages are made of, the same commit syncs again.
     let done = cx.env.kv_get("sync/complete")?.as_deref() == Some("1")
-        && cx.env.kv_get("sync/format")?.as_deref() == Some(FORMAT);
+        && cx.env.kv_get("sync/format")?.as_deref() == Some(RUN_FORMAT);
     let mut heads: Vec<String> = Vec::new();
     let mut all_unchanged = true;
     for (i, r) in refs.iter().enumerate() {
@@ -982,12 +1011,14 @@ fn sync<E: Env>(cx: &mut Ctx<E>, hint: Option<&str>) -> Result<(), Stop> {
             });
         }
     }
-    if files.len() > MAX_PAGES {
+    if files.len() > cx.cfg.max_pages {
         return Err(Stop::Fail(format!(
-            "{} documents found; the importer reads at most {MAX_PAGES}",
-            files.len()
+            "{} documents found; the importer reads at most {} (raise \"Maximum docs pages\" in the plugin settings, up to {MAX_PAGES_CEILING})",
+            files.len(),
+            cx.cfg.max_pages
         )));
     }
+    cx.report.documents = Some(u32::try_from(files.len()).unwrap_or(u32::MAX));
 
     // 3. Phase A: read every page's front matter and title (cached by blob).
     let mut infos: BTreeMap<String, Scan> = BTreeMap::new();
@@ -1118,9 +1149,22 @@ fn sync<E: Env>(cx: &mut Ctx<E>, hint: Option<&str>) -> Result<(), Stop> {
         for pe in &p.entries {
             let key = &pe.planned.key;
             let hash_basis = match &pe.source {
+                // A page of an unreleased version is `noindex`; the flag is
+                // in its hash, only where set, so releasing the version
+                // rewrites its pages without it (and every other page keeps
+                // the hash it had).
+                Source::Page(f) if cx.cfg.unreleased.contains(&pe.version) => {
+                    format!("{FORMAT}:{}:{sig}|unreleased", f.sha)
+                }
                 Source::Page(f) => format!("{FORMAT}:{}:{sig}", f.sha),
                 Source::Generated => {
-                    format!("{FORMAT}:{}", generated_basis(pe, &p.entries, &infos))
+                    let mut basis = generated_basis(pe, &p.entries, &infos);
+                    // Only where it is set, so the hash of every other
+                    // generated entry stays as it was and is not rewritten.
+                    if generated_noindex(cx.cfg, pe) {
+                        basis.push_str("|noindex");
+                    }
+                    format!("{FORMAT}:{basis}")
                 }
             };
             let hash = hex(&Sha256::digest(hash_basis.as_bytes()));
@@ -1241,9 +1285,9 @@ fn sync<E: Env>(cx: &mut Ctx<E>, hint: Option<&str>) -> Result<(), Stop> {
                     // Without the overview it is a list of cards.
                     let fallback = overview
                         .is_some()
-                        .then(|| build_generated_entry(pe, &p, &hash, &infos, None));
+                        .then(|| build_generated_entry(cx.cfg, pe, &p, &hash, &infos, None));
                     (
-                        build_generated_entry(pe, &p, &hash, &infos, overview),
+                        build_generated_entry(cx.cfg, pe, &p, &hash, &infos, overview),
                         fallback,
                     )
                 }
@@ -1367,7 +1411,7 @@ fn sync<E: Env>(cx: &mut Ctx<E>, hint: Option<&str>) -> Result<(), Stop> {
         }
     }
     cx.env.kv_set("sync/complete", "1")?;
-    cx.env.kv_set("sync/format", FORMAT)?;
+    cx.env.kv_set("sync/format", RUN_FORMAT)?;
     cx.env
         .kv_set("sync/last-ok-ms", &cx.env.now_ms().to_string())?;
     Ok(())
@@ -1488,6 +1532,8 @@ struct PlannedEntry {
     version: String,
     kind_version_root: bool,
     kind_section_root: bool,
+    /// The generated `product` parent of `product/version` sections.
+    product_root: bool,
 }
 
 struct FullPlan {
@@ -1592,6 +1638,7 @@ fn make_plan(
                     version: version.clone(),
                     kind_version_root: false,
                     kind_section_root: true,
+                    product_root: true,
                 });
             }
         }
@@ -1613,6 +1660,7 @@ fn make_plan(
                 version: version.clone(),
                 kind_version_root: section.is_none(),
                 kind_section_root: section.is_some(),
+                product_root: false,
             });
         }
         let infos_for: Vec<PageInfo> = pages
@@ -1681,6 +1729,7 @@ fn make_plan(
                 version: version.clone(),
                 kind_version_root: false,
                 kind_section_root: false,
+                product_root: false,
             });
         }
     }
@@ -2080,8 +2129,18 @@ fn card_blocks(
     vec![serde_json::json!({"kind": "list", "attrs": {"ordered": false}, "children": items})]
 }
 
+/// A generated entry search engines are asked to skip: the product parent
+/// of `product/version` sections (`/docs/engine`, a near-empty page that
+/// only holds the versions), and any entry of an unreleased version, as its
+/// pages are. Version and section roots are `hide` too, but only to keep
+/// them out of the sidebar: they are landing pages and stay indexed.
+fn generated_noindex(cfg: &Config, pe: &PlannedEntry) -> bool {
+    pe.product_root || cfg.unreleased.contains(&pe.version)
+}
+
 /// `overview`: the blocks of the tree's top-level index page, when the root has one.
 fn build_generated_entry(
+    cfg: &Config,
     pe: &PlannedEntry,
     p: &FullPlan,
     hash: &str,
@@ -2117,7 +2176,11 @@ fn build_generated_entry(
             }
             f.to_string()
         },
-        seo_json: "{}".to_owned(),
+        seo_json: if generated_noindex(cfg, pe) {
+            r#"{"noindex":true}"#.to_owned()
+        } else {
+            "{}".to_owned()
+        },
         source_hash: hash.to_owned(),
         edit_url: String::new(),
     }
@@ -2509,6 +2572,7 @@ mod tests {
             version_refs: BTreeMap::new(),
             unreleased: Vec::new(),
             sections: Vec::new(),
+            max_pages: DEFAULT_MAX_PAGES,
         }
     }
 
@@ -2636,7 +2700,7 @@ mod tests {
                 .borrow()
                 .get("sync/format")
                 .map(String::as_str),
-            Some(FORMAT)
+            Some(RUN_FORMAT)
         );
     }
 
@@ -3596,6 +3660,67 @@ mod tests {
         eprintln!("3,000-page sync: {runs} runs, peak {} KiB", worst / 1024);
     }
 
+    /// Scheduled runs a sync of `documents` (main tree plus three sections)
+    /// takes to finish, and the most heap one of them held at once.
+    fn measure_sync(documents: usize) -> (usize, usize) {
+        let (f, mut c) = three_versions_of(documents / 4);
+        c.max_pages = documents;
+        f.borrow_mut().read_quota = None;
+        let mut runs = 0;
+        let mut worst = 0;
+        loop {
+            runs += 1;
+            assert!(runs <= 1000, "{documents}: no finish in 1,000 runs");
+            let b = task_budget(&f);
+            let (r, peak) =
+                crate::memtest::peak_during(|| run(&mut Wrap(&f), &c, None, b).unwrap());
+            assert!(!r.throttled, "run {runs} was throttled: {r:?}");
+            worst = worst.max(peak);
+            f.borrow_mut().now += 60_000;
+            if r.finished {
+                break;
+            }
+        }
+        (runs, worst)
+    }
+
+    /// The measurement behind [`MAX_PAGES_CEILING`] (0.1.19): 10,000,
+    /// 25,000 and 50,000 documents with the task's real budgets, each run
+    /// held to a quarter of the guest's 64 MiB like the 3,000-page test.
+    /// Slow (minutes), so run by hand: `cargo test --lib -- --ignored
+    /// --nocapture measured_page_ceilings`.
+    #[test]
+    #[ignore = "slow measurement; run by hand when the ceiling changes"]
+    fn measured_page_ceilings() {
+        let mut over = Vec::new();
+        for documents in [5_000, 10_000, 25_000, 50_000] {
+            let (runs, peak) = measure_sync(documents);
+            eprintln!(
+                "{documents} documents: {runs} runs, peak {} KiB",
+                peak / 1024
+            );
+            if peak >= crate::memtest::GUEST_MEMORY / 4 {
+                over.push(documents);
+            }
+        }
+        // Every size that went over the margin must be above the ceiling.
+        assert!(
+            over.iter().all(|&d| d > MAX_PAGES_CEILING),
+            "the ceiling {MAX_PAGES_CEILING} is at or above a size that held too much: {over:?}"
+        );
+    }
+
+    /// The ceiling itself, in the ordinary test run.
+    #[test]
+    fn a_sync_at_the_ceiling_stays_inside_the_guests_memory() {
+        let (_, peak) = measure_sync(MAX_PAGES_CEILING);
+        assert!(
+            peak < crate::memtest::GUEST_MEMORY / 4,
+            "a run held {} KiB",
+            peak / 1024
+        );
+    }
+
     /// Live 2026-11-29 (0.1.17): on a busy database one `put_entry` took many seconds, a run went past the host's
     /// one-minute limit and trapped as the write returned (`cabi_realloc <- put_entry`); three of those turned the
     /// plugin off. With writes of 20 s, 0.1.17 started a third write at 40 s (its fixed reserve ends at 48 s) and
@@ -3829,13 +3954,30 @@ mod tests {
 
     #[test]
     fn more_documents_than_the_cap_are_refused_with_the_count() {
-        let (f, c) = three_versions_of(MAX_PAGES / 4 + 1);
+        let (f, c) = three_versions_of(DEFAULT_MAX_PAGES / 4 + 1);
         let b = task_budget(&f);
         let e = run(&mut Wrap(&f), &c, None, b).unwrap_err();
         assert!(
-            e.contains("documents found") && e.contains(&MAX_PAGES.to_string()),
+            e.contains("documents found")
+                && e.contains(&DEFAULT_MAX_PAGES.to_string())
+                && e.contains("Maximum docs pages"),
             "{e}"
         );
+    }
+
+    #[test]
+    fn the_limit_is_the_setting_and_a_run_reports_what_it_listed() {
+        let (f, mut c) = three_versions_of(50);
+        f.borrow_mut().read_quota = None;
+        c.max_pages = 199;
+        let e = run(&mut Wrap(&f), &c, None, task_budget(&f)).unwrap_err();
+        assert!(
+            e.starts_with("200 documents found") && e.contains("at most 199"),
+            "{e}"
+        );
+        c.max_pages = 200;
+        let r = run(&mut Wrap(&f), &c, None, task_budget(&f)).unwrap();
+        assert_eq!((r.documents, r.max_pages), (Some(200), 200));
     }
 
     /// The listing of a folder of a thousand pages is more than the
@@ -4146,6 +4288,62 @@ mod tests {
         assert_eq!(calls.terms, ["doc-section:engine-0-2"]);
     }
 
+    /// The generated product parent (`/docs/engine`) is a near-empty page
+    /// kept out of the sidebar; it is kept out of the sitemap and search
+    /// too. The section root and its pages stay indexed, and a rerun of an
+    /// unchanged repository writes nothing (the flag is in the hash).
+    #[test]
+    fn the_generated_product_root_asks_search_engines_to_skip_it() {
+        let mut files = repo_one();
+        files.insert("api/index.md".into(), "# API\n".into());
+        files.insert("api/calls.md".into(), "# Calls\n".into());
+        let (f, c) = engine_section(files);
+        let b = budget(&f);
+        assert!(run(&mut Wrap(&f), &c, None, b).unwrap().finished);
+        {
+            let fk = f.borrow();
+            let noindex = |key: &str| fk.entries[key].0.seo_json.contains("\"noindex\":true");
+            assert!(noindex("@section/engine"));
+            assert!(!noindex("@section/engine/0.2"));
+            assert!(!noindex("s:engine/0.2:calls.md"));
+            assert!(!noindex("main:intro.md"));
+        }
+        let b = budget(&f);
+        let again = run(&mut Wrap(&f), &c, None, b).unwrap();
+        assert!(again.finished);
+        assert_eq!((again.created, again.updated), (0, 0), "{again:?}");
+    }
+
+    /// A site synced before generated entries carried the flag: its product
+    /// root is rewritten once with it; no other entry is.
+    #[test]
+    fn a_product_root_stored_without_the_flag_is_rewritten_once() {
+        let mut files = repo_one();
+        files.insert("api/index.md".into(), "# API\n".into());
+        files.insert("api/calls.md".into(), "# Calls\n".into());
+        let (f, c) = engine_section(files);
+        let b = budget(&f);
+        assert!(run(&mut Wrap(&f), &c, None, b).unwrap().finished);
+        {
+            // What an older plugin stored: the hash without `|noindex`.
+            let mut fk = f.borrow_mut();
+            let e = fk.entries.get_mut("@section/engine").unwrap();
+            e.0.seo_json = "{}".into();
+            e.1 = "an older hash".into();
+            // ... and the run marker it recorded, on the same commit.
+            fk.kv
+                .borrow_mut()
+                .insert("sync/format".into(), FORMAT.into());
+        }
+        let b = budget(&f);
+        let again = run(&mut Wrap(&f), &c, None, b).unwrap();
+        assert_eq!((again.created, again.updated), (0, 1), "{again:?}");
+        assert!(f.borrow().entries["@section/engine"]
+            .0
+            .seo_json
+            .contains("\"noindex\":true"));
+    }
+
     fn engine_section(files: Files) -> (RefCell<Fake>, Config) {
         let f = fake_with(files);
         let mut c = cfg();
@@ -4402,6 +4600,14 @@ mod tests {
                 "an unreleased version stays out of search engines"
             );
             assert!(
+                fk.entries["@version/next"]
+                    .0
+                    .seo_json
+                    .contains("\"noindex\":true"),
+                "so does its generated version root"
+            );
+            assert!(!fk.entries["main:intro.md"].0.seo_json.contains("noindex"));
+            assert!(
                 fk.entries.contains_key("v:next:new.md"),
                 "{:?}",
                 fk.entries.keys()
@@ -4434,6 +4640,26 @@ mod tests {
         let report = run(&mut Wrap(&f), &c, None, b).unwrap();
         assert!(!report.up_to_date && report.finished, "{report:?}");
         assert!(f.borrow().entries.contains_key("v:next:newer.md"));
+        // `next` is released: its root and pages are written again without
+        // `noindex` (the host then drops the key, as seo-json is the whole set).
+        // Saving the settings changes their signature, and `init` then marks
+        // the sync unfinished (guest.rs), so the same commits are planned again.
+        c.unreleased.clear();
+        f.borrow()
+            .kv
+            .borrow_mut()
+            .insert("sync/complete".into(), "0".into());
+        let b = budget(&f);
+        let report = run(&mut Wrap(&f), &c, None, b).unwrap();
+        assert!(report.finished, "{report:?}");
+        let fk = f.borrow();
+        for key in ["@version/next", "v:next:new.md"] {
+            assert!(
+                !fk.entries[key].0.seo_json.contains("noindex"),
+                "{key} still noindex after the release: {}",
+                fk.entries[key].0.seo_json
+            );
+        }
     }
 
     #[test]

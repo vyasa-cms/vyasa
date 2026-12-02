@@ -33,7 +33,7 @@ fn is_publicly_searchable(row: &PostRow) -> bool {
 
 /// An entry that asks search engines to skip it (`seo_noindex`) is kept out
 /// of the site's own search too: a hidden documentation page, for one.
-fn asks_noindex(meta: &serde_json::Value) -> bool {
+pub(crate) fn asks_noindex(meta: &serde_json::Value) -> bool {
     meta.get("seo_noindex").and_then(serde_json::Value::as_bool) == Some(true)
 }
 

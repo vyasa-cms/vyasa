@@ -27,6 +27,15 @@ jobs:
           --health-retries 5
         ports:
           - 5432:5432
+      # Transaction pooling, as Neon's pooled endpoint: crates/db/tests/pgbouncer.rs.
+      pgbouncer:
+        image: edoburu/pgbouncer:v1.26.1-p0
+        env:
+          DATABASE_URL: postgres://postgres:postgres@postgres:5432/vyasa_test
+          POOL_MODE: transaction
+          AUTH_TYPE: scram-sha-256
+        ports:
+          - 6432:5432
     env:
       # The whole workspace's test binaries with full debug info overflow the
       # runner's disk; line tables keep backtraces readable.
@@ -57,6 +66,7 @@ jobs:
       - name: Tests
         env:
           VYASA_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/vyasa_test
+          VYASA_TEST_PGBOUNCER_URL: postgres://postgres:postgres@localhost:6432/vyasa_test
         run: cargo test --workspace
 
   # Docs bundles at the design's size target (docs-bundles spec section 8): a 30,000-page bundle imported, every
