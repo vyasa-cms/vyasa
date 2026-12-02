@@ -18,6 +18,9 @@ pub mod status;
 pub mod sync;
 pub mod webhook;
 
+#[cfg(test)]
+mod memtest;
+
 // wit-bindgen generates a function with ten parameters; the lint is about
 // code we wrote, not about generated bindings.
 #[cfg(target_os = "wasi")]

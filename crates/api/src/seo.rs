@@ -82,17 +82,33 @@ pub struct Redirect {
     pub created_at: chrono::DateTime<chrono::Utc>,
 }
 
-/// Every redirect, newest first.
+/// Most redirects one page of the list holds (and the default page size).
+pub const REDIRECTS_PAGE_MAX: i64 = 500;
+
+/// One page of redirects, newest first (ties by path, so pages never
+/// overlap), and how many there are in all.
 ///
 /// # Errors
 /// [`AppError::Db`] on failure.
-pub async fn list_redirects(pool: &PgPool) -> Result<Vec<Redirect>, AppError> {
-    sqlx::query_as::<_, Redirect>(
-        "SELECT from_path, to_path, created_at FROM redirects ORDER BY created_at DESC LIMIT 500",
+pub async fn list_redirects(
+    pool: &PgPool,
+    limit: i64,
+    offset: i64,
+) -> Result<(Vec<Redirect>, i64), AppError> {
+    let rows = sqlx::query_as::<_, Redirect>(
+        "SELECT from_path, to_path, created_at FROM redirects
+         ORDER BY created_at DESC, from_path LIMIT $1 OFFSET $2",
     )
+    .bind(limit.clamp(1, REDIRECTS_PAGE_MAX))
+    .bind(offset.max(0))
     .fetch_all(pool)
     .await
-    .map_err(|e| AppError::db(format!("redirects: {e}")))
+    .map_err(|e| AppError::db(format!("redirects: {e}")))?;
+    let total: i64 = sqlx::query_scalar("SELECT count(*) FROM redirects")
+        .fetch_one(pool)
+        .await
+        .map_err(|e| AppError::db(format!("redirects: {e}")))?;
+    Ok((rows, total))
 }
 
 /// Removes one redirect. `Ok(false)` when there was none.

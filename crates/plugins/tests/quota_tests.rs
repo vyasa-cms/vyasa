@@ -45,7 +45,7 @@ fn call(
         fetch: None,
         viewer: None,
         ai_window: AiWindow::Unbounded,
-        call_deadline: None,
+        call_clock: None,
         budget,
     }
 }

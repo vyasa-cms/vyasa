@@ -1145,6 +1145,73 @@ impl PostsRepo {
         .map_err(|e| AppError::db(format!("tree read failed: {e}")))
     }
 
+    /// How deep the live entry `id` of `post_type` sits (a root entry, or an
+    /// orphan whose parent is trashed, is 1), counting at most `limit`
+    /// levels; `None` when `id` is not a live entry of that type.
+    ///
+    /// Walks the parents only, so a create in a large tree reads a handful
+    /// of rows instead of the whole tree ([`Self::tree_rows`]). A loop stops
+    /// at `limit`.
+    ///
+    /// # Errors
+    /// [`AppError::Db`] when the query fails.
+    pub async fn tree_depth(
+        &self,
+        post_type: PostType,
+        id: i64,
+        limit: i32,
+    ) -> Result<Option<i32>, AppError> {
+        let depth: Option<i32> = sqlx::query_scalar(
+            "WITH RECURSIVE up(id, parent_id, depth) AS (
+                 SELECT id, parent_id, 1 FROM posts
+                  WHERE id = $2 AND type = $1 AND status <> 'trash'
+                 UNION ALL
+                 SELECT p.id, p.parent_id, up.depth + 1
+                   FROM posts p JOIN up ON p.id = up.parent_id
+                  WHERE p.type = $1 AND p.status <> 'trash' AND up.depth < $3
+             )
+             SELECT MAX(depth) FROM up",
+        )
+        .bind(post_type.as_str())
+        .bind(id)
+        .bind(limit)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| AppError::db(format!("tree depth read failed: {e}")))?;
+        Ok(depth)
+    }
+
+    /// The highest position among the live children of `parent_id` (the
+    /// root entries for `None`) of `post_type`, or `None` when there are no
+    /// such children. Both forms are answered by `posts_parent_position_idx`
+    /// (`IS NOT DISTINCT FROM` would not be).
+    ///
+    /// # Errors
+    /// [`AppError::Db`] when the query fails.
+    pub async fn max_sibling_position(
+        &self,
+        post_type: PostType,
+        parent_id: Option<i64>,
+    ) -> Result<Option<i32>, AppError> {
+        let query = match parent_id {
+            Some(pid) => sqlx::query_scalar(
+                "SELECT MAX(position) FROM posts
+                  WHERE type = $1 AND status <> 'trash' AND parent_id = $2",
+            )
+            .bind(post_type.as_str())
+            .bind(pid),
+            None => sqlx::query_scalar(
+                "SELECT MAX(position) FROM posts
+                  WHERE type = $1 AND status <> 'trash' AND parent_id IS NULL",
+            )
+            .bind(post_type.as_str()),
+        };
+        query
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|e| AppError::db(format!("sibling position read failed: {e}")))
+    }
+
     /// Writes new parents, positions and paths in one transaction.
     ///
     /// Two entries may be exchanging addresses, so writing them one by one

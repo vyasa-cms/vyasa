@@ -235,7 +235,7 @@ pub async fn filter_as(
     for plugin_id in plugins {
         match state
             .plugin_host
-            .call_filter_at(plugin_id, point, &value, &env)
+            .call_filter_at_render(plugin_id, point, &value, &env)
             .await
         {
             V2Outcome::Ok(next) if next.len() <= MAX_PAYLOAD => value = next,
@@ -298,7 +298,7 @@ async fn batch_once(
     }
     let reply = match state
         .plugin_host
-        .call_filter_at(plugin_id, BATCH_POINT, &payload, env)
+        .call_filter_at_render(plugin_id, BATCH_POINT, &payload, env)
         .await
     {
         V2Outcome::Ok(reply) => reply,
@@ -333,7 +333,7 @@ async fn one_by_one(
     for value in values {
         let filtered = match state
             .plugin_host
-            .call_filter_at(plugin_id, point, &value, env)
+            .call_filter_at_render(plugin_id, point, &value, env)
             .await
         {
             V2Outcome::Ok(next) if next.len() <= MAX_PAYLOAD => next,

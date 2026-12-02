@@ -393,6 +393,16 @@ impl PluginSurface {
         self.inner.read().await.tasks.clone()
     }
 
+    /// Whether the plugin has any scheduled task registered.
+    pub async fn has_tasks(&self, plugin_id: i64) -> bool {
+        self.inner
+            .read()
+            .await
+            .tasks
+            .iter()
+            .any(|t| t.plugin_id == plugin_id)
+    }
+
     /// Drops everything a plugin contributed except its post types' place
     /// in the registry, for a refresh that collects them again: between
     /// the two, no administrator can create a content type with one of
@@ -532,6 +542,20 @@ async fn declaration(
     which: Declaration,
     refresh: bool,
 ) -> Option<serde_json::Value> {
+    declaration_or_failure(state, plugin_id, name, which, refresh)
+        .await
+        .0
+}
+
+/// As [`declaration`], with whether the call failed (a trap, a timeout, a refused call), as opposed to a plugin
+/// that does not declare it or answered something unreadable.
+async fn declaration_or_failure(
+    state: &AppState,
+    plugin_id: i64,
+    name: &str,
+    which: Declaration,
+    refresh: bool,
+) -> (Option<serde_json::Value>, bool) {
     let env = HostEnv::background(std::sync::Arc::clone(&state.broker), state.pool.clone());
     let host = &state.plugin_host;
     let outcome = if refresh {
@@ -542,16 +566,16 @@ async fn declaration(
     };
     match outcome {
         V2Outcome::Ok(json) => match serde_json::from_str(&json) {
-            Ok(value) => Some(value),
+            Ok(value) => (Some(value), false),
             Err(e) => {
                 tracing::warn!(plugin = name, "{}: not JSON: {e}", which.as_str());
-                None
+                (None, false)
             }
         },
-        V2Outcome::Unsupported => None,
+        V2Outcome::Unsupported => (None, false),
         V2Outcome::Failed(reason) => {
             tracing::warn!(plugin = name, "{}: {reason}", which.as_str());
-            None
+            (None, true)
         }
     }
 }
@@ -737,13 +761,17 @@ pub async fn collect(
     // The plugin's tasks stay registered through a refresh (`forget_for_refresh`
     // leaves them), so the runner never sees an enabled plugin without them;
     // the new declarations replace the old in one write.
-    let schedule = declaration(state, plugin_id, name, Declaration::Schedule, false).await;
+    let (mut schedule, failed) =
+        declaration_or_failure(state, plugin_id, name, Declaration::Schedule, false).await;
+    if failed && !state.plugin_surface.has_tasks(plugin_id).await {
+        // Nothing to keep (a fresh enable or install): a single slow answer would leave the plugin without its tasks
+        // until the next restart, so ask once more. The retry is a re-read (no strike, no status change): one
+        // activation never counts two strikes. A plugin that declares no schedule is not asked again.
+        schedule = declaration(state, plugin_id, name, Declaration::Schedule, true).await;
+    }
     {
         let mut inner = state.plugin_surface.inner.write().await;
-        inner.tasks.retain(|t| t.plugin_id != plugin_id);
-        if let Some(v) = schedule {
-            collect_tasks(&mut inner, plugin_id, name, &v);
-        }
+        replace_tasks(&mut inner, plugin_id, name, schedule.as_ref());
     }
     Ok(skipped)
 }
@@ -1476,6 +1504,34 @@ fn collect_post_types(
     Ok(skipped)
 }
 
+/// Puts the tasks `schedule` declares in place of the plugin's earlier ones.
+///
+/// No answer (the call failed: a slow reply on a busy site, a refused read, or the plugin has no schedule) keeps
+/// what it declared before. Dropping them left an upgraded or re-saved plugin without its sync until the next
+/// restart, because `reconcile` then deleted the row. A plugin that never declared any has none to keep, and one that
+/// answers `[]` drops them.
+fn replace_tasks(
+    inner: &mut Inner,
+    plugin_id: i64,
+    name: &str,
+    schedule: Option<&serde_json::Value>,
+) {
+    match schedule {
+        Some(v) => {
+            inner.tasks.retain(|t| t.plugin_id != plugin_id);
+            collect_tasks(inner, plugin_id, name, v);
+        }
+        None => {
+            if inner.tasks.iter().any(|t| t.plugin_id == plugin_id) {
+                tracing::warn!(
+                    plugin = name,
+                    "register-schedule gave no answer; keeping the tasks it declared before"
+                );
+            }
+        }
+    }
+}
+
 fn collect_tasks(inner: &mut Inner, plugin_id: i64, name: &str, value: &serde_json::Value) {
     let Some(items) = value.as_array() else {
         return;
@@ -2190,6 +2246,34 @@ mod tests {
             serde_json::Value::Null,
             "a secret cannot ship a default"
         );
+    }
+
+    #[test]
+    fn a_schedule_with_no_answer_keeps_the_tasks_declared_before() {
+        let mut inner = Inner::default();
+        let sync = serde_json::json!([{"name": "sync", "every-seconds": 60, "budget": "extended"}]);
+        replace_tasks(&mut inner, 7, "docs", Some(&sync));
+        assert_eq!(inner.tasks.len(), 1);
+        // A refresh whose register-schedule call failed keeps the sync.
+        replace_tasks(&mut inner, 7, "docs", None);
+        assert_eq!(inner.tasks.len(), 1);
+        assert!(inner.tasks[0].extended);
+        // An answer replaces them; an empty one drops them.
+        let other = serde_json::json!([{"name": "tally", "every-seconds": 300}]);
+        replace_tasks(&mut inner, 7, "docs", Some(&other));
+        assert_eq!(
+            inner
+                .tasks
+                .iter()
+                .map(|t| t.name.as_str())
+                .collect::<Vec<_>>(),
+            ["tally"]
+        );
+        replace_tasks(&mut inner, 7, "docs", Some(&serde_json::json!([])));
+        assert!(inner.tasks.is_empty());
+        // Nothing declared before, nothing to keep.
+        replace_tasks(&mut inner, 8, "other", None);
+        assert!(inner.tasks.is_empty());
     }
 
     #[test]
