@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use serde_json::{json, Value};
 
 use crate::github;
-use crate::sync::Config;
+use crate::sync::{Config, DEFAULT_MAX_PAGES, MAX_PAGES_CEILING, MIN_MAX_PAGES};
 
 /// Most distinct branches or tags versions may be read from.
 const MAX_REFS: usize = 4;
@@ -42,6 +42,9 @@ pub struct Settings {
     pub docs_title: String,
     /// Search box placeholder.
     pub search_placeholder: String,
+    /// Most documents one sync may list ("Maximum docs pages"), as saved;
+    /// [`Settings::sync_config`] checks the range.
+    pub max_pages: u64,
 }
 
 impl Default for Settings {
@@ -60,6 +63,7 @@ impl Default for Settings {
             sections: String::new(),
             docs_title: "Docs".to_owned(),
             search_placeholder: "Search the docs".to_owned(),
+            max_pages: DEFAULT_MAX_PAGES as u64,
         }
     }
 }
@@ -98,6 +102,7 @@ impl Settings {
             sections: raw("sections"),
             docs_title: text("docs_title", &d.docs_title),
             search_placeholder: text("search_placeholder", &d.search_placeholder),
+            max_pages: page_limit(&v["max_pages"], d.max_pages),
         }
     }
 
@@ -109,6 +114,7 @@ impl Settings {
             "webhook_secret": self.webhook_secret, "poll_minutes": self.poll_minutes,
             "latest_version": self.latest_version, "latest_label": self.latest_label, "versions": self.versions, "unreleased_versions": self.unreleased_versions, "sections": self.sections,
             "docs_title": self.docs_title, "search_placeholder": self.search_placeholder,
+            "max_pages": self.max_pages,
         })
         .to_string()
     }
@@ -147,6 +153,12 @@ impl Settings {
         }
         let (versions, version_refs) = parse_versions(&self.versions)?;
         let sections = parse_sections(&self.sections)?;
+        let max_pages = usize::try_from(self.max_pages)
+            .ok()
+            .filter(|n| (MIN_MAX_PAGES..=MAX_PAGES_CEILING).contains(n))
+            .ok_or_else(|| {
+                format!("Maximum docs pages: between {MIN_MAX_PAGES} and {MAX_PAGES_CEILING}")
+            })?;
         Ok(Config {
             repo,
             branch: self.branch.clone(),
@@ -157,7 +169,26 @@ impl Settings {
             version_refs,
             unreleased: self.unreleased(),
             sections,
+            max_pages,
         })
+    }
+}
+
+/// The saved "Maximum docs pages": the default when it is absent or blank.
+/// Not clamped: anything that is not a whole number reads as 0, which
+/// [`Settings::sync_config`] refuses by name, so a typo is an error the
+/// operator reads, not a silent change of limit.
+fn page_limit(v: &Value, default: u64) -> u64 {
+    match v {
+        Value::Null => default,
+        Value::String(t) if t.trim().is_empty() => default,
+        Value::String(t) => t.trim().parse().unwrap_or(0),
+        Value::Number(n) => n.as_u64().unwrap_or_else(|| {
+            n.as_f64()
+                .filter(|f| f.fract() == 0.0 && *f >= 0.0 && *f <= 1e15)
+                .map_or(0, |f| f as u64)
+        }),
+        _ => 0,
     }
 }
 
@@ -332,7 +363,8 @@ pub fn admin_form_with(status_line: &str) -> Value {
             {"key": "sections", "label": "Sections", "type": "textarea", "help": "One per line: `sql = SQL reference | reference/sql` (slug = title | folder in the repository), optionally `| folder @ branch-or-tag`. Each is served at /docs/<slug> with its own sidebar; a slug may be `product/version` (`engine/0.2`), served at /docs/engine/0.2. At most 8."},
             {"key": "unreleased_versions", "label": "Unreleased versions", "type": "text", "help": "Labels from the list above, separated by commas, that document unreleased code (for example `next`). The switcher marks them and their notice says so."},
             {"key": "docs_title", "label": "Breadcrumb root", "type": "text", "default": "Docs"},
-            {"key": "search_placeholder", "label": "Search placeholder", "type": "text", "default": "Search the docs"}
+            {"key": "search_placeholder", "label": "Search placeholder", "type": "text", "default": "Search the docs"},
+            {"key": "max_pages", "label": "Maximum docs pages", "type": "number", "default": DEFAULT_MAX_PAGES, "help": format!("Most Markdown files one sync reads, over the main folder, every older version and every section together. A sync that finds more stops before it changes anything, so a wrong folder cannot flood the site. Between {MIN_MAX_PAGES} and {MAX_PAGES_CEILING} (the most a docs sidebar shows); the sync status warns at {NEAR}% of it.", NEAR = crate::sync::NEAR_LIMIT_PERCENT)}
         ]
     });
     if let Some(fields) = form["fields"].as_array_mut() {
@@ -459,6 +491,45 @@ mod tests {
                 .token
                 .is_none()
         );
+    }
+
+    #[test]
+    fn the_page_limit_defaults_reads_numbers_and_refuses_out_of_range() {
+        let limit = |json: &str| Settings::from_json(json).sync_config().map(|c| c.max_pages);
+        assert_eq!(
+            limit(r#"{"repo_url":"https://github.com/o/r"}"#),
+            Ok(DEFAULT_MAX_PAGES)
+        );
+        assert_eq!(
+            limit(r#"{"repo_url":"https://github.com/o/r","max_pages":3000}"#),
+            Ok(3000)
+        );
+        assert_eq!(
+            limit(r#"{"repo_url":"https://github.com/o/r","max_pages":"2500"}"#),
+            Ok(2500)
+        );
+        assert_eq!(
+            limit(r#"{"repo_url":"https://github.com/o/r","max_pages":100.0}"#),
+            Ok(100)
+        );
+        for bad in ["99", "5001", "0", "-1", "12.5"] {
+            let e = limit(&format!(
+                r#"{{"repo_url":"https://github.com/o/r","max_pages":{bad}}}"#
+            ))
+            .unwrap_err();
+            assert!(
+                e.starts_with("Maximum docs pages: between 100 and 5000"),
+                "{bad}: {e}"
+            );
+        }
+        assert_eq!(
+            limit(r#"{"repo_url":"https://github.com/o/r","max_pages":" "}"#),
+            Ok(DEFAULT_MAX_PAGES)
+        );
+        assert!(limit(r#"{"repo_url":"https://github.com/o/r","max_pages":"lots"}"#).is_err());
+        assert!(limit(r#"{"repo_url":"https://github.com/o/r","max_pages":true}"#).is_err());
+        let s = Settings::from_json(r#"{"max_pages":1234}"#);
+        assert_eq!(Settings::from_json(&s.to_json()).max_pages, 1234);
     }
 
     #[test]

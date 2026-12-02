@@ -168,7 +168,15 @@ line trashes the section's pages on the next sync.
 
 ## Limits
 
-512 KiB per page, 5000 documents over the main tree and every section together, nesting up to 8 levels, 12 versions. Images are
+512 KiB per page, nesting up to 8 levels, 12 versions. **Maximum docs pages**
+(default 5000, from 100 up to 5000) bounds the documents one sync reads over
+the main tree, every version and every section together; a sync that finds
+more stops before it changes anything and names the setting. The sync status
+(and `GET /api/v1/plugin/vyasa-docs/status`: `documents`, `max_pages`,
+`near_limit`) warns from 80% of it. 5000 is the most a docs sidebar shows (the
+host's tree limit, Vyasa 0.4.7), and also the most the importer was measured
+to sync with a safe memory margin: one run peaks at about 12 MiB of the
+guest's 64 MiB at 5,000 documents and about 24 MiB at 10,000. Images are
 shown from public repositories only (their address is the raw file at the
 commit). Footnotes and math are left as literal text.
 
