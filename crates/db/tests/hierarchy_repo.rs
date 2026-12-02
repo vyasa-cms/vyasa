@@ -290,3 +290,74 @@ async fn published_tree_lists_published_unprotected_rows_in_preorder() {
     let capped = repo.published_tree(ty, 2).await.unwrap();
     assert_eq!(capped.len(), 2);
 }
+
+#[tokio::test]
+async fn depth_and_sibling_position_read_only_the_chain_and_the_siblings() {
+    let db = TestDb::new().await;
+    seed_author(db.pool()).await;
+    let repo = PostsRepo::new(db.pool().clone());
+    let ty = guide();
+    for (id, slug, parent, prefix) in [
+        (40, "root", None, ""),
+        (41, "mid", Some(40), "root/"),
+        (42, "leaf", Some(41), "root/mid/"),
+        (43, "other", None, ""),
+    ] {
+        repo.insert_with_unique_slug(&new(id, slug, parent, Some(prefix), ty), None)
+            .await
+            .unwrap();
+    }
+    sqlx::query("UPDATE posts SET position = id * 10 WHERE id IN (40, 41, 42, 43)")
+        .execute(db.pool())
+        .await
+        .unwrap();
+
+    assert_eq!(repo.tree_depth(ty, 40, 9).await.unwrap(), Some(1));
+    assert_eq!(repo.tree_depth(ty, 42, 9).await.unwrap(), Some(3));
+    assert_eq!(repo.tree_depth(ty, 42, 2).await.unwrap(), Some(2), "capped");
+    assert_eq!(repo.tree_depth(ty, 999, 9).await.unwrap(), None, "missing");
+    let other = PostType::register("guide-repo-other").expect("register");
+    assert_eq!(repo.tree_depth(other, 42, 9).await.unwrap(), None, "type");
+
+    assert_eq!(
+        repo.max_sibling_position(ty, None).await.unwrap(),
+        Some(430)
+    );
+    assert_eq!(
+        repo.max_sibling_position(ty, Some(41)).await.unwrap(),
+        Some(420)
+    );
+    assert_eq!(repo.max_sibling_position(ty, Some(42)).await.unwrap(), None);
+
+    // A trashed entry is not a sibling, and its children become orphans
+    // heading their own chain (depth 1), as `hierarchy::depth_of` counts.
+    sqlx::query("UPDATE posts SET status = 'trash' WHERE id IN (41, 43)")
+        .execute(db.pool())
+        .await
+        .unwrap();
+    assert_eq!(
+        repo.max_sibling_position(ty, None).await.unwrap(),
+        Some(400)
+    );
+    assert_eq!(repo.tree_depth(ty, 42, 9).await.unwrap(), Some(1));
+    assert_eq!(repo.tree_depth(ty, 41, 9).await.unwrap(), None, "trashed");
+}
+
+#[tokio::test]
+async fn a_loop_stops_at_the_depth_limit() {
+    let db = TestDb::new().await;
+    seed_author(db.pool()).await;
+    let repo = PostsRepo::new(db.pool().clone());
+    let ty = guide();
+    repo.insert_with_unique_slug(&new(50, "p", None, Some(""), ty), None)
+        .await
+        .unwrap();
+    repo.insert_with_unique_slug(&new(51, "q", Some(50), Some("p/"), ty), None)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE posts SET parent_id = 51 WHERE id = 50")
+        .execute(db.pool())
+        .await
+        .unwrap();
+    assert_eq!(repo.tree_depth(ty, 50, 9).await.unwrap(), Some(9));
+}
