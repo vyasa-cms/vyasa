@@ -3013,7 +3013,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vyasa-common"
-version = "0.4.6"
+version = "0.4.7"
 dependencies = [
  "config",
  "deunicode",
@@ -3025,7 +3025,7 @@ dependencies = [
 
 [[package]]
 name = "vyasa-core"
-version = "0.4.6"
+version = "0.4.7"
 dependencies = [
  "ab_glyph",
  "argon2",
@@ -3060,19 +3060,20 @@ dependencies = [
 
 [[package]]
 name = "vyasa-db"
-version = "0.4.6"
+version = "0.4.7"
 dependencies = [
  "chrono",
  "serde",
  "serde_json",
  "sqlx",
+ "tokio",
  "tracing",
  "vyasa-common",
 ]
 
 [[package]]
 name = "vyasa-docs"
-version = "0.1.17"
+version = "0.1.19"
 dependencies = [
  "hmac 0.12.1",
  "pulldown-cmark",
@@ -3097,7 +3098,7 @@ dependencies = [
 
 [[package]]
 name = "vyasa-themes"
-version = "0.4.6"
+version = "0.4.7"
 dependencies = [
  "ammonia",
  "chrono",
