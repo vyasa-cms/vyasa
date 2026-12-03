@@ -1555,7 +1555,14 @@ pub async fn custom_entry(
         let Ok(tax) = vyasa_db::content_models::Taxonomy::parse(&first) else {
             return missing(&state).await;
         };
-        return archive_impl(state, tax.as_str(), rest, params.page.unwrap_or(1), headers).await;
+        return Box::pin(archive_impl(
+            state,
+            tax.as_str(),
+            rest,
+            params.page.unwrap_or(1),
+            headers,
+        ))
+        .await;
     }
     missing(&state).await
 }
