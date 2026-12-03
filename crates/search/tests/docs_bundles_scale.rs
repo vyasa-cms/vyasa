@@ -12,7 +12,9 @@
 //!
 //! The bounds are release-build bounds: the test is ignored in the debug `cargo test` run, and CI runs it alone:
 //! `cargo test --release -p vyasa-search --test docs_bundles_scale -- --ignored --nocapture`.
-//! `VYASA_SCALE_PAGES` sets a smaller size for a quick local run (the time and memory bounds then still apply).
+//! `VYASA_SCALE_PAGES` sets a smaller size for a quick local run: the time bounds and the total memory bound still
+//! apply, the per-1,000-pages bound only from 30,000 pages (serving holds about 11 MiB whatever the size, the search
+//! reader and the allocator's arenas, so a small bundle cannot meet a rate set for the design size).
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::cast_precision_loss)]
 
 use std::fmt::Write as _;
@@ -511,7 +513,10 @@ fn serve_imported(cache_dir: &Path, id: &str, pages: usize) {
             index_files as f64 / MIB
         );
         assert!(grown < 15 * 1024 * 1024, "{grown} bytes for one bundle");
-        assert!(per_1000 < 0.5 * MIB, "{per_1000:.0} bytes per 1,000 pages");
+        assert!(
+            n < 30_000 || per_1000 < 0.5 * MIB,
+            "{per_1000:.0} bytes per 1,000 pages"
+        );
     }
     assert!(p1 < Duration::from_millis(20), "first pass p99 {p1:?}");
     assert!(p2 < Duration::from_millis(2), "second pass p99 {p2:?}");
