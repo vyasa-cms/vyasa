@@ -71,6 +71,22 @@ The root page is `pages/_root.*`; a page path never starts with `_`.
 
 Constructs the importer degrades (unknown components and the like) are listed in `manifest.json` `warnings`.
 
+## Importing
+
+A site takes a bundle from its release URL; CI holds no credential for a live site. The operator lists the release
+prefixes the site may fetch from:
+
+```sh
+VYASA_DOCS_RELEASE_PREFIXES=https://github.com/<org>/<repo>/releases/download/
+vyasa docs import https://github.com/<org>/<repo>/releases/download/v0.3.0/engine-0-3.docs.tar.zst --sha256 <hex>
+```
+
+The URL must be a plain path below one of the prefixes (no query, fragment, escape or dot segment) and resolve to a
+public address; each redirect hop is checked again. The archive (at most 512 MiB) must hash to `--sha256`, and its
+`<product>/<version>/manifest.json` must match its own id and folder. The archive is stored in the media storage as
+`docs-bundles/<bundle_id>.tar.zst` and recorded in state `uploaded`; importing a bundle the site already holds changes
+nothing. With no prefix configured every import is refused.
+
 ## Serving (behind `docs_bundles`)
 
 With `docs_bundles = true` (`VYASA_DOCS_BUNDLES=true`) Vyasa serves `/docs/<product>/<slug>/…` from the bundle the

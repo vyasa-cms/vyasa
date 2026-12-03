@@ -24,6 +24,7 @@ mod cdn;
 mod client_ip;
 mod comment_notifier;
 mod content_queries;
+mod docs_import;
 #[cfg(test)]
 mod docs_sync_tests;
 mod entry_fields;
@@ -361,6 +362,15 @@ enum DocsCommand {
         #[arg(long)]
         latest: bool,
     },
+    /// Fetch a bundle from its release URL (below a `VYASA_DOCS_RELEASE_PREFIXES`
+    /// prefix), check its sha256, store it and record it as `uploaded`.
+    Import {
+        /// The release asset URL of the `.tar.zst`.
+        url: String,
+        /// The archive's expected sha256 (64 hex digits).
+        #[arg(long)]
+        sha256: String,
+    },
 }
 
 /// `vyasa theme …`: no database, no configuration file.
@@ -668,13 +678,70 @@ async fn load_content_types(state: &AppState) {
 
 /// Rebuilds the search index from stored content.
 async fn cmd_docs(config: &VyasaConfig, command: DocsCommand) -> ExitCode {
-    let DocsCommand::Activate {
-        channel,
-        bundle_id,
-        label,
-        position,
-        latest,
-    } = command;
+    match command {
+        DocsCommand::Activate {
+            channel,
+            bundle_id,
+            label,
+            position,
+            latest,
+        } => {
+            cmd_docs_activate(
+                config,
+                &channel,
+                &bundle_id,
+                label.as_deref(),
+                position,
+                latest,
+            )
+            .await
+        }
+        DocsCommand::Import { url, sha256 } => cmd_docs_import(config, &url, &sha256).await,
+    }
+}
+
+/// `vyasa docs import <url> --sha256 <hex>`.
+async fn cmd_docs_import(config: &VyasaConfig, url: &str, sha256: &str) -> ExitCode {
+    let pg_pool = match pool(config).await {
+        Ok(pg_pool) => pg_pool,
+        Err(err) => {
+            eprintln!("vyasa docs import: database unavailable: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let state = AppState::new(config.clone(), pg_pool);
+    // The object storage chosen in the admin, as the server uses it.
+    media_storage::apply_saved(&state).await;
+    match docs_import::import_url(&state, url, sha256).await {
+        Ok(imported) => {
+            let b = &imported.bundle;
+            let what = if imported.new {
+                "imported"
+            } else {
+                "already held"
+            };
+            println!(
+                "vyasa docs import: {what} {} ({}/{}, version {}, {} pages, state {})",
+                b.bundle_id, b.product, imported.version_slug, b.version, b.page_count, b.state
+            );
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("vyasa docs import: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// `vyasa docs activate <product>/<slug> <bundle_id>`.
+async fn cmd_docs_activate(
+    config: &VyasaConfig,
+    channel: &str,
+    bundle_id: &str,
+    label: Option<&str>,
+    position: Option<i32>,
+    latest: bool,
+) -> ExitCode {
     let Some((product, slug)) = channel.split_once('/') else {
         eprintln!("vyasa docs activate: the channel is <product>/<slug>, got {channel:?}");
         return ExitCode::FAILURE;
@@ -695,8 +762,8 @@ async fn cmd_docs(config: &VyasaConfig, command: DocsCommand) -> ExitCode {
     let req = vyasa_core::docs_bundles::ActivateRequest {
         product,
         slug,
-        bundle_id: &bundle_id,
-        label: label.as_deref(),
+        bundle_id,
+        label,
         position,
         latest,
     };
