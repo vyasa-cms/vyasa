@@ -488,16 +488,18 @@ async fn an_unchanged_entry_left_in_the_wrong_status_is_repaired_but_a_trashed_o
         "updated"
     );
     assert_eq!(status(root.id).await, "draft");
-    // A trashed entry stays removed for the same source whatever status is asked.
+    // An entry the plugin itself deleted comes back, in the status asked, when
+    // the same source is put again (an author's trash stands: see
+    // `an_entry_an_author_trashed_stays_until_its_source_changes`).
     hostdata::delete_entry(&c, "root.md".into()).await.unwrap();
-    assert_eq!(
-        hostdata::put_entry(&c, entry("root.md", None, "Root", "h1"))
-            .await
-            .unwrap()
-            .outcome,
-        "unchanged"
-    );
     assert_eq!(status(root.id).await, "trash");
+    let mut again_draft = entry("root.md", None, "Root", "h1");
+    again_draft.status = "draft".into();
+    assert_eq!(
+        hostdata::put_entry(&c, again_draft).await.unwrap().outcome,
+        "updated"
+    );
+    assert_eq!(status(root.id).await, "draft");
 }
 
 #[tokio::test]
