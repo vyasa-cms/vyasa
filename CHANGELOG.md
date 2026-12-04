@@ -126,6 +126,8 @@ follows [semantic versioning](https://semver.org) as described in
 
 ### Fixed
 
+- Saving a plugin's settings, a plugin trap, or the admin re-reading a plugin's settings form no longer compiles the plugin again: the host keeps each plugin's compiled component (by the sha-256 of its artifact) and the reload only links it. Every compile of the docs plugin left about 10 MiB with the allocator, so a site grew with each save or trap until a 512 MiB limit killed it (12 cores, 30 settings saves: 108 -> 247 MiB anonymous before, 102 -> 128 MiB now). An upgrade still compiles its new bytes.
+- The container image sets `MALLOC_ARENA_MAX=2`: glibc keeps up to eight malloc arenas per core and memory freed in one stays with it (80 MiB instead of 108 MiB at start with the docs plugin; 124 MiB instead of 237 MiB after 20 plugin reloads, before the fix above). For a systemd unit, set `Environment=MALLOC_ARENA_MAX=2`.
 - A page description taken from an excerpt or `seo_description` never carries markup (a hand-written excerpt with inline HTML left a half tag in `<meta name="description">`).
 - Newest and Oldest order by publication time, so the `latest-posts` block lists the most recently published entry first; a draft sorts by its creation time.
 - `put-entry`: an entry whose `source-hash` is unchanged but whose stored status is `draft` while `published` is asked (or the reverse) now has its status repaired (`updated`) instead of answering `unchanged`; `scheduled`, `private` and `trash` entries are left alone. A root left in draft by an earlier sync kept the docs tree empty.
