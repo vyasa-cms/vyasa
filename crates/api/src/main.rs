@@ -71,6 +71,7 @@ mod rest;
 mod search_indexer;
 mod seed;
 mod seo;
+mod site_audit;
 mod setup;
 mod signing;
 mod social_card;
