@@ -8,6 +8,7 @@ follows [semantic versioning](https://semver.org) as described in
 ## [Unreleased]
 
 ### Added
+- Editor SEO panel: the title and the search description are judged on length (missing, too short, cut off) and images without alt text are counted, both in the panel's summary; the Links card suggests internal links from the site's own entries and applies them.
 - Docs plugin 0.1.19: a "Maximum docs pages" setting (default 5,000, from 100 to 5,000) replaces the fixed 5,000-document cap of a sync. The refusal names the setting, and the sync status line in the plugin settings warns from 80% of the limit; `GET /api/v1/plugin/vyasa-docs/status` adds `documents`, `max_pages` and `near_limit`. The ceiling is both the host's docs sidebar limit (5,000 tree nodes) and the largest measured sync inside a quarter of the guest's 64 MiB (5,000 documents peak at about 12 MiB per run; 10,000 at about 24 MiB, past that margin).
 
 ### Fixed

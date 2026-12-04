@@ -48,6 +48,28 @@ function isLinks(r: AssistResponse): r is LinksResponse {
   return "links" in r;
 }
 
+async function postAssist(path: string, body: unknown): Promise<unknown> {
+  const response = await fetch(path, {
+    method: "POST",
+    credentials: "same-origin",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  if (!response.ok) {
+    const parsed = (await response.json().catch(() => null)) as
+      | { message?: string }
+      | null;
+    throw new Error(parsed?.message ?? "assist failed");
+  }
+  return response.json();
+}
+
+/** Where the draft could link, from the site's own index. */
+export async function fetchLinkSuggestions(document: unknown, postId?: string): Promise<LinkSuggestion[]> {
+  const data = await postAssist("/api/v1/posts/link-suggestions", { content: document, exclude_post_id: postId ?? null });
+  return (data as LinkSuggestion[] | null) ?? [];
+}
+
 /** One assist action: posts the doc to /ai/assist/{kind} and shows the result. */
 export function AssistPanel({
   document,
@@ -83,30 +105,10 @@ export function AssistPanel({
     mutationFn: async (): Promise<AssistResponse> => {
       // Links come from the site's own index, not a model, so they have
       // their own endpoint and never spend AI budget.
-      const [path, body] =
-        kind === "links"
-          ? [
-              "/api/v1/posts/link-suggestions",
-              { content: document, exclude_post_id: postId ?? null },
-            ]
-          : [`/api/v1/ai/assist/${kind}`, { content: document, vocabulary }];
-      const response = await fetch(path, {
-        method: "POST",
-        credentials: "same-origin",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify(body),
-      });
-      if (!response.ok) {
-        const parsed = (await response.json().catch(() => null)) as
-          | { message?: string }
-          | null;
-        throw new Error(parsed?.message ?? "assist failed");
-      }
-      const data: unknown = await response.json();
       if (kind === "links") {
-        return { links: (data as LinkSuggestion[]) ?? [] };
+        return { links: await fetchLinkSuggestions(document, postId) };
       }
-      return data as AssistResponse;
+      return (await postAssist(`/api/v1/ai/assist/${kind}`, { content: document, vocabulary })) as AssistResponse;
     },
     onSuccess: (data) => setResult(data),
   });
@@ -281,7 +283,7 @@ function TagsResult({
   );
 }
 
-function LinksResult({
+export function LinksResult({
   result,
   onApplyLink,
 }: {

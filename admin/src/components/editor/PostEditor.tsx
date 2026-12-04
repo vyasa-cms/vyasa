@@ -756,6 +756,23 @@ export function PostEditor({ mode }: { mode: Mode }) {
     [blocks],
   );
 
+  // Both the assist and the SEO panel offer internal links.
+  const applyLink = (s: LinkSuggestion): boolean => {
+    if (s.phrase === null) {
+      setBlocks((b) => appendFurtherReading(b, s.title, s.url));
+      notify.success("Related link added at the end");
+      return true;
+    }
+    const next = linkPhrase(blocks, s.phrase, s.url);
+    if (next === null) {
+      notify.error("Couldn't find that phrase", "The draft changed since the suggestion.");
+      return false;
+    }
+    setBlocks(next);
+    notify.success(`Linked “${s.phrase}”`);
+    return true;
+  };
+
   // The post's metadata with the sidebar's SEO fields folded in; other
   // keys (featured image, plugin data) are preserved.
   const metaForSave = (c: ChromeValue = chrome) => {
@@ -1936,20 +1953,7 @@ export function PostEditor({ mode }: { mode: Mode }) {
                     }}
                     onApplyTags={(names) => void applyTags(names)}
                     postId={postId}
-                    onApplyLink={(s: LinkSuggestion) => {
-                      if (s.phrase === null) {
-                        setBlocks((b) => appendFurtherReading(b, s.title, s.url));
-                        notify.success("Related link added at the end");
-                        return;
-                      }
-                      const next = linkPhrase(blocks, s.phrase, s.url);
-                      if (next === null) {
-                        notify.error("Couldn't find that phrase", "The draft changed since the suggestion.");
-                        return;
-                      }
-                      setBlocks(next);
-                      notify.success(`Linked “${s.phrase}”`);
-                    }}
+                    onApplyLink={applyLink}
                   />
                 </div>
               ) : null}
@@ -2002,6 +2006,8 @@ export function PostEditor({ mode }: { mode: Mode }) {
                     postId={postId}
                     isLive={isLive}
                     path={publicPath}
+                    document={docForSave}
+                    onApplyLink={applyLink}
                   />
                 </div>
               ) : null}

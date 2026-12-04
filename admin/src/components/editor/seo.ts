@@ -249,6 +249,46 @@ export function serpWidths(title: string, description: string): { titlePx: numbe
   };
 }
 
+/** Below these, a title or description wastes the room a result gives it. */
+const TITLE_MIN_CHARS = 30;
+const DESC_MIN_CHARS = 70;
+
+export function lengthFindings(title: string, description: string, widths: { titlePx: number; descPx: number }): Finding[] {
+  const judge = (name: string, text: string, px: number, maxPx: number, minChars: number, missing: string): Finding => {
+    const length = [...text.trim()].length;
+    if (length === 0) return { level: "bad", text: missing };
+    if (px > maxPx) return { level: "warn", text: `The ${name} is too wide for search results and will be cut off.` };
+    if (length < minChars) return { level: "warn", text: `The ${name} is short (${length} characters); aim for at least ${minChars}.` };
+    return { level: "ok", text: `The ${name} length is good.` };
+  };
+  return [
+    judge("title", title, widths.titlePx, SERP_TITLE_MAX_PX, TITLE_MIN_CHARS, "No title."),
+    judge("description", description, widths.descPx, SERP_DESC_MAX_PX, DESC_MIN_CHARS, "No search description; search engines will pick their own text."),
+  ];
+}
+
+/* --------------------------------------------------------------- alt text */
+
+/** Image and media-and-text blocks with a picture; a cover is a backdrop and has no alt. */
+export function altFindings(blocks: Block[]): Finding[] {
+  let total = 0;
+  let missing = 0;
+  const visit = (list: Block[]) => {
+    for (const b of list ?? []) {
+      const url = b.attrs["url"];
+      if ((b.kind === "image" || b.kind === "media_text") && typeof url === "string" && url !== "") {
+        total += 1;
+        if (String(b.attrs["alt"] ?? "").trim() === "") missing += 1;
+      }
+      visit(b.children ?? []);
+    }
+  };
+  visit(blocks);
+  if (total === 0) return [];
+  if (missing === 0) return [{ level: "ok", text: "Every image has alt text." }];
+  return [{ level: "warn", text: `${missing} of ${total} image${total === 1 ? " has" : "s have"} no alt text; describe each one unless it is decoration.` }];
+}
+
 /* ------------------------------------------------------------ image weight */
 
 export interface ImageRef {

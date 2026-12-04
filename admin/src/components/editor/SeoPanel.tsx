@@ -6,15 +6,18 @@ import { Input } from "@/components/ui/input";
 import { Field } from "@/components/ui/primitives";
 import { notify } from "@/components/ui/toast";
 import { cn } from "@/lib/utils";
+import { fetchLinkSuggestions, LinksResult, type LinkSuggestion } from "./AssistPanel";
 import type { Block } from "./blocks";
 import type { ChromeValue } from "./PostChromeSidebar";
 import { MediaPicker } from "./MediaPicker";
 import { mediaUrl } from "./blocks";
 import {
+  altFindings,
   headingLint,
   imageFindings,
   imageRefs,
   keyphraseReport,
+  lengthFindings,
   linkAudit,
   readability,
   SERP_DESC_MAX_PX,
@@ -39,6 +42,8 @@ export function SeoPanel({
   postId,
   isLive,
   path,
+  document,
+  onApplyLink,
 }: {
   chrome: ChromeValue;
   onChange: (patch: Partial<ChromeValue>) => void;
@@ -47,6 +52,10 @@ export function SeoPanel({
   postId?: string;
   isLive: boolean;
   path: string;
+  /** The draft as it would be saved, unsaved changes included. */
+  document?: unknown;
+  /** Puts a suggested link into the draft; false when it could not. */
+  onApplyLink?: (s: LinkSuggestion) => boolean;
 }) {
   const description = chrome.seo_description.trim() !== "" ? chrome.seo_description : chrome.excerpt;
   const searchTitle = chrome.seo_title.trim() !== "" ? chrome.seo_title : title;
@@ -59,6 +68,9 @@ export function SeoPanel({
   const links = React.useMemo(() => linkAudit(blocks, path), [blocks, path]);
   const headings = React.useMemo(() => headingLint(blocks), [blocks]);
   const widths = serpWidths(searchTitle, description);
+
+  const lengths = lengthFindings(searchTitle, description, widths);
+  const alts = React.useMemo(() => altFindings(blocks), [blocks]);
 
   const refs = React.useMemo(() => imageRefs(blocks), [blocks]);
   const mediaQueries = useQueries({
@@ -92,7 +104,7 @@ export function SeoPanel({
     onError: (e) => notify.error("Couldn't check the links", e),
   });
 
-  const overall = [...keyphrase, ...read.findings, ...slug, ...links.findings, ...headings];
+  const overall = [...keyphrase, ...read.findings, ...slug, ...links.findings, ...headings, ...lengths, ...alts];
   const bad = overall.filter((f) => f.level === "bad").length;
   const warn = overall.filter((f) => f.level === "warn").length;
 
@@ -137,6 +149,7 @@ export function SeoPanel({
         </div>
         <Budget label="Title" px={widths.titlePx} max={SERP_TITLE_MAX_PX} />
         <Budget label="Description" px={widths.descPx} max={SERP_DESC_MAX_PX} />
+        <Findings items={lengths} />
         <p className="text-[11px] text-muted-foreground">Google cuts by width, not letters: a title of wide letters runs out sooner.</p>
       </Card>
 
@@ -154,6 +167,7 @@ export function SeoPanel({
 
       <Card title="Links">
         <Findings items={links.findings} />
+        {onApplyLink ? <SuggestedLinks document={document} postId={postId} onApplyLink={onApplyLink} /> : null}
         {signals.data ? (
           <p className={cn("text-xs", signals.data.inbound_links === 0 ? "text-amber-600 dark:text-amber-400" : "text-muted-foreground")} data-testid="inbound-links">
             {signals.data.inbound_links === 0 ? "No other published entry links here (an orphan)." : `${signals.data.inbound_links} other entr${signals.data.inbound_links === 1 ? "y links" : "ies link"} here.`}
@@ -184,9 +198,9 @@ export function SeoPanel({
         <Findings items={headings} />
       </Card>
 
-      {imageF.length > 0 ? (
+      {alts.length > 0 || imageF.length > 0 ? (
         <Card title="Images">
-          <Findings items={imageF} />
+          <Findings items={[...alts, ...imageF]} />
         </Card>
       ) : null}
 
@@ -243,6 +257,31 @@ export function SeoPanel({
           Don't pass link value from this page (nofollow)
         </label>
       </Card>
+    </div>
+  );
+}
+
+/** Entries on this site the draft mentions, asked for on demand. */
+function SuggestedLinks({ document, postId, onApplyLink }: { document: unknown; postId?: string; onApplyLink: (s: LinkSuggestion) => boolean }) {
+  const [applied, setApplied] = React.useState<string[]>([]);
+  const suggest = useMutation({
+    mutationFn: () => fetchLinkSuggestions(document, postId),
+    onSuccess: () => setApplied([]),
+  });
+  return (
+    <div className="space-y-1">
+      <Button type="button" variant="outline" size="sm" disabled={suggest.isPending} onClick={() => suggest.mutate()}>
+        {suggest.isPending ? "Looking…" : "Suggest internal links"}
+      </Button>
+      {suggest.isError ? <p role="alert" className="text-xs text-destructive">{suggest.error.message}</p> : null}
+      {suggest.data ? (
+        <LinksResult
+          result={{ links: suggest.data.filter((s) => !applied.includes(s.url)) }}
+          onApplyLink={(s) => {
+            if (onApplyLink(s)) setApplied((urls) => [...urls, s.url]);
+          }}
+        />
+      ) : null}
     </div>
   );
 }
