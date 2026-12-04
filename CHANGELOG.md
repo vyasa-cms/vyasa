@@ -9,6 +9,9 @@ follows [semantic versioning](https://semver.org) as described in
 
 ## [0.4.8] - 2026-12-04
 
+### Security
+- Admin: `dompurify` 3.4.17 -> 3.5.1 (GHSA-hrxw-jjj6-2g2j, high; GHSA-qm7q-q8h9-jg8q, moderate; via `monaco-editor`; lockfile override only).
+
 ### Added
 - Docs plugin 0.1.19: a "Maximum docs pages" setting (default 5,000, from 100 to 5,000) replaces the fixed 5,000-document cap of a sync. The refusal names the setting, and the sync status line in the plugin settings warns from 80% of the limit; `GET /api/v1/plugin/vyasa-docs/status` adds `documents`, `max_pages` and `near_limit`. The ceiling is both the host's docs sidebar limit (5,000 tree nodes) and the largest measured sync inside a quarter of the guest's 64 MiB (5,000 documents peak at about 12 MiB per run; 10,000 at about 24 MiB, past that margin).
 

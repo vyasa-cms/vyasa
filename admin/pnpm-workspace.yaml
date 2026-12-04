@@ -4,8 +4,8 @@ allowBuilds:
 overrides:
   # GHSA-68fv-2mgg-jv7q (event-loop DoS via indexed source-map sections)
   source-map-js: ">=1.2.2"
-  # GHSA-cg2g-xh64-v4q7, GHSA-mrv2-3pqr-j5jr and the SMIL href guard
-  dompurify: ">=3.4.17"
+  # GHSA-cg2g-xh64-v4q7, GHSA-mrv2-3pqr-j5jr, the SMIL href guard; GHSA-hrxw-jjj6-2g2j (high), GHSA-qm7q-q8h9-jg8q
+  dompurify: ">=3.5.0"
   js-yaml: "^4.3.2"
   # Zod memory exhaustion on oversized input (build-time, via @tanstack/router-generator)
   zod: ">=4.6.6"
