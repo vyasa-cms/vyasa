@@ -1,0 +1,535 @@
+//! `docs-bundle`: builds a versioned docs bundle (`vyasa-docs-bundle/1`) from a docs folder at a git ref of a local
+//! checkout. It never talks to GitHub or to a site.
+//!
+//! The pages are made by the importer itself: [`sync::run`] runs against an [`Env`] that answers its GitHub requests
+//! with `git`, so paths, slugs, order, links and blocks are the ones the plugin would write. Only the plugin's own block
+//! kinds are rewritten to core ones, so a site can serve the pages without the plugin.
+//!
+//! ```text
+//! cargo run --release --example docs-bundle -- --product engine --repo DIR --folder docs --ref v0.3.0 \
+//!     --version 0.3 --repo-url https://github.com/OWNER/NAME --latest 0.3 --latest-label '0.3 (latest)' --out OUT
+//! ```
+//!
+//! Writes `OUT/PRODUCT/VERSION/{manifest.json,nav.json,pages/**.json}` and `OUT/PRODUCT/versions.json`. The same
+//! source gives the same bytes: keys are sorted and nothing depends on the time or the machine.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
+use vyasa_docs::settings::Settings;
+use vyasa_docs::sync::{self, Budget, Entry, Env, Managed, Put, Reply, BASE};
+
+struct Local {
+    dir: String,
+    api: String,
+    raw: String,
+    kv: BTreeMap<String, String>,
+    entries: Vec<Entry>,
+}
+
+fn git(dir: &str, args: &[&str]) -> Result<Vec<u8>, String> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .map_err(|e| format!("git: {e}"))?;
+    if out.status.success() {
+        Ok(out.stdout)
+    } else {
+        Err(format!(
+            "git {}: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ))
+    }
+}
+
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let hex = (b[i] == b'%')
+            .then(|| s.get(i + 1..i + 3))
+            .flatten()
+            .and_then(|h| u8::from_str_radix(h, 16).ok());
+        match hex {
+            Some(v) => {
+                out.push(v);
+                i += 3;
+            }
+            None => {
+                out.push(b[i]);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn reply(body: String) -> Reply {
+    Reply {
+        status: 200,
+        etag: None,
+        body,
+    }
+}
+
+impl Env for Local {
+    fn get(&mut self, url: &str, _headers: &[(&str, String)]) -> Result<Reply, String> {
+        if let Some(rest) = url.strip_prefix(&format!("{}/commits/", self.api)) {
+            let rev = format!("{}^{{commit}}", percent_decode(rest));
+            let sha = git(&self.dir, &["rev-parse", "--verify", &rev])?;
+            return Ok(reply(String::from_utf8_lossy(&sha).trim().to_owned()));
+        }
+        if let Some(rest) = url.strip_prefix(&format!("{}/git/trees/", self.api)) {
+            let (tree, recursive) = rest
+                .strip_suffix("?recursive=1")
+                .map_or((rest, false), |r| (r, true));
+            let tree = percent_decode(tree);
+            let mut args = vec!["ls-tree", "-l", "-z", "--full-tree"];
+            if recursive {
+                args.extend(["-r", "-t"]);
+            }
+            args.push(&tree);
+            let out = git(&self.dir, &args)?;
+            let items: Vec<Value> = String::from_utf8_lossy(&out)
+                .split('\0')
+                .filter_map(|line| {
+                    let (meta, path) = line.split_once('\t')?;
+                    let mut f = meta.split_whitespace();
+                    let (_, kind, sha, size) = (f.next()?, f.next()?, f.next()?, f.next()?);
+                    Some(json!({ "path": path, "type": kind, "sha": sha, "size": size.parse::<u64>().unwrap_or(0) }))
+                })
+                .collect();
+            return Ok(reply(
+                json!({ "sha": tree, "truncated": false, "tree": items }).to_string(),
+            ));
+        }
+        if let Some(rest) = url.strip_prefix(&format!("{}/", self.raw)) {
+            let (commit, path) = rest.split_once('/').ok_or("bad raw url")?;
+            let spec = format!("{commit}:{}", percent_decode(path));
+            let body = git(&self.dir, &["cat-file", "blob", &spec])?;
+            return Ok(reply(String::from_utf8_lossy(&body).into_owned()));
+        }
+        Err(format!("unexpected url {url}"))
+    }
+    fn now_ms(&self) -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(0))
+    }
+    fn kv_get(&mut self, key: &str) -> Result<Option<String>, String> {
+        Ok(self.kv.get(key).cloned())
+    }
+    fn kv_set(&mut self, key: &str, value: &str) -> Result<(), String> {
+        self.kv.insert(key.to_owned(), value.to_owned());
+        Ok(())
+    }
+    fn kv_delete(&mut self, key: &str) {
+        self.kv.remove(key);
+    }
+    fn kv_list(&mut self, prefix: &str) -> Result<Vec<String>, String> {
+        Ok(self
+            .kv
+            .keys()
+            .filter(|k| k.starts_with(prefix))
+            .cloned()
+            .collect())
+    }
+    fn put_entry(&mut self, entry: &Entry) -> Result<Put, String> {
+        self.entries.push(entry.clone());
+        Ok(Put::Created)
+    }
+    fn list_managed(&mut self) -> Result<Vec<Managed>, String> {
+        Ok(Vec::new())
+    }
+    fn delete_entry(&mut self, _key: &str) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+fn paragraph(text: String) -> Value {
+    json!({ "kind": "paragraph", "attrs": { "text": text }, "children": [] })
+}
+
+fn label(text: &str) -> Value {
+    paragraph(format!(
+        "<strong>{}</strong>",
+        vyasa_docs::blocks::esc(text)
+    ))
+}
+
+fn code(code: &Value, language: &Value) -> Value {
+    let language = language.as_str().filter(|l| !l.is_empty());
+    json!({ "kind": "code", "attrs": { "code": code, "language": language }, "children": [] })
+}
+
+fn list_of<'a>(v: &'a Value, key: &str) -> &'a [Value] {
+    v.get(key)
+        .and_then(Value::as_array)
+        .map_or(&[], Vec::as_slice)
+}
+
+/// Rewrites this plugin's block kinds to core ones, at every depth.
+fn flatten(blocks: &[Value], out: &mut Vec<Value>) {
+    for b in blocks {
+        let attrs = &b["attrs"];
+        match b["kind"].as_str().unwrap_or("") {
+            "docs/tabs" => {
+                for (i, pane) in list_of(b, "children").iter().enumerate() {
+                    out.push(label(attrs["labels"][i].as_str().unwrap_or("Tab")));
+                    flatten(list_of(pane, "children"), out);
+                }
+            }
+            "docs/steps" => {
+                for (i, step) in list_of(b, "children").iter().enumerate() {
+                    out.push(label(&format!("Step {}", i + 1)));
+                    flatten(list_of(step, "children"), out);
+                }
+            }
+            "docs/params" => {
+                let cell = |v: &Value| vyasa_docs::blocks::esc(v.as_str().unwrap_or(""));
+                let rows: Vec<Value> = list_of(attrs, "rows")
+                    .iter()
+                    .map(|r| {
+                        let required = if r["required"] == true { "yes" } else { "no" };
+                        json!([
+                            format!("<code>{}</code>", cell(&r["name"])),
+                            cell(&r["type"]),
+                            required,
+                            cell(&r["default"]),
+                            r["description"].as_str().unwrap_or(""),
+                        ])
+                    })
+                    .collect();
+                out.push(json!({ "kind": "table", "children": [], "attrs": {
+                    "header": ["Name", "Type", "Required", "Default", "Description"], "rows": rows } }));
+            }
+            "docs/code-group" => {
+                for tab in list_of(attrs, "tabs") {
+                    out.push(label(tab["label"].as_str().unwrap_or("Code")));
+                    out.push(code(&tab["code"], &tab["language"]));
+                }
+            }
+            "docs/file-tree" => out.push(code(&attrs["tree"], &Value::Null)),
+            _ => {
+                let mut b = b.clone();
+                let children = list_of(&b, "children").to_vec();
+                let mut flat = Vec::new();
+                flatten(&children, &mut flat);
+                b["children"] = Value::Array(flat);
+                out.push(b);
+            }
+        }
+    }
+}
+
+/// The bundle's format name.
+pub const FORMAT: &str = "vyasa-docs-bundle/1";
+
+/// What to build.
+#[derive(Debug, Clone)]
+pub struct Options {
+    pub product: String,
+    pub repo: String,
+    pub repo_url: String,
+    pub folder: String,
+    pub git_ref: String,
+    pub version: String,
+    pub latest: String,
+    pub latest_label: String,
+    pub out: PathBuf,
+}
+
+/// Object keys in order, at every depth.
+fn sorted(v: Value) -> Value {
+    match v {
+        Value::Object(m) => {
+            let m: BTreeMap<String, Value> = m.into_iter().collect();
+            Value::Object(
+                m.into_iter()
+                    .map(|(k, v)| (k, sorted(v)))
+                    .collect::<Map<_, _>>(),
+            )
+        }
+        Value::Array(a) => Value::Array(a.into_iter().map(sorted).collect()),
+        other => other,
+    }
+}
+
+fn bytes_of(v: Value) -> Result<String, String> {
+    serde_json::to_string_pretty(&sorted(v))
+        .map(|s| s + "\n")
+        .map_err(|e| e.to_string())
+}
+
+fn write(path: &Path, text: &str) -> Result<(), String> {
+    let err = |e: std::io::Error| format!("{}: {e}", path.display());
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(err)?;
+    }
+    std::fs::write(path, text).map_err(err)
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// A page of the version being built.
+struct Page {
+    entry: Entry,
+    /// Below the version root (`guides/install`); empty for the root itself.
+    path: String,
+    parent: Option<String>,
+    hide: bool,
+}
+
+/// The sidebar tree below `parent`: hidden pages and what they hold are left out.
+fn nav(parent: &str, pages: &[Page], base: &str) -> Vec<Value> {
+    let mut kids: Vec<&Page> = pages
+        .iter()
+        .filter(|p| p.parent.as_deref() == Some(parent) && !p.hide)
+        .collect();
+    kids.sort_by(|a, b| (a.entry.position, &a.path).cmp(&(b.entry.position, &b.path)));
+    kids.iter()
+        .map(|p| {
+            json!({ "path": p.path, "title": p.entry.title, "url": url(base, &p.path),
+                    "order": p.entry.position, "children": nav(&p.path, pages, base) })
+        })
+        .collect()
+}
+
+fn url(base: &str, path: &str) -> String {
+    if path.is_empty() {
+        base.to_owned()
+    } else {
+        format!("{base}/{path}")
+    }
+}
+
+/// Builds one version's bundle and rewrites the product's `versions.json`. Returns the number of pages.
+///
+/// # Errors
+/// A git, import or file error.
+pub fn build(o: &Options) -> Result<usize, String> {
+    let commit = git(
+        &o.repo,
+        &[
+            "rev-parse",
+            "--verify",
+            &format!("{}^{{commit}}", o.git_ref),
+        ],
+    )?;
+    let commit = String::from_utf8_lossy(&commit).trim().to_owned();
+    let settings = Settings::from_json(
+        &json!({ "repo_url": o.repo_url, "branch": o.git_ref, "folder": "", "latest_version": o.latest,
+                 "sections": format!("{}/{} = {} | {} @ {}", o.product, o.version, o.version, o.folder, o.git_ref) })
+        .to_string(),
+    );
+    let cfg = settings.sync_config()?;
+    let slug = format!("{}/{}", cfg.repo.owner, cfg.repo.name);
+    let mut env = Local {
+        dir: o.repo.clone(),
+        api: format!("https://api.github.com/repos/{slug}"),
+        raw: format!("https://raw.githubusercontent.com/{slug}"),
+        kv: BTreeMap::new(),
+        entries: Vec::new(),
+    };
+    let budget = Budget {
+        deadline_ms: u64::MAX,
+        max_requests: u32::MAX,
+        max_writes: u32::MAX,
+    };
+    let report = sync::run(&mut env, &cfg, None, budget)?;
+    if !report.finished {
+        return Err(format!("the import did not finish: {report:?}"));
+    }
+    let mut warnings = report.warnings.clone();
+
+    // The importer also makes the product's own root: a site builds that one from versions.json.
+    let version_slug = o.version.replace('.', "-");
+    let root_key = format!("@section/{}/{}", o.product, o.version);
+    let base = format!("/{BASE}/{}/{version_slug}", o.product);
+    let mut paths: BTreeMap<String, String> = BTreeMap::new();
+    let mut pages: Vec<Page> = Vec::new();
+    for entry in env.entries {
+        let fields: Value = serde_json::from_str(&entry.fields_json).unwrap_or_default();
+        let (path, parent, hide) = if entry.key == root_key {
+            (String::new(), None, false)
+        } else {
+            let Some(parent_key) = entry.parent_key.as_deref() else {
+                continue;
+            };
+            let parent = paths
+                .get(parent_key)
+                .ok_or(format!(
+                    "{}: parent {parent_key} does not come first",
+                    entry.key
+                ))?
+                .clone();
+            let path = if parent.is_empty() {
+                entry.slug.clone()
+            } else {
+                format!("{parent}/{}", entry.slug)
+            };
+            (path, Some(parent), fields["hide_from_nav"] == true)
+        };
+        paths.insert(entry.key.clone(), path.clone());
+        pages.push(Page {
+            entry,
+            path,
+            parent,
+            hide,
+        });
+    }
+    if pages.first().is_none_or(|p| !p.path.is_empty()) {
+        return Err(format!("no pages under {} at {}", o.folder, o.git_ref));
+    }
+
+    let dir = o.out.join(&o.product).join(&version_slug);
+    if dir.exists() {
+        std::fs::remove_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    let mut listed = Vec::new();
+    for p in &pages {
+        let blocks: Value = serde_json::from_str(&p.entry.blocks_json)
+            .map_err(|x| format!("{}: {x}", p.entry.key))?;
+        let mut flat = Vec::new();
+        flatten(blocks.as_array().map_or(&[], Vec::as_slice), &mut flat);
+        // A root without an overview page only has cards of its children: nav.json says the same.
+        let fields: Value = serde_json::from_str(&p.entry.fields_json).unwrap_or_default();
+        if p.path.is_empty() && fields["cards"] == true {
+            flat.clear();
+        }
+        let seo: Value = serde_json::from_str(&p.entry.seo_json).unwrap_or_default();
+        let title = if p.path.is_empty() {
+            format!("{} {}", o.product, o.version)
+        } else {
+            p.entry.title.clone()
+        };
+        // The root is "hidden" to the importer's sidebar, not to search engines.
+        let noindex = seo["noindex"] == true;
+        let body = bytes_of(json!({
+            "path": p.path, "url": url(&base, &p.path), "parent": p.parent, "slug": p.entry.slug,
+            "title": title, "excerpt": p.entry.excerpt, "order": p.entry.position, "hidden": p.hide,
+            "noindex": noindex, "content": { "schema_version": 1, "blocks": flat },
+        }))?;
+        let file = if p.path.is_empty() { "_root" } else { &p.path };
+        let file = format!("pages/{file}.json");
+        listed.push(json!({
+            "path": p.path, "url": url(&base, &p.path), "title": title, "parent": p.parent,
+            "order": p.entry.position, "file": file, "sha256": hex(&Sha256::digest(body.as_bytes())),
+        }));
+        write(&dir.join(&file), &body)?;
+    }
+    warnings.sort();
+    let label = if o.version == o.latest {
+        &o.latest_label
+    } else {
+        &o.version
+    };
+    // Pages stay in the importer's order: every parent before its children.
+    write(
+        &dir.join("manifest.json"),
+        &bytes_of(json!({
+            "format": FORMAT, "product": o.product, "version": o.version, "version_slug": version_slug,
+            "label": label, "url": base, "source": { "repo": o.repo_url, "folder": o.folder, "ref": o.git_ref, "commit": commit },
+            "tool": format!("docs-bundle {}", env!("CARGO_PKG_VERSION")), "pages": listed, "warnings": warnings,
+        }))?,
+    )?;
+    write(
+        &dir.join("nav.json"),
+        &bytes_of(
+            json!({ "url": base, "title": format!("{} {}", o.product, o.version), "children": nav("", &pages, &base) }),
+        )?,
+    )?;
+    write_versions(o)?;
+    Ok(pages.len())
+}
+
+/// `versions.json`: every version present in the product's folder, the latest first, then newest first.
+fn write_versions(o: &Options) -> Result<(), String> {
+    let dir = o.out.join(&o.product);
+    let mut found: Vec<(String, String)> = Vec::new();
+    for item in std::fs::read_dir(&dir).map_err(|e| e.to_string())? {
+        let manifest = item
+            .map_err(|e| e.to_string())?
+            .path()
+            .join("manifest.json");
+        let Ok(text) = std::fs::read_to_string(&manifest) else {
+            continue;
+        };
+        let m: Value =
+            serde_json::from_str(&text).map_err(|e| format!("{}: {e}", manifest.display()))?;
+        if let (Some(v), Some(s)) = (m["version"].as_str(), m["version_slug"].as_str()) {
+            found.push((v.to_owned(), s.to_owned()));
+        }
+    }
+    let number = |v: &str| {
+        v.split('.')
+            .map(|n| n.parse().unwrap_or(0))
+            .collect::<Vec<u64>>()
+    };
+    found.sort_by_key(|(v, _)| std::cmp::Reverse((*v == o.latest, number(v))));
+    let versions: Vec<Value> = found
+        .iter()
+        .map(|(v, s)| {
+            let latest = *v == o.latest;
+            json!({ "version": v, "slug": s, "latest": latest, "label": if latest { &o.latest_label } else { v } })
+        })
+        .collect();
+    write(
+        &dir.join("versions.json"),
+        &bytes_of(json!({ "product": o.product, "versions": versions }))?,
+    )
+}
+
+fn options(args: &[String]) -> Result<Options, String> {
+    let mut given: BTreeMap<&str, &str> = BTreeMap::new();
+    for pair in args.chunks(2) {
+        let [name, value] = pair else {
+            return Err(format!("{} has no value", pair[0]));
+        };
+        let name = name
+            .strip_prefix("--")
+            .ok_or(format!("unexpected argument {name}"))?;
+        given.insert(name, value);
+    }
+    let mut take = |name: &str| {
+        given
+            .remove(name)
+            .map(str::to_owned)
+            .ok_or(format!("--{name} is required"))
+    };
+    let o = Options {
+        product: take("product")?,
+        repo: take("repo")?,
+        repo_url: take("repo-url")?,
+        folder: take("folder")?,
+        git_ref: take("ref")?,
+        version: take("version")?,
+        latest: take("latest")?,
+        latest_label: take("latest-label")?,
+        out: PathBuf::from(take("out")?),
+    };
+    match given.keys().next() {
+        Some(extra) => Err(format!("unknown argument --{extra}")),
+        None => Ok(o),
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match options(&args).and_then(|o| build(&o)) {
+        Ok(n) => eprintln!("{n} pages"),
+        Err(e) => {
+            eprintln!("error: {e}");
+            std::process::exit(1);
+        }
+    }
+}
