@@ -173,6 +173,21 @@ pub fn excerpt_for(post: &PostRow) -> String {
     truncate_words(&text, EXCERPT_CHARS)
 }
 
+/// The entry's one-line description: the search description the author
+/// wrote, or the excerpt cut to a search result's length.
+#[must_use]
+pub fn description_for(post: &PostRow) -> String {
+    post.meta
+        .get("seo_description")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map_or_else(
+            || truncate_words(&excerpt_for(post), DESCRIPTION_CHARS),
+            plain_text,
+        )
+}
+
 /// An excerpt or description with its markup removed. A hand-written excerpt
 /// can carry inline HTML (`<a href=...>`), which a meta `content` must not:
 /// cut at a word boundary it leaves a half tag (`&lt;a…`). Text with no `<`
@@ -404,10 +419,7 @@ impl Head {
                 .filter(|v| !v.is_empty())
                 .map(str::to_owned)
         };
-        let description = meta("seo_description").map_or_else(
-            || truncate_words(&excerpt_for(post), DESCRIPTION_CHARS),
-            |d| plain_text(&d),
-        );
+        let description = description_for(post);
         let flag =
             |key: &str| post.meta.get(key).and_then(serde_json::Value::as_bool) == Some(true);
         let image = own_image(post);
@@ -655,12 +667,14 @@ impl Head {
             main.push_str("</script>");
         }
         match &self.structured {
-            Some(doc) => format!(
-                "{main}\n<script type=\"application/ld+json\">{}</script>",
-                serde_json::to_string(doc)
-                    .unwrap_or_default()
-                    .replace("</", "<\\/")
-            ),
+            Some(doc) => {
+                let mut doc = doc.clone();
+                absolute_urls(&mut doc, &|path| site.absolute(path));
+                format!(
+                    "{main}\n<script type=\"application/ld+json\">{}</script>",
+                    doc.to_string().replace("</", "<\\/")
+                )
+            }
             None => main,
         }
     }
@@ -778,6 +792,30 @@ impl Head {
     }
 }
 
+/// Makes every `url` that is a path absolute, or drops it when the site has
+/// not been told its address: schema.org consumers cannot use a path.
+fn absolute_urls(doc: &mut serde_json::Value, absolute: &dyn Fn(&str) -> Option<String>) {
+    match doc {
+        serde_json::Value::Object(map) => {
+            if let Some(path) = map.get("url").and_then(serde_json::Value::as_str) {
+                if path.starts_with('/') {
+                    match absolute(path) {
+                        Some(full) => map.insert("url".into(), full.into()),
+                        None => map.remove("url"),
+                    };
+                }
+            }
+            map.values_mut().for_each(|v| absolute_urls(v, absolute));
+        }
+        serde_json::Value::Array(items) => {
+            for v in items {
+                absolute_urls(v, absolute);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Turns a stored image reference into an absolute URL when possible.
 fn absolute_media(site: &SiteContext, reference: &str) -> Option<String> {
     if reference.starts_with("http://") || reference.starts_with("https://") {
@@ -813,6 +851,24 @@ pub const fn is_public_type(t: PostType) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn structured_data_urls_are_absolute_or_absent() {
+        let doc = serde_json::json!({"@type": "Product", "url": "/post/a",
+            "offers": {"url": "/post/a", "price": "1"}, "sameAs": [{"url": "https://x.example/"}]});
+        let mut with_base = doc.clone();
+        absolute_urls(&mut with_base, &|p| Some(format!("https://s.example{p}")));
+        assert_eq!(with_base["url"], "https://s.example/post/a");
+        assert_eq!(with_base["offers"]["url"], "https://s.example/post/a");
+        assert_eq!(with_base["sameAs"][0]["url"], "https://x.example/");
+
+        // A site that has not been told its address claims none.
+        let mut without = doc;
+        absolute_urls(&mut without, &|_| None);
+        assert!(without.get("url").is_none());
+        assert!(without["offers"].get("url").is_none());
+        assert_eq!(without["offers"]["price"], "1");
+    }
+
     #[test]
     fn markup_in_an_excerpt_never_reaches_a_description() {
         assert_eq!(

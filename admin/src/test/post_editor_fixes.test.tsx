@@ -127,6 +127,8 @@ describe("post password changes", () => {
   og_description: "",
   og_image: "",
   schema_type: "",
+  software_os: "",
+  software_category: "",
   product_price: "",
   product_currency: "",
 });

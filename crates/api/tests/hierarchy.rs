@@ -923,3 +923,36 @@ async fn a_noindex_entry_is_not_listed_in_the_llms_files() {
         );
     }
 }
+
+/// Each `llms.txt` line summarises its entry as the page head does: the
+/// search description the author wrote, else the excerpt without its markup,
+/// on the entry's own line.
+#[tokio::test]
+async fn llms_txt_summarises_entries_in_plain_words() {
+    let (db, server, a) = site().await;
+    let base = server.base();
+    let described = post(base, &a, "guide", "Described guide", None);
+    sqlx::query("UPDATE posts SET excerpt = 'unused words', meta = COALESCE(meta, '{}'::jsonb) || '{\"seo_description\":\"What it\\n<b>covers</b>\"}'::jsonb WHERE id = $1")
+        .bind(described.parse::<i64>().unwrap())
+        .execute(db.pool())
+        .await
+        .unwrap();
+    let excerpted = post(base, &a, "guide", "Excerpted guide", None);
+    sqlx::query(
+        "UPDATE posts SET excerpt = E'First <a href=\"/x\">line</a>\\nsecond' WHERE id = $1",
+    )
+    .bind(excerpted.parse::<i64>().unwrap())
+    .execute(db.pool())
+    .await
+    .unwrap();
+    let (status, body) = get_public(base, "/llms.txt");
+    assert_eq!(status, 200);
+    assert!(
+        body.contains("described-guide.md): What it covers\n"),
+        "{body}"
+    );
+    assert!(
+        body.contains("excerpted-guide.md): First line second\n"),
+        "{body}"
+    );
+}

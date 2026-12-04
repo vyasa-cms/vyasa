@@ -8,10 +8,13 @@ follows [semantic versioning](https://semver.org) as described in
 ## [Unreleased]
 
 ### Added
+- Structured data: a "Software application" type (`SoftwareApplication`) in the editor's SEO panel, with operating system, category and an optional price.
 - Editor SEO panel: the title and the search description are judged on length (missing, too short, cut off) and images without alt text are counted, both in the panel's summary; the Links card suggests internal links from the site's own entries and applies them.
 - Docs plugin 0.1.19: a "Maximum docs pages" setting (default 5,000, from 100 to 5,000) replaces the fixed 5,000-document cap of a sync. The refusal names the setting, and the sync status line in the plugin settings warns from 80% of the limit; `GET /api/v1/plugin/vyasa-docs/status` adds `documents`, `max_pages` and `near_limit`. The ceiling is both the host's docs sidebar limit (5,000 tree nodes) and the largest measured sync inside a quarter of the guest's 64 MiB (5,000 documents peak at about 12 MiB per run; 10,000 at about 24 MiB, past that margin).
 
 ### Fixed
+- Structured data chosen on an entry (Product, and the new Software application) gives `url` as the full address; it was the bare path, and is now left out when the site has no address set.
+- `llms.txt` summarises each entry as its page head does: the search description, else the excerpt without markup, else the opening words, always on the entry's own line.
 - Plugins: `put-entry`'s `seo-json` is the entry's whole set of plugin SEO keys. On an update, a key it leaves out (`canonical-path`, `noindex`, `title`, `description`) is removed from the entry, so a docs version that is released stops being `noindex` (it stayed out of search, the sitemap and the llms files for good) and a page that stops pointing elsewhere loses its old canonical. Other meta is kept.
 - Docs plugin 0.1.19: releasing a docs version (taking it out of "Unreleased versions") rewrites its pages and its generated root without `noindex`. The flag was not part of a page's hash, so an unchanged page kept it.
 - `llms.txt` and `llms-full.txt` leave out entries marked `noindex` (`seo_noindex`), as the site's own search already did, so a hidden docs page, a page of an unreleased docs version or a near-empty group page is no longer offered to models. They also leave out an entry whose canonical is another page (an older docs version), by the sitemap's rule, so `llms-full.txt` no longer carries every older version's text beside the latest.

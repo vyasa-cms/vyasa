@@ -435,7 +435,8 @@ pub async fn signals(
 
 /// `Article` plus a richer type when the author chose one, built from
 /// the blocks: FAQ from details blocks, HowTo from the first ordered
-/// list, Product from the price fields.
+/// list, Product from the price fields, SoftwareApplication from the
+/// software fields.
 #[must_use]
 pub fn structured_data(post: &PostRow, url: &str) -> Option<serde_json::Value> {
     let kind = post
@@ -506,8 +507,39 @@ pub fn structured_data(post: &PostRow, url: &str) -> Option<serde_json::Value> {
                 }
             }))
         }
+        "software" => Some(software_application(post, url)),
         _ => None,
     }
+}
+
+/// `SoftwareApplication` from the entry's fields; the system and the offer
+/// are claimed only when the author gave them.
+fn software_application(post: &PostRow, url: &str) -> serde_json::Value {
+    let meta = |key: &str| {
+        post.meta
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+    };
+    let mut doc = serde_json::json!({
+        "@context": "https://schema.org",
+        "@type": "SoftwareApplication",
+        "name": post.title,
+        "url": url,
+        "applicationCategory": meta("software_category").unwrap_or("DeveloperApplication"),
+    });
+    if let Some(os) = meta("software_os") {
+        doc["operatingSystem"] = os.into();
+    }
+    if let Some(price) = meta("product_price") {
+        doc["offers"] = serde_json::json!({
+            "@type": "Offer",
+            "price": price,
+            "priceCurrency": meta("product_currency").unwrap_or("USD"),
+        });
+    }
+    doc
 }
 
 /// Question/answer pairs from Details blocks, for FAQ structured data.
@@ -653,6 +685,29 @@ mod tests {
         );
         let doc = structured_data(&product, "u").expect("product");
         assert_eq!(doc["offers"]["priceCurrency"], "EUR");
+
+        let software = post(
+            serde_json::json!({"schema_version": 1, "blocks": []}),
+            serde_json::json!({"schema_type": "software", "software_os": " Linux, macOS ",
+                "product_price": "0", "product_currency": "EUR"}),
+        );
+        let doc = structured_data(&software, "u").expect("software");
+        assert_eq!(doc["@type"], "SoftwareApplication");
+        assert_eq!(doc["name"], "Hello");
+        assert_eq!(doc["applicationCategory"], "DeveloperApplication");
+        assert_eq!(doc["operatingSystem"], "Linux, macOS");
+        assert_eq!(doc["offers"]["price"], "0");
+        assert_eq!(doc["offers"]["priceCurrency"], "EUR");
+
+        // No price or system given: none is claimed.
+        let bare = post(
+            serde_json::json!({"schema_version": 1, "blocks": []}),
+            serde_json::json!({"schema_type": "software", "software_category": "BusinessApplication"}),
+        );
+        let doc = structured_data(&bare, "u").expect("software");
+        assert_eq!(doc["applicationCategory"], "BusinessApplication");
+        assert!(doc.get("offers").is_none());
+        assert!(doc.get("operatingSystem").is_none());
 
         // A type with nothing to say says nothing, rather than an empty document.
         let empty = post(

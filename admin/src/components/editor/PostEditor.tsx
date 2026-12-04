@@ -142,6 +142,8 @@ const EMPTY_CHROME: ChromeValue = {
   schema_type: "",
   product_price: "",
   product_currency: "",
+  software_os: "",
+  software_category: "",
 };
 
 /**
@@ -666,6 +668,8 @@ export function PostEditor({ mode }: { mode: Mode }) {
       schema_type: str(meta["schema_type"]),
       product_price: str(meta["product_price"]),
       product_currency: str(meta["product_currency"]),
+      software_os: str(meta["software_os"]),
+      software_category: str(meta["software_category"]),
       sticky: Boolean((p as unknown as { sticky?: boolean }).sticky),
       lang: String((p as unknown as { lang?: string }).lang ?? ""),
       translation_of: "",
@@ -794,6 +798,8 @@ export function PostEditor({ mode }: { mode: Mode }) {
       ["schema_type", c.schema_type],
       ["product_price", c.product_price],
       ["product_currency", c.product_currency],
+      ["software_os", c.software_os],
+      ["software_category", c.software_category],
     ];
     for (const [key, value] of seoText) {
       if (value.trim() === "") delete next[key];

@@ -211,11 +211,15 @@ pub async fn llms_txt(State(state): State<AppState>, headers: HeaderMap) -> Resp
         if !advertised(p, &base, &path) {
             continue;
         }
-        let excerpt = p.excerpt.as_deref().unwrap_or("").trim().to_owned();
-        let mut line = if excerpt.is_empty() {
+        // The head's description, on one line.
+        let summary = crate::public::page_meta::description_for(p)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let mut line = if summary.is_empty() {
             format!("- [{}]({base}{path}.md)", p.title)
         } else {
-            format!("- [{}]({base}{path}.md): {excerpt}", p.title)
+            format!("- [{}]({base}{path}.md): {summary}", p.title)
         };
         // Non-empty text fields, one line each, so a reader sees the
         // entry's facts without fetching it.

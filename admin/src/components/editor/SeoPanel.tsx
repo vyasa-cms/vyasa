@@ -233,9 +233,16 @@ export function SeoPanel({
             <option value="faq">FAQ (from Details blocks)</option>
             <option value="howto">How-to (from the first numbered list)</option>
             <option value="product">Product (price below)</option>
+            <option value="software">Software application</option>
           </select>
         </Field>
-        {chrome.schema_type === "product" ? (
+        {chrome.schema_type === "software" ? (
+          <div className="grid grid-cols-2 gap-2">
+            <Input value={chrome.software_os} onChange={(e) => onChange({ software_os: e.target.value })} placeholder="Operating system, e.g. Linux, macOS" aria-label="Operating system" className="h-8" />
+            <Input value={chrome.software_category} onChange={(e) => onChange({ software_category: e.target.value })} placeholder="Category (DeveloperApplication)" aria-label="Application category" className="h-8" />
+          </div>
+        ) : null}
+        {chrome.schema_type === "product" || chrome.schema_type === "software" ? (
           <div className="grid grid-cols-2 gap-2">
             <Input value={chrome.product_price} onChange={(e) => onChange({ product_price: e.target.value })} placeholder="Price, e.g. 12.50" aria-label="Price" className="h-8" />
             <Input value={chrome.product_currency} onChange={(e) => onChange({ product_currency: e.target.value.toUpperCase() })} placeholder="Currency, e.g. USD" aria-label="Currency" className="h-8" maxLength={3} />
@@ -349,6 +356,9 @@ function SchemaCheck({ type, blocks, price }: { type: string; blocks: Block[]; p
   } else if (type === "product") {
     ok = /^\d+(\.\d{1,2})?$/.test(price.trim());
     text = ok ? "Product with an offer." : "Enter a price like 12.50.";
+  } else if (type === "software") {
+    ok = price.trim() === "" || /^\d+(\.\d{1,2})?$/.test(price.trim());
+    text = ok ? "Software application; leave the price empty to claim no offer (0 for free)." : "Enter a price like 12.50, or 0 for free.";
   }
   return <p className={cn("text-xs", ok ? "text-muted-foreground" : "text-amber-600 dark:text-amber-400")} data-testid="schema-check">{text}</p>;
 }

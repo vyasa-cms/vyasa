@@ -24,7 +24,7 @@ const chrome = {
   status: "published", type: "post", password: "", sticky: false, lang: "", translation_of: "", translations: [], scheduled_for: "", parent_id: "", position: "", term_ids: [],
   featured_media_id: "", featured_media_url: "", featured_blurhash: "", featured_focal: "",
   seo_keyphrase: "sourdough starter", seo_canonical: "", seo_noindex: false, seo_nofollow: false,
-  og_title: "", og_description: "", og_image: "", schema_type: "", product_price: "", product_currency: "",
+  og_title: "", og_description: "", og_image: "", schema_type: "", product_price: "", product_currency: "", software_os: "", software_category: "",
 };
 
 describe("seo panel", () => {
@@ -161,5 +161,19 @@ describe("internal link suggestions", () => {
     await user.click(screen.getByRole("button", { name: "Suggest internal links" }));
     expect(await screen.findByRole("alert")).toHaveTextContent("not allowed");
     vi.unstubAllGlobals();
+  });
+});
+
+describe("software application structured data", () => {
+  it("offers the type and asks for the system, category and price", async () => {
+    const onChange = vi.fn();
+    const user = mount({ chrome: { ...chrome, schema_type: "software" }, onChange });
+    await user.click(screen.getByRole("button", { name: /^Structured data/ }));
+    expect(screen.getByRole("option", { name: "Software application" })).toBeInTheDocument();
+    await user.type(screen.getByLabelText("Operating system"), "L");
+    expect(onChange).toHaveBeenCalledWith({ software_os: "L" });
+    expect(screen.getByLabelText("Application category")).toBeInTheDocument();
+    expect(screen.getByLabelText("Price")).toBeInTheDocument();
+    expect(screen.getByTestId("schema-check")).toHaveTextContent(/leave the price empty/);
   });
 });

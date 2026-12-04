@@ -50,6 +50,8 @@ export interface ChromeValue {
   schema_type: string;
   product_price: string;
   product_currency: string;
+  software_os: string;
+  software_category: string;
 }
 
 const STATUSES = [
