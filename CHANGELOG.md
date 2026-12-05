@@ -8,6 +8,7 @@ follows [semantic versioning](https://semver.org) as described in
 ## [Unreleased]
 
 ### Added
+- `POST /form` answers JSON to a request that sends `Accept: application/json`: `{ok, message, field_errors}` with 200, 422 for a wrong or missing answer (`field_errors` maps the input's `name` to its problem, so a script can show it beside the field), 413, 429 (the form rate limit, with `Retry-After`), 500 or 503 (newsletter not set up). A site theme's script can then send a form in place. Without that header the confirmation page is unchanged, the no-JavaScript fallback. A defined form whose submission cannot be stored now says "Something went wrong on our side" instead of showing the database error.
 - Docs plugin 0.1.19: a "Maximum docs pages" setting (default 5,000, from 100 to 5,000) replaces the fixed 5,000-document cap of a sync. The refusal names the setting, and the sync status line in the plugin settings warns from 80% of the limit; `GET /api/v1/plugin/vyasa-docs/status` adds `documents`, `max_pages` and `near_limit`. The ceiling is both the host's docs sidebar limit (5,000 tree nodes) and the largest measured sync inside a quarter of the guest's 64 MiB (5,000 documents peak at about 12 MiB per run; 10,000 at about 24 MiB, past that margin).
 
 ### Fixed

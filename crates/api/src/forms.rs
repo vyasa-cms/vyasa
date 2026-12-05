@@ -293,18 +293,42 @@ fn resolve_list<'a>(
     })
 }
 
+/// Why [`accept`] refused a submission.
+#[derive(Debug)]
+pub enum Refusal {
+    /// An answer is missing or wrong: the field's input name and the
+    /// problem, without a final period ("Email is required").
+    Field {
+        /// The field's `key`, the input's `name` in the form block.
+        key: String,
+        /// What is wrong with it.
+        message: String,
+    },
+    /// Storing the submission failed: the visitor's answers were fine.
+    Store(AppError),
+}
+
+impl Refusal {
+    fn field(f: &Field, message: String) -> Self {
+        Self::Field {
+            key: f.key.clone(),
+            message,
+        }
+    }
+}
+
 /// What the public endpoint does with a defined form's answers: checks
 /// required fields, stores them, mails the notification. Returns the
-/// success message, or the validation problem.
+/// success message, or why it refused.
 ///
 /// # Errors
-/// [`AppError::Validation`] with the first problem.
+/// [`Refusal::Field`] with the first problem, or [`Refusal::Store`].
 pub async fn accept(
     state: &AppState,
     form: &FormRow,
     values: &[(String, String)],
     path: &str,
-) -> Result<String, AppError> {
+) -> Result<String, Refusal> {
     let fields: Vec<Field> = serde_json::from_value(form.fields.clone()).unwrap_or_default();
     let get = |key: &str| {
         values
@@ -322,19 +346,19 @@ pub async fn accept(
             .take(if f.kind == "textarea" { 4000 } else { 300 })
             .collect();
         if f.required && value.is_empty() {
-            return Err(AppError::validation(format!("{} is required", f.label)));
+            return Err(Refusal::field(f, format!("{} is required", f.label)));
         }
         if f.kind == "email" && !value.is_empty() && !value.contains('@') {
-            return Err(AppError::validation(format!(
-                "{} must be an email address",
-                f.label
-            )));
+            return Err(Refusal::field(
+                f,
+                format!("{} must be an email address", f.label),
+            ));
         }
         if f.kind == "select" && !value.is_empty() && !f.options.iter().any(|o| o == &value) {
-            return Err(AppError::validation(format!(
-                "{} must be one of the offered choices",
-                f.label
-            )));
+            return Err(Refusal::field(
+                f,
+                format!("{} must be one of the offered choices", f.label),
+            ));
         }
         lines.push(serde_json::json!({ "label": f.label, "value": if f.kind == "checkbox" { if value.is_empty() { "no" } else { "yes" }.to_owned() } else { value.clone() } }));
         data.insert(f.key.clone(), serde_json::Value::String(value));
@@ -361,7 +385,8 @@ pub async fn accept(
             path,
             &serde_json::Value::Object(data),
         )
-        .await?;
+        .await
+        .map_err(Refusal::Store)?;
     if !form.notify_email.is_empty() {
         let site = state
             .options_service

@@ -157,4 +157,42 @@ async fn a_designed_form_renders_accepts_answers_and_fills_the_inbox() {
     ));
     assert!(csv.starts_with("received,page,\"Your name\""), "{csv}");
     assert!(csv.contains("\"Sales\""));
+
+    // The site theme's script asks for JSON: the same outcome as
+    // {ok, message, field_errors} with its status. The form bucket allows
+    // five posts a minute; three were sent above.
+    let post_json = |form: &str| {
+        http(
+            ureq::post(format!("{base}/form").as_str())
+                .set("accept", "application/json, text/plain;q=0.5")
+                .send_string(form),
+        )
+    };
+    let missing = post_json("form=contact-us&name=Ada&email=ada%40example.com");
+    assert_eq!(missing.status(), 422);
+    assert!(missing
+        .header("content-type")
+        .is_some_and(|c| c.starts_with("application/json")));
+    let missing: Value = serde_json::from_str(&body(missing)).unwrap();
+    assert_eq!(
+        missing,
+        json!({"ok": false, "message": "Topic is required.", "field_errors": {"topic": "Topic is required."}})
+    );
+    let sent = post_json("form=contact-us&name=Ada&email=ada%40example.com&topic=Support");
+    assert_eq!(sent.status(), 200);
+    let sent: Value = serde_json::from_str(&body(sent)).unwrap();
+    assert_eq!(sent["ok"], true, "{sent}");
+    assert_eq!(sent["field_errors"], json!({}));
+    assert!(!sent["message"].as_str().unwrap().is_empty(), "{sent}");
+    // The sixth post in the minute: the rate limiter answers JSON too, and
+    // keeps its plain answer for a request that did not ask for JSON.
+    let limited = post_json("form=contact-us");
+    assert_eq!(limited.status(), 429);
+    assert_eq!(limited.header("retry-after"), Some("60"));
+    let limited: Value = serde_json::from_str(&body(limited)).unwrap();
+    assert_eq!(limited["ok"], false);
+    assert_eq!(limited["field_errors"], json!({}));
+    let plain = http(ureq::post(format!("{base}/form").as_str()).send_string("form=contact-us"));
+    assert_eq!(plain.status(), 429);
+    assert_eq!(body(plain), "rate limited");
 }
