@@ -87,6 +87,20 @@ public address; each redirect hop is checked again. The archive (at most 512 MiB
 `docs-bundles/<bundle_id>.tar.zst` and recorded in state `uploaded`; importing a bundle the site already holds changes
 nothing. With no prefix configured every import is refused.
 
+The same import over HTTP, for a deploy step (staging, PR previews) that holds an API key:
+
+```sh
+curl -X POST https://<site>/api/v1/docs/bundles -H "Authorization: Bearer <key>" \
+  -H 'content-type: application/json' -d '{"url": "<release asset URL>", "sha256": "<hex>"}'
+```
+
+It takes the `publish_docs` capability (the design's `docs:publish`): administrators hold it, no other built-in role
+does, and a key carries it only when created with it by an account that holds it. A custom role holding it cannot be
+the role self-registered accounts get. The answer is `201` with the bundle (`bundle_id`, `product`, `version`,
+`version_slug`, `page_count`, `state`, `new`) for a new import, `200` when the site already held it, `400` for a
+refused URL, hash or manifest, `413` past the size limit, `502` when the release host fails, and `404` while
+`docs_bundles` is off.
+
 ## Serving (behind `docs_bundles`)
 
 With `docs_bundles = true` (`VYASA_DOCS_BUNDLES=true`) Vyasa serves `/docs/<product>/<slug>/…` from the bundle the

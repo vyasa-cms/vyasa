@@ -9,6 +9,7 @@ follows [semantic versioning](https://semver.org) as described in
 
 ### Added
 - Docs bundles, import: `vyasa docs import <url> --sha256 <hex>` fetches a `vyasa-docs-bundle/2` from a release URL below a `VYASA_DOCS_RELEASE_PREFIXES` prefix (`docs_release_prefixes`, `https://<host>/<path>/`, default none, so imports are refused), through the guarded client with every redirect checked and the body capped at 512 MiB; checks its sha256 and its manifest, stores it as `docs-bundles/<bundle_id>.tar.zst` in the media storage and records it as `uploaded`. A bundle already held is left as it is.
+- Docs bundles, import over HTTP: `POST /api/v1/docs/bundles` (`{url, sha256}`), the same import for a deploy step's API key, behind the new `publish_docs` capability (administrators only by default; never on the self-registration role); `201` new, `200` already held, `404` while `docs_bundles` is off.
 - Docs plugin 0.1.19: a "Maximum docs pages" setting (default 5,000, from 100 to 5,000) replaces the fixed 5,000-document cap of a sync. The refusal names the setting, and the sync status line in the plugin settings warns from 80% of the limit; `GET /api/v1/plugin/vyasa-docs/status` adds `documents`, `max_pages` and `near_limit`. The ceiling is both the host's docs sidebar limit (5,000 tree nodes) and the largest measured sync inside a quarter of the guest's 64 MiB (5,000 documents peak at about 12 MiB per run; 10,000 at about 24 MiB, past that margin).
 
 ### Fixed

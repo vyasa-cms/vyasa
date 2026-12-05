@@ -12,6 +12,7 @@ pub mod chrome;
 pub mod import;
 pub mod manifest;
 pub mod unpack;
+pub mod verify;
 pub mod warm;
 
 #[cfg(test)]

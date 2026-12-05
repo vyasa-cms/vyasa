@@ -918,6 +918,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/docs/bundles": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** `POST /api/v1/docs/bundles` — fetch, check and record a docs bundle. */
+        post: operations["import"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/embeds/preview": {
         parameters: {
             query?: never;
@@ -4702,6 +4719,33 @@ export interface components {
             users: number;
             warnings: string[];
         };
+        /** @description What to import. */
+        ImportRequest: {
+            /** @description The archive's expected sha256, 64 hex digits. */
+            sha256: string;
+            /** @description The release asset URL of the bundle's `.tar.zst`, below a `VYASA_DOCS_RELEASE_PREFIXES` prefix. */
+            url: string;
+        };
+        /** @description The bundle as recorded. */
+        ImportedBundle: {
+            /** @description The bundle id: the sha256 of its manifest. */
+            bundle_id: string;
+            /** @description False when the site already held this bundle: nothing was stored or changed. */
+            new: boolean;
+            /**
+             * Format: int64
+             * @description Pages in the bundle.
+             */
+            page_count: number;
+            /** @description The product it documents. */
+            product: string;
+            /** @description Lifecycle state (`uploaded` for a new import). */
+            state: string;
+            /** @description The docs version it holds. */
+            version: string;
+            /** @description The version's address segment, the channel slug it can serve. */
+            version_slug: string;
+        };
         /** @description The whole registry document. */
         Index: {
             /** @description When the index was generated, informational. */
@@ -8091,6 +8135,84 @@ export interface operations {
             };
             /** @description A field still defines the key */
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+        };
+    };
+    import: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ImportRequest"];
+            };
+        };
+        responses: {
+            /** @description Already held; nothing changed */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ImportedBundle"];
+                };
+            };
+            /** @description Imported and recorded as uploaded */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ImportedBundle"];
+                };
+            };
+            /** @description A malformed hash, a URL off the release prefixes, a hash mismatch or a bad manifest */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Missing publish_docs */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Docs bundles are off */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description The archive is over the size limit */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description The release host could not be fetched */
+            502: {
                 headers: {
                     [name: string]: unknown;
                 };

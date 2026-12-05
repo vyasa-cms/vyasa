@@ -13,7 +13,7 @@ use vyasa_db::models::Role;
 use vyasa_db::repo::{ApiKeysRepo, NewRole, RolesRepo, UsersRepo};
 use vyasa_testkit::{TestDb, TestServer};
 
-const ALL_CAPS: [&str; 12] = [
+const ALL_CAPS: [&str; 13] = [
     "edit_posts",
     "publish_posts",
     "edit_others",
@@ -26,6 +26,7 @@ const ALL_CAPS: [&str; 12] = [
     "manage_plugins",
     "manage_options",
     "view_admin",
+    "publish_docs",
 ];
 
 fn http(r: Result<ureq::Response, ureq::Error>) -> ureq::Response {

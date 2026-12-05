@@ -27,6 +27,7 @@ mod content_queries;
 mod docs_import;
 #[cfg(test)]
 mod docs_sync_tests;
+mod docs_verify;
 mod entry_fields;
 mod error;
 mod event_bridge;
@@ -700,7 +701,7 @@ async fn cmd_docs(config: &VyasaConfig, command: DocsCommand) -> ExitCode {
     }
 }
 
-/// `vyasa docs import <url> --sha256 <hex>`.
+/// `vyasa docs import <url> --sha256 <hex>`, then the verify job when docs bundles are on.
 async fn cmd_docs_import(config: &VyasaConfig, url: &str, sha256: &str) -> ExitCode {
     let pg_pool = match pool(config).await {
         Ok(pg_pool) => pg_pool,
@@ -724,7 +725,31 @@ async fn cmd_docs_import(config: &VyasaConfig, url: &str, sha256: &str) -> ExitC
                 "vyasa docs import: {what} {} ({}/{}, version {}, {} pages, state {})",
                 b.bundle_id, b.product, imported.version_slug, b.version, b.page_count, b.state
             );
-            ExitCode::SUCCESS
+            let Some(docs) = state
+                .docs_bundles
+                .as_ref()
+                .filter(|_| b.state == "uploaded")
+            else {
+                return ExitCode::SUCCESS;
+            };
+            match docs_verify::verify(docs, state.media_storage.as_ref(), &b.bundle_id).await {
+                Ok(docs_verify::Outcome::Verified) => {
+                    println!("vyasa docs import: verified {}", b.bundle_id);
+                    ExitCode::SUCCESS
+                }
+                Ok(docs_verify::Outcome::Refused(reason)) => {
+                    eprintln!("vyasa docs import: refused {}: {reason}", b.bundle_id);
+                    ExitCode::FAILURE
+                }
+                Ok(docs_verify::Outcome::Skipped(now)) => {
+                    println!("vyasa docs import: {} is {now}", b.bundle_id);
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("vyasa docs import: verify did not finish ({err}); the bundle stays uploaded");
+                    ExitCode::FAILURE
+                }
+            }
         }
         Err(err) => {
             eprintln!("vyasa docs import: {err}");

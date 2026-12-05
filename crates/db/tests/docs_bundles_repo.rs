@@ -139,3 +139,38 @@ async fn one_latest_channel_per_product_and_reserved_slugs_refused() {
     }
     db.pool().close().await;
 }
+
+#[tokio::test]
+async fn set_state_moves_only_from_the_expected_state() {
+    let db = TestDb::new().await;
+    let repo = DocsBundlesRepo::new(db.pool().clone());
+    let b = bundle(&repo, 7, "engine", "uploaded").await;
+    assert!(!repo
+        .set_state(&b, "verified", "checked")
+        .await
+        .expect("cas"));
+    assert!(repo
+        .set_state(&b, "uploaded", "verified")
+        .await
+        .expect("cas"));
+    assert!(
+        !repo
+            .set_state(&b, "uploaded", "refused")
+            .await
+            .expect("cas"),
+        "a second job loses"
+    );
+    assert_eq!(
+        repo.bundle(&b).await.expect("db").expect("row").state,
+        "verified"
+    );
+    assert!(!repo
+        .set_state(&id(99), "uploaded", "verified")
+        .await
+        .expect("cas"));
+    assert!(
+        repo.set_state(&b, "verified", "nonsense").await.is_err(),
+        "the table's check refuses unknown states"
+    );
+    db.pool().close().await;
+}

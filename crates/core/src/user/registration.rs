@@ -76,7 +76,7 @@ pub const UNCONFIRMED_ACCOUNT_LIFETIME: Duration = Duration::days(7);
 /// over other people's work or words (editing others' content, moderating
 /// comments, managing the categories everyone's posts are filed under) --
 /// so of the built-in roles, administrator and editor are never offered.
-pub const FORBIDDEN_DEFAULT_ROLE_CAPS: [Capability; 7] = [
+pub const FORBIDDEN_DEFAULT_ROLE_CAPS: [Capability; 8] = [
     Capability::ManageUsers,
     Capability::ManageOptions,
     Capability::ManagePlugins,
@@ -84,6 +84,8 @@ pub const FORBIDDEN_DEFAULT_ROLE_CAPS: [Capability; 7] = [
     Capability::EditOthers,
     Capability::ModerateComments,
     Capability::ManageCategories,
+    // Replacing a product's published documentation.
+    Capability::PublishDocs,
 ];
 
 /// The longest address accepted (the limit SMTP itself puts on a path).
@@ -767,6 +769,7 @@ mod tests {
             "moderate_comments",
             // The site's shared categories: past an author's power.
             "manage_categories",
+            "publish_docs",
         ] {
             assert!(
                 !capabilities_may_be_default(&caps(&["view_admin", cap])),

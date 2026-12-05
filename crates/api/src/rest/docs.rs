@@ -103,6 +103,7 @@ use crate::rest::UserResponse;
         crate::rest::api_keys::create,
         crate::rest::api_keys::list,
         crate::rest::api_keys::revoke,
+        crate::rest::docs_bundles::import,
         crate::rest::menus::update_item,
         crate::rest::options::put_many,
         crate::rest::plugins::install,
@@ -407,6 +408,8 @@ use crate::rest::UserResponse;
             crate::rest::theme_studio::PublishRequest,
             crate::rest::theme_studio::CandidateRequest,
             crate::rest::theme_studio::ChatRequest,
+            crate::rest::docs_bundles::ImportRequest,
+            crate::rest::docs_bundles::ImportedBundle,
         )
     ),
     tags(
@@ -418,6 +421,7 @@ use crate::rest::UserResponse;
         (name = "comments", description = "Comments and moderation"),
         (name = "media", description = "Media library"),
         (name = "themes", description = "Installed themes and the theme studio"),
+        (name = "docs", description = "Versioned docs bundles"),
     ),
     modifiers(&SecurityAddon)
 )]

@@ -507,6 +507,7 @@ pub fn build(o: &Options) -> Result<usize, String> {
         products: &products,
     };
     let mut broken = Vec::new();
+    let mut unsanitized = Vec::new();
 
     let dir = fresh_dir(o.out.join(&o.product).join(&version_slug))?;
     let nodes = meta_nodes(o, &pages, &base);
@@ -557,6 +558,9 @@ pub fn build(o: &Options) -> Result<usize, String> {
         if let Err(e) = links.check(&url(&base, &p.path), &rendered.html) {
             broken.push(e);
         }
+        if let Err(e) = checks::sanitized(&format!("pages/{stem}.html"), &rendered.html) {
+            unsanitized.push(e);
+        }
         docs.push(search::Doc::new(
             &p.path,
             &url(&base, &p.path),
@@ -565,9 +569,8 @@ pub fn build(o: &Options) -> Result<usize, String> {
             &rendered.toc,
         ));
     }
-    if !broken.is_empty() {
-        return Err(format!("broken links:\n{}", broken.join("\n")));
-    }
+    refuse("broken links", &broken)?;
+    refuse("HTML the site would refuse", &unsanitized)?;
     for (name, bytes) in &assets.files {
         write_bytes(&dir.join(format!("assets/{name}")), bytes)?;
     }
@@ -587,6 +590,14 @@ pub fn build(o: &Options) -> Result<usize, String> {
     )?;
     write_versions(o)?;
     Ok(pages.len())
+}
+
+/// An error listing `problems` under `what`, if there are any.
+fn refuse(what: &str, problems: &[String]) -> Result<(), String> {
+    if problems.is_empty() {
+        return Ok(());
+    }
+    Err(format!("{what}:\n{}", problems.join("\n")))
 }
 
 /// `dir`, emptied: a rebuild never keeps a file the new build did not write.
@@ -642,7 +653,9 @@ fn write_nav(o: &Options, dir: &Path, base: &str, nodes: &[meta::Node]) -> Resul
             &dir.join(format!("nav/{}.json", scope.path)),
             &bytes_of(scope.json)?,
         )?;
-        write(&dir.join(format!("nav/{}.html", scope.path)), &scope.html)?;
+        let file = format!("nav/{}.html", scope.path);
+        checks::sanitized(&file, &scope.html)?;
+        write(&dir.join(&file), &scope.html)?;
     }
     write(&dir.join("nav/index.json"), &bytes_of(index)?)?;
     Ok(())

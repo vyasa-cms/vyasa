@@ -182,6 +182,24 @@ impl DocsBundlesRepo {
         .map_err(|e| AppError::db(format!("docs bundle lookup failed: {e}")))
     }
 
+    /// Moves a bundle from state `from` to state `to` when it is in `from`
+    /// (compare-and-set), so two verify or check jobs never both decide.
+    /// False when the bundle is unknown or in another state.
+    ///
+    /// # Errors
+    /// [`AppError::Db`] on failure (including a state the table refuses).
+    pub async fn set_state(&self, bundle_id: &str, from: &str, to: &str) -> Result<bool, AppError> {
+        let done =
+            sqlx::query("UPDATE docs_bundles SET state = $3 WHERE bundle_id = $1 AND state = $2")
+                .bind(bundle_id)
+                .bind(from)
+                .bind(to)
+                .execute(&self.pool)
+                .await
+                .map_err(|e| AppError::db(format!("docs bundle state change failed: {e}")))?;
+        Ok(done.rows_affected() == 1)
+    }
+
     /// Creates a channel, or updates its label, position and latest mark.
     /// Marking it latest clears the mark on the product's other channels in
     /// the same transaction.

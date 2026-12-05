@@ -1,7 +1,7 @@
 //! Checks that fail the build, so a broken bundle never leaves CI (design note §2 "Checks that fail the build", §8
 //! limits): page paths are unique and none starts with `_` (reserved for Vyasa's own routes), every link into this
 //! version resolves to one of its pages, a link to another product's docs names an allowed product, and the bundle
-//! stays inside its size limits.
+//! stays inside its size limits, and every page and sidebar's HTML is a fixed point of the site's HTML policy.
 
 use std::collections::BTreeSet;
 
@@ -28,6 +28,30 @@ pub fn paths<'a>(paths: impl IntoIterator<Item = &'a str>) -> Result<(), String>
         }
     }
     done(bad)
+}
+
+/// `html` (the file at `path` in the bundle) is a fixed point of the site's HTML policy, the one Vyasa's verify job
+/// reads every `pages`/`nav` HTML file back through: a file the policy would change is refused there.
+///
+/// # Errors
+/// The path and where the policy first changes the text.
+pub fn sanitized(path: &str, html: &str) -> Result<(), String> {
+    let clean = vyasa_themes::sanitize_plugin_html(html);
+    if clean == html {
+        return Ok(());
+    }
+    let at = html
+        .char_indices()
+        .zip(clean.chars())
+        .find(|((_, a), b)| a != b)
+        .map_or_else(|| html.len().min(clean.len()), |((i, _), _)| i);
+    let from = html.floor_char_boundary(at.saturating_sub(30));
+    let quote = |s: &str| -> String { s.get(from..).unwrap_or("").chars().take(60).collect() };
+    Err(format!(
+        "{path}: not a fixed point of the site's HTML policy: at byte {at} it reads {:?}, the policy makes it {:?}",
+        quote(html),
+        quote(&clean)
+    ))
 }
 
 fn done(mut bad: Vec<String>) -> Result<(), String> {

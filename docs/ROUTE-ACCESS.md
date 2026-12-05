@@ -66,6 +66,7 @@ plugin's own route, public, decided by the plugin.
 | PUT | /content-types/{slug}/fields/{key} | manage_options |
 | GET | /content-types/{slug}/orphans | manage_options |
 | POST | /content-types/{slug}/orphans/{key}/clean-up | manage_options |
+| POST | /docs/bundles | publish_docs |
 | GET | /docs/status | public |
 | GET | /embeds/preview | edit_posts |
 | GET | /export | manage_options |

@@ -93,7 +93,7 @@ land on the current release line.
   `subscriber` and their capabilities never change; every "is this an
   administrator" check (last-admin protection, suspension, setup) still
   means the built-in role.
-- **Custom roles** are a name plus a subset of the twelve capabilities,
+- **Custom roles** are a name plus a subset of the thirteen capabilities,
   assignable like any built-in role; `vyasa_core::user::effective_caps`
   resolves through the custom role when one is set, then applies the
   existing per-user `meta` overrides.
