@@ -6,6 +6,7 @@ pub mod ai_models;
 pub mod block;
 pub mod comment;
 pub mod content;
+pub mod docs_bundles;
 pub mod events;
 pub mod health;
 pub mod media;

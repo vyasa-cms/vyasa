@@ -36,7 +36,7 @@ engine/0-3/
 ├── nav.json              the whole sidebar tree
 ├── nav/index.json        the scopes: scope, title, url, prefix, file, html
 ├── nav/<scope>.json      one scope's tree: a visible top-level page and what it holds
-├── nav/<scope>.html      the same tree as nested lists of links
+├── nav/<scope>.html      the same tree as nested lists of links; each link ends in data-p="<path>">
 ├── search/docs.jsonl     one search document per page, sorted by id: id, url, title, headings, body
 ├── assets/<sha256>.<ext> images the pages show from their own repository, served at <version url>/_assets/
 └── redirects.json        old path -> page path inside this version
@@ -71,3 +71,56 @@ The root page is `pages/_root.*`; a page path never starts with `_`.
 - Over 2 GB, 200,000 files or 1,500 sidebar links.
 
 Constructs the importer degrades (unknown components and the like) are listed in `manifest.json` `warnings`.
+
+## Serving (behind `docs_bundles`)
+
+With `docs_bundles = true` (`VYASA_DOCS_BUNDLES=true`) Vyasa serves `/docs/<product>/<slug>/…` from the bundle the
+channel `<product>/<slug>` points at, unpacked under `docs_cache_dir` as `<bundle_id>/`. A path with no channel, an
+inactive one, or a bundle not unpacked yet falls through to the site's own handler. Until the import job lands, a
+bundle unpacked on the node is put live with
+
+```sh
+vyasa docs activate engine/0-3 <bundle_id> --latest
+```
+
+The slug must be the bundle's `version_slug` (its pages link there). The first activation creates the channel (label
+from the manifest, position 0); `--label`, `--position` and `--latest` change an existing one. The channel's previous
+bundle is kept as last-good; a frozen channel refuses a new bundle.
+
+A page is drawn in the active theme's `page-docs.html` (a built-in a theme may override): the theme's header and
+footer, the bundle's body in `regions.content`, and beside it, built at serve time:
+
+| Region | What |
+| --- | --- |
+| `docsnav` | the page's scope (`nav/<scope>.html`; the scope list on the version root), the page marked `is-current`, its ancestors `is-open` |
+| `docs_switcher` | every served version of the product, each linking the same page when its bundle has it, else its root |
+| `docs_banner` | on a version that is not the latest: a note linking the latest version's page (the canonical points there too when it exists) |
+| `breadcrumbs`, `toc`, `pager`, `docs_edit` | from the page's `.json`: the trail and the page heading, "On this page" (h2, h3), previous/next, "Edit this page" |
+
+The markup and classes are the docs plugin's, so a theme styled for its pages styles these. Rendered pages go through
+the render cache, keyed on the theme version, the bundle, the page and the channels' version; each has a strong ETag
+and answers `If-None-Match` with `304`.
+
+### Search
+
+`/docs/<product>/<slug>/_search?q=` searches that version: the title weighs most, then the headings, then the body.
+Each bundle gets a Tantivy index of its own, built from `search/docs.jsonl` once it is unpacked (on boot, the latest
+channels first, one at a time) into `docs_cache_dir/.search/v<schema>/<bundle_id>/` and opened read-only. A Vyasa
+with a new index schema finds no folder for it and builds one from the same corpus; no index is ever built while a
+query waits. A corpus whose document count is not the bundle's page count is refused, and the version's search
+answers `503` until the node restarts; so does a version whose index is still being built (`Retry-After: 10`).
+
+- HTML by default: the active theme's page with a search form (it works without JS), the results and the version's
+  sidebar, `noindex`.
+- JSON with `?format=json` or `Accept: application/json`: `{format: "vyasa-docs-search/1", product, version, commit,
+  query, results: [{version, path, url, title, snippet, score}]}`. `snippet` is escaped HTML with `<mark>` around
+  the matched words.
+- `?all=1` searches every active version of the product, best results first; `limit` is 1 to 25 (default 10).
+- `q` is at most 256 bytes (`400` above). The route is in the site's `global` rate-limit bucket, as `/search` is.
+
+### Status
+
+`GET /api/v1/docs/status` (public, `no-store`) lists every channel with its active bundle, the bundle's commit and
+page count, and this node's view of it: `unpacked`, `unpacking`, and `search` (`ready`, `building`, `missing` or
+`failed`). A docs monitor tells a cold node (`unpacking: true`) from a broken one this way. Without `docs_bundles` it
+answers `{"enabled": false, "channels": []}`.
