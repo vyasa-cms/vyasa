@@ -17,3 +17,5 @@ overrides:
   minimatch@11: ">=11.0.8"
   # seroval advisories patched in 1.6.10 and 1.6.11 (build-time, via @tanstack/router-generator)
   seroval: ">=1.6.11"
+  # GHSA-w3gc-668g-rf8f (high; 7.1.0 from GHSA-ghv9-86vm-4v8m is still inside >=7.0.0 <7.1.1), via eslint
+  cross-spawn@7: ">=7.1.1 <8"
