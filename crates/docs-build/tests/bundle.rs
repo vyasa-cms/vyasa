@@ -95,6 +95,28 @@ fn the_same_source_gives_the_same_bytes() {
 }
 
 #[test]
+fn the_bundle_does_not_know_it_is_the_latest() {
+    let (tmp, mut options) = fixture("latest");
+    tool::build(&options).unwrap();
+    let mut first = BTreeMap::new();
+    files(&options.out.join("engine/1-2"), &options.out, &mut first);
+    let manifest = read(options.out.join("engine/1-2/manifest.json"));
+    assert_eq!(manifest["label"], "1.2");
+    // A newer release came out: the same ref gives the same version folder; only versions.json changes.
+    options.latest = "1.3".into();
+    options.latest_label = "1.3 (latest)".into();
+    tool::build(&options).unwrap();
+    let mut second = BTreeMap::new();
+    files(&options.out.join("engine/1-2"), &options.out, &mut second);
+    assert_eq!(first, second);
+    assert_eq!(
+        read(options.out.join("engine/versions.json"))["versions"],
+        json!([{ "version": "1.2", "slug": "1-2", "latest": false, "label": "1.2" }])
+    );
+    std::fs::remove_dir_all(tmp).unwrap();
+}
+
+#[test]
 fn a_small_tree_gives_the_expected_bundle() {
     let (tmp, options) = fixture("golden");
     assert_eq!(tool::build(&options).unwrap(), 5);

@@ -6,16 +6,17 @@
 
 use serde_json::{json, Value};
 
-use crate::meta::{children, Node};
+use crate::meta::Index;
 
 /// The sidebar tree below `parent`.
 #[must_use]
-pub fn tree(nodes: &[Node], parent: &str) -> Vec<Value> {
-    children(nodes, parent)
-        .into_iter()
+pub fn tree(index: &Index<'_>, parent: &str) -> Vec<Value> {
+    index
+        .children(parent)
+        .iter()
         .map(|n| {
             json!({ "path": n.path, "title": n.title, "url": n.url, "order": n.order,
-                    "children": tree(nodes, &n.path) })
+                    "children": tree(index, &n.path) })
         })
         .collect()
 }
@@ -32,16 +33,16 @@ pub struct Scope {
 
 /// The scopes of a version, in sidebar order, and `nav/index.json`.
 #[must_use]
-pub fn scopes(nodes: &[Node]) -> (Vec<Scope>, Value) {
+pub fn scopes(index: &Index<'_>) -> (Vec<Scope>, Value) {
     let mut out = Vec::new();
-    let mut index = Vec::new();
-    for n in children(nodes, "") {
-        let kids = tree(nodes, &n.path);
+    let mut listed = Vec::new();
+    for n in index.children("") {
+        let kids = tree(index, &n.path);
         let node = json!({ "path": n.path, "title": n.title, "url": n.url, "order": n.order, "children": kids });
         let mut html = String::from("<nav class=\"vy-docs-nav\"><ul>");
         item(&node, &mut html);
         html.push_str("</ul></nav>");
-        index.push(json!({ "scope": n.path, "title": n.title, "url": n.url, "prefix": n.path,
+        listed.push(json!({ "scope": n.path, "title": n.title, "url": n.url, "prefix": n.path,
                            "file": format!("nav/{}.json", n.path), "html": format!("nav/{}.html", n.path) }));
         out.push(Scope {
             path: n.path.clone(),
@@ -49,7 +50,7 @@ pub fn scopes(nodes: &[Node]) -> (Vec<Scope>, Value) {
             html,
         });
     }
-    (out, json!({ "scopes": index }))
+    (out, json!({ "scopes": listed }))
 }
 
 fn item(node: &Value, html: &mut String) {
@@ -81,6 +82,7 @@ fn escape(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::meta::Node;
 
     fn node(path: &str, parent: Option<&str>, order: i32, hide: bool) -> Node {
         Node {
@@ -104,7 +106,7 @@ mod tests {
             node("guides/a", Some("guides"), 1, false),
             node("old", Some(""), 3, true),
         ];
-        let (scopes, index) = scopes(&nodes);
+        let (scopes, index) = scopes(&Index::new(&nodes));
         let names: Vec<&str> = scopes.iter().map(|s| s.path.as_str()).collect();
         assert_eq!(names, ["guides", "ref"]);
         assert_eq!(index["scopes"][0]["file"], "nav/guides.json");

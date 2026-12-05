@@ -65,7 +65,11 @@ pub fn pack(root: &str, files: &[File], manifest: &[u8], to: &Path) -> Result<()
         .collect();
     all.push((format!("{root}/manifest.json"), manifest));
     all.sort_by(|a, b| a.0.cmp(&b.0));
-    let mut tar = tar::Builder::new(Vec::new());
+    // The tar streams through the encoder into the file: the version is in memory once (`files`), not three times.
+    let out = std::fs::File::create(to).map_err(err)?;
+    let mut z = zstd::Encoder::new(std::io::BufWriter::new(out), 19).map_err(err)?;
+    z.include_checksum(true).map_err(err)?;
+    let mut tar = tar::Builder::new(z);
     for (path, bytes) in all {
         let mut h = tar::Header::new_gnu();
         h.set_entry_type(tar::EntryType::Regular);
@@ -76,12 +80,8 @@ pub fn pack(root: &str, files: &[File], manifest: &[u8], to: &Path) -> Result<()
         h.set_gid(0);
         tar.append_data(&mut h, &path, bytes).map_err(err)?;
     }
-    let tar = tar.into_inner().map_err(err)?;
-    let mut z = zstd::Encoder::new(Vec::new(), 19).map_err(err)?;
-    z.include_checksum(true).map_err(err)?;
-    z.write_all(&tar).map_err(err)?;
-    let packed = z.finish().map_err(err)?;
-    std::fs::write(to, packed).map_err(err)
+    let z = tar.into_inner().map_err(err)?;
+    z.finish().map_err(err)?.flush().map_err(err)
 }
 
 #[cfg(test)]
