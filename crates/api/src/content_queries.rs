@@ -50,12 +50,41 @@ pub struct ApiContentQueries {
     /// Published trees of hierarchical types, kept for a few seconds so a
     /// page with several tree-aware sections reads each tree once.
     trees: moka::sync::Cache<String, std::sync::Arc<Vec<vyasa_themes::TreeNodeData>>>,
+    /// Held while a tree is built, so the requests that miss the cache
+    /// together wait for one build instead of each running their own.
+    tree_build: tokio::sync::Mutex<()>,
 }
 
 impl std::fmt::Debug for ApiContentQueries {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("ApiContentQueries")
     }
+}
+
+/// The value cached under `key`, or one `build` stores there. Callers that
+/// miss together queue on `gate` and all but the first find its value, so
+/// a cache expiry under load costs one build, not one per request.
+async fn cached_or_built<V, F, Fut>(
+    cache: &moka::sync::Cache<String, V>,
+    gate: &tokio::sync::Mutex<()>,
+    key: &str,
+    build: F,
+) -> Result<V, String>
+where
+    V: Clone + Send + Sync + 'static,
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<V, String>>,
+{
+    if let Some(hit) = cache.get(key) {
+        return Ok(hit);
+    }
+    let _building = gate.lock().await;
+    if let Some(hit) = cache.get(key) {
+        return Ok(hit);
+    }
+    let value = build().await?;
+    cache.insert(key.to_owned(), value.clone());
+    Ok(value)
 }
 
 impl ApiContentQueries {
@@ -85,6 +114,7 @@ impl ApiContentQueries {
                 .max_capacity(64)
                 .time_to_live(std::time::Duration::from_secs(30))
                 .build(),
+            tree_build: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -102,9 +132,17 @@ impl ApiContentQueries {
         {
             return Ok(std::sync::Arc::default());
         }
-        if let Some(hit) = self.trees.get(ty.as_str()) {
-            return Ok(hit);
-        }
+        cached_or_built(&self.trees, &self.tree_build, ty.as_str(), || {
+            self.build_tree(ty)
+        })
+        .await
+    }
+
+    /// Reads a hierarchical type's tree from the database (no cache).
+    async fn build_tree(
+        &self,
+        ty: PostType,
+    ) -> Result<std::sync::Arc<Vec<vyasa_themes::TreeNodeData>>, String> {
         let rows = self
             .posts
             .published_tree(ty, MAX_TREE_NODES)
@@ -138,10 +176,7 @@ impl ApiContentQueries {
                 fields: crate::entry_fields::defined_values(&scalar, &p.meta),
             })
             .collect();
-        let nodes = std::sync::Arc::new(nodes);
-        self.trees
-            .insert(ty.as_str().to_owned(), std::sync::Arc::clone(&nodes));
-        Ok(nodes)
+        Ok(std::sync::Arc::new(nodes))
     }
 
     async fn entry_context_impl(
@@ -669,4 +704,44 @@ fn thread_from_rows(
         children.entry(c.parent_id).or_default().push(c.id);
     }
     build_children(None, &children, &by_id, zone, date_format)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cached_or_built;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn concurrent_misses_build_once() {
+        let cache = moka::sync::Cache::<String, usize>::new(4);
+        let gate = tokio::sync::Mutex::new(());
+        let builds = AtomicUsize::new(0);
+        let counter = &builds;
+        let build = move || async move {
+            counter.fetch_add(1, Ordering::SeqCst);
+            tokio::task::yield_now().await;
+            Ok::<_, String>(7)
+        };
+        let got = futures::future::join_all(
+            (0..8).map(|_| cached_or_built(&cache, &gate, "docs", build)),
+        )
+        .await;
+        assert!(got.iter().all(|v| v == &Ok(7)));
+        assert_eq!(builds.load(Ordering::SeqCst), 1, "one build for 8 misses");
+        assert_eq!(cache.get("docs"), Some(7));
+    }
+
+    #[tokio::test]
+    async fn a_failed_build_is_not_cached() {
+        let cache = moka::sync::Cache::<String, usize>::new(4);
+        let gate = tokio::sync::Mutex::new(());
+        let failed = cached_or_built(&cache, &gate, "docs", || async {
+            Err::<usize, _>("down".to_owned())
+        })
+        .await;
+        assert_eq!(failed, Err("down".to_owned()));
+        assert_eq!(cache.get("docs"), None);
+        let ok = cached_or_built(&cache, &gate, "docs", || async { Ok::<_, String>(1) }).await;
+        assert_eq!(ok, Ok(1));
+    }
 }

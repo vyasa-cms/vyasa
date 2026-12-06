@@ -9,6 +9,16 @@ const POST_COLUMNS: &str = "id, type AS post_type, status, slug, title, content,
                             author_id, parent_id, meta, published_at, scheduled_for,
                             password_hash, created_at, updated_at, sticky, lang, translation_group, position, path";
 
+/// [`POST_COLUMNS`] for a navigation tree: no blocks, layout or excerpt, and
+/// of `meta` only the field values ([`PostsRepo::published_tree`]).
+const TREE_COLUMNS: &str = "id, type AS post_type, status, slug, title, '{}'::jsonb AS content,
+                            NULL::jsonb AS layout, NULL::text AS excerpt, author_id, parent_id,
+                            CASE WHEN jsonb_typeof(meta->'fields') = 'object'
+                                 THEN jsonb_build_object('fields', meta->'fields')
+                                 ELSE '{}'::jsonb END AS meta,
+                            published_at, scheduled_for, password_hash, created_at, updated_at,
+                            sticky, lang, translation_group, position, path";
+
 /// Filter + pagination for post listing.
 #[derive(Clone, Debug, Default)]
 pub struct PostFilter {
@@ -1254,6 +1264,11 @@ impl PostsRepo {
     /// id), at most `limit`. An entry whose parent is not itself published
     /// and open is left out with everything below it.
     ///
+    /// The rows are navigation rows: `content` is `{}`, `layout` and
+    /// `excerpt` are `None` and `meta` holds only its `fields` object. A
+    /// docs site's tree spans every page, and decoding each page's blocks
+    /// per tree build held hundreds of MiB live on a 1,300-page site.
+    ///
     /// # Errors
     /// [`AppError::Db`] on failure.
     pub async fn published_tree(
@@ -1290,12 +1305,19 @@ impl PostsRepo {
                 stack.extend(children);
             }
         }
-        let mut rows: std::collections::HashMap<i64, PostRow> = self
-            .get_many(&order)
-            .await?
-            .into_iter()
-            .map(|p| (p.id, p))
-            .collect();
+        let rows: Vec<PostRow> = if order.is_empty() {
+            Vec::new()
+        } else {
+            sqlx::query_as(sqlx::AssertSqlSafe(format!(
+                "SELECT {TREE_COLUMNS} FROM posts WHERE id = ANY($1)"
+            )))
+            .bind(&order)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| AppError::db(format!("published tree failed: {e}")))?
+        };
+        let mut rows: std::collections::HashMap<i64, PostRow> =
+            rows.into_iter().map(|p| (p.id, p)).collect();
         Ok(order
             .into_iter()
             .filter_map(|id| rows.remove(&id))
