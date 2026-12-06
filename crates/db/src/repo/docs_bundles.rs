@@ -83,6 +83,19 @@ pub enum Activation {
     Unchanged,
 }
 
+/// Which bundle states [`DocsBundlesRepo::activate`] accepts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActivationGate {
+    /// Only a bundle that passed the check (`checked`), or one a channel
+    /// already served (`active`, the roll-forward after a rollback). The
+    /// API's activate route uses this (design section 5).
+    Checked,
+    /// Any state but `refused` and `failed`: the operator's
+    /// `vyasa docs activate`, which serves a bundle it has just unpacked and
+    /// verified on this node without the HTTP check.
+    Force,
+}
+
 const BUNDLE_COLUMNS: &str =
     "bundle_id, product, version, source_commit, page_count, bytes, state, imported_at, checked_at";
 const CHANNEL_COLUMNS: &str =
@@ -278,7 +291,8 @@ impl DocsBundlesRepo {
     /// # Errors
     /// [`AppError::NotFound`] for an unknown channel or bundle;
     /// [`AppError::Validation`] when the bundle is for another product or
-    /// in a state that may not be served (`refused`, `failed`);
+    /// in a state `gate` does not accept (`refused` and `failed` never;
+    /// `uploaded` and `verified` only with [`ActivationGate::Force`]);
     /// [`AppError::Conflict`] when the channel is frozen;
     /// [`AppError::Db`] on failure.
     pub async fn activate(
@@ -286,6 +300,7 @@ impl DocsBundlesRepo {
         product: &str,
         slug: &str,
         bundle_id: &str,
+        gate: ActivationGate,
     ) -> Result<Activation, AppError> {
         let map = |e: sqlx::Error| AppError::db(format!("docs activation failed: {e}"));
         let mut tx = self.pool.begin().await.map_err(map)?;
@@ -317,6 +332,11 @@ impl DocsBundlesRepo {
         if matches!(state.as_str(), "refused" | "failed") {
             return Err(AppError::validation(format!(
                 "bundle {bundle_id} is {state} and cannot be served"
+            )));
+        }
+        if gate == ActivationGate::Checked && !matches!(state.as_str(), "checked" | "active") {
+            return Err(AppError::validation(format!(
+                "bundle {bundle_id} is {state}; it must pass the check before it is served"
             )));
         }
         if channel.active_bundle.as_deref() == Some(bundle_id) {

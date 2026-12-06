@@ -3,7 +3,7 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use vyasa_common::AppError;
-use vyasa_db::repo::{Activation, DocsBundlesRepo, NewDocsBundle};
+use vyasa_db::repo::{Activation, ActivationGate, DocsBundlesRepo, NewDocsBundle};
 use vyasa_testkit::TestDb;
 
 fn id(n: u8) -> String {
@@ -38,13 +38,17 @@ async fn activation_keeps_last_good_and_rollback_swaps_back() {
 
     let v0 = repo.channels_version().await.unwrap();
     assert_eq!(
-        repo.activate("engine", "0-3", &a).await.unwrap(),
+        repo.activate("engine", "0-3", &a, ActivationGate::Checked)
+            .await
+            .unwrap(),
         Activation::Activated
     );
     let v1 = repo.channels_version().await.unwrap();
     assert!(v1 > v0, "activation bumps the counter");
     assert_eq!(
-        repo.activate("engine", "0-3", &a).await.unwrap(),
+        repo.activate("engine", "0-3", &a, ActivationGate::Checked)
+            .await
+            .unwrap(),
         Activation::Unchanged
     );
     assert_eq!(
@@ -53,7 +57,9 @@ async fn activation_keeps_last_good_and_rollback_swaps_back() {
         "a no-op writes nothing"
     );
 
-    repo.activate("engine", "0-3", &b).await.unwrap();
+    repo.activate("engine", "0-3", &b, ActivationGate::Checked)
+        .await
+        .unwrap();
     let (_, rows) = repo.channels_at_version().await.unwrap();
     assert_eq!(rows[0].active_bundle.as_deref(), Some(b.as_str()));
     assert_eq!(rows[0].previous_bundle.as_deref(), Some(a.as_str()));
@@ -79,25 +85,30 @@ async fn activation_refuses_frozen_foreign_and_failed_bundles() {
         .unwrap();
 
     assert!(matches!(
-        repo.activate("engine", "0-2", &other).await,
+        repo.activate("engine", "0-2", &other, ActivationGate::Checked)
+            .await,
         Err(AppError::Validation { .. })
     ));
     assert!(matches!(
-        repo.activate("engine", "0-2", &failed).await,
+        repo.activate("engine", "0-2", &failed, ActivationGate::Checked)
+            .await,
         Err(AppError::Validation { .. })
     ));
     assert!(matches!(
-        repo.activate("engine", "nope", &good).await,
+        repo.activate("engine", "nope", &good, ActivationGate::Checked)
+            .await,
         Err(AppError::NotFound { .. })
     ));
     assert!(matches!(
-        repo.activate("engine", "0-2", &id(9)).await,
+        repo.activate("engine", "0-2", &id(9), ActivationGate::Checked)
+            .await,
         Err(AppError::NotFound { .. })
     ));
 
     assert!(repo.set_frozen("engine", "0-2", true).await.unwrap());
     assert!(matches!(
-        repo.activate("engine", "0-2", &good).await,
+        repo.activate("engine", "0-2", &good, ActivationGate::Checked)
+            .await,
         Err(AppError::Conflict { .. })
     ));
     assert!(
@@ -171,6 +182,57 @@ async fn set_state_moves_only_from_the_expected_state() {
     assert!(
         repo.set_state(&b, "verified", "nonsense").await.is_err(),
         "the table's check refuses unknown states"
+    );
+    db.pool().close().await;
+}
+
+#[tokio::test]
+async fn the_checked_gate_serves_only_checked_or_once_active_bundles() {
+    let db = TestDb::new().await;
+    let repo = DocsBundlesRepo::new(db.pool().clone());
+    let uploaded = bundle(&repo, 1, "engine", "uploaded").await;
+    let verified = bundle(&repo, 2, "engine", "verified").await;
+    let checked = bundle(&repo, 3, "engine", "checked").await;
+    let refused = bundle(&repo, 4, "engine", "refused").await;
+    repo.upsert_channel("engine", "0-3", "0.3", 0, false)
+        .await
+        .unwrap();
+
+    for not_checked in [&uploaded, &verified, &refused] {
+        assert!(
+            matches!(
+                repo.activate("engine", "0-3", not_checked, ActivationGate::Checked)
+                    .await,
+                Err(AppError::Validation { .. })
+            ),
+            "{not_checked} must not be served unchecked"
+        );
+    }
+    assert_eq!(
+        repo.activate("engine", "0-3", &checked, ActivationGate::Checked)
+            .await
+            .unwrap(),
+        Activation::Activated
+    );
+    // The force path serves a verified bundle, never a refused one.
+    assert_eq!(
+        repo.activate("engine", "0-3", &verified, ActivationGate::Force)
+            .await
+            .unwrap(),
+        Activation::Activated
+    );
+    assert!(matches!(
+        repo.activate("engine", "0-3", &refused, ActivationGate::Force)
+            .await,
+        Err(AppError::Validation { .. })
+    ));
+    // After a rollback the once-active bundle may be served again.
+    assert!(repo.rollback("engine", "0-3").await.unwrap());
+    assert_eq!(
+        repo.activate("engine", "0-3", &verified, ActivationGate::Checked)
+            .await
+            .unwrap(),
+        Activation::Activated
     );
     db.pool().close().await;
 }

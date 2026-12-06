@@ -9,7 +9,7 @@
 use std::sync::Arc;
 
 use vyasa_common::AppError;
-use vyasa_db::repo::{Activation, DocsBundlesRepo, NewDocsBundle};
+use vyasa_db::repo::{Activation, ActivationGate, DocsBundlesRepo, NewDocsBundle};
 
 use super::cache::{Cache, Index};
 use super::manifest::Manifest;
@@ -135,7 +135,8 @@ pub async fn activate_unpacked(
         }
         Some(_) => {}
     }
-    repo.activate(req.product, req.slug, req.bundle_id).await
+    repo.activate(req.product, req.slug, req.bundle_id, ActivationGate::Force)
+        .await
 }
 
 #[cfg(test)]
