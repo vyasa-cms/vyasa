@@ -150,11 +150,13 @@ async fn purge(
             // entry's own. The trees go before any page: a request between
             // a page purge and the tree drop would render the purged page
             // again with the old tree and store it past the tree's TTL.
+            // An entry that cannot be read (a hard delete) may have been in a
+            // tree; a spurious rebuild costs one query, a kept tree names the
+            // deleted entry until it expires.
             let tree_changed = match post_id_of(event) {
-                Some(id) => posts
-                    .get(id)
-                    .await
-                    .is_ok_and(|p| purges_singles(p.post_type.is_hierarchical(), event)),
+                Some(id) => posts.get(id).await.map_or(true, |p| {
+                    purges_singles(p.post_type.is_hierarchical(), event)
+                }),
                 None => false,
             };
             if tree_changed {
