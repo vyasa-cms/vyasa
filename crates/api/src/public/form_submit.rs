@@ -430,7 +430,9 @@ mod tests {
         ])));
         assert!(!wants_json(&accept(&["application/jsonp"])));
         assert!(!wants_json(&accept(&["application/json;q=0"])));
-        assert!(!wants_json(&accept(&["text/html, application/json; Q=0.000"])));
+        assert!(!wants_json(&accept(&[
+            "text/html, application/json; Q=0.000"
+        ])));
         assert!(wants_json(&accept(&["application/json;q=0.1"])));
     }
 
