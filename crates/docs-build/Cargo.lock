@@ -3013,7 +3013,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vyasa-common"
-version = "0.4.7"
+version = "0.4.8"
 dependencies = [
  "config",
  "deunicode",
@@ -3025,7 +3025,7 @@ dependencies = [
 
 [[package]]
 name = "vyasa-core"
-version = "0.4.7"
+version = "0.4.8"
 dependencies = [
  "ab_glyph",
  "argon2",
@@ -3060,7 +3060,7 @@ dependencies = [
 
 [[package]]
 name = "vyasa-db"
-version = "0.4.7"
+version = "0.4.8"
 dependencies = [
  "chrono",
  "serde",
@@ -3098,7 +3098,7 @@ dependencies = [
 
 [[package]]
 name = "vyasa-themes"
-version = "0.4.7"
+version = "0.4.8"
 dependencies = [
  "ammonia",
  "chrono",

@@ -141,6 +141,8 @@ jobs:
       - run: cargo test --locked
       # The root audit job reads only the root Cargo.lock. Exceptions: the root .cargo/audit.toml.
       - name: Audit the builder's and the plugin's lock files
+        # Runs after a failed test too: an advisory is worth knowing about on a red run.
+        if: success() || failure()
         working-directory: .
         run: |
           cargo audit --file crates/docs-build/Cargo.lock
