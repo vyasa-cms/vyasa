@@ -275,7 +275,7 @@ fn render_toc(attrs: &serde_json::Value, ctx: &DocContext) -> String {
 /// library images as `/api/v1/media/{id}/raw`, so a renderer that only took
 /// `https://` turned every uploaded image into a render error — and a render
 /// error is a 500 for the whole post.
-/// [`media_src`] for callers outside the renderer.
+/// `media_src` for callers outside the renderer.
 ///
 /// Unescaped: this feeds a URL into a header or an attribute the caller
 /// escapes itself, and double-escaping an ampersand in a query string

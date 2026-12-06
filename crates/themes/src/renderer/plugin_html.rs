@@ -222,8 +222,10 @@ pub fn sanitize_plugin_html(html: &str) -> String {
 /// heading anchors (`id="vy-h-N"`, N digits only) are kept, so the page's
 /// table of contents (`#vy-h-N`) still resolves.
 ///
-/// Keeping them shadows nothing: no theme or site script looks an element
-/// up by a `vy-h-N` id. Any other id is still prefixed `pl-`.
+/// Keeping them shadows nothing: the only script that looks an element up
+/// by a `vy-h-N` id is the docs toc and scroll-spy
+/// (`plugins/docs/assets/docs.js`), which wants exactly these anchors. Any
+/// other id is still prefixed `pl-`.
 ///
 /// docs-build writes its output through this function, so a bundle holds
 /// fixed points of it, and Vyasa's verify job refuses a bundle file this
