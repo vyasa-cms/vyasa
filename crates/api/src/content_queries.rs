@@ -109,6 +109,14 @@ impl<V: Clone + Send + Sync + 'static> BuildOnceCache<V> {
         let value = build().await?;
         if self.generation.load(std::sync::atomic::Ordering::SeqCst) == generation {
             self.cache.insert(key.to_owned(), value.clone());
+            // The check above and the insert are two steps, so a `forget`
+            // can land between them, after its `invalidate_all` already ran.
+            // Insert, then re-check: if the generation moved, drop what was
+            // stored. A bump after this re-read is followed by its own
+            // `invalidate_all`, which post-dates the insert and drops it.
+            if self.generation.load(std::sync::atomic::Ordering::SeqCst) != generation {
+                self.cache.invalidate(key);
+            }
         }
         Ok(value)
     }
