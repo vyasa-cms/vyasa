@@ -49,10 +49,7 @@ pub struct ApiContentQueries {
     pool: sqlx::PgPool,
     /// Published trees of hierarchical types, kept for a few seconds so a
     /// page with several tree-aware sections reads each tree once.
-    trees: moka::sync::Cache<String, std::sync::Arc<Vec<vyasa_themes::TreeNodeData>>>,
-    /// Held while a tree is built, so the requests that miss the cache
-    /// together wait for one build instead of each running their own.
-    tree_build: tokio::sync::Mutex<()>,
+    trees: BuildOnceCache<std::sync::Arc<Vec<vyasa_themes::TreeNodeData>>>,
 }
 
 impl std::fmt::Debug for ApiContentQueries {
@@ -61,30 +58,60 @@ impl std::fmt::Debug for ApiContentQueries {
     }
 }
 
-/// The value cached under `key`, or one `build` stores there. Callers that
-/// miss together queue on `gate` and all but the first find its value, so
-/// a cache expiry under load costs one build, not one per request.
-async fn cached_or_built<V, F, Fut>(
-    cache: &moka::sync::Cache<String, V>,
-    gate: &tokio::sync::Mutex<()>,
-    key: &str,
-    build: F,
-) -> Result<V, String>
-where
-    V: Clone + Send + Sync + 'static,
-    F: FnOnce() -> Fut,
-    Fut: std::future::Future<Output = Result<V, String>>,
-{
-    if let Some(hit) = cache.get(key) {
-        return Ok(hit);
+/// A short-lived cache whose misses build once: requests that miss
+/// together queue on one gate and all but the first find its value, so a
+/// cache expiry under load costs one build, not one per request.
+///
+/// A build that overlaps [`BuildOnceCache::forget`] is returned to its
+/// caller but not stored: it may have read the data before the change that
+/// caused the invalidation, and storing it would hand that stale value to
+/// every request queued behind it.
+struct BuildOnceCache<V> {
+    cache: moka::sync::Cache<String, V>,
+    gate: tokio::sync::Mutex<()>,
+    /// Bumped by every [`BuildOnceCache::forget`].
+    generation: std::sync::atomic::AtomicU64,
+}
+
+impl<V: Clone + Send + Sync + 'static> BuildOnceCache<V> {
+    fn new(cache: moka::sync::Cache<String, V>) -> Self {
+        Self {
+            cache,
+            gate: tokio::sync::Mutex::new(()),
+            generation: std::sync::atomic::AtomicU64::new(0),
+        }
     }
-    let _building = gate.lock().await;
-    if let Some(hit) = cache.get(key) {
-        return Ok(hit);
+
+    /// Drops every value, and keeps any build already running from storing
+    /// its result.
+    fn forget(&self) {
+        self.generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.cache.invalidate_all();
     }
-    let value = build().await?;
-    cache.insert(key.to_owned(), value.clone());
-    Ok(value)
+
+    /// The value cached under `key`, or the one `build` returns (stored
+    /// unless [`Self::forget`] ran while it was built). A failed build is
+    /// not stored.
+    async fn get_or_build<F, Fut>(&self, key: &str, build: F) -> Result<V, String>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<V, String>>,
+    {
+        if let Some(hit) = self.cache.get(key) {
+            return Ok(hit);
+        }
+        let _building = self.gate.lock().await;
+        if let Some(hit) = self.cache.get(key) {
+            return Ok(hit);
+        }
+        let generation = self.generation.load(std::sync::atomic::Ordering::SeqCst);
+        let value = build().await?;
+        if self.generation.load(std::sync::atomic::Ordering::SeqCst) == generation {
+            self.cache.insert(key.to_owned(), value.clone());
+        }
+        Ok(value)
+    }
 }
 
 impl ApiContentQueries {
@@ -110,11 +137,12 @@ impl ApiContentQueries {
             options,
             plugin_surface,
             pool,
-            trees: moka::sync::Cache::builder()
-                .max_capacity(64)
-                .time_to_live(std::time::Duration::from_secs(30))
-                .build(),
-            tree_build: tokio::sync::Mutex::new(()),
+            trees: BuildOnceCache::new(
+                moka::sync::Cache::builder()
+                    .max_capacity(64)
+                    .time_to_live(std::time::Duration::from_secs(30))
+                    .build(),
+            ),
         }
     }
 
@@ -132,10 +160,9 @@ impl ApiContentQueries {
         {
             return Ok(std::sync::Arc::default());
         }
-        cached_or_built(&self.trees, &self.tree_build, ty.as_str(), || {
-            self.build_tree(ty)
-        })
-        .await
+        self.trees
+            .get_or_build(ty.as_str(), || self.build_tree(ty))
+            .await
     }
 
     /// Reads a hierarchical type's tree from the database (no cache).
@@ -571,7 +598,7 @@ impl ContentQueries for ApiContentQueries {
     }
 
     fn forget_trees(&self) {
-        self.trees.invalidate_all();
+        self.trees.forget();
     }
 
     fn related_posts<'a>(
@@ -708,13 +735,16 @@ fn thread_from_rows(
 
 #[cfg(test)]
 mod tests {
-    use super::cached_or_built;
+    use super::BuildOnceCache;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn cache() -> BuildOnceCache<usize> {
+        BuildOnceCache::new(moka::sync::Cache::new(4))
+    }
 
     #[tokio::test]
     async fn concurrent_misses_build_once() {
-        let cache = moka::sync::Cache::<String, usize>::new(4);
-        let gate = tokio::sync::Mutex::new(());
+        let trees = cache();
         let builds = AtomicUsize::new(0);
         let counter = &builds;
         let build = move || async move {
@@ -722,26 +752,67 @@ mod tests {
             tokio::task::yield_now().await;
             Ok::<_, String>(7)
         };
-        let got = futures::future::join_all(
-            (0..8).map(|_| cached_or_built(&cache, &gate, "docs", build)),
-        )
-        .await;
+        let got =
+            futures::future::join_all((0..8).map(|_| trees.get_or_build("docs", build))).await;
         assert!(got.iter().all(|v| v == &Ok(7)));
         assert_eq!(builds.load(Ordering::SeqCst), 1, "one build for 8 misses");
-        assert_eq!(cache.get("docs"), Some(7));
+        assert_eq!(trees.cache.get("docs"), Some(7));
     }
 
     #[tokio::test]
     async fn a_failed_build_is_not_cached() {
-        let cache = moka::sync::Cache::<String, usize>::new(4);
-        let gate = tokio::sync::Mutex::new(());
-        let failed = cached_or_built(&cache, &gate, "docs", || async {
-            Err::<usize, _>("down".to_owned())
-        })
-        .await;
+        let trees = cache();
+        let failed = trees
+            .get_or_build("docs", || async { Err::<usize, _>("down".to_owned()) })
+            .await;
         assert_eq!(failed, Err("down".to_owned()));
-        assert_eq!(cache.get("docs"), None);
-        let ok = cached_or_built(&cache, &gate, "docs", || async { Ok::<_, String>(1) }).await;
+        assert_eq!(trees.cache.get("docs"), None);
+        let ok = trees
+            .get_or_build("docs", || async { Ok::<_, String>(1) })
+            .await;
         assert_eq!(ok, Ok(1));
+    }
+
+    #[tokio::test]
+    async fn a_build_overlapping_forget_is_returned_but_not_stored() {
+        let trees = cache();
+        let stale = trees
+            .get_or_build("docs", || async {
+                // An editor's change lands while the old tree is read.
+                trees.forget();
+                Ok::<_, String>(1)
+            })
+            .await;
+        assert_eq!(stale, Ok(1), "the caller still gets its value");
+        assert_eq!(trees.cache.get("docs"), None, "but nobody else does");
+        let fresh = trees
+            .get_or_build("docs", || async { Ok::<_, String>(2) })
+            .await;
+        assert_eq!(fresh, Ok(2), "the next request builds again");
+        assert_eq!(trees.cache.get("docs"), Some(2));
+    }
+
+    #[tokio::test]
+    async fn waiters_behind_an_overlapped_build_build_fresh() {
+        let trees = cache();
+        let builds = AtomicUsize::new(0);
+        let (trees_ref, counter) = (&trees, &builds);
+        let build = move || async move {
+            let n = counter.fetch_add(1, Ordering::SeqCst);
+            tokio::task::yield_now().await;
+            if n == 0 {
+                trees_ref.forget();
+            }
+            Ok::<_, String>(n)
+        };
+        let got =
+            futures::future::join_all((0..4).map(|_| trees.get_or_build("docs", build))).await;
+        assert_eq!(got[0], Ok(0), "the first caller gets its own build");
+        assert!(got[1..].iter().all(|v| v == &Ok(1)), "{got:?}");
+        assert_eq!(
+            builds.load(Ordering::SeqCst),
+            2,
+            "one stale build, one fresh"
+        );
     }
 }
