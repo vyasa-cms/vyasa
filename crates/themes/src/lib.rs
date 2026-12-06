@@ -47,7 +47,9 @@ pub use render::{
 pub use renderer::blocks::RESOLVED_ATTR as PLUGIN_BLOCK_RESOLVED_ATTR;
 pub use renderer::embed::{resolve_embed as resolve_embed_url, EmbedOutcome};
 pub use renderer::markdown::blocks_to_markdown;
-pub use renderer::{blocks_to_text, first_image, sanitize_comment_html, sanitize_plugin_html};
+pub use renderer::{
+    blocks_to_text, first_image, sanitize_comment_html, sanitize_docs_html, sanitize_plugin_html,
+};
 pub use renderer::{
     render_block, render_blocks, timed_boundary_within, toc_from_blocks, toc_from_blocks as toc_of,
     RenderError,

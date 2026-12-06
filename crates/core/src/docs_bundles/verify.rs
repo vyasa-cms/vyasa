@@ -1,12 +1,12 @@
 //! The checks of the verify job (docs bundles stage 2b, step 2; design section 5, step 2) that need no search index.
 //!
-//! [`check_archive`] unpacks the stored archive with every limit of [`super::unpack`] (file hashes, manifest
-//! schema, path safety, the streamed size bound) and then reads every `pages/**/*.html` and `nav/**/*.html` back
-//! through the site's own sanitizer: a file that the sanitizer would change is refused. The builder writes HTML that
-//! is already a fixed point of that policy, so a bundle passes unchanged; one that does not was built by something
-//! else (or CI was compromised), and serving it would put HTML on the site the policy never saw. Refusing, rather
-//! than writing the sanitized form into the cache, keeps every node's copy identical to the stored archive: another
-//! node unpacks the same archive and never runs this job.
+//! [`check_archive`] unpacks the stored archive with every limit of [`super::unpack`] (file hashes, manifest schema,
+//! path safety, the streamed size bound) and then reads every `pages/**/*.html` and `nav/**/*.html` back through the
+//! site's docs sanitizer (`vyasa_themes::sanitize_docs_html`): a file that the sanitizer would change is refused. The
+//! builder writes HTML that is already a fixed point of that policy, so a bundle passes unchanged; one that does not
+//! was built by something else (or CI was compromised), and serving it would put HTML on the site the policy never saw.
+//! Refusing, rather than writing the sanitized form into the cache, keeps every node's copy identical to the stored
+//! archive: another node unpacks the same archive and never runs this job.
 //!
 //! The sanitizer is passed in because it lives in `vyasa-themes`, which depends on this crate.
 
@@ -127,7 +127,7 @@ mod tests {
     use crate::docs_bundles::test_bundle::bundle;
 
     fn sanitize(html: &str) -> String {
-        vyasa_themes::sanitize_plugin_html(html)
+        vyasa_themes::sanitize_docs_html(html)
     }
 
     /// HTML as the builder writes it: already through the policy.
@@ -138,9 +138,13 @@ mod tests {
     #[test]
     fn a_bundle_of_policy_html_passes() {
         let page = clean(
-            r#"<h2 id="a">A</h2><p>See <a href="/docs/engine/0-3/b">b</a>.</p><pre><code class="language-sql">SELECT 1</code></pre>"#,
+            r#"<h2 id="vy-h-1">A</h2><p>See <a href="/docs/engine/0-3/b">b</a>.</p><pre><code class="language-sql">SELECT 1</code></pre>"#,
         );
         let nav = clean(r#"<ul><li><a href="/docs/engine/0-3/">Home</a></li></ul>"#);
+        assert!(
+            page.contains("id=\"vy-h-1\""),
+            "heading anchors kept: {page}"
+        );
         assert_eq!(sanitize(&page), page, "the policy is idempotent");
         let (id, bytes) = bundle(
             "0-3",
@@ -167,6 +171,8 @@ mod tests {
             ("pages/a.html", r"<p>x</p><script>alert(1)</script>"),
             ("pages/deep/b.html", r#"<p onclick="x()">x</p>"#),
             ("nav/s.html", r#"<a href="javascript:alert(1)">x</a>"#),
+            // Only the renderer's heading anchors keep their id; any other would shadow a theme's element.
+            ("pages/c.html", r#"<h2 id="main">x</h2>"#),
         ] {
             let (id, bytes) = bundle("0-3", &[("pages/_root.html", "<p>r</p>"), (path, html)]);
             let err = check_archive(&bytes, cache.path(), &id, &sanitize).expect_err(path);

@@ -1,8 +1,8 @@
 //! The verify job of an imported docs bundle (docs bundles stage 2b, step 2; design section 5, step 2).
 //!
-//! Runs off the request, after an import records a bundle as `uploaded`: fetches the stored archive, unpacks and
-//! checks it ([`vyasa_core::docs_bundles::verify::check_archive`]: hashes, schema, paths, size bound, and every
-//! `pages`/`nav` HTML file a fixed point of the site's HTML policy), builds its search index and asks it one probe
+//! Runs off the request, after an import records a bundle as `uploaded`: fetches the stored archive, unpacks and checks
+//! it ([`vyasa_core::docs_bundles::verify::check_archive`]: hashes, schema, paths, size bound, and every `pages`/`nav`
+//! HTML file a fixed point of [`vyasa_themes::sanitize_docs_html`]), builds its search index and asks it one probe
 //! query. All of it passing moves the bundle `uploaded` -> `verified`; a refusal moves it to `refused` and logs the
 //! reason (the table has no reason column). Both moves are compare-and-set, so two jobs on one bundle never both
 //! decide. An internal error (storage, disk) leaves the bundle `uploaded` for a later run.
@@ -97,7 +97,7 @@ fn check(docs: &DocsBundles, archive: &[u8], bundle_id: &str) -> Result<(), AppE
         archive,
         docs.cache.dir(),
         bundle_id,
-        &vyasa_themes::sanitize_plugin_html,
+        &vyasa_themes::sanitize_docs_html,
     )?;
     if manifest.page_count == 0 {
         return Err(AppError::validation("docs bundle refused: it has no pages"));
@@ -257,7 +257,7 @@ mod tests {
     }
 
     fn clean(html: &str) -> String {
-        vyasa_themes::sanitize_plugin_html(html)
+        vyasa_themes::sanitize_docs_html(html)
     }
 
     async fn state(site: &Site, id: &str) -> String {

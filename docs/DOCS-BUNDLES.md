@@ -28,7 +28,7 @@ from git), tar entries with mode 0644, mtime 0 and uid/gid 0.
 engine/0-3/
 ├── manifest.json         format, bundle_id, product, title, version, version_slug, label, url, source {repo, folder,
 │                         ref, commit}, tool, renderer, page_count, total_bytes, pages[], files[], warnings[]
-├── pages/<path>.html     the page body as the block renderer writes it (no theme layout)
+├── pages/<path>.html     the page body as the block renderer writes it (no theme layout), through the HTML policy
 ├── pages/<path>.json     path, url, parent, slug, title, excerpt, order, hidden, noindex, content (blocks), toc,
 │                         breadcrumbs, pager {prev, next}, edit_url, source, last_updated
 ├── pages/<path>.md       the Markdown source at the commit (generated pages have none)
@@ -47,6 +47,10 @@ The root page is `pages/_root.*`; a page path never starts with `_`.
   sha256 of its `.json`. `files` lists every other file with its sha256 and size. `bundle_id` is the sha256 of the
   manifest written with `bundle_id` empty; an importer checks the id and every file and refuses a bundle that does
   not match.
+- **HTML policy.** Every `pages/*.html` and `nav/*.html` is written through `vyasa_themes::sanitize_docs_html` (the
+  plugin HTML policy, except that the renderer's heading anchors `id="vy-h-N"` are kept for the page's toc) and
+  checked to be a fixed point of it. A site's verify job refuses a bundle holding a file the policy would change.
+  Links carry `rel="noopener noreferrer"`; in `nav/*.html` it comes before `data-p`.
 - **Search.** The bundle holds the documents, not an index: Tantivy segment files carry random ids, so an index is
   not byte-deterministic, and a bundle-held index would tie old bundles to one Tantivy version. Vyasa builds the
   index when it unpacks a bundle.

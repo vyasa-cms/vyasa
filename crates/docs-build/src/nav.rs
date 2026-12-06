@@ -55,8 +55,9 @@ pub fn scopes(nodes: &[Node]) -> (Vec<Scope>, Value) {
 fn item(node: &Value, html: &mut String) {
     html.push_str("<li><a href=\"");
     html.push_str(&escape(node["url"].as_str().unwrap_or_default()));
-    // The last attribute, so a site marks the current page and its ancestors by replacing `data-p="<path>">`.
-    html.push_str("\" data-p=\"");
+    // `rel` is the HTML policy's own default, written here so the policy adds nothing after `data-p`. `data-p` is the
+    // last attribute, so a site marks the current page and its ancestors by replacing `data-p="<path>">`.
+    html.push_str("\" rel=\"noopener noreferrer\" data-p=\"");
     html.push_str(&escape(node["path"].as_str().unwrap_or_default()));
     html.push_str("\">");
     html.push_str(&escape(node["title"].as_str().unwrap_or_default()));
@@ -114,9 +115,9 @@ mod tests {
         assert_eq!(scopes[0].json["children"][0]["path"], "guides/a");
         assert_eq!(
             scopes[0].html,
-            "<nav class=\"vy-docs-nav\"><ul><li><a href=\"/docs/e/1/guides\" data-p=\"guides\">T&lt;guides&gt;</a><ul>\
-             <li><a href=\"/docs/e/1/guides/a\" data-p=\"guides/a\">T&lt;guides/a&gt;</a></li>\
-             <li><a href=\"/docs/e/1/guides/b\" data-p=\"guides/b\">T&lt;guides/b&gt;</a></li></ul></li></ul></nav>"
+            "<nav class=\"vy-docs-nav\"><ul><li><a href=\"/docs/e/1/guides\" rel=\"noopener noreferrer\" data-p=\"guides\">T&lt;guides&gt;</a><ul>\
+             <li><a href=\"/docs/e/1/guides/a\" rel=\"noopener noreferrer\" data-p=\"guides/a\">T&lt;guides/a&gt;</a></li>\
+             <li><a href=\"/docs/e/1/guides/b\" rel=\"noopener noreferrer\" data-p=\"guides/b\">T&lt;guides/b&gt;</a></li></ul></li></ul></nav>"
         );
     }
 }

@@ -554,18 +554,15 @@ pub fn build(o: &Options) -> Result<usize, String> {
             "order": p.entry.position, "file": file, "sha256": hex(&Sha256::digest(body.as_bytes())),
         }));
         write(&dir.join(&file), &body)?;
-        write(&dir.join(format!("pages/{stem}.html")), &rendered.html)?;
-        if let Err(e) = links.check(&url(&base, &p.path), &rendered.html) {
-            broken.push(e);
-        }
-        if let Err(e) = checks::sanitized(&format!("pages/{stem}.html"), &rendered.html) {
-            unsanitized.push(e);
-        }
+        let html = vyasa_themes::sanitize_docs_html(&rendered.html);
+        write(&dir.join(format!("pages/{stem}.html")), &html)?;
+        broken.extend(links.check(&url(&base, &p.path), &html).err());
+        unsanitized.extend(checks::sanitized(&format!("pages/{stem}.html"), &html).err());
         docs.push(search::Doc::new(
             &p.path,
             &url(&base, &p.path),
             &title,
-            &rendered.html,
+            &html,
             &rendered.toc,
         ));
     }
@@ -654,8 +651,9 @@ fn write_nav(o: &Options, dir: &Path, base: &str, nodes: &[meta::Node]) -> Resul
             &bytes_of(scope.json)?,
         )?;
         let file = format!("nav/{}.html", scope.path);
-        checks::sanitized(&file, &scope.html)?;
-        write(&dir.join(&file), &scope.html)?;
+        let html = vyasa_themes::sanitize_docs_html(&scope.html);
+        checks::sanitized(&file, &html)?;
+        write(&dir.join(&file), &html)?;
     }
     write(&dir.join("nav/index.json"), &bytes_of(index)?)?;
     Ok(())
