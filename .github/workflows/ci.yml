@@ -224,12 +224,16 @@ jobs:
         with:
           command: check
       - uses: EmbarkStudios/cargo-deny-action@v2
+        # Runs after a red root check too, so a root-lock advisory does not hide this lock's result.
+        if: success() || failure()
         env:
           RUSTUP_TOOLCHAIN: stable
         with:
           command: check
           manifest-path: plugins/docs/Cargo.toml
       - uses: EmbarkStudios/cargo-deny-action@v2
+        # Runs after a red root check too, so a root-lock advisory does not hide this lock's result.
+        if: success() || failure()
         env:
           RUSTUP_TOOLCHAIN: stable
         with:

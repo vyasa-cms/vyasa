@@ -784,7 +784,8 @@ pub fn options(args: &[String]) -> Result<Options, String> {
     if let Some(extra) = given.keys().next() {
         return Err(format!("unknown argument --{extra}"));
     }
-    // Both name a folder under --out that the build deletes first: no empty name, no `..`, no separator.
+    // Product and version name a folder under --out that the build deletes first, and latest must be a
+    // version name: no empty name, no `..`, no separator.
     for (name, value) in [
         ("product", &o.product),
         ("version", &o.version),
