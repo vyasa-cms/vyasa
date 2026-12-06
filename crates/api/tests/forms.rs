@@ -104,11 +104,18 @@ async fn a_designed_form_renders_accepts_answers_and_fills_the_inbox() {
 
     // A visitor's answers: a missing required field is refused, a full
     // set is stored, a filled honeypot is silently dropped.
-    let short = body(http(
+    let short = http(
         ureq::post(format!("{base}/form").as_str())
             .send_string("form=contact-us&name=Ada&email=ada%40example.com&path=%2Fcontact"),
-    ));
-    assert!(short.contains("Topic is required"), "{short}");
+    );
+    assert_eq!(short.status(), 200);
+    let short = body(short);
+    assert!(
+        short.contains(
+            "<h1 style=\"font-size:1.2rem\">Topic is required — go back and try again.</h1>"
+        ),
+        "{short}"
+    );
     let ok = body(http(
         ureq::post(format!("{base}/form").as_str())
             .send_string("form=contact-us&name=Ada&email=ada%40example.com&topic=Sales&message=Hi+there&path=%2Fcontact"),
@@ -195,4 +202,46 @@ async fn a_designed_form_renders_accepts_answers_and_fills_the_inbox() {
     let plain = http(ureq::post(format!("{base}/form").as_str()).send_string("form=contact-us"));
     assert_eq!(plain.status(), 429);
     assert_eq!(body(plain), "rate limited");
+}
+
+/// The JSON answers that need no form and no setup: a filled honeypot,
+/// a body over the size cap and a newsletter signup on a site without a
+/// URL. Its own server, so the five-per-minute form bucket is fresh.
+#[tokio::test]
+async fn json_answers_for_the_honeypot_the_size_cap_and_an_unset_newsletter() {
+    let db = TestDb::new().await;
+    let server = TestServer::builder(common::BIN, &db).start();
+    let base = server.base();
+    let post_json = |form: &str| {
+        http(
+            ureq::post(format!("{base}/form").as_str())
+                .set("accept", "application/json")
+                .send_string(form),
+        )
+    };
+
+    let bot = post_json("website=spam&email=b%40x.y&name=Bot");
+    assert_eq!(bot.status(), 200);
+    assert_eq!(bot.header("cache-control"), Some("no-store"));
+    let bot: Value = serde_json::from_str(&body(bot)).unwrap();
+    assert_eq!(
+        bot,
+        json!({"ok": true, "message": "Thanks!", "field_errors": {}})
+    );
+
+    let big = post_json(&format!("email=a%40b.co&message={}", "x".repeat(64 * 1024)));
+    assert_eq!(big.status(), 413);
+    let big: Value = serde_json::from_str(&body(big)).unwrap();
+    assert_eq!(
+        big,
+        json!({"ok": false, "message": "The form is too large.", "field_errors": {}})
+    );
+
+    let unset = post_json("mode=newsletter&email=a%40b.co");
+    assert_eq!(unset.status(), 503);
+    let unset: Value = serde_json::from_str(&body(unset)).unwrap();
+    assert_eq!(
+        unset,
+        json!({"ok": false, "message": "Subscriptions aren't set up yet.", "field_errors": {}})
+    );
 }

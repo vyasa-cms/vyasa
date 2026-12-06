@@ -1,5 +1,6 @@
-//! `POST /form` — the no-JavaScript handler behind `signup-form`
-//! sections.
+//! `POST /form` — the handler behind `signup-form` sections and
+//! defined forms: a confirmation page without JavaScript, JSON for the
+//! site theme's script.
 //!
 //! Same discipline as the comment form: a plain urlencoded body (the
 //! site runs `script-src 'self'`), a size cap, a honeypot that answers
@@ -101,17 +102,26 @@ fn thanks_page(site: &str, message: &str) -> Response {
 }
 
 /// Whether the request asked for JSON: `application/json` among the
-/// media types of its `Accept` header (parameters and case ignored).
-/// `*/*` alone is not a request for JSON: a browser posting the form
-/// without the script sends it.
+/// media types of its `Accept` header (case ignored), unless its weight
+/// is `q=0`, an explicit "not JSON". `*/*` alone is not a request for
+/// JSON: a browser posting the form without the script sends it.
 pub(crate) fn wants_json(headers: &HeaderMap) -> bool {
     headers
         .get_all(header::ACCEPT)
         .iter()
         .filter_map(|v| v.to_str().ok())
         .flat_map(|v| v.split(','))
-        .filter_map(|range| range.split(';').next())
-        .any(|media| media.trim().eq_ignore_ascii_case("application/json"))
+        .any(|range| {
+            let mut parts = range.split(';');
+            let media = parts.next().unwrap_or_default();
+            media.trim().eq_ignore_ascii_case("application/json")
+                && !parts.any(|param| {
+                    param.split_once('=').is_some_and(|(k, v)| {
+                        k.trim().eq_ignore_ascii_case("q")
+                            && v.trim().parse::<f32>().is_ok_and(|q| q == 0.0)
+                    })
+                })
+        })
 }
 
 /// The JSON answer of a rate-limited `POST /form` that asked for JSON.
@@ -221,9 +231,8 @@ pub async fn submit(State(state): State<AppState>, headers: HeaderMap, body: Str
         }
         return (StatusCode::PAYLOAD_TOO_LARGE, "form too large").into_response();
     }
-    let outcome = handle(&state, &body).await;
     let site = site_title(&state).await;
-    outcome.answer(json, &site)
+    handle(&state, &site, &body).await.answer(json, &site)
 }
 
 /// The site's title for the page, or "this site".
@@ -239,7 +248,7 @@ async fn site_title(state: &AppState) -> String {
 }
 
 /// Checks and stores one submission.
-async fn handle(state: &AppState, body: &str) -> Outcome {
+async fn handle(state: &AppState, site: &str, body: &str) -> Outcome {
     let fields = super::comment_form::parse_form(body);
     let get = |name: &str| {
         fields
@@ -277,7 +286,7 @@ async fn handle(state: &AppState, body: &str) -> Outcome {
     let name: String = get("name").chars().take(120).collect();
 
     if mode == "newsletter" {
-        return subscribe(state, &site_title(state).await, &email).await;
+        return subscribe(state, site, &email).await;
     }
     let form: String = {
         let f = get("form");
@@ -420,6 +429,9 @@ mod tests {
             "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
         ])));
         assert!(!wants_json(&accept(&["application/jsonp"])));
+        assert!(!wants_json(&accept(&["application/json;q=0"])));
+        assert!(!wants_json(&accept(&["text/html, application/json; Q=0.000"])));
+        assert!(wants_json(&accept(&["application/json;q=0.1"])));
     }
 
     async fn json_of(outcome: Outcome) -> (StatusCode, serde_json::Value) {
@@ -459,14 +471,22 @@ mod tests {
     }
 
     #[test]
-    fn the_page_keeps_its_old_wording() {
+    fn the_generic_refusal_keeps_its_old_wording() {
         let o = Outcome::invalid(Some("email"), "That email address doesn't look right");
         assert_eq!(
             o.page,
             "That email address doesn't look right — go back and try again."
         );
+    }
+
+    /// A defined form's refusal used to start with the internal error
+    /// label (`validation failed: Topic is required — ...`); it no longer
+    /// shows that label to the visitor.
+    #[test]
+    fn a_defined_forms_refusal_drops_the_validation_label() {
         let o = Outcome::invalid(Some("topic"), "Topic is required");
         assert_eq!(o.page, "Topic is required — go back and try again.");
+        assert!(!o.page.contains("validation failed"));
     }
 
     fn pairs(v: &[(&str, &str)]) -> Vec<(String, String)> {
