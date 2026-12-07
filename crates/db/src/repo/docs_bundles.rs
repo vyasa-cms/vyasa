@@ -373,17 +373,19 @@ impl DocsBundlesRepo {
         Ok(Activation::Activated)
     }
 
-    /// Switches a channel back to its `previous_bundle`, swapping the two.
-    /// False when the channel has no previous bundle.
+    /// Switches a channel back to its `previous_bundle`, swapping the two, and
+    /// returns the bundle it serves now; `None` when the channel has no
+    /// previous bundle (nothing changes).
     ///
     /// # Errors
-    /// [`AppError::NotFound`] for an unknown channel; [`AppError::Db`] on
-    /// failure.
-    pub async fn rollback(&self, product: &str, slug: &str) -> Result<bool, AppError> {
+    /// [`AppError::NotFound`] for an unknown channel; [`AppError::Conflict`]
+    /// when the channel is frozen (it serves its bundle and nothing else);
+    /// [`AppError::Db`] on failure.
+    pub async fn rollback(&self, product: &str, slug: &str) -> Result<Option<String>, AppError> {
         let map = |e: sqlx::Error| AppError::db(format!("docs rollback failed: {e}"));
         let mut tx = self.pool.begin().await.map_err(map)?;
-        let exists: Option<Option<String>> = sqlx::query_scalar(
-            "SELECT previous_bundle FROM docs_channels
+        let row: Option<(Option<String>, bool)> = sqlx::query_as(
+            "SELECT previous_bundle, frozen FROM docs_channels
              WHERE product = $1 AND slug = $2 FOR UPDATE",
         )
         .bind(product)
@@ -391,15 +393,20 @@ impl DocsBundlesRepo {
         .fetch_optional(&mut *tx)
         .await
         .map_err(map)?;
-        let Some(previous) = exists else {
+        let Some((previous, frozen)) = row else {
             return Err(AppError::not_found(
                 "docs channel",
                 format!("{product}/{slug}"),
             ));
         };
-        if previous.is_none() {
-            return Ok(false);
+        if frozen {
+            return Err(AppError::conflict(format!(
+                "docs channel {product}/{slug} is frozen"
+            )));
         }
+        let Some(previous) = previous else {
+            return Ok(None);
+        };
         sqlx::query(
             "UPDATE docs_channels
                  SET active_bundle = previous_bundle, previous_bundle = active_bundle
@@ -411,6 +418,6 @@ impl DocsBundlesRepo {
         .await
         .map_err(map)?;
         tx.commit().await.map_err(map)?;
-        Ok(true)
+        Ok(Some(previous))
     }
 }

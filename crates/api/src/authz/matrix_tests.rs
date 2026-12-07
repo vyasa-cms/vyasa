@@ -182,10 +182,13 @@ const BLIND_ROUTES: &[(&str, &str)] = &[
     ("/content-types/{slug}/orphans/{key}/clean-up", "POST"),
     // Docs bundles are off in the matrix (404); the handler has no check
     // of its own beyond the route's `publish_docs` (read 2026-12-06; the
-    // preview-token handler 2026-12-07; the check handler 2026-12-07).
+    // preview-token handler 2026-12-07; the check handler 2026-12-07; the
+    // activate and rollback handlers 2026-12-07).
     ("/docs/bundles", "POST"),
+    ("/docs/bundles/{bundle_id}/activate", "POST"),
     ("/docs/bundles/{bundle_id}/check", "POST"),
     ("/docs/bundles/{bundle_id}/preview-token", "POST"),
+    ("/docs/channels/{product}/{slug}/rollback", "POST"),
     ("/embeds/preview", "GET"),
     ("/forms", "POST"),
     ("/forms/submissions/read", "POST"),

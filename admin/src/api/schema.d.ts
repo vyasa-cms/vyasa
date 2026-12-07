@@ -935,6 +935,27 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/docs/bundles/{bundle_id}/activate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * `POST /api/v1/docs/bundles/{bundle_id}/activate` — serve a checked bundle on the channel of its version, creating
+         *     the channel on first use; the bundle it served is kept as last-good, and the edge cache is purged (design section
+         *     5, step 4).
+         */
+        post: operations["activate"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/docs/bundles/{bundle_id}/check": {
         parameters: {
             query?: never;
@@ -969,6 +990,26 @@ export interface paths {
          *     hour, for the check (design section 5, step 3). Only a bundle whose HTML passed verify has a preview.
          */
         post: operations["preview_token"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/docs/channels/{product}/{slug}/rollback": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * `POST /api/v1/docs/channels/{product}/{slug}/rollback` — switch a channel back to its previous bundle and purge
+         *     the edge cache (design section 5, step 6).
+         */
+        post: operations["rollback"];
         delete?: never;
         options?: never;
         head?: never;
@@ -3932,6 +3973,29 @@ export interface components {
             timezone?: string | null;
             username?: string | null;
         };
+        /** @description Channel settings an activation may change; all optional (a new channel takes the bundle's label and position 0). */
+        ActivateBody: {
+            /** @description The version switcher's label. */
+            label?: string | null;
+            /** @description Make the channel its product's latest, where `/docs/<product>` goes. */
+            latest?: boolean;
+            /**
+             * Format: int32
+             * @description The switcher position (ascending).
+             */
+            position?: number | null;
+        };
+        /** @description What an activation did. */
+        ActivateReport: {
+            /** @description False when the channel already served the bundle: nothing changed. */
+            activated: boolean;
+            /** @description The bundle id. */
+            bundle_id: string;
+            /** @description The product. */
+            product: string;
+            /** @description The channel, the bundle's version slug. */
+            slug: string;
+        };
         /** @description One settings field. */
         AdminField: {
             /** @description Default value, as JSON. */
@@ -5729,6 +5793,17 @@ export interface components {
              * @description How many users hold the role.
              */
             users: number;
+        };
+        /** @description What a rollback did. */
+        RollbackReport: {
+            /** @description The bundle the channel serves now (its last-good). */
+            active_bundle: string;
+            /** @description The bundle it served before, kept as the roll-forward target. */
+            previous_bundle?: string | null;
+            /** @description The product. */
+            product: string;
+            /** @description The channel. */
+            slug: string;
         };
         /** @description Request for saving a working copy. */
         SaveRevisionRequest: {
@@ -8294,6 +8369,61 @@ export interface operations {
             };
         };
     };
+    activate: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The bundle id, 64 hex digits */
+                bundle_id: string;
+            };
+            cookie?: never;
+        };
+        /** @description Optional channel settings */
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ActivateBody"];
+            };
+        };
+        responses: {
+            /** @description The channel serves the bundle */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ActivateReport"];
+                };
+            };
+            /** @description Missing publish_docs */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Docs bundles are off, or no bundle has that id */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Not checked, still being unpacked, or the channel is frozen */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+        };
+    };
     check: {
         parameters: {
             query?: {
@@ -8379,6 +8509,58 @@ export interface operations {
             };
             /** @description Docs bundles are off, or no previewable bundle has that id */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+        };
+    };
+    rollback: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The product */
+                product: string;
+                /** @description The channel slug */
+                slug: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The channel serves its previous bundle */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RollbackReport"];
+                };
+            };
+            /** @description Missing publish_docs */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Docs bundles are off, or no such channel */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description No previous bundle, the channel is frozen, or the previous bundle is still being unpacked */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };

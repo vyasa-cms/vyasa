@@ -131,6 +131,7 @@ async fn activate(
             position: Some(position),
             latest,
         },
+        vyasa_db::repo::ActivationGate::Force,
     )
     .await
     .expect("activates");

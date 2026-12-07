@@ -24,6 +24,7 @@ mod cdn;
 mod client_ip;
 mod comment_notifier;
 mod content_queries;
+mod docs_activate;
 mod docs_check;
 mod docs_import;
 #[cfg(test)]
@@ -366,6 +367,12 @@ enum DocsCommand {
         #[arg(long)]
         latest: bool,
     },
+    /// Switch a channel back to its previous bundle (last-good), unpacking it
+    /// on this node first, and purge the edge cache.
+    Rollback {
+        /// The channel, `<product>/<slug>`.
+        channel: String,
+    },
     /// Fetch a bundle from its release URL (below a `VYASA_DOCS_RELEASE_PREFIXES`
     /// prefix), check its sha256, store it and record it as `uploaded`.
     Import {
@@ -700,7 +707,52 @@ async fn cmd_docs(config: &VyasaConfig, command: DocsCommand) -> ExitCode {
             )
             .await
         }
+        DocsCommand::Rollback { channel } => cmd_docs_rollback(config, &channel).await,
         DocsCommand::Import { url, sha256 } => cmd_docs_import(config, &url, &sha256).await,
+    }
+}
+
+/// `vyasa docs rollback <product>/<slug>`.
+async fn cmd_docs_rollback(config: &VyasaConfig, channel: &str) -> ExitCode {
+    let Some((product, slug)) = channel.split_once('/') else {
+        eprintln!("vyasa docs rollback: the channel is <product>/<slug>, got {channel:?}");
+        return ExitCode::FAILURE;
+    };
+    let pg_pool = match pool(config).await {
+        Ok(pg_pool) => pg_pool,
+        Err(err) => {
+            eprintln!("vyasa docs rollback: database unavailable: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let state = AppState::new(config.clone(), pg_pool);
+    let Some(docs) = state.docs_bundles.as_ref() else {
+        eprintln!("vyasa docs rollback: docs bundles are off (set docs_bundles = true)");
+        return ExitCode::FAILURE;
+    };
+    // The object storage chosen in the admin, where the previous bundle is kept.
+    media_storage::apply_saved(&state).await;
+    match docs_activate::rollback(
+        docs,
+        state.media_storage.as_ref(),
+        state.cdn.as_ref(),
+        product,
+        slug,
+    )
+    .await
+    {
+        Ok(done) => {
+            println!(
+                "vyasa docs rollback: {product}/{slug} serves {} (was {})",
+                done.active_bundle,
+                done.previous_bundle.as_deref().unwrap_or("-")
+            );
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("vyasa docs rollback: {err}");
+            ExitCode::FAILURE
+        }
     }
 }
 
@@ -795,8 +847,17 @@ async fn cmd_docs_activate(
         position,
         latest,
     };
-    match vyasa_core::docs_bundles::activate_unpacked(&repo, &cache, &req).await {
+    match vyasa_core::docs_bundles::activate_unpacked(
+        &repo,
+        &cache,
+        &req,
+        vyasa_db::repo::ActivationGate::Force,
+    )
+    .await
+    {
         Ok(vyasa_db::repo::Activation::Activated) => {
+            // As the API's activation does: an edge copy would outlive the switch.
+            cdn::from_config(config).purge_all().await;
             println!("vyasa docs activate: {product}/{slug} serves {bundle_id}");
             ExitCode::SUCCESS
         }

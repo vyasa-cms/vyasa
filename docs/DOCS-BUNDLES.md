@@ -109,8 +109,9 @@ refused URL, hash or manifest, `413` past the size limit, `502` when the release
 
 With `docs_bundles = true` (`VYASA_DOCS_BUNDLES=true`) Vyasa serves `/docs/<product>/<slug>/…` from the bundle the
 channel `<product>/<slug>` points at, unpacked under `docs_cache_dir` as `<bundle_id>/`. A path with no channel, an
-inactive one, or a bundle not unpacked yet falls through to the site's own handler. Until the import job lands, a
-bundle unpacked on the node is put live with
+inactive one, or a bundle not unpacked yet falls through to the site's own handler. The API puts a checked bundle
+live (see [Activate and roll back](#activate-and-roll-back)); an operator can serve a bundle unpacked on the node
+without the check with
 
 ```sh
 vyasa docs activate engine/0-3 <bundle_id> --latest
@@ -192,6 +193,34 @@ crawl, the page count and total size must be within 10% of the bundle the channe
 outside that answers `409` and stays `verified`, so it can be checked again with `?force=true` once the change is
 meant. A bundle that is not `verified` answers `409` (`checked` or `active` answers `200` with `"ran": false`). It
 takes `publish_docs`. The check runs in the request, so a large bundle takes a few seconds.
+
+### Activate and roll back
+
+A checked bundle goes live on the channel of its own version (`<product>/<version_slug>`; its pages link there):
+
+```sh
+curl -X POST "https://<site>/api/v1/docs/bundles/<bundle_id>/activate" -H "Authorization: Bearer <key>" \
+  -H "Content-Type: application/json" -d '{"latest": true}'
+# {"bundle_id": "…", "product": "engine", "slug": "0-3", "activated": true}
+```
+
+The body is optional (`label`, `position`, `latest`, as for `vyasa docs activate`); the first activation creates the
+channel. Only a `checked` bundle, or an `active` one (the roll-forward after a rollback), is served: any other state
+answers `409`, as do a frozen channel and a bundle still being unpacked on this node (it is unpacked first, so a
+channel never points at a bundle the node cannot serve). `"activated": false` means the channel already served it.
+The bundle the channel served becomes its previous bundle, the last-good one.
+
+```sh
+curl -X POST "https://<site>/api/v1/docs/channels/engine/0-3/rollback" -H "Authorization: Bearer <key>"
+# {"product": "engine", "slug": "0-3", "active_bundle": "<last-good>", "previous_bundle": "<the one rolled away from>"}
+vyasa docs rollback engine/0-3
+```
+
+A rollback swaps the channel's active and previous bundles in one transaction, so a second rollback is the
+roll-forward. A channel with no previous bundle, or a frozen one, answers `409`. Both routes take `publish_docs`, are
+recorded in the audit log (`docs.activate`, `docs.rollback`), and purge the whole edge cache when the channel
+changed (`vyasa docs activate` and `vyasa docs rollback` too): every version's switcher links the others, and not
+every CDN plan purges by prefix. The render cache follows the channels by itself.
 
 ### Status
 

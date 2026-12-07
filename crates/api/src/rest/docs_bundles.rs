@@ -1,6 +1,9 @@
 //! `POST /api/v1/docs/bundles`: import a versioned docs bundle from its release URL (docs bundles stage 2b), and
 //! `POST /api/v1/docs/bundles/{bundle_id}/preview-token`: a short-lived token for its preview, and
-//! `POST /api/v1/docs/bundles/{bundle_id}/check`: the check that lets a channel serve it ([`crate::docs_check`]).
+//! `POST /api/v1/docs/bundles/{bundle_id}/check`: the check that lets a channel serve it ([`crate::docs_check`]),
+//! `POST /api/v1/docs/bundles/{bundle_id}/activate`: put a checked bundle live on its version's channel, and
+//! `POST /api/v1/docs/channels/{product}/{slug}/rollback`: switch a channel back to its previous bundle
+//! ([`crate::docs_activate`]).
 //!
 //! The same import as `vyasa docs import` ([`crate::docs_import::import_url`]): the URL must be below a configured
 //! release prefix, the archive must hash to the given sha256, and the bundle is stored and recorded as `uploaded`.
@@ -14,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use vyasa_common::AppError;
 
 use crate::error::{ApiErrorBody, ApiResult};
+use crate::middleware::Principal;
 use crate::state::AppState;
 
 /// What to import.
@@ -202,5 +206,141 @@ pub async fn check(
         links: report.crawl.links,
         problems: report.crawl.problems,
         problem_count: report.crawl.problem_count,
+    }))
+}
+
+/// Channel settings an activation may change; all optional (a new channel takes the bundle's label and position 0).
+#[derive(Debug, Default, Deserialize, utoipa::ToSchema)]
+pub struct ActivateBody {
+    /// The version switcher's label.
+    #[serde(default)]
+    pub label: Option<String>,
+    /// The switcher position (ascending).
+    #[serde(default)]
+    pub position: Option<i32>,
+    /// Make the channel its product's latest, where `/docs/<product>` goes.
+    #[serde(default)]
+    pub latest: bool,
+}
+
+/// What an activation did.
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub struct ActivateReport {
+    /// The bundle id.
+    pub bundle_id: String,
+    /// The product.
+    pub product: String,
+    /// The channel, the bundle's version slug.
+    pub slug: String,
+    /// False when the channel already served the bundle: nothing changed.
+    pub activated: bool,
+}
+
+/// `POST /api/v1/docs/bundles/{bundle_id}/activate` — serve a checked bundle on the channel of its version, creating
+/// the channel on first use; the bundle it served is kept as last-good, and the edge cache is purged (design section
+/// 5, step 4).
+#[utoipa::path(post, path = "/api/v1/docs/bundles/{bundle_id}/activate", tag = "docs",
+    params(("bundle_id" = String, Path, description = "The bundle id, 64 hex digits")),
+    request_body(content = ActivateBody, description = "Optional channel settings"),
+    security(("session_cookie" = []), ("api_key" = [])),
+    responses((status = 200, description = "The channel serves the bundle", body = ActivateReport),
+              (status = 403, description = "Missing publish_docs", body = ApiErrorBody),
+              (status = 404, description = "Docs bundles are off, or no bundle has that id", body = ApiErrorBody),
+              (status = 409, description = "Not checked, still being unpacked, or the channel is frozen", body = ApiErrorBody)))]
+pub async fn activate(
+    State(state): State<AppState>,
+    principal: Principal,
+    Path(bundle_id): Path<String>,
+    body: Option<Json<ActivateBody>>,
+) -> ApiResult<Json<ActivateReport>> {
+    let Some(docs) = &state.docs_bundles else {
+        return Err(AppError::not_found("docs bundles", "(off: VYASA_DOCS_BUNDLES)").into());
+    };
+    if !vyasa_core::docs_bundles::is_bundle_id(&bundle_id) {
+        return Err(AppError::not_found("docs bundle", bundle_id).into());
+    }
+    let body = body.map(|Json(b)| b).unwrap_or_default();
+    let settings = crate::docs_activate::Settings {
+        label: body.label,
+        position: body.position,
+        latest: body.latest,
+    };
+    let done = crate::docs_activate::activate(
+        docs,
+        state.media_storage.as_ref(),
+        state.cdn.as_ref(),
+        &bundle_id,
+        &settings,
+    )
+    .await?;
+    let activated = done.activation == vyasa_db::repo::Activation::Activated;
+    if activated {
+        crate::audit::record(
+            &state,
+            principal.user(),
+            "docs.activate",
+            format!("docs:{}/{}", done.product, done.slug),
+            serde_json::json!({ "bundle_id": bundle_id }),
+        );
+    }
+    Ok(Json(ActivateReport {
+        bundle_id,
+        product: done.product,
+        slug: done.slug,
+        activated,
+    }))
+}
+
+/// What a rollback did.
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub struct RollbackReport {
+    /// The product.
+    pub product: String,
+    /// The channel.
+    pub slug: String,
+    /// The bundle the channel serves now (its last-good).
+    pub active_bundle: String,
+    /// The bundle it served before, kept as the roll-forward target.
+    pub previous_bundle: Option<String>,
+}
+
+/// `POST /api/v1/docs/channels/{product}/{slug}/rollback` — switch a channel back to its previous bundle and purge
+/// the edge cache (design section 5, step 6).
+#[utoipa::path(post, path = "/api/v1/docs/channels/{product}/{slug}/rollback", tag = "docs",
+    params(("product" = String, Path, description = "The product"),
+           ("slug" = String, Path, description = "The channel slug")),
+    security(("session_cookie" = []), ("api_key" = [])),
+    responses((status = 200, description = "The channel serves its previous bundle", body = RollbackReport),
+              (status = 403, description = "Missing publish_docs", body = ApiErrorBody),
+              (status = 404, description = "Docs bundles are off, or no such channel", body = ApiErrorBody),
+              (status = 409, description = "No previous bundle, the channel is frozen, or the previous bundle is still being unpacked", body = ApiErrorBody)))]
+pub async fn rollback(
+    State(state): State<AppState>,
+    principal: Principal,
+    Path((product, slug)): Path<(String, String)>,
+) -> ApiResult<Json<RollbackReport>> {
+    let Some(docs) = &state.docs_bundles else {
+        return Err(AppError::not_found("docs bundles", "(off: VYASA_DOCS_BUNDLES)").into());
+    };
+    let done = crate::docs_activate::rollback(
+        docs,
+        state.media_storage.as_ref(),
+        state.cdn.as_ref(),
+        &product,
+        &slug,
+    )
+    .await?;
+    crate::audit::record(
+        &state,
+        principal.user(),
+        "docs.rollback",
+        format!("docs:{product}/{slug}"),
+        serde_json::json!({ "bundle_id": done.active_bundle, "from": done.previous_bundle }),
+    );
+    Ok(Json(RollbackReport {
+        product,
+        slug,
+        active_bundle: done.active_bundle,
+        previous_bundle: done.previous_bundle,
     }))
 }

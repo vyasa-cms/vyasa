@@ -1,5 +1,6 @@
 //! `vyasa docs activate` against a database: an unpacked bundle is recorded, its channel created on first use,
-//! a second bundle keeps the first as last-good, and a frozen channel refuses before it changes.
+//! a second bundle keeps the first as last-good, and a frozen channel refuses before it changes; under the API's
+//! gate only a recorded bundle that passed the check is served, and nothing is created for one that did not.
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use std::path::Path;
@@ -8,7 +9,8 @@ use serde_json::json;
 use vyasa_common::AppError;
 use vyasa_core::docs_bundles::manifest::{bundle_id_of, FORMAT};
 use vyasa_core::docs_bundles::{activate_unpacked, ActivateRequest, Cache};
-use vyasa_db::repo::{Activation, DocsBundlesRepo};
+use vyasa_db::repo::ActivationGate::{Checked, Force};
+use vyasa_db::repo::{Activation, DocsBundlesRepo, NewDocsBundle};
 use vyasa_testkit::TestDb;
 
 /// Writes an unpacked `engine/0-3` bundle (one root page) into `dir` and returns its id.
@@ -54,7 +56,7 @@ async fn activate_records_creates_and_keeps_last_good() {
     let b = unpacked(dir.path(), "bbb");
 
     assert_eq!(
-        activate_unpacked(&repo, &cache, &req(&a, true))
+        activate_unpacked(&repo, &cache, &req(&a, true), Force)
             .await
             .unwrap(),
         Activation::Activated
@@ -68,13 +70,13 @@ async fn activate_records_creates_and_keeps_last_good() {
     assert_eq!(c.active_bundle.as_deref(), Some(a.as_str()));
 
     assert_eq!(
-        activate_unpacked(&repo, &cache, &req(&a, false))
+        activate_unpacked(&repo, &cache, &req(&a, false), Force)
             .await
             .unwrap(),
         Activation::Unchanged
     );
     // An existing channel keeps its latest mark when the flag is not given.
-    activate_unpacked(&repo, &cache, &req(&b, false))
+    activate_unpacked(&repo, &cache, &req(&b, false), Force)
         .await
         .unwrap();
     let (_, channels) = repo.channels_at_version().await.unwrap();
@@ -91,14 +93,14 @@ async fn a_frozen_channel_refuses_without_changing() {
     let cache = Cache::new(dir.path());
     let a = unpacked(dir.path(), "aaa");
     let b = unpacked(dir.path(), "bbb");
-    activate_unpacked(&repo, &cache, &req(&a, false))
+    activate_unpacked(&repo, &cache, &req(&a, false), Force)
         .await
         .unwrap();
     assert!(repo.set_frozen("engine", "0-3", true).await.unwrap());
 
     let mut relabel = req(&b, true);
     relabel.label = Some("new");
-    let err = activate_unpacked(&repo, &cache, &relabel)
+    let err = activate_unpacked(&repo, &cache, &relabel, Force)
         .await
         .expect_err("frozen");
     assert!(matches!(err, AppError::Conflict { .. }), "{err}");
@@ -108,9 +110,62 @@ async fn a_frozen_channel_refuses_without_changing() {
     assert_eq!(c.active_bundle.as_deref(), Some(a.as_str()));
     // Re-activating what it already serves is not a change.
     assert_eq!(
-        activate_unpacked(&repo, &cache, &req(&a, false))
+        activate_unpacked(&repo, &cache, &req(&a, false), Force)
             .await
             .unwrap(),
         Activation::Unchanged
     );
+}
+
+#[tokio::test]
+async fn the_checked_gate_serves_only_a_checked_bundle_and_creates_nothing_before() {
+    let db = TestDb::new().await;
+    let repo = DocsBundlesRepo::new(db.pool().clone());
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = Cache::new(dir.path());
+    let a = unpacked(dir.path(), "aaa");
+
+    let err = activate_unpacked(&repo, &cache, &req(&a, true), Checked)
+        .await
+        .expect_err("not recorded");
+    assert!(err.to_string().contains("not recorded"), "{err}");
+    assert!(repo.bundle(&a).await.unwrap().is_none(), "nothing recorded");
+    for state in ["uploaded", "verified"] {
+        sqlx::query("DELETE FROM docs_bundles")
+            .execute(db.pool())
+            .await
+            .unwrap();
+        repo.insert_bundle(&NewDocsBundle {
+            bundle_id: &a,
+            product: "engine",
+            version: "0.3",
+            source_commit: "aaa",
+            page_count: 1,
+            bytes: 11,
+            state,
+        })
+        .await
+        .unwrap();
+        let err = activate_unpacked(&repo, &cache, &req(&a, true), Checked)
+            .await
+            .expect_err("not checked");
+        assert!(err.to_string().contains("must pass the check"), "{err}");
+    }
+    let (_, channels) = repo.channels_at_version().await.unwrap();
+    assert!(
+        channels.is_empty(),
+        "no channel created for a refused bundle"
+    );
+
+    sqlx::query("UPDATE docs_bundles SET state = 'checked'")
+        .execute(db.pool())
+        .await
+        .unwrap();
+    assert_eq!(
+        activate_unpacked(&repo, &cache, &req(&a, true), Checked)
+            .await
+            .unwrap(),
+        Activation::Activated
+    );
+    assert_eq!(repo.bundle(&a).await.unwrap().unwrap().state, "active");
 }

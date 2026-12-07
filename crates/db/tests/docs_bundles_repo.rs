@@ -65,7 +65,10 @@ async fn activation_keeps_last_good_and_rollback_swaps_back() {
     assert_eq!(rows[0].previous_bundle.as_deref(), Some(a.as_str()));
     assert_eq!(repo.bundle(&b).await.unwrap().unwrap().state, "active");
 
-    assert!(repo.rollback("engine", "0-3").await.unwrap());
+    assert_eq!(
+        repo.rollback("engine", "0-3").await.unwrap().as_deref(),
+        Some(a.as_str())
+    );
     let (version, rows) = repo.channels_at_version().await.unwrap();
     assert_eq!(rows[0].active_bundle.as_deref(), Some(a.as_str()));
     assert_eq!(rows[0].previous_bundle.as_deref(), Some(b.as_str()));
@@ -112,9 +115,22 @@ async fn activation_refuses_frozen_foreign_and_failed_bundles() {
         Err(AppError::Conflict { .. })
     ));
     assert!(
-        !repo.rollback("engine", "0-2").await.unwrap(),
+        matches!(
+            repo.rollback("engine", "0-2").await,
+            Err(AppError::Conflict { .. })
+        ),
+        "a frozen channel is not rolled back"
+    );
+    assert!(repo.set_frozen("engine", "0-2", false).await.unwrap());
+    assert_eq!(
+        repo.rollback("engine", "0-2").await.unwrap(),
+        None,
         "no previous bundle"
     );
+    assert!(matches!(
+        repo.rollback("engine", "nope").await,
+        Err(AppError::NotFound { .. })
+    ));
     assert!(!repo.set_frozen("engine", "nope", true).await.unwrap());
     db.pool().close().await;
 }
@@ -227,7 +243,7 @@ async fn the_checked_gate_serves_only_checked_or_once_active_bundles() {
         Err(AppError::Validation { .. })
     ));
     // After a rollback the once-active bundle may be served again.
-    assert!(repo.rollback("engine", "0-3").await.unwrap());
+    assert!(repo.rollback("engine", "0-3").await.unwrap().is_some());
     assert_eq!(
         repo.activate("engine", "0-3", &verified, ActivationGate::Checked)
             .await

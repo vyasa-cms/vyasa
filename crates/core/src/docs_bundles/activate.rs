@@ -1,8 +1,11 @@
-//! `vyasa docs activate`: point a channel at a bundle already unpacked in this node's cache (docs bundles stage 2a).
+//! Point a channel at a bundle already unpacked in this node's cache: `vyasa docs activate` (docs bundles stage 2a)
+//! and the API's activate route (stage 2b).
 //!
-//! Stage 2a has no import or verify job yet, so a bundle reaches the cache by [`super::warm::ensure`] or by an
-//! operator unpacking it; this records it (state `verified`: the unpack checked every file), creates the channel when
-//! it does not exist, and activates it in one transaction ([`DocsBundlesRepo::activate`]). The channel slug must be
+//! With [`ActivationGate::Force`] (the CLI) a bundle that reached the cache by [`super::warm::ensure`] or by an
+//! operator unpacking it is recorded (state `verified`: the unpack checked every file) when the site does not hold
+//! it yet; with [`ActivationGate::Checked`] (the API) it must already be recorded and have passed the check. Either
+//! way the channel is created when it does not exist, and the bundle is activated in one transaction
+//! ([`DocsBundlesRepo::activate`]). The channel slug must be
 //! the bundle's `version_slug`: the pages link to `/docs/<product>/<version_slug>/…`, so another slug would break
 //! every internal link.
 
@@ -70,31 +73,47 @@ pub fn check_unpacked(cache: &Cache, req: &ActivateRequest<'_>) -> Result<Arc<In
     cache.index(req.bundle_id)
 }
 
-/// Records the unpacked bundle, creates or updates the channel, and activates the bundle on it.
+/// Records the unpacked bundle (with [`ActivationGate::Force`] only), creates or updates the channel, and activates
+/// the bundle on it under `gate`.
 ///
 /// # Errors
-/// The errors of [`check_unpacked`] and of [`DocsBundlesRepo::activate`] (a frozen channel is a conflict).
+/// The errors of [`check_unpacked`] and of [`DocsBundlesRepo::activate`] (a frozen channel is a conflict; a bundle
+/// `gate` does not accept is a validation error, and so, under [`ActivationGate::Checked`], is one the site does
+/// not hold).
 pub async fn activate_unpacked(
     repo: &DocsBundlesRepo,
     cache: &Cache,
     req: &ActivateRequest<'_>,
+    gate: ActivationGate,
 ) -> Result<Activation, AppError> {
     let index = check_unpacked(cache, req)?;
     let m = &index.manifest;
-    let count = |n: u64, what: &str| {
-        i64::try_from(n)
-            .map_err(|_| AppError::validation(format!("bundle {what} {n} is too large")))
-    };
-    repo.insert_bundle(&NewDocsBundle {
-        bundle_id: req.bundle_id,
-        product: &m.product,
-        version: &m.version,
-        source_commit: &m.source.commit,
-        page_count: count(m.page_count, "page count")?,
-        bytes: count(m.total_bytes, "size")?,
-        state: "verified",
-    })
-    .await?;
+    if gate == ActivationGate::Force {
+        let count = |n: u64, what: &str| {
+            i64::try_from(n)
+                .map_err(|_| AppError::validation(format!("bundle {what} {n} is too large")))
+        };
+        repo.insert_bundle(&NewDocsBundle {
+            bundle_id: req.bundle_id,
+            product: &m.product,
+            version: &m.version,
+            source_commit: &m.source.commit,
+            page_count: count(m.page_count, "page count")?,
+            bytes: count(m.total_bytes, "size")?,
+            state: "verified",
+        })
+        .await?;
+    } else {
+        // Refuse before the channel is created or relabelled.
+        let state = repo.bundle(req.bundle_id).await?.map(|b| b.state);
+        if !matches!(state.as_deref(), Some("checked" | "active")) {
+            return Err(AppError::validation(format!(
+                "bundle {} is {}; it must pass the check before it is served",
+                req.bundle_id,
+                state.as_deref().unwrap_or("not recorded")
+            )));
+        }
+    }
     let (_, channels) = repo.channels_at_version().await?;
     let existing = channels
         .iter()
@@ -135,7 +154,7 @@ pub async fn activate_unpacked(
         }
         Some(_) => {}
     }
-    repo.activate(req.product, req.slug, req.bundle_id, ActivationGate::Force)
+    repo.activate(req.product, req.slug, req.bundle_id, gate)
         .await
 }
 

@@ -106,6 +106,8 @@ use crate::rest::UserResponse;
         crate::rest::docs_bundles::import,
         crate::rest::docs_bundles::preview_token,
         crate::rest::docs_bundles::check,
+        crate::rest::docs_bundles::activate,
+        crate::rest::docs_bundles::rollback,
         crate::rest::menus::update_item,
         crate::rest::options::put_many,
         crate::rest::plugins::install,
@@ -414,6 +416,9 @@ use crate::rest::UserResponse;
             crate::rest::docs_bundles::ImportedBundle,
             crate::rest::docs_bundles::PreviewToken,
             crate::rest::docs_bundles::CheckReport,
+            crate::rest::docs_bundles::ActivateBody,
+            crate::rest::docs_bundles::ActivateReport,
+            crate::rest::docs_bundles::RollbackReport,
         )
     ),
     tags(
