@@ -27,6 +27,7 @@ mod content_queries;
 mod docs_activate;
 mod docs_check;
 mod docs_import;
+mod docs_probe;
 #[cfg(test)]
 mod docs_sync_tests;
 #[cfg(test)]

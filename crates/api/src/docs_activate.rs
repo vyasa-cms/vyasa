@@ -9,15 +9,23 @@
 //! purge the edge cache: the render cache follows the channels' counter by itself, but an edge copy of a docs page
 //! (and of every other version's page, whose switcher lists this one) would outlive the switch until its TTL. A purge
 //! by prefix is not on every CDN plan, so the whole edge is purged; a failed purge is logged, never an error.
+//!
+//! [`probe_after`] follows an API activation: the live channel is probed ([`crate::docs_probe`]) and switched back to
+//! its previous bundle when the probe fails, only while it still serves the probed bundle.
 
 use std::sync::Arc;
 
+use std::future::Future;
+
+use axum::http::StatusCode;
 use vyasa_common::AppError;
 use vyasa_core::docs_bundles::{activate_unpacked, warm, ActivateRequest};
 use vyasa_core::media::storage::StorageBackend;
 use vyasa_db::repo::{Activation, ActivationGate};
 
 use crate::cdn::Purger;
+use crate::docs_probe::{self, Ask, Probe};
+use crate::metrics::Metrics;
 use crate::public::docs_bundles::DocsBundles;
 
 /// The channel settings an activation may change (a new channel takes the bundle's label and position 0).
@@ -94,6 +102,76 @@ pub async fn activate(
     })
 }
 
+/// What followed the post-activation probe ([`crate::docs_probe`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AfterProbe {
+    /// The channel serves the bundle.
+    Passed(Probe),
+    /// The probe failed and the channel serves its previous bundle again, `to`.
+    RolledBack {
+        /// What the probe found.
+        probe: Probe,
+        /// The bundle the channel serves now.
+        to: String,
+    },
+    /// The probe failed and the channel could not be switched back (`reason`): it has no previous bundle, it was
+    /// frozen, or another activation came after this one.
+    Kept {
+        /// What the probe found.
+        probe: Probe,
+        /// Why the channel was not switched back.
+        reason: String,
+    },
+}
+
+/// Probes the channel [`activate`] just switched to `bundle_id`, and switches it back when the probe fails: the
+/// previous bundle, unpacked here first, and only while the channel still serves `bundle_id`. A failure counts
+/// `vyasa_docs_probe_failures_total` and logs at error level. A probe that cannot read the bundle fails.
+pub async fn probe_after<G, F>(
+    docs: &Arc<DocsBundles>,
+    storage: &dyn StorageBackend,
+    cdn: &dyn Purger,
+    metrics: &Metrics,
+    done: &Activated,
+    bundle_id: &str,
+    get: G,
+) -> AfterProbe
+where
+    G: Fn(Ask) -> F,
+    F: Future<Output = (StatusCode, Vec<u8>)>,
+{
+    let (product, slug) = (done.product.as_str(), done.slug.as_str());
+    let channel = format!("{product}/{slug}");
+    let probe = match docs_probe::probe(docs, product, slug, bundle_id, get).await {
+        Ok(probe) if probe.passed() => return AfterProbe::Passed(probe),
+        Ok(probe) => probe,
+        Err(e) => Probe {
+            problems: vec![format!("the probe could not run: {e}")],
+            ..Probe::default()
+        },
+    };
+    metrics.inc_docs_probe_failure();
+    let back = rollback_from(docs, storage, cdn, product, slug, Some(bundle_id)).await;
+    match back {
+        Ok(back) => {
+            tracing::error!(channel = %channel, bundle_id = %bundle_id, to = %back.active_bundle,
+                problems = ?probe.problems, "docs post-activation probe failed; the channel was switched back");
+            AfterProbe::RolledBack {
+                probe,
+                to: back.active_bundle,
+            }
+        }
+        Err(e) => {
+            tracing::error!(channel = %channel, bundle_id = %bundle_id, error = %e,
+                problems = ?probe.problems, "docs post-activation probe failed; the channel still serves the bundle");
+            AfterProbe::Kept {
+                probe,
+                reason: e.to_string(),
+            }
+        }
+    }
+}
+
 /// What a rollback did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RolledBack {
@@ -116,6 +194,18 @@ pub async fn rollback(
     product: &str,
     slug: &str,
 ) -> Result<RolledBack, AppError> {
+    rollback_from(docs, storage, cdn, product, slug, None).await
+}
+
+/// [`rollback`], only while the channel serves `from` when it is given.
+async fn rollback_from(
+    docs: &Arc<DocsBundles>,
+    storage: &dyn StorageBackend,
+    cdn: &dyn Purger,
+    product: &str,
+    slug: &str,
+    from: Option<&str>,
+) -> Result<RolledBack, AppError> {
     let (_, channels) = docs.repo.channels_at_version().await?;
     let channel = channels
         .into_iter()
@@ -133,7 +223,7 @@ pub async fn rollback(
     };
     unpacked_here(docs, storage, &previous).await?;
     // The repo decides under the channel's row lock; the read above only chose what to unpack.
-    let Some(now) = docs.repo.rollback(product, slug).await? else {
+    let Some(now) = docs.repo.rollback_from(product, slug, from).await? else {
         return Err(AppError::conflict(format!(
             "docs channel {product}/{slug} has no previous bundle to go back to"
         )));
@@ -349,5 +439,130 @@ mod tests {
             Some(b.as_str())
         );
         assert_eq!(cdn.count(), 2, "only the two activations purged");
+    }
+
+    /// Answers every live address as a healthy channel does; a page under `broken` answers `status`.
+    fn answer(
+        broken: &'static str,
+        status: StatusCode,
+    ) -> impl Fn(Ask) -> std::future::Ready<(StatusCode, Vec<u8>)> {
+        move |ask| {
+            std::future::ready(match ask {
+                Ask::Page(p) if p == broken => (status, Vec::new()),
+                Ask::Page(_) => (StatusCode::OK, Vec::new()),
+                Ask::Search(_) => (StatusCode::OK, br#"{"results":[{"url":"/"}]}"#.to_vec()),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_probe_switches_back_and_counts_once() {
+        let site = site().await;
+        let cdn = Recorder::default();
+        let metrics = Metrics::new();
+        let a = checked(&site, "first").await;
+        let b = checked(&site, "second").await;
+        let first = activate(&site.docs, &site.storage, &cdn, &a, &latest())
+            .await
+            .expect("first");
+        let after = probe_after(
+            &site.docs,
+            &site.storage,
+            &cdn,
+            &metrics,
+            &first,
+            &a,
+            answer("-", StatusCode::OK),
+        )
+        .await;
+        let AfterProbe::Passed(probe) = after else {
+            panic!("passes: {after:?}");
+        };
+        assert_eq!((probe.pages, probe.search), (1, true));
+        assert_eq!(metrics.docs_probe_failures(), 0);
+
+        let second = activate(&site.docs, &site.storage, &cdn, &b, &Settings::default())
+            .await
+            .expect("second");
+        let after = probe_after(
+            &site.docs,
+            &site.storage,
+            &cdn,
+            &metrics,
+            &second,
+            &b,
+            answer("", StatusCode::INTERNAL_SERVER_ERROR),
+        )
+        .await;
+        let AfterProbe::RolledBack { probe, to } = after else {
+            panic!("rolls back: {after:?}");
+        };
+        assert_eq!(to, a);
+        assert_eq!(
+            probe.problems,
+            vec!["/docs/engine/0-3 answered 500".to_owned()]
+        );
+        assert_eq!(metrics.docs_probe_failures(), 1);
+        let c = channel(&site).await;
+        assert_eq!(c.active_bundle.as_deref(), Some(a.as_str()));
+        assert_eq!(c.previous_bundle.as_deref(), Some(b.as_str()));
+        assert_eq!(cdn.count(), 3, "two switches and the switch back");
+    }
+
+    #[tokio::test]
+    async fn a_failed_probe_keeps_a_first_bundle_and_never_undoes_a_later_one() {
+        let site = site().await;
+        let cdn = Recorder::default();
+        let metrics = Metrics::new();
+        let a = checked(&site, "first").await;
+        let b = checked(&site, "second").await;
+        let first = activate(&site.docs, &site.storage, &cdn, &a, &latest())
+            .await
+            .expect("first");
+        let after = probe_after(
+            &site.docs,
+            &site.storage,
+            &cdn,
+            &metrics,
+            &first,
+            &a,
+            answer("", StatusCode::NOT_FOUND),
+        )
+        .await;
+        let AfterProbe::Kept { reason, .. } = after else {
+            panic!("kept: {after:?}");
+        };
+        assert!(reason.contains("no previous bundle"), "{reason}");
+
+        // The probe of `a` ends after `b` went live: the channel stays on `b`, and the probe finds it.
+        activate(&site.docs, &site.storage, &cdn, &b, &Settings::default())
+            .await
+            .expect("second");
+        let after = probe_after(
+            &site.docs,
+            &site.storage,
+            &cdn,
+            &metrics,
+            &first,
+            &a,
+            answer("-", StatusCode::OK),
+        )
+        .await;
+        let AfterProbe::Kept { probe, reason } = after else {
+            panic!("kept: {after:?}");
+        };
+        assert!(
+            probe.problems[0].contains(&format!("is served from bundle {b}")),
+            "{probe:?}"
+        );
+        assert!(
+            reason.contains(&format!("no longer serves {a}")),
+            "{reason}"
+        );
+        assert_eq!(
+            channel(&site).await.active_bundle.as_deref(),
+            Some(b.as_str())
+        );
+        assert_eq!(metrics.docs_probe_failures(), 2);
     }
 }

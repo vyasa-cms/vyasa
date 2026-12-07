@@ -382,10 +382,26 @@ impl DocsBundlesRepo {
     /// when the channel is frozen (it serves its bundle and nothing else);
     /// [`AppError::Db`] on failure.
     pub async fn rollback(&self, product: &str, slug: &str) -> Result<Option<String>, AppError> {
+        self.rollback_from(product, slug, None).await
+    }
+
+    /// [`Self::rollback`], only while the channel still serves `from` when it
+    /// is given: the post-activation probe's switch back must not undo an
+    /// activation that came after the one it probed.
+    ///
+    /// # Errors
+    /// As [`Self::rollback`], and [`AppError::Conflict`] when the channel
+    /// serves another bundle than `from` (nothing changes).
+    pub async fn rollback_from(
+        &self,
+        product: &str,
+        slug: &str,
+        from: Option<&str>,
+    ) -> Result<Option<String>, AppError> {
         let map = |e: sqlx::Error| AppError::db(format!("docs rollback failed: {e}"));
         let mut tx = self.pool.begin().await.map_err(map)?;
-        let row: Option<(Option<String>, bool)> = sqlx::query_as(
-            "SELECT previous_bundle, frozen FROM docs_channels
+        let row: Option<(Option<String>, Option<String>, bool)> = sqlx::query_as(
+            "SELECT active_bundle, previous_bundle, frozen FROM docs_channels
              WHERE product = $1 AND slug = $2 FOR UPDATE",
         )
         .bind(product)
@@ -393,7 +409,7 @@ impl DocsBundlesRepo {
         .fetch_optional(&mut *tx)
         .await
         .map_err(map)?;
-        let Some((previous, frozen)) = row else {
+        let Some((active, previous, frozen)) = row else {
             return Err(AppError::not_found(
                 "docs channel",
                 format!("{product}/{slug}"),
@@ -403,6 +419,13 @@ impl DocsBundlesRepo {
             return Err(AppError::conflict(format!(
                 "docs channel {product}/{slug} is frozen"
             )));
+        }
+        if let Some(from) = from {
+            if active.as_deref() != Some(from) {
+                return Err(AppError::conflict(format!(
+                    "docs channel {product}/{slug} no longer serves {from}"
+                )));
+            }
         }
         let Some(previous) = previous else {
             return Ok(None);

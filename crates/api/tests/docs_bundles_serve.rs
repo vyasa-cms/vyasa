@@ -545,3 +545,93 @@ async fn a_verified_bundle_is_previewed_by_a_publisher_or_its_token_only() {
     assert_eq!(res.status(), 503);
     assert_eq!(res.header("retry-after"), Some("10"));
 }
+
+/// Records an unpacked bundle of `engine/0-3` as having passed the check.
+async fn checked(repo: &DocsBundlesRepo, id: &str) {
+    repo.insert_bundle(&vyasa_db::repo::NewDocsBundle {
+        bundle_id: id,
+        product: "engine",
+        version: "0.3",
+        source_commit: "c",
+        page_count: 3,
+        bytes: 1,
+        state: "checked",
+    })
+    .await
+    .expect("record");
+}
+
+/// `POST /api/v1/docs/bundles/{id}/activate` as `cookie`: the status and the JSON body.
+fn activate_route(base: &str, cookie: &str, id: &str) -> (u16, Value) {
+    let res = http(
+        ureq::post(&format!("{base}/api/v1/docs/bundles/{id}/activate"))
+            .set("cookie", cookie)
+            .send_json(json!({"latest": true})),
+    );
+    (res.status(), res.into_json().expect("json"))
+}
+
+#[tokio::test]
+async fn an_activation_is_probed_live_and_a_failed_probe_switches_back() {
+    let db = TestDb::new().await;
+    let seeded = common::seed_user(db.pool(), Role::Admin).await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let repo = DocsBundlesRepo::new(db.pool().clone());
+    let good = searchable(dir.path(), "0-3");
+    // The same version with one page changed, then lost from this node's disk after its check.
+    let broken = {
+        let mut owned = files("0-3", true);
+        owned[2].1 = "<p>guides, second build</p>".to_owned();
+        owned.push((
+            "search/docs.jsonl".to_owned(),
+            [
+                json!({"id": "", "url": "/docs/engine/0-3", "title": "Engine", "headings": [], "body": "root"}),
+                json!({"id": "guides", "url": "/docs/engine/0-3/guides", "title": "Guides", "headings": [], "body": "guides"}),
+                json!({"id": "guides/install", "url": "/docs/engine/0-3/guides/install", "title": "Install", "headings": [], "body": "install"}),
+            ]
+            .iter()
+            .map(|d| d.to_string() + "\n")
+            .collect(),
+        ));
+        let borrowed: Vec<(&str, &str)> = owned
+            .iter()
+            .map(|(p, t)| (p.as_str(), t.as_str()))
+            .collect();
+        unpacked(dir.path(), "0-3", &borrowed)
+    };
+    assert_ne!(good, broken);
+    std::fs::remove_file(dir.path().join(&broken).join("pages/guides.html")).expect("lose a page");
+    checked(&repo, &good).await;
+    checked(&repo, &broken).await;
+
+    let server = TestServer::builder(common::BIN, &db)
+        .env("VYASA_DOCS_BUNDLES", "true")
+        .env("VYASA_DOCS_CACHE_DIR", dir.path().display().to_string())
+        .start();
+    let base = server.base();
+    let cookie = common::login_cookie(base, &seeded.email, &seeded.password);
+    common::install_and_activate_theme(base, &cookie);
+
+    let (code, body) = activate_route(base, &cookie, &good);
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(body["activated"], true);
+    assert_eq!(body["probed_pages"], 3, "the root and both pages: {body}");
+
+    let (code, body) = activate_route(base, &cookie, &broken);
+    assert_eq!(code, 409, "{body}");
+    let message = body["message"].as_str().expect("message");
+    assert!(message.contains("/docs/engine/0-3/guides"), "{message}");
+    assert!(
+        message.contains(&format!("serves {good} again")),
+        "{message}"
+    );
+    let channel = status(base)["channels"][0].clone();
+    assert_eq!(
+        channel["bundle_id"],
+        good.as_str(),
+        "switched back: {channel}"
+    );
+    let res = http(ureq::get(&format!("{base}/docs/engine/0-3/guides")).call());
+    assert_eq!(res.status(), 200);
+    assert!(res.into_string().expect("body").contains("<p>guides</p>"));
+}

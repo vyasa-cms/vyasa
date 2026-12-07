@@ -947,7 +947,8 @@ export interface paths {
         /**
          * `POST /api/v1/docs/bundles/{bundle_id}/activate` — serve a checked bundle on the channel of its version, creating
          *     the channel on first use; the bundle it served is kept as last-good, and the edge cache is purged (design section
-         *     5, step 4).
+         *     5, step 4). The live channel is then probed (step 5): its root, up to 20 pages and one search; when the probe
+         *     fails the channel is switched back to the bundle it served before and the answer is a conflict.
          */
         post: operations["activate"];
         delete?: never;
@@ -3991,6 +3992,8 @@ export interface components {
             activated: boolean;
             /** @description The bundle id. */
             bundle_id: string;
+            /** @description Live pages the post-activation probe asked, the version root included (0 when nothing changed). */
+            probed_pages: number;
             /** @description The product. */
             product: string;
             /** @description The channel, the bundle's version slug. */
@@ -8413,7 +8416,7 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorBody"];
                 };
             };
-            /** @description Not checked, still being unpacked, or the channel is frozen */
+            /** @description Not checked, still being unpacked, the channel is frozen, or the post-activation probe failed (the channel was switched back where it could be) */
             409: {
                 headers: {
                     [name: string]: unknown;

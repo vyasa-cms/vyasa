@@ -134,7 +134,7 @@ pub(crate) fn search_probe(docs: &DocsBundles, bundle_id: &str) -> Result<(), Ap
 }
 
 /// A word of the first corpus document's title: the probe query, which the index must find.
-fn probe_word(docs: &DocsBundles, bundle_id: &str) -> Result<String, AppError> {
+pub(crate) fn probe_word(docs: &DocsBundles, bundle_id: &str) -> Result<String, AppError> {
     let corpus = docs
         .cache
         .dir()

@@ -59,6 +59,20 @@ groups:
             Inspect `SELECT id, kind, last_error FROM jobs WHERE status =
             'dead'`.
 
+      - alert: VyasaDocsProbeFailed
+        # The live probe after a docs activation failed; the channel was
+        # switched back to its last-good bundle where it had one.
+        expr: increase(vyasa_docs_probe_failures_total[15m]) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "A docs activation failed its live probe"
+          description: >-
+            The activation answered 409 with the problems found and the
+            channel serves its previous bundle again (a first activation
+            has none and keeps the bundle). Look for "docs post-activation
+            probe failed" in the log and at GET /api/v1/docs/status.
+
       - alert: VyasaQueueBacklog
         expr: vyasa_jobs_queue_depth{status="queued"} > 500
         for: 15m

@@ -201,7 +201,7 @@ A checked bundle goes live on the channel of its own version (`<product>/<versio
 ```sh
 curl -X POST "https://<site>/api/v1/docs/bundles/<bundle_id>/activate" -H "Authorization: Bearer <key>" \
   -H "Content-Type: application/json" -d '{"latest": true}'
-# {"bundle_id": "…", "product": "engine", "slug": "0-3", "activated": true}
+# {"bundle_id": "…", "product": "engine", "slug": "0-3", "activated": true, "probed_pages": 21}
 ```
 
 The body is optional (`label`, `position`, `latest`, as for `vyasa docs activate`); the first activation creates the
@@ -209,6 +209,16 @@ channel. Only a `checked` bundle, or an `active` one (the roll-forward after a r
 answers `409`, as do a frozen channel and a bundle still being unpacked on this node (it is unpacked first, so a
 channel never points at a bundle the node cannot serve). `"activated": false` means the channel already served it.
 The bundle the channel served becomes its previous bundle, the last-good one.
+
+Right after a switch the route probes the live channel on this node, as a visitor reaches it: the version root, up to
+20 other pages (evenly spaced over the sorted page list, the same ones on a rerun) and one search for a word of the
+first page's title. Each must be routed to the new bundle and answer `200`, the search with at least one hit. When
+the probe fails, the channel goes back to the bundle it served before (recorded as `docs.rollback` with the
+problems), `vyasa_docs_probe_failures_total` counts it (alert `VyasaDocsProbeFailed`), and the route answers `409`
+with the problems found. The switch back happens only while the channel still serves the probed bundle, so it never
+undoes a later activation; a first activation has no bundle to go back to and keeps serving, with the same `409` and
+alert. Other nodes are watched through `GET /api/v1/docs/status`. `vyasa docs activate` is the operator's forced path
+and runs no probe.
 
 ```sh
 curl -X POST "https://<site>/api/v1/docs/channels/engine/0-3/rollback" -H "Authorization: Bearer <key>"

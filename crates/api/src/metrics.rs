@@ -56,6 +56,7 @@ pub struct Metrics {
     plugin_dispatch_failures: AtomicU64,
     webhook_deliveries: AtomicU64,
     emails_queued: AtomicU64,
+    docs_probe_failures: AtomicU64,
 }
 
 impl Metrics {
@@ -98,6 +99,18 @@ impl Metrics {
     /// Counts an email put on the queue.
     pub fn inc_email_queued(&self) {
         self.emails_queued.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Counts a failed post-activation probe of a docs channel.
+    pub fn inc_docs_probe_failure(&self) {
+        self.docs_probe_failures.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The failed post-activation probes so far.
+    #[cfg(test)]
+    #[must_use]
+    pub fn docs_probe_failures(&self) -> u64 {
+        self.docs_probe_failures.load(Ordering::Relaxed)
     }
 }
 
@@ -252,6 +265,16 @@ fn render_counters(metrics: &Metrics, out: &mut String) {
         "vyasa_emails_queued_total {}",
         metrics.emails_queued.load(Ordering::Relaxed)
     );
+
+    out.push_str(
+        "# HELP vyasa_docs_probe_failures_total Docs post-activation probes that failed.\n",
+    );
+    out.push_str("# TYPE vyasa_docs_probe_failures_total counter\n");
+    let _ = writeln!(
+        out,
+        "vyasa_docs_probe_failures_total {}",
+        metrics.docs_probe_failures.load(Ordering::Relaxed)
+    );
 }
 
 /// Job counts by status, read once per scrape.
@@ -360,7 +383,7 @@ mod tests {
 
     /// Every metric family this build emits; the dashboards in `ops/` are
     /// written against exactly these names.
-    const EXPECTED_FAMILIES: [&str; 9] = [
+    const EXPECTED_FAMILIES: [&str; 10] = [
         "vyasa_http_requests_total",
         "vyasa_http_request_duration_seconds",
         "vyasa_render_cache_hits_total",
@@ -370,6 +393,7 @@ mod tests {
         "vyasa_plugin_dispatch_failures_total",
         "vyasa_webhook_deliveries_total",
         "vyasa_emails_queued_total",
+        "vyasa_docs_probe_failures_total",
     ];
 
     #[test]

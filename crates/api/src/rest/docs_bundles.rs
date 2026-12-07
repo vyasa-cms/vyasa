@@ -234,11 +234,14 @@ pub struct ActivateReport {
     pub slug: String,
     /// False when the channel already served the bundle: nothing changed.
     pub activated: bool,
+    /// Live pages the post-activation probe asked, the version root included (0 when nothing changed).
+    pub probed_pages: usize,
 }
 
 /// `POST /api/v1/docs/bundles/{bundle_id}/activate` — serve a checked bundle on the channel of its version, creating
 /// the channel on first use; the bundle it served is kept as last-good, and the edge cache is purged (design section
-/// 5, step 4).
+/// 5, step 4). The live channel is then probed (step 5): its root, up to 20 pages and one search; when the probe
+/// fails the channel is switched back to the bundle it served before and the answer is a conflict.
 #[utoipa::path(post, path = "/api/v1/docs/bundles/{bundle_id}/activate", tag = "docs",
     params(("bundle_id" = String, Path, description = "The bundle id, 64 hex digits")),
     request_body(content = ActivateBody, description = "Optional channel settings"),
@@ -246,7 +249,7 @@ pub struct ActivateReport {
     responses((status = 200, description = "The channel serves the bundle", body = ActivateReport),
               (status = 403, description = "Missing publish_docs", body = ApiErrorBody),
               (status = 404, description = "Docs bundles are off, or no bundle has that id", body = ApiErrorBody),
-              (status = 409, description = "Not checked, still being unpacked, or the channel is frozen", body = ApiErrorBody)))]
+              (status = 409, description = "Not checked, still being unpacked, the channel is frozen, or the post-activation probe failed (the channel was switched back where it could be)", body = ApiErrorBody)))]
 pub async fn activate(
     State(state): State<AppState>,
     principal: Principal,
@@ -274,20 +277,58 @@ pub async fn activate(
     )
     .await?;
     let activated = done.activation == vyasa_db::repo::Activation::Activated;
+    let target = format!("docs:{}/{}", done.product, done.slug);
+    let mut probed_pages = 0;
     if activated {
         crate::audit::record(
             &state,
             principal.user(),
             "docs.activate",
-            format!("docs:{}/{}", done.product, done.slug),
+            target.clone(),
             serde_json::json!({ "bundle_id": bundle_id }),
         );
+        let (product, slug) = (done.product.as_str(), done.slug.as_str());
+        let after = crate::docs_activate::probe_after(
+            docs,
+            state.media_storage.as_ref(),
+            state.cdn.as_ref(),
+            &state.metrics,
+            &done,
+            &bundle_id,
+            |ask| crate::docs_probe::in_process(&state, product, slug, ask),
+        )
+        .await;
+        match after {
+            crate::docs_activate::AfterProbe::Passed(probe) => probed_pages = probe.pages,
+            crate::docs_activate::AfterProbe::RolledBack { probe, to } => {
+                crate::audit::record(
+                    &state,
+                    principal.user(),
+                    "docs.rollback",
+                    target,
+                    serde_json::json!({ "bundle_id": to, "from": bundle_id, "probe": probe.problems }),
+                );
+                return Err(AppError::conflict(format!(
+                    "the post-activation probe of {product}/{slug} failed ({}); the channel serves {to} again",
+                    probe.problems.join("; ")
+                ))
+                .into());
+            }
+            crate::docs_activate::AfterProbe::Kept { probe, reason } => {
+                return Err(AppError::conflict(format!(
+                    "the post-activation probe of {product}/{slug} failed ({}); the channel still serves {bundle_id}: {reason}",
+                    probe.problems.join("; ")
+                ))
+                .into());
+            }
+        }
     }
     Ok(Json(ActivateReport {
         bundle_id,
         product: done.product,
         slug: done.slug,
         activated,
+        probed_pages,
     }))
 }
 
