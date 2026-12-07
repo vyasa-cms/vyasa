@@ -11,6 +11,7 @@ pub mod channels;
 pub mod chrome;
 pub mod import;
 pub mod manifest;
+pub mod preview;
 pub mod unpack;
 pub mod verify;
 pub mod warm;
@@ -19,7 +20,7 @@ pub mod warm;
 pub(crate) mod test_bundle;
 
 pub use activate::{activate_unpacked, check_unpacked, ActivateRequest};
-pub use cache::{Cache, Lookup, Page, Scope};
+pub use cache::{is_bundle_id, Cache, Lookup, Page, Scope};
 pub use channels::{Channel, ChannelMap, Channels, Resolve};
 pub use chrome::{chrome, Chrome, Context};
 pub use import::{import, Imported};

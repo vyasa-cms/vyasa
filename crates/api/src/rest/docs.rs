@@ -104,6 +104,7 @@ use crate::rest::UserResponse;
         crate::rest::api_keys::list,
         crate::rest::api_keys::revoke,
         crate::rest::docs_bundles::import,
+        crate::rest::docs_bundles::preview_token,
         crate::rest::menus::update_item,
         crate::rest::options::put_many,
         crate::rest::plugins::install,
@@ -410,6 +411,7 @@ use crate::rest::UserResponse;
             crate::rest::theme_studio::ChatRequest,
             crate::rest::docs_bundles::ImportRequest,
             crate::rest::docs_bundles::ImportedBundle,
+            crate::rest::docs_bundles::PreviewToken,
         )
     ),
     tags(

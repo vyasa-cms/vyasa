@@ -67,6 +67,7 @@ plugin's own route, public, decided by the plugin.
 | GET | /content-types/{slug}/orphans | manage_options |
 | POST | /content-types/{slug}/orphans/{key}/clean-up | manage_options |
 | POST | /docs/bundles | publish_docs |
+| POST | /docs/bundles/{bundle_id}/preview-token | publish_docs |
 | GET | /docs/status | public |
 | GET | /embeds/preview | edit_posts |
 | GET | /export | manage_options |

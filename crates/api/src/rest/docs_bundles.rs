@@ -1,11 +1,12 @@
-//! `POST /api/v1/docs/bundles`: import a versioned docs bundle from its release URL (docs bundles stage 2b).
+//! `POST /api/v1/docs/bundles`: import a versioned docs bundle from its release URL (docs bundles stage 2b), and
+//! `POST /api/v1/docs/bundles/{bundle_id}/preview-token`: a short-lived token for its preview.
 //!
 //! The same import as `vyasa docs import` ([`crate::docs_import::import_url`]): the URL must be below a configured
 //! release prefix, the archive must hash to the given sha256, and the bundle is stored and recorded as `uploaded`.
 //! A bundle left `uploaded` is then verified in the background ([`crate::docs_verify`]). It takes the `publish_docs`
 //! capability, which only administrators hold by default and which an API key can carry for a deploy step. The route answers 404 while docs bundles are off (`VYASA_DOCS_BUNDLES`).
 
-use axum::extract::State;
+use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::Json;
 use serde::{Deserialize, Serialize};
@@ -88,4 +89,54 @@ pub async fn import(
             new: imported.new,
         }),
     ))
+}
+
+/// A preview token and where it opens.
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub struct PreviewToken {
+    /// The token, for `?token=` on any preview address of the bundle.
+    pub token: String,
+    /// When it stops working (unix seconds).
+    pub expires_at: i64,
+    /// The bundle's preview root with the token.
+    pub url: String,
+}
+
+/// `POST /api/v1/docs/bundles/{bundle_id}/preview-token` — a token that opens `/docs/_preview/{bundle_id}/…` for an
+/// hour, for the check (design section 5, step 3). Only a bundle whose HTML passed verify has a preview.
+#[utoipa::path(post, path = "/api/v1/docs/bundles/{bundle_id}/preview-token", tag = "docs",
+    params(("bundle_id" = String, Path, description = "The bundle id, 64 hex digits")),
+    security(("session_cookie" = []), ("api_key" = [])),
+    responses((status = 200, description = "A token for the bundle's preview", body = PreviewToken),
+              (status = 403, description = "Missing publish_docs", body = ApiErrorBody),
+              (status = 404, description = "Docs bundles are off, or no previewable bundle has that id", body = ApiErrorBody)))]
+pub async fn preview_token(
+    State(state): State<AppState>,
+    Path(bundle_id): Path<String>,
+) -> ApiResult<Json<PreviewToken>> {
+    use vyasa_core::docs_bundles::{is_bundle_id, preview};
+    let Some(docs) = &state.docs_bundles else {
+        return Err(AppError::not_found("docs bundles", "(off: VYASA_DOCS_BUNDLES)").into());
+    };
+    let previewable = is_bundle_id(&bundle_id)
+        && docs
+            .repo
+            .bundle(&bundle_id)
+            .await?
+            .is_some_and(|b| preview::PREVIEWABLE.contains(&b.state.as_str()));
+    if !previewable {
+        return Err(AppError::not_found("docs bundle", bundle_id).into());
+    }
+    let (token, expires_at) = preview::mint(
+        &bundle_id,
+        &state.private_token_secret,
+        chrono::Utc::now().timestamp(),
+        preview::TOKEN_TTL_SECS,
+    )?;
+    let url = format!("{}?token={token}", preview::address(&bundle_id, ""));
+    Ok(Json(PreviewToken {
+        token,
+        expires_at,
+        url,
+    }))
 }

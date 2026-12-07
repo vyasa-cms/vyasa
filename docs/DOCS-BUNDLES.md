@@ -151,6 +151,28 @@ answers `503` until the node restarts; so does a version whose index is still be
 - `?all=1` searches every active version of the product, best results first; `limit` is 1 to 25 (default 10).
 - `q` is at most 256 bytes (`400` above). The route is in the site's `global` rate-limit bucket, as `/search` is.
 
+### Preview
+
+`/docs/_preview/<bundle_id>/…` shows a bundle before any channel serves it, so it can be read and checked first. Only
+a bundle whose HTML passed verify is shown (`verified`, `checked`, `failed` or `active`); an `uploaded` or `refused`
+one answers `404`. The page is drawn as on its channel, with three differences: the bundle is the only version (no
+switcher, banner or canonical to another version), its links to `/docs/<product>/<slug>/…` point below the preview,
+and `_search` is not served. Every answer is `Cache-Control: private, no-store` and `X-Robots-Tag: noindex`. A
+bundle not unpacked on this node answers `503` (`Retry-After: 10`) while it unpacks.
+
+It opens to a session or API key holding `publish_docs`, or to a preview token for that bundle:
+
+```sh
+curl -X POST https://<site>/api/v1/docs/bundles/<bundle_id>/preview-token -H "Authorization: Bearer <key>"
+# {"token": "…", "expires_at": 1765100000, "url": "/docs/_preview/<bundle_id>?token=…"}
+```
+
+A token opens one bundle's preview for an hour and nothing else. Given as `?token=`, it is also set as the cookie
+`vy_docs_preview` with the bundle's preview path, so the links of the first page stay open; a crawler can keep the
+cookie or add `?token=` to each request. A `?token=` that does not open the bundle answers `403` even to a signed-in
+publisher, so a checker never passes on a token that does not work. Minting takes `publish_docs`; a bundle that is
+not previewable answers `404`.
+
 ### Status
 
 `GET /api/v1/docs/status` (public, `no-store`) lists every channel with its active bundle, the bundle's commit and

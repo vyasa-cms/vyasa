@@ -727,9 +727,16 @@ fn guarded() -> Guarded {
 /// `publish_docs` token. The import's own body limit is the default; the
 /// archive itself is fetched by the server from the release URL.
 fn docs_routes() -> Guarded {
-    Guarded::new().at("/docs/bundles", |r| {
-        r.post(Access::Cap(Capability::PublishDocs), docs_bundles::import)
-    })
+    Guarded::new()
+        .at("/docs/bundles", |r| {
+            r.post(Access::Cap(Capability::PublishDocs), docs_bundles::import)
+        })
+        .at("/docs/bundles/{bundle_id}/preview-token", |r| {
+            r.post(
+                Access::Cap(Capability::PublishDocs),
+                docs_bundles::preview_token,
+            )
+        })
 }
 
 /// Builds the `/api/v1` router.

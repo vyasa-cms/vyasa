@@ -363,3 +363,184 @@ async fn the_status_of_a_site_without_docs_bundles() {
     let report = status(server.base());
     assert_eq!(report, json!({"enabled": false, "channels": []}));
 }
+
+/// Records `id` (an `engine/<slug>` bundle) in `state`, as the import and verify leave it.
+async fn record(repo: &DocsBundlesRepo, id: &str, slug: &str, state: &str) {
+    repo.insert_bundle(&vyasa_db::repo::docs_bundles::NewDocsBundle {
+        bundle_id: id,
+        product: "engine",
+        version: &slug.replace('-', "."),
+        source_commit: "c",
+        page_count: 3,
+        bytes: 1,
+        state,
+    })
+    .await
+    .expect("recorded");
+}
+
+fn mint(base: &str, cookie: &str, id: &str) -> (u16, Value) {
+    let res = http(
+        ureq::post(&format!("{base}/api/v1/docs/bundles/{id}/preview-token"))
+            .set("cookie", cookie)
+            .call(),
+    );
+    (res.status(), res.into_json().unwrap_or(Value::Null))
+}
+
+#[tokio::test]
+async fn a_verified_bundle_is_previewed_by_a_publisher_or_its_token_only() {
+    let db = TestDb::new().await;
+    let admin = common::seed_user(db.pool(), Role::Admin).await;
+    let editor = common::seed_user(db.pool(), Role::Editor).await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = Cache::new(dir.path());
+    let repo = DocsBundlesRepo::new(db.pool().clone());
+    let live = bundle(dir.path(), "0-4", true);
+    activate(&repo, &cache, "0-4", &live, 0, true).await;
+    let next = bundle(dir.path(), "0-5", true);
+    record(&repo, &next, "0-5", "verified").await;
+    let unchecked = bundle(dir.path(), "0-6", true);
+    record(&repo, &unchecked, "0-6", "uploaded").await;
+    let elsewhere = "ab".repeat(32);
+    record(&repo, &elsewhere, "0-7", "verified").await;
+
+    let server = TestServer::builder(common::BIN, &db)
+        .env("VYASA_DOCS_BUNDLES", "true")
+        .env("VYASA_DOCS_CACHE_DIR", dir.path().display().to_string())
+        .start();
+    let base = server.base();
+    let admin_cookie = common::login_cookie(base, &admin.email, &admin.password);
+    let editor_cookie = common::login_cookie(base, &editor.email, &editor.password);
+    common::install_and_activate_theme(base, &admin_cookie);
+    let page = format!("{base}/docs/_preview/{next}/guides/install");
+    let no_redirects = ureq::AgentBuilder::new().redirects(0).build();
+
+    // No credential, an editor's session: closed, before anything is looked up.
+    let res = http(ureq::get(&page).call());
+    assert_eq!(res.status(), 403);
+    assert_eq!(res.header("cache-control"), Some("private, no-store"));
+    assert_eq!(
+        http(ureq::get(&page).set("cookie", &editor_cookie).call()).status(),
+        403
+    );
+
+    // A publisher's session: the page in the docs layout, links moved below the preview, never cached or indexed.
+    let res = http(ureq::get(&page).set("cookie", &admin_cookie).call());
+    assert_eq!(res.status(), 200);
+    assert_eq!(res.header("cache-control"), Some("private, no-store"));
+    assert_eq!(res.header("x-robots-tag"), Some("noindex"));
+    let html = res.into_string().expect("body");
+    assert!(html.contains("<p>install body</p>"), "{html}");
+    let root = format!("/docs/_preview/{next}");
+    assert!(html.contains(&format!(
+        "href=\"{root}/guides/install\" data-p=\"guides/install\" class=\"is-current\""
+    )));
+    assert!(
+        html.contains(&format!("href=\"{root}/guides\"")),
+        "pager and crumbs"
+    );
+    assert!(
+        !html.contains("/docs/engine/0-5"),
+        "no link to the channel address"
+    );
+    assert!(!html.contains("docs-banner") && !html.contains("docs-versions"));
+    assert!(
+        !html.contains("/docs/engine/0-4"),
+        "no canonical or switcher link to the live version"
+    );
+    assert!(html.contains("noindex"), "the robots meta");
+
+    // `/` forms move to the canonical preview address; `_search` is not served here.
+    let res = http(
+        no_redirects
+            .get(&format!("{base}{root}/"))
+            .set("cookie", &admin_cookie)
+            .call(),
+    );
+    assert_eq!(res.status(), 301);
+    assert_eq!(res.header("location"), Some(root.as_str()));
+    let res = http(
+        no_redirects
+            .get(&format!("{page}/"))
+            .set("cookie", &admin_cookie)
+            .call(),
+    );
+    assert_eq!(
+        res.header("location"),
+        Some(format!("{root}/guides/install").as_str())
+    );
+    let res = http(
+        ureq::get(&format!("{base}{root}/_search?q=x"))
+            .set("cookie", &admin_cookie)
+            .call(),
+    );
+    assert_eq!(res.status(), 404);
+
+    // Not on a channel, so the public address is not the bundle's.
+    let public = http(ureq::get(&format!("{base}/docs/engine/0-5/guides/install")).call());
+    assert!(!public.into_string().expect("body").contains("install body"));
+
+    // A token: minted by a publisher only, for a bundle whose HTML passed verify.
+    assert_eq!(mint(base, &editor_cookie, &next).0, 403);
+    assert_eq!(
+        mint(base, &admin_cookie, &unchecked).0,
+        404,
+        "uploaded: not verified yet"
+    );
+    assert_eq!(mint(base, &admin_cookie, "not-an-id").0, 404);
+    let (status, body) = mint(base, &admin_cookie, &next);
+    assert_eq!(status, 200, "{body}");
+    let token = body["token"].as_str().expect("token").to_owned();
+    assert_eq!(body["url"], json!(format!("{root}?token={token}")));
+
+    // `?token=` opens the bundle and sets the cookie for its preview path; the cookie alone then opens it.
+    let res = http(ureq::get(&format!("{page}?token={token}")).call());
+    assert_eq!(res.status(), 200);
+    let set = res.header("set-cookie").expect("set-cookie").to_owned();
+    assert!(
+        set.starts_with(&format!(
+            "vy_docs_preview={token}; Path={root}; HttpOnly; SameSite=Lax"
+        )),
+        "{set}"
+    );
+    let cookie = format!("vy_docs_preview={token}");
+    assert_eq!(
+        http(ureq::get(&page).set("cookie", &cookie).call()).status(),
+        200
+    );
+    // Not another bundle's preview, by query or by cookie; a bad token is refused even to a publisher.
+    let other = format!("{base}/docs/_preview/{live}");
+    assert_eq!(
+        http(ureq::get(&format!("{other}?token={token}")).call()).status(),
+        403
+    );
+    assert_eq!(
+        http(ureq::get(&other).set("cookie", &cookie).call()).status(),
+        403
+    );
+    assert_eq!(
+        http(
+            ureq::get(&format!("{other}?token=x.y"))
+                .set("cookie", &admin_cookie)
+                .call()
+        )
+        .status(),
+        403
+    );
+
+    // An uploaded bundle is never shown; a verified one not on this node is unpacked first.
+    let res = http(
+        ureq::get(&format!("{base}/docs/_preview/{unchecked}"))
+            .set("cookie", &admin_cookie)
+            .call(),
+    );
+    assert_eq!(res.status(), 404);
+    let res = http(
+        ureq::get(&format!("{base}/docs/_preview/{elsewhere}"))
+            .set("cookie", &admin_cookie)
+            .call(),
+    );
+    assert_eq!(res.status(), 503);
+    assert_eq!(res.header("retry-after"), Some("10"));
+}

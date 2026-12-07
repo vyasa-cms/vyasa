@@ -92,7 +92,8 @@ fn io(what: &Path, e: &std::io::Error) -> AppError {
 }
 
 /// Whether `id` is a bundle id (64 lower-case hex digits), so it is safe as a folder name.
-fn is_bundle_id(id: &str) -> bool {
+#[must_use]
+pub fn is_bundle_id(id: &str) -> bool {
     id.len() == 64
         && id
             .bytes()
