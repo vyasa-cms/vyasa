@@ -205,7 +205,7 @@ mod tests {
     use crate::docs_bundles::test_bundle::{bundle, manifest_for, pack};
     use crate::media::storage::LocalFsBackend;
 
-    const PREFIX: &str = "https://github.com/KrishivAI/krishiv-engine/releases/download/";
+    const PREFIX: &str = "https://github.com/example-org/product/releases/download/";
 
     fn prefixes() -> Vec<String> {
         vec![PREFIX.to_owned()]
@@ -217,9 +217,8 @@ mod tests {
         assert_eq!(check_url(&ok, &prefixes()).expect("ok"), ok);
         assert!(check_url(&ok, &[]).is_err(), "no prefix configured");
         for bad in [
-            "https://github.com/KrishivAI/other/releases/download/v1/x.tar.zst".to_owned(),
-            "https://github.com.evil.example/KrishivAI/krishiv-engine/releases/download/v1/x"
-                .to_owned(),
+            "https://github.com/example-org/other/releases/download/v1/x.tar.zst".to_owned(),
+            "https://github.com.evil.example/example-org/product/releases/download/v1/x".to_owned(),
             format!("{PREFIX}../../../evil/x.tar.zst"),
             format!("{PREFIX}v1/%2e%2e/x"),
             format!("{PREFIX}v1/x?y=1"),

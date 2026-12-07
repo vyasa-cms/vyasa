@@ -12,7 +12,7 @@ use vyasa_db::repo::ApiKeysRepo;
 use vyasa_testkit::{TestDb, TestServer};
 
 const HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
-const PREFIX: &str = "https://github.com/krishiv-ai/krishiv/releases/download/";
+const PREFIX: &str = "https://github.com/example-org/product/releases/download/";
 
 /// How a request is authenticated.
 #[derive(Clone, Copy)]
