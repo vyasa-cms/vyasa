@@ -82,6 +82,17 @@ land on the current release line.
   Field values are autoescaped in themes and never rendered as raw HTML;
   references that no longer resolve for the public render nothing, and URL
   values are re-checked at render time.
+- **Docs bundle previews (docs bundles stage 2b)** — `/docs/_preview/{bundle_id}/…`
+  opens to a session or API key holding `publish_docs`, or to a preview
+  token for that one bundle. The token is minted by
+  `POST /api/v1/docs/bundles/{bundle_id}/preview-token` (`publish_docs`):
+  an HMAC-SHA256 over `docs-preview:<bundle_id>:<expiry>` keyed with the
+  site's private token secret, checked in constant time, good for one hour
+  and for no other bundle. A `?token=` is also set as an `HttpOnly`,
+  `SameSite=Lax` cookie (`Secure` over HTTPS) scoped to that bundle's
+  preview path; a bad `?token=` is refused even when another credential
+  would open the page. Every preview answer is `private, no-store` and
+  `noindex`, and only bundles whose HTML passed verify are shown.
 - **Tests** — a matrix sends every rule against every role at the real
   router (`EXCEPTIONS`/`PUBLIC_GATES` name the routes that legitimately
   differ); `docs/ROUTE-ACCESS.md`, generated from the route table, fails
