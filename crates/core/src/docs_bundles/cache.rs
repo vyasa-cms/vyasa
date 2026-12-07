@@ -73,6 +73,17 @@ impl Index {
         self.assets.contains(name)
     }
 
+    /// The page paths of the bundle, in no order.
+    pub fn pages(&self) -> impl Iterator<Item = &str> {
+        self.pages.iter().map(String::as_str)
+    }
+
+    /// The page an old path of this version redirects to.
+    #[must_use]
+    pub fn redirect(&self, path: &str) -> Option<&str> {
+        self.redirects.get(path).map(String::as_str)
+    }
+
     /// The version's top-level sections, in sidebar order.
     #[must_use]
     pub fn scopes(&self) -> &[Scope] {

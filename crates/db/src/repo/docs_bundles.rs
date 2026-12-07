@@ -196,14 +196,20 @@ impl DocsBundlesRepo {
     }
 
     /// Moves a bundle from state `from` to state `to` when it is in `from`
-    /// (compare-and-set), so two verify or check jobs never both decide.
+    /// (compare-and-set), so two verify or check jobs never both decide. A
+    /// move to `checked` or `failed` records the check time.
     /// False when the bundle is unknown or in another state.
     ///
     /// # Errors
     /// [`AppError::Db`] on failure (including a state the table refuses).
     pub async fn set_state(&self, bundle_id: &str, from: &str, to: &str) -> Result<bool, AppError> {
         let done =
-            sqlx::query("UPDATE docs_bundles SET state = $3 WHERE bundle_id = $1 AND state = $2")
+            sqlx::query(
+                "UPDATE docs_bundles
+                     SET state = $3,
+                         checked_at = CASE WHEN $3 IN ('checked', 'failed') THEN now() ELSE checked_at END
+                 WHERE bundle_id = $1 AND state = $2",
+            )
                 .bind(bundle_id)
                 .bind(from)
                 .bind(to)

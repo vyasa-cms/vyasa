@@ -935,6 +935,46 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/docs/bundles/{bundle_id}/check": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * `POST /api/v1/docs/bundles/{bundle_id}/check` — crawl a verified bundle from this node's cache (every page opens,
+         *     every link into its version resolves, search answers) and record `checked` or `failed` (design section 5, step 3).
+         */
+        post: operations["check"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/docs/bundles/{bundle_id}/preview-token": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * `POST /api/v1/docs/bundles/{bundle_id}/preview-token` — a token that opens `/docs/_preview/{bundle_id}/…` for an
+         *     hour, for the check (design section 5, step 3). Only a bundle whose HTML passed verify has a preview.
+         */
+        post: operations["preview_token"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/embeds/preview": {
         parameters: {
             query?: never;
@@ -4147,6 +4187,26 @@ export interface components {
             /** @description What to change, or a question about the draft. */
             message: string;
         };
+        /** @description What the check found. */
+        CheckReport: {
+            /** @description The bundle id. */
+            bundle_id: string;
+            /** @description Links into the bundle's version resolved. */
+            links: number;
+            /** @description Pages opened. */
+            pages: number;
+            /** @description All problems found. */
+            problem_count: number;
+            /** @description The first problems found (at most 20). */
+            problems: string[];
+            /** @description False when the bundle had already passed or another check decided first. */
+            ran: boolean;
+            /**
+             * @description The state after the check: `checked` (it can be activated), `failed` (it never will), or the state it was in
+             *     when it had passed before.
+             */
+            state: string;
+        };
         /** @description The token from the server log. */
         ClaimBody: {
             token: string;
@@ -5474,6 +5534,18 @@ export interface components {
             can_proceed: boolean;
             /** @description Every check, in the order they were run. */
             findings: components["schemas"]["Finding"][];
+        };
+        /** @description A preview token and where it opens. */
+        PreviewToken: {
+            /**
+             * Format: int64
+             * @description When it stops working (unix seconds).
+             */
+            expires_at: number;
+            /** @description The token, for `?token=` on any preview address of the bundle. */
+            token: string;
+            /** @description The bundle's preview root with the token. */
+            url: string;
         };
         /** @description Response for preview token. */
         PreviewTokenResponse: {
@@ -8213,6 +8285,100 @@ export interface operations {
             };
             /** @description The release host could not be fetched */
             502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+        };
+    };
+    check: {
+        parameters: {
+            query?: {
+                /** @description Skip the 10% page-count and size gate against the bundle the channel serves now. */
+                force?: boolean;
+            };
+            header?: never;
+            path: {
+                /** @description The bundle id, 64 hex digits */
+                bundle_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Checked: `state` is checked or failed */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CheckReport"];
+                };
+            };
+            /** @description Missing publish_docs */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Docs bundles are off, or no bundle has that id */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Not verified, still being unpacked, or more than 10% from the active bundle without force */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+        };
+    };
+    preview_token: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The bundle id, 64 hex digits */
+                bundle_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description A token for the bundle's preview */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PreviewToken"];
+                };
+            };
+            /** @description Missing publish_docs */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Docs bundles are off, or no previewable bundle has that id */
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };

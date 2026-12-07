@@ -24,9 +24,12 @@ mod cdn;
 mod client_ip;
 mod comment_notifier;
 mod content_queries;
+mod docs_check;
 mod docs_import;
 #[cfg(test)]
 mod docs_sync_tests;
+#[cfg(test)]
+mod docs_test_site;
 mod docs_verify;
 mod entry_fields;
 mod error;

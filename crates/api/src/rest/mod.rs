@@ -737,6 +737,9 @@ fn docs_routes() -> Guarded {
                 docs_bundles::preview_token,
             )
         })
+        .at("/docs/bundles/{bundle_id}/check", |r| {
+            r.post(Access::Cap(Capability::PublishDocs), docs_bundles::check)
+        })
 }
 
 /// Builds the `/api/v1` router.

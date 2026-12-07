@@ -8,6 +8,7 @@
 pub mod activate;
 pub mod cache;
 pub mod channels;
+pub mod check;
 pub mod chrome;
 pub mod import;
 pub mod manifest;

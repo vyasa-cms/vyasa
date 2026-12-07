@@ -173,6 +173,26 @@ cookie or add `?token=` to each request. A `?token=` that does not open the bund
 publisher, so a checker never passes on a token that does not work. Minting takes `publish_docs`; a bundle that is
 not previewable answers `404`.
 
+### Check
+
+A `verified` bundle is checked before the API lets a channel serve it. The check reads the bundle from this node's
+cache, as the preview serves it: every page in the manifest opens, every link into its own version resolves (`href`
+and `src` in page and sidebar HTML, the URLs in the page metadata; to a page, a redirect to a page, an asset or
+`_search`), and its search index answers the probe query. Links to other versions, products or sites are skipped, and
+fragments are not checked.
+
+```sh
+curl -X POST "https://<site>/api/v1/docs/bundles/<bundle_id>/check" -H "Authorization: Bearer <key>"
+# {"bundle_id": "…", "state": "checked", "ran": true, "pages": 412, "links": 9120, "problems": [], "problem_count": 0}
+```
+
+Nothing found moves the bundle to `checked`; any problem moves it to `failed` (the first 20 problems are returned and
+logged), and a failed bundle is never served or checked again: fix the docs and import a new bundle. Before the
+crawl, the page count and total size must be within 10% of the bundle the channel of its version serves now; a bundle
+outside that answers `409` and stays `verified`, so it can be checked again with `?force=true` once the change is
+meant. A bundle that is not `verified` answers `409` (`checked` or `active` answers `200` with `"ran": false`). It
+takes `publish_docs`. The check runs in the request, so a large bundle takes a few seconds.
+
 ### Status
 
 `GET /api/v1/docs/status` (public, `no-store`) lists every channel with its active bundle, the bundle's commit and
