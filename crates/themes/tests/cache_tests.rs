@@ -39,14 +39,15 @@ fn single_keys_are_revision_bearing() {
 }
 
 #[test]
-fn publish_event_purges_home_archive_feed_but_not_singles() {
+fn publish_event_purges_home_archive_feed_search_and_singles() {
     let cache = service();
     let entries = [
         (keys::home(THEME), "h"),
         (keys::archive(THEME, "category", "news", 1), "a"),
         (keys::feed(THEME), "f"),
         (keys::search(THEME, "news", 1), "q"),
-        (keys::single(THEME, "post", 7), "s"),
+        // A page whose latest-posts or collection block lists entries.
+        (keys::single(THEME, "blog", 7), "s"),
     ];
     for (k, v) in &entries {
         cache.insert(k, CachedPage::new(*v));
@@ -73,11 +74,14 @@ fn publish_event_purges_home_archive_feed_but_not_singles() {
         cache.get(&keys::search(THEME, "news", 1)).is_none(),
         "search prefix purged"
     );
+    // A single page can hold a listing block (a /blog page made of a
+    // latest-posts block): kept, it went on without the new post until
+    // its TTL ran out (krishiv.ai/blog, 2026-12-08).
     assert!(
-        cache.get(&keys::single(THEME, "post", 7)).is_some(),
-        "singles survive publish"
+        cache.get(&keys::single(THEME, "blog", 7)).is_none(),
+        "singles purged on publish"
     );
-    assert_eq!(purged.len(), 4);
+    assert_eq!(purged.len(), 5);
 }
 
 #[test]

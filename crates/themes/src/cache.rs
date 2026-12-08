@@ -237,20 +237,21 @@ impl CacheService {
                 vec![format!("t{theme_version}:single:")]
             };
         }
-        let mut purges: Vec<(String, bool)> = vec![
+        // Every post event, a publish included, can alter rendered singles: a
+        // page can list entries (a latest-posts or collection block, such as
+        // a /blog page), and an entry's page shows its neighbours. Without
+        // an id→slug map or a record of which pages hold a listing, all of
+        // them go (revision-bearing keys make this cheap for pure content
+        // edits once wired to revisions).
+        let purges: Vec<(String, bool)> = vec![
             // Exact key:
             (keys::home(theme_version), true),
             // Prefixes:
             (format!("t{theme_version}:archive:"), false),
             (format!("t{theme_version}:search:"), false),
             (keys::feed(theme_version), true),
+            (format!("t{theme_version}:single:"), false),
         ];
-        // Mutations can also alter rendered singles; without an id→slug map
-        // here we conservatively drop all of them (revision-bearing keys
-        // make this cheap for pure content edits once wired to revisions).
-        if !matches!(event, Event::Published(_)) {
-            purges.push((format!("t{theme_version}:single:"), false));
-        }
         for (target, exact) in &purges {
             if *exact {
                 self.invalidate(target);

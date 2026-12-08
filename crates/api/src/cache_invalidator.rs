@@ -419,10 +419,10 @@ mod tests {
     }
 
     #[test]
-    fn publishing_a_post_does_not_purge_singles() {
-        assert!(
-            !purges_singles(false, &published(1)),
-            "a blog must not start re-rendering every page on publish"
-        );
+    fn publishing_a_post_needs_no_tree_refresh() {
+        // The render cache drops every single on a publish already
+        // (`CacheService::apply_domain_event`: a page can list entries);
+        // the tree sweep and `forget_trees` are for hierarchical types only.
+        assert!(!purges_singles(false, &published(1)));
     }
 }

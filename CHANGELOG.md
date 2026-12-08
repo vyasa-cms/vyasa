@@ -7,6 +7,9 @@ follows [semantic versioning](https://semver.org) as described in
 
 ## [Unreleased]
 
+### Fixed
+- Render cache: publishing a post now drops the cached single pages too, not only the home page, archives, search and feeds. A page that lists posts through a latest-posts or collection block (a `/blog` page) kept its cached copy without the new post for up to the cache's 5-minute TTL; a scheduled post was missing from such a list after it went out.
+
 ## [0.4.8] - 2026-12-04
 
 ### Security
