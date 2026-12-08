@@ -19,12 +19,12 @@ vyasa-themes = { path = "../themes" }
 schemars = "1.2.2"
 # Sarathi, an embeddable agent harness: a git dependency pinned to a commit,
 # allowed by name in deny.toml. Bump `rev` deliberately, never to a branch.
-sarathi-core = { git = "https://github.com/KrishivAI/sarathi", rev = "d2f7c45008cb31d12f5c5724b4e575dc6a6ba626" }
-sarathi-eval = { git = "https://github.com/KrishivAI/sarathi", rev = "d2f7c45008cb31d12f5c5724b4e575dc6a6ba626" }
-sarathi-log = { git = "https://github.com/KrishivAI/sarathi", rev = "d2f7c45008cb31d12f5c5724b4e575dc6a6ba626" }
-sarathi-protocol = { git = "https://github.com/KrishivAI/sarathi", rev = "d2f7c45008cb31d12f5c5724b4e575dc6a6ba626" }
-sarathi-provider = { git = "https://github.com/KrishivAI/sarathi", rev = "d2f7c45008cb31d12f5c5724b4e575dc6a6ba626" }
-sarathi-tools = { git = "https://github.com/KrishivAI/sarathi", rev = "d2f7c45008cb31d12f5c5724b4e575dc6a6ba626" }
+sarathi-core = { git = "https://github.com/KrishivAI/sarathi", rev = "3660e22b5ca63416c41981db894a3e1a0e161d13" }
+sarathi-eval = { git = "https://github.com/KrishivAI/sarathi", rev = "3660e22b5ca63416c41981db894a3e1a0e161d13" }
+sarathi-log = { git = "https://github.com/KrishivAI/sarathi", rev = "3660e22b5ca63416c41981db894a3e1a0e161d13" }
+sarathi-protocol = { git = "https://github.com/KrishivAI/sarathi", rev = "3660e22b5ca63416c41981db894a3e1a0e161d13" }
+sarathi-provider = { git = "https://github.com/KrishivAI/sarathi", rev = "3660e22b5ca63416c41981db894a3e1a0e161d13" }
+sarathi-tools = { git = "https://github.com/KrishivAI/sarathi", rev = "3660e22b5ca63416c41981db894a3e1a0e161d13" }
 serde = "1.0.229"
 serde_json = "1.0.151"
 tracing = "0.1"
