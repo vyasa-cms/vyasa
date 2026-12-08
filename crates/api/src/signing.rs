@@ -155,7 +155,8 @@ const BUILTIN_COMPONENTS_TAG: &str = "<script src=\"/theme-assets/components.js\
 /// A conservative scan: false positives cost an unsigned theme its
 /// install, false negatives would cost a visitor.
 fn template_has_script(src: &str) -> bool {
-    let lower = src.to_ascii_lowercase().replace(BUILTIN_COMPONENTS_TAG, "");
+    // Removed as written: the route it names is case-sensitive.
+    let lower = src.replace(BUILTIN_COMPONENTS_TAG, "").to_ascii_lowercase();
     if lower.contains("<script") || lower.contains("javascript:") {
         return true;
     }
@@ -343,10 +344,10 @@ mod tests {
 
     #[test]
     fn the_builtin_components_tag_is_not_code_but_nothing_beside_it_is_exempt() {
-        let tag = "<script src=\"/theme-assets/components.js\" defer></script>";
+        let tag = super::BUILTIN_COMPONENTS_TAG;
         assert!(!super::template_has_script(&format!("<head>{tag}</head>")));
-        assert!(!super::template_has_script(&tag.to_uppercase()));
         for bad in [
+            tag.to_uppercase(),
             format!("{tag}<script>alert(1)</script>"),
             "<script src=\"/theme-assets/components.js\" defer onload=\"x()\"></script>".to_owned(),
             "<script src=\"/theme-assets/other.js\" defer></script>".to_owned(),

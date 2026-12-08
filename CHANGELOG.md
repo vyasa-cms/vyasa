@@ -8,7 +8,7 @@ follows [semantic versioning](https://semver.org) as described in
 ## [Unreleased]
 
 ### Fixed
-- Themes: a packaged theme whose templates include or extend one another now passes the install check.
+- Themes: a packaged theme whose templates include or extend one another now passes the install check. Templates that include or extend themselves, directly or indirectly, or nest very deeply are refused with a message.
 - Themes: a theme that overrides `base.html` and keeps the built-in `components.js` script tag no longer needs a signature for that tag. Any other script still does.
 
 ## [0.4.8] - 2026-12-04
