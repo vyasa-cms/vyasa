@@ -76,7 +76,7 @@ fn publish_event_purges_home_archive_feed_search_and_singles() {
     );
     // A single page can hold a listing block (a /blog page made of a
     // latest-posts block): kept, it went on without the new post until
-    // its TTL ran out (krishiv.ai/blog, 2026-12-08).
+    // its TTL ran out.
     assert!(
         cache.get(&keys::single(THEME, "blog", 7)).is_none(),
         "singles purged on publish"
