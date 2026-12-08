@@ -4,8 +4,8 @@ allowBuilds:
 overrides:
   # GHSA-68fv-2mgg-jv7q (event-loop DoS via indexed source-map sections)
   source-map-js: ">=1.2.2"
-  # GHSA-cg2g-xh64-v4q7, GHSA-mrv2-3pqr-j5jr and the SMIL href guard
-  dompurify: ">=3.4.17"
+  # GHSA-cg2g-xh64-v4q7, GHSA-mrv2-3pqr-j5jr, the SMIL href guard; GHSA-hrxw-jjj6-2g2j (high), GHSA-qm7q-q8h9-jg8q
+  dompurify: ">=3.5.0"
   js-yaml: "^4.3.2"
   # Zod memory exhaustion on oversized input (build-time, via @tanstack/router-generator)
   zod: ">=4.6.6"
@@ -17,3 +17,5 @@ overrides:
   minimatch@11: ">=11.0.8"
   # seroval advisories patched in 1.6.10 and 1.6.11 (build-time, via @tanstack/router-generator)
   seroval: ">=1.6.11"
+  # GHSA-w3gc-668g-rf8f (high; 7.1.0 from GHSA-ghv9-86vm-4v8m is still inside >=7.0.0 <7.1.1), via eslint
+  cross-spawn@7: ">=7.1.1 <8"
