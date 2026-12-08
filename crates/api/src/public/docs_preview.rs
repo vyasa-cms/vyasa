@@ -302,8 +302,9 @@ pub fn one_channel(product: &str, slug: &str, label: &str, bundle_id: &str) -> C
 }
 
 fn moved(to: &str) -> Response {
+    // 302, not 301: a preview address lives only until its bundle goes live, so no client should remember the move.
     match HeaderValue::from_str(to) {
-        Ok(value) => private_response(StatusCode::MOVED_PERMANENTLY, [(header::LOCATION, value)]),
+        Ok(value) => private_response(StatusCode::FOUND, [(header::LOCATION, value)]),
         Err(_) => private(crate::public::errors::internal_error()),
     }
 }

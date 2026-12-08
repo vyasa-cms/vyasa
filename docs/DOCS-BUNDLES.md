@@ -119,7 +119,10 @@ vyasa docs activate engine/0-3 <bundle_id> --latest
 
 The slug must be the bundle's `version_slug` (its pages link there). The first activation creates the channel (label
 from the manifest, position 0); `--label`, `--position` and `--latest` change an existing one. The channel's previous
-bundle is kept as last-good; a frozen channel refuses a new bundle.
+bundle is kept as last-good; a frozen channel refuses a new bundle. The check is skipped, the sanitizer is not:
+every `.html` file under `pages/` and `nav/` must be unchanged by the site's HTML policy, as in verify, or nothing is
+recorded or served. A bundle the site holds as `uploaded` (an import whose verify did not finish) becomes `verified`
+once its HTML passes here; `refused` and `failed` bundles are never served.
 
 A page is drawn in the active theme's `page-docs.html` (a built-in a theme may override): the theme's header and
 footer, the bundle's body in `regions.content`, and beside it, built at serve time:
@@ -173,6 +176,11 @@ A token opens one bundle's preview for an hour and nothing else. Given as `?toke
 cookie or add `?token=` to each request. A `?token=` that does not open the bundle answers `403` even to a signed-in
 publisher, so a checker never passes on a token that does not work. Minting takes `publish_docs`; a bundle that is
 not previewable answers `404`.
+
+A token is signed with the site's private key. When `VYASA_SECRET_KEY` is unset, each process makes a random key at
+start, so a token minted on one node fails on another and after a restart: a site with several nodes, or a check
+that may reach another node, sets `VYASA_SECRET_KEY`. Minting a token, an import and a check that decides are
+recorded in the audit log (`docs.preview_token`, `docs.import`, `docs.check`).
 
 ### Check
 

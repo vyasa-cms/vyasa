@@ -48,6 +48,9 @@ pub async fn download(client: &reqwest::Client, url: &str) -> Result<Vec<u8>, Ap
         })
 }
 
+/// Held for the fetch of an import: see [`import_url`].
+static FETCHING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+
 /// Imports the bundle at `url`, whose archive must hash to `sha256`, into `state`'s storage and database.
 ///
 /// # Errors
@@ -63,6 +66,12 @@ pub async fn import_url(state: &AppState, url: &str, sha256: &str) -> Result<Imp
             "docs bundle import refused: {url:?} is not a public address"
         )));
     }
+    // One fetch at a time per process: each holds up to MAX_ARCHIVE_BYTES in memory until it is hashed and stored.
+    // The checks above run first, so a refused request never waits behind a running import.
+    let _one_at_a_time = FETCHING
+        .acquire()
+        .await
+        .map_err(|_| AppError::internal_msg("docs bundle import: the import gate closed"))?;
     let client = guarded_builder(MAX_REDIRECTS)
         .timeout(TIMEOUT)
         .user_agent("Vyasa-docs/1.0")

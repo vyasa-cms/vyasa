@@ -2,8 +2,9 @@
 //! and the API's activate route (stage 2b).
 //!
 //! With [`ActivationGate::Force`] (the CLI) a bundle that reached the cache by [`super::warm::ensure`] or by an
-//! operator unpacking it is recorded (state `verified`: the unpack checked every file) when the site does not hold
-//! it yet; with [`ActivationGate::Checked`] (the API) it must already be recorded and have passed the check. Either
+//! operator unpacking it first has its HTML checked against the site's sanitizer ([`super::verify::check_html`], as
+//! verify does), so a bundle that never passed it is not served (design section 5, step 2); it is then recorded
+//! (state `verified`) when the site does not hold it yet, or moved from `uploaded` to `verified`; with [`ActivationGate::Checked`] (the API) it must already be recorded and have passed the check. Either
 //! way the channel is created when it does not exist, and the bundle is activated in one transaction
 //! ([`DocsBundlesRepo::activate`]). The channel slug must be
 //! the bundle's `version_slug`: the pages link to `/docs/<product>/<version_slug>/…`, so another slug would break
@@ -73,22 +74,29 @@ pub fn check_unpacked(cache: &Cache, req: &ActivateRequest<'_>) -> Result<Arc<In
     cache.index(req.bundle_id)
 }
 
-/// Records the unpacked bundle (with [`ActivationGate::Force`] only), creates or updates the channel, and activates
-/// the bundle on it under `gate`.
+/// Checks the unpacked bundle's HTML with `sanitize` and records it (with [`ActivationGate::Force`] only), creates
+/// or updates the channel, and activates the bundle on it under `gate`.
+///
+/// `sanitize` is the site's docs sanitizer (`vyasa_themes::sanitize_docs_html`); it is run only under
+/// [`ActivationGate::Force`]: under [`ActivationGate::Checked`] the bundle passed it in verify, before the check.
 ///
 /// # Errors
 /// The errors of [`check_unpacked`] and of [`DocsBundlesRepo::activate`] (a frozen channel is a conflict; a bundle
 /// `gate` does not accept is a validation error, and so, under [`ActivationGate::Checked`], is one the site does
-/// not hold).
+/// not hold). Under [`ActivationGate::Force`], a validation error when a page is not a fixed point of `sanitize`.
 pub async fn activate_unpacked(
     repo: &DocsBundlesRepo,
     cache: &Cache,
     req: &ActivateRequest<'_>,
     gate: ActivationGate,
+    sanitize: &(dyn Fn(&str) -> String + Sync),
 ) -> Result<Activation, AppError> {
     let index = check_unpacked(cache, req)?;
     let m = &index.manifest;
     if gate == ActivationGate::Force {
+        // Whatever put the files in the cache (warm, an operator, a verify that stopped between the unpack and its
+        // HTML check), nothing is served that the sanitizer would change.
+        super::verify::check_html(&cache.dir().join(req.bundle_id), sanitize)?;
         let count = |n: u64, what: &str| {
             i64::try_from(n)
                 .map_err(|_| AppError::validation(format!("bundle {what} {n} is too large")))
@@ -103,6 +111,10 @@ pub async fn activate_unpacked(
             state: "verified",
         })
         .await?;
+        // An import whose verify did not finish left it `uploaded`; its HTML has now passed, which is what
+        // `verified` means. Compare-and-set: any other state is left as it is for the repo to judge.
+        repo.set_state(req.bundle_id, "uploaded", "verified")
+            .await?;
     } else {
         // Refuse before the channel is created or relabelled.
         let state = repo.bundle(req.bundle_id).await?.map(|b| b.state);

@@ -60,12 +60,21 @@ pub struct ImportedBundle {
               (status = 502, description = "The release host could not be fetched", body = ApiErrorBody)))]
 pub async fn import(
     State(state): State<AppState>,
+    principal: Principal,
     Json(input): Json<ImportRequest>,
 ) -> ApiResult<(StatusCode, Json<ImportedBundle>)> {
     if state.config.docs_bundles.is_none() {
         return Err(AppError::not_found("docs bundles", "(off: VYASA_DOCS_BUNDLES)").into());
     }
     let imported = crate::docs_import::import_url(&state, &input.url, &input.sha256).await?;
+    // A server-side fetch on an API key's word: who asked for which URL is worth keeping.
+    crate::audit::record(
+        &state,
+        principal.user(),
+        "docs.import",
+        format!("docs-bundle:{}", imported.bundle.bundle_id),
+        serde_json::json!({ "url": input.url, "new": imported.new }),
+    );
     // A bundle still `uploaded` (new, or an earlier verify that did not finish) is verified off the request.
     if imported.bundle.state == "uploaded" {
         if let Some(docs) = &state.docs_bundles {
@@ -117,6 +126,7 @@ pub struct PreviewToken {
               (status = 404, description = "Docs bundles are off, or no previewable bundle has that id", body = ApiErrorBody)))]
 pub async fn preview_token(
     State(state): State<AppState>,
+    principal: Principal,
     Path(bundle_id): Path<String>,
 ) -> ApiResult<Json<PreviewToken>> {
     use vyasa_core::docs_bundles::{is_bundle_id, preview};
@@ -139,6 +149,14 @@ pub async fn preview_token(
         preview::TOKEN_TTL_SECS,
     )?;
     let url = format!("{}?token={token}", preview::address(&bundle_id, ""));
+    // A bearer credential that opens unreleased pages to anyone holding it until it expires.
+    crate::audit::record(
+        &state,
+        principal.user(),
+        "docs.preview_token",
+        format!("docs-bundle:{bundle_id}"),
+        serde_json::json!({ "expires_at": expires_at }),
+    );
     Ok(Json(PreviewToken {
         token,
         expires_at,
@@ -186,6 +204,7 @@ pub struct CheckReport {
               (status = 409, description = "Not verified, still being unpacked, or more than 10% from the active bundle without force", body = ApiErrorBody)))]
 pub async fn check(
     State(state): State<AppState>,
+    principal: Principal,
     Path(bundle_id): Path<String>,
     Query(params): Query<CheckParams>,
 ) -> ApiResult<Json<CheckReport>> {
@@ -198,6 +217,20 @@ pub async fn check(
     let report =
         crate::docs_check::check(docs, state.media_storage.as_ref(), &bundle_id, params.force)
             .await?;
+    // Only a check that decided moves the bundle (to `checked` or `failed`); a repeat changes nothing.
+    if report.ran {
+        crate::audit::record(
+            &state,
+            principal.user(),
+            "docs.check",
+            format!("docs-bundle:{bundle_id}"),
+            serde_json::json!({
+                "state": report.state,
+                "force": params.force,
+                "problem_count": report.crawl.problem_count,
+            }),
+        );
+    }
     Ok(Json(CheckReport {
         bundle_id,
         state: report.state,

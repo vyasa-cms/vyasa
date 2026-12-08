@@ -90,9 +90,11 @@ pub enum ActivationGate {
     /// already served (`active`, the roll-forward after a rollback). The
     /// API's activate route uses this (design section 5).
     Checked,
-    /// Any state but `refused` and `failed`: the operator's
+    /// Any state but `refused`, `failed` and `uploaded`: the operator's
     /// `vyasa docs activate`, which serves a bundle it has just unpacked and
-    /// verified on this node without the HTTP check.
+    /// checked against the sanitizer on this node, without the HTTP check.
+    /// An `uploaded` bundle never passed the sanitizer as far as the site
+    /// knows; the caller moves it to `verified` once it has.
     Force,
 }
 
@@ -338,6 +340,11 @@ impl DocsBundlesRepo {
         if matches!(state.as_str(), "refused" | "failed") {
             return Err(AppError::validation(format!(
                 "bundle {bundle_id} is {state} and cannot be served"
+            )));
+        }
+        if gate == ActivationGate::Force && state == "uploaded" {
+            return Err(AppError::validation(format!(
+                "bundle {bundle_id} is uploaded; its HTML has not passed the sanitizer"
             )));
         }
         if gate == ActivationGate::Checked && !matches!(state.as_str(), "checked" | "active") {

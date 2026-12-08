@@ -72,8 +72,8 @@ fn files(slug: &str, with_install: bool) -> Vec<(String, String)> {
         (
             "nav/guides.html".to_owned(),
             format!(
-                "<nav class=\"vy-docs-nav\"><ul><li><a href=\"{base}/guides\" data-p=\"guides\">Guides</a><ul>\
-                 <li><a href=\"{base}/guides/install\" data-p=\"guides/install\">Install</a></li></ul></li></ul></nav>"
+                "<nav class=\"vy-docs-nav\"><ul><li><a href=\"{base}/guides\" rel=\"noopener noreferrer\" data-p=\"guides\">Guides</a><ul>\
+                 <li><a href=\"{base}/guides/install\" rel=\"noopener noreferrer\" data-p=\"guides/install\">Install</a></li></ul></li></ul></nav>"
             ),
         ),
         (
@@ -132,9 +132,66 @@ async fn activate(
             latest,
         },
         vyasa_db::repo::ActivationGate::Force,
+        &vyasa_themes::sanitize_docs_html,
     )
     .await
     .expect("activates");
+}
+
+/// Runs `vyasa docs activate engine/<slug> <id>` against `db` and the docs cache `dir`; success and stderr.
+fn cli_activate(db: &TestDb, dir: &Path, slug: &str, id: &str) -> (bool, String) {
+    let out = std::process::Command::new(common::BIN)
+        .args(["docs", "activate", &format!("engine/{slug}"), id])
+        .env("VYASA_DATABASE_URL", db.url())
+        .env("VYASA_DOCS_BUNDLES", "true")
+        .env("VYASA_DOCS_CACHE_DIR", dir.display().to_string())
+        .output()
+        .expect("run the binary");
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+#[tokio::test]
+async fn the_cli_activation_refuses_html_the_sanitizer_would_change() {
+    let db = TestDb::new().await;
+    let repo = DocsBundlesRepo::new(db.pool().clone());
+    let dir = tempfile::tempdir().expect("tempdir");
+
+    // CI built it with an event handler in a page; an operator unpacked it by hand.
+    let bad = unpacked(
+        dir.path(),
+        "0-8",
+        &[
+            ("pages/_root.html", "<p>root</p>"),
+            (
+                "pages/x.html",
+                "<p><img src=\"x\" onerror=\"alert(1)\"></p>",
+            ),
+        ],
+    );
+    let (ok, err) = cli_activate(&db, dir.path(), "0-8", &bad);
+    assert!(!ok, "an unsanitary bundle must not be served");
+    assert!(err.contains("pages/x.html"), "{err}");
+    assert!(
+        repo.bundle(&bad).await.unwrap().is_none(),
+        "nothing recorded"
+    );
+    let (_, channels) = repo.channels_at_version().await.unwrap();
+    assert!(channels.is_empty(), "no channel created for it");
+
+    // An import whose verify stopped after the unpack left it `uploaded`: the CLI checks it before serving it too.
+    record(&repo, &bad, "0-8", "uploaded").await;
+    assert!(!cli_activate(&db, dir.path(), "0-8", &bad).0);
+    assert_eq!(repo.bundle(&bad).await.unwrap().unwrap().state, "uploaded");
+
+    // A clean `uploaded` bundle passes the sanitizer here, becomes `verified`, then serves.
+    let good = unpacked(dir.path(), "0-9", &[("pages/_root.html", "<p>root</p>")]);
+    record(&repo, &good, "0-9", "uploaded").await;
+    let (ok, err) = cli_activate(&db, dir.path(), "0-9", &good);
+    assert!(ok, "{err}");
+    assert_eq!(repo.bundle(&good).await.unwrap().unwrap().state, "active");
 }
 
 #[tokio::test]
@@ -435,7 +492,7 @@ async fn a_verified_bundle_is_previewed_by_a_publisher_or_its_token_only() {
     assert!(html.contains("<p>install body</p>"), "{html}");
     let root = format!("/docs/_preview/{next}");
     assert!(html.contains(&format!(
-        "href=\"{root}/guides/install\" data-p=\"guides/install\" class=\"is-current\""
+        "href=\"{root}/guides/install\" rel=\"noopener noreferrer\" data-p=\"guides/install\" class=\"is-current\""
     )));
     assert!(
         html.contains(&format!("href=\"{root}/guides\"")),
@@ -459,7 +516,7 @@ async fn a_verified_bundle_is_previewed_by_a_publisher_or_its_token_only() {
             .set("cookie", &admin_cookie)
             .call(),
     );
-    assert_eq!(res.status(), 301);
+    assert_eq!(res.status(), 302);
     assert_eq!(res.header("location"), Some(root.as_str()));
     let res = http(
         no_redirects
@@ -494,6 +551,24 @@ async fn a_verified_bundle_is_previewed_by_a_publisher_or_its_token_only() {
     assert_eq!(status, 200, "{body}");
     let token = body["token"].as_str().expect("token").to_owned();
     assert_eq!(body["url"], json!(format!("{root}?token={token}")));
+    // The minted bearer credential is audited (only the one that was minted: the refusals above wrote nothing).
+    let target = format!("docs-bundle:{next}");
+    let mut audited: Vec<(String, Value)> = Vec::new();
+    for _ in 0..50 {
+        audited = sqlx::query_as(
+            "SELECT target, detail FROM audit_log WHERE action = 'docs.preview_token'",
+        )
+        .fetch_all(db.pool())
+        .await
+        .expect("audit");
+        if !audited.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_eq!(audited.len(), 1, "{audited:?}");
+    assert_eq!(audited[0].0, target);
+    assert_eq!(audited[0].1["expires_at"], body["expires_at"]);
 
     // `?token=` opens the bundle and sets the cookie for its preview path; the cookie alone then opens it.
     let res = http(ureq::get(&format!("{page}?token={token}")).call());

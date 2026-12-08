@@ -35,6 +35,16 @@ fn unpacked(dir: &Path, commit: &str) -> String {
     id
 }
 
+/// A sanitizer every test page passes.
+fn same(html: &str) -> String {
+    html.to_owned()
+}
+
+/// A sanitizer the test page `<p>root</p>` does not pass.
+fn strict(html: &str) -> String {
+    html.replace("<p>", "")
+}
+
 fn req(id: &str, latest: bool) -> ActivateRequest<'_> {
     ActivateRequest {
         product: "engine",
@@ -56,7 +66,7 @@ async fn activate_records_creates_and_keeps_last_good() {
     let b = unpacked(dir.path(), "bbb");
 
     assert_eq!(
-        activate_unpacked(&repo, &cache, &req(&a, true), Force)
+        activate_unpacked(&repo, &cache, &req(&a, true), Force, &same)
             .await
             .unwrap(),
         Activation::Activated
@@ -70,13 +80,13 @@ async fn activate_records_creates_and_keeps_last_good() {
     assert_eq!(c.active_bundle.as_deref(), Some(a.as_str()));
 
     assert_eq!(
-        activate_unpacked(&repo, &cache, &req(&a, false), Force)
+        activate_unpacked(&repo, &cache, &req(&a, false), Force, &same)
             .await
             .unwrap(),
         Activation::Unchanged
     );
     // An existing channel keeps its latest mark when the flag is not given.
-    activate_unpacked(&repo, &cache, &req(&b, false), Force)
+    activate_unpacked(&repo, &cache, &req(&b, false), Force, &same)
         .await
         .unwrap();
     let (_, channels) = repo.channels_at_version().await.unwrap();
@@ -93,14 +103,14 @@ async fn a_frozen_channel_refuses_without_changing() {
     let cache = Cache::new(dir.path());
     let a = unpacked(dir.path(), "aaa");
     let b = unpacked(dir.path(), "bbb");
-    activate_unpacked(&repo, &cache, &req(&a, false), Force)
+    activate_unpacked(&repo, &cache, &req(&a, false), Force, &same)
         .await
         .unwrap();
     assert!(repo.set_frozen("engine", "0-3", true).await.unwrap());
 
     let mut relabel = req(&b, true);
     relabel.label = Some("new");
-    let err = activate_unpacked(&repo, &cache, &relabel, Force)
+    let err = activate_unpacked(&repo, &cache, &relabel, Force, &same)
         .await
         .expect_err("frozen");
     assert!(matches!(err, AppError::Conflict { .. }), "{err}");
@@ -110,7 +120,7 @@ async fn a_frozen_channel_refuses_without_changing() {
     assert_eq!(c.active_bundle.as_deref(), Some(a.as_str()));
     // Re-activating what it already serves is not a change.
     assert_eq!(
-        activate_unpacked(&repo, &cache, &req(&a, false), Force)
+        activate_unpacked(&repo, &cache, &req(&a, false), Force, &same)
             .await
             .unwrap(),
         Activation::Unchanged
@@ -125,7 +135,7 @@ async fn the_checked_gate_serves_only_a_checked_bundle_and_creates_nothing_befor
     let cache = Cache::new(dir.path());
     let a = unpacked(dir.path(), "aaa");
 
-    let err = activate_unpacked(&repo, &cache, &req(&a, true), Checked)
+    let err = activate_unpacked(&repo, &cache, &req(&a, true), Checked, &same)
         .await
         .expect_err("not recorded");
     assert!(err.to_string().contains("not recorded"), "{err}");
@@ -146,7 +156,7 @@ async fn the_checked_gate_serves_only_a_checked_bundle_and_creates_nothing_befor
         })
         .await
         .unwrap();
-        let err = activate_unpacked(&repo, &cache, &req(&a, true), Checked)
+        let err = activate_unpacked(&repo, &cache, &req(&a, true), Checked, &same)
             .await
             .expect_err("not checked");
         assert!(err.to_string().contains("must pass the check"), "{err}");
@@ -162,10 +172,79 @@ async fn the_checked_gate_serves_only_a_checked_bundle_and_creates_nothing_befor
         .await
         .unwrap();
     assert_eq!(
-        activate_unpacked(&repo, &cache, &req(&a, true), Checked)
+        activate_unpacked(&repo, &cache, &req(&a, true), Checked, &same)
             .await
             .unwrap(),
         Activation::Activated
     );
     assert_eq!(repo.bundle(&a).await.unwrap().unwrap().state, "active");
+}
+
+#[tokio::test]
+async fn a_forced_activation_checks_the_html_first_and_promotes_an_uploaded_bundle() {
+    let db = TestDb::new().await;
+    let repo = DocsBundlesRepo::new(db.pool().clone());
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cache = Cache::new(dir.path());
+    let a = unpacked(dir.path(), "aaa");
+
+    let err = activate_unpacked(&repo, &cache, &req(&a, true), Force, &strict)
+        .await
+        .expect_err("not a fixed point");
+    assert!(matches!(err, AppError::Validation { .. }), "{err}");
+    assert!(err.to_string().contains("pages/_root.html"), "{err}");
+    assert!(repo.bundle(&a).await.unwrap().is_none(), "nothing recorded");
+    let (_, channels) = repo.channels_at_version().await.unwrap();
+    assert!(channels.is_empty(), "no channel created");
+
+    // Left `uploaded` by an import whose verify stopped: refused while the HTML fails, served once it passes.
+    repo.insert_bundle(&NewDocsBundle {
+        bundle_id: &a,
+        product: "engine",
+        version: "0.3",
+        source_commit: "aaa",
+        page_count: 1,
+        bytes: 11,
+        state: "uploaded",
+    })
+    .await
+    .unwrap();
+    activate_unpacked(&repo, &cache, &req(&a, true), Force, &strict)
+        .await
+        .expect_err("still not a fixed point");
+    assert_eq!(repo.bundle(&a).await.unwrap().unwrap().state, "uploaded");
+    assert_eq!(
+        activate_unpacked(&repo, &cache, &req(&a, true), Force, &same)
+            .await
+            .unwrap(),
+        Activation::Activated
+    );
+    assert_eq!(repo.bundle(&a).await.unwrap().unwrap().state, "active");
+}
+
+#[tokio::test]
+async fn the_repo_refuses_an_uploaded_bundle_even_when_forced() {
+    let db = TestDb::new().await;
+    let repo = DocsBundlesRepo::new(db.pool().clone());
+    let dir = tempfile::tempdir().expect("tempdir");
+    let a = unpacked(dir.path(), "aaa");
+    repo.insert_bundle(&NewDocsBundle {
+        bundle_id: &a,
+        product: "engine",
+        version: "0.3",
+        source_commit: "aaa",
+        page_count: 1,
+        bytes: 11,
+        state: "uploaded",
+    })
+    .await
+    .unwrap();
+    repo.upsert_channel("engine", "0-3", "0.3", 0, false)
+        .await
+        .unwrap();
+    let err = repo
+        .activate("engine", "0-3", &a, Force)
+        .await
+        .expect_err("uploaded");
+    assert!(err.to_string().contains("sanitizer"), "{err}");
 }

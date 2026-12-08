@@ -458,9 +458,9 @@ async fn every_route_enforces_its_declared_access() {
             .await
             .expect("seed user");
     }
-    // A fresh database has no update channel and no registry configured,
-    // so the handlers that would fetch them stop at validation: nothing
-    // here leaves the process.
+    // The test config turns the update channel off and a fresh database
+    // has no registry configured, so the handlers that would fetch them
+    // stop at validation: nothing here leaves the process.
     let state = test_state(&db);
     let app = rest::router().with_state(state.clone());
     let rules = rest::rules();

@@ -84,13 +84,19 @@ pub async fn activate(
         position: settings.position,
         latest: settings.latest,
     };
-    let activation = activate_unpacked(&docs.repo, &docs.cache, &req, ActivationGate::Checked)
-        .await
-        .map_err(|e| match e {
-            // The state moved between the read above and the transaction (another node failed it, say).
-            AppError::Validation { message, .. } => AppError::conflict(message),
-            e => e,
-        })?;
+    let activation = activate_unpacked(
+        &docs.repo,
+        &docs.cache,
+        &req,
+        ActivationGate::Checked,
+        &vyasa_themes::sanitize_docs_html,
+    )
+    .await
+    .map_err(|e| match e {
+        // The state moved between the read above and the transaction (another node failed it, say).
+        AppError::Validation { message, .. } => AppError::conflict(message),
+        e => e,
+    })?;
     if activation == Activation::Activated {
         tracing::info!(bundle_id = %bundle_id, channel = %format!("{}/{}", manifest.product, manifest.version_slug), "docs channel activated");
         cdn.purge_all().await;

@@ -853,6 +853,7 @@ async fn cmd_docs_activate(
         &cache,
         &req,
         vyasa_db::repo::ActivationGate::Force,
+        &vyasa_themes::sanitize_docs_html,
     )
     .await
     {

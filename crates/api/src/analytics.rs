@@ -46,6 +46,10 @@ fn countable_path(path: &str) -> bool {
     !(path.starts_with("/admin")
         || path.starts_with("/api")
         || path.starts_with("/preview")
+        // Docs bundle previews: unreleased bundles seen by publishers and
+        // checkers, never public page views.
+        || path == "/docs/_preview"
+        || path.starts_with("/docs/_preview/")
         || path.starts_with("/metrics")
         || path == "/favicon.ico")
 }
@@ -136,6 +140,11 @@ mod tests {
         assert!(!countable_path("/admin/posts"));
         assert!(!countable_path("/api/v1/posts"));
         assert!(!countable_path("/favicon.ico"));
+        assert!(!countable_path("/docs/_preview"));
+        assert!(!countable_path("/docs/_preview/42"));
+        assert!(!countable_path("/docs/_preview/42/latest/sql/select.html"));
+        assert!(countable_path("/docs/latest/sql/select.html"));
+        assert!(countable_path("/docs/_previews"));
     }
 
     #[test]
