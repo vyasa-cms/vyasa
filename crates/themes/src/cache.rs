@@ -85,6 +85,14 @@ pub mod keys {
         format!("t{theme_version}:home")
     }
 
+    /// A later page of the home list, or a home search (`/?s=`):
+    /// `t{v}:home:{page}:{term}`. It starts with [`home`], so a purge of the
+    /// home prefix drops it too.
+    #[must_use]
+    pub fn home_page(theme_version: &str, page: u32, term: &str) -> String {
+        format!("{}:{page}:{term}", home(theme_version))
+    }
+
     /// Single entry incl. revision: `t{v}:single:{slug}:r{rev}`.
     #[must_use]
     pub fn single(theme_version: &str, slug: &str, revision: i64) -> String {
@@ -243,23 +251,22 @@ impl CacheService {
         // an id→slug map or a record of which pages hold a listing, all of
         // them go (revision-bearing keys make this cheap for pure content
         // edits once wired to revisions).
-        let purges: Vec<(String, bool)> = vec![
-            // Exact key:
-            (keys::home(theme_version), true),
-            // Prefixes:
-            (format!("t{theme_version}:archive:"), false),
-            (format!("t{theme_version}:search:"), false),
-            (keys::feed(theme_version), true),
-            (format!("t{theme_version}:single:"), false),
+        //
+        // Every group is a prefix: the site stores a page under its key plus
+        // `|{origin}|e{epoch}`, so an exact key never matches a stored one.
+        // The home prefix also covers later home pages and home searches
+        // (`keys::home_page`).
+        let purges = vec![
+            keys::home(theme_version),
+            format!("t{theme_version}:archive:"),
+            format!("t{theme_version}:search:"),
+            keys::feed(theme_version),
+            format!("t{theme_version}:single:"),
         ];
-        for (target, exact) in &purges {
-            if *exact {
-                self.invalidate(target);
-            } else {
-                self.invalidate_prefix(target);
-            }
+        for target in &purges {
+            self.invalidate_prefix(target);
         }
-        purges.into_iter().map(|(t, _)| t).collect()
+        purges
     }
 
     /// Purges listing caches after taxonomy changes (emitted by later

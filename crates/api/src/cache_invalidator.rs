@@ -152,7 +152,11 @@ async fn purge(
             }
             // The pages linking to the entry as a neighbour or a related
             // entry show its title and address; when they cannot be named,
-            // every entry page goes.
+            // every entry page goes. In the render cache this and the tree
+            // purge below are redundant today: `apply_domain_event` above
+            // already drops every single page on a post event. They stay for
+            // the day that sweep narrows; `forget_trees` is the one call here
+            // that still does work of its own.
             match linked {
                 Some(rows) => {
                     for row in rows {
