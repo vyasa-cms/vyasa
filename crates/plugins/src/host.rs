@@ -1065,7 +1065,18 @@ pub struct WasmtimeHost {
     strike_window: Duration,
     /// Plugins `load` refused (disabled or errored), with when the refusal was read and logged; see [`REFUSAL_TTL`].
     refused: Arc<std::sync::Mutex<HashMap<i64, (std::time::Instant, String)>>>,
+    /// The compiled component of each plugin, keyed by plugin id with the sha-256 of the artifact it was compiled
+    /// from. An eviction (a settings save, a trap, the admin's settings-form re-read after a slow call) drops the
+    /// linked instance only; the reload links this again instead of compiling the same bytes. Compiling the docs
+    /// plugin's 1.2 MB component allocated about 10 MiB that the allocator kept, so every eviction grew the
+    /// process: a docs site with a 512 MiB limit was OOM-killed that way.
+    compiled: Arc<std::sync::Mutex<HashMap<i64, (String, Component)>>>,
+    /// Components compiled since start (kept ones reused do not count): what the tests read.
+    compiles: Arc<std::sync::atomic::AtomicUsize>,
 }
+
+/// Most compiled components [`WasmtimeHost`] keeps, as for its instance pool.
+const MAX_COMPILED: usize = 64;
 
 /// How long `load` answers a refused plugin from memory before it reads the plugins table again. An errored plugin
 /// keeps its sections registered until a restart, so without this every section of every page ran a full `plugins`
@@ -1187,6 +1198,8 @@ impl WasmtimeHost {
             degraded_at: Arc::new(std::sync::Mutex::new(HashMap::new())),
             strike_window: STRIKE_WINDOW,
             refused: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            compiled: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            compiles: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         })
     }
 
@@ -1247,6 +1260,18 @@ impl WasmtimeHost {
     pub async fn evict(&self, plugin_id: i64) {
         self.drop_cached(plugin_id).await;
         self.degraded_at
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&plugin_id);
+    }
+
+    /// Forgets the plugin entirely: [`WasmtimeHost::evict`], and its compiled component too. For an uninstall: a
+    /// reinstall gets a new id, so an entry kept under the old one would never be read again and would hold its
+    /// compiled code until [`MAX_COMPILED`] other plugins pushed it out. A disabled or errored plugin keeps its
+    /// compile (one per id, and turning it back on is then cheap).
+    pub async fn forget(&self, plugin_id: i64) {
+        self.evict(plugin_id).await;
+        self.compiled
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&plugin_id);
@@ -1351,7 +1376,7 @@ impl WasmtimeHost {
                 row.name
             )));
         }
-        let component = match Component::from_binary(&self.engine, &bytes) {
+        let component = match self.compile(row.id, &sha, &bytes) {
             Ok(c) => c,
             Err(e) => {
                 let msg = format!("component {}: compile failed: {e}", row.name);
@@ -1388,6 +1413,63 @@ impl WasmtimeHost {
             name: row.name.clone(),
             v2,
         }))
+    }
+
+    /// The compiled component of `bytes` (whose sha-256 is `sha`) for `plugin_id`: the one kept from an earlier
+    /// load of the same artifact, or a new compile, kept for the next load.
+    fn compile(&self, plugin_id: i64, sha: &str, bytes: &[u8]) -> wasmtime::Result<Component> {
+        let lock = || {
+            self.compiled
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        };
+        if let Some((kept_sha, c)) = lock().get(&plugin_id) {
+            if kept_sha == sha {
+                return Ok(c.clone());
+            }
+        }
+        let component = Component::from_binary(&self.engine, bytes)?;
+        self.compiles
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // Which plugins have a linked instance now: those are the ones in use, so the cap drops another first.
+        // `try_lock`: this runs outside the async lock's holders; when it is busy, any entry may go.
+        let linked: Vec<i64> = self
+            .instances
+            .try_lock()
+            .map(|pool| pool.keys().copied().collect())
+            .unwrap_or_default();
+        let mut kept = lock();
+        if kept.len() >= MAX_COMPILED && !kept.contains_key(&plugin_id) {
+            let victim = kept
+                .keys()
+                .copied()
+                .find(|id| !linked.contains(id))
+                .or_else(|| kept.keys().copied().next());
+            if let Some(victim) = victim {
+                kept.remove(&victim);
+            }
+        }
+        kept.insert(plugin_id, (sha.to_owned(), component.clone()));
+        Ok(component)
+    }
+
+    /// Whether a compiled component is kept for `plugin_id`. For tests.
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn has_compiled(&self, plugin_id: i64) -> bool {
+        self.compiled
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains_key(&plugin_id)
+    }
+
+    /// How many components this host has compiled (a kept one reused does not count). For tests.
+    #[cfg(any(test, feature = "testing"))]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn compile_count(&self) -> usize {
+        self.compiles.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// A store for one call: fresh guest state, fresh fuel, its own

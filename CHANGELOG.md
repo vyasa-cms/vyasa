@@ -7,6 +7,14 @@ follows [semantic versioning](https://semver.org) as described in
 
 ## [Unreleased]
 
+## [0.4.8] - 2026-12-04
+
+### Security
+- Admin: `dompurify` 3.4.17 -> 3.5.1 (GHSA-hrxw-jjj6-2g2j, high; GHSA-qm7q-q8h9-jg8q, moderate; via `monaco-editor`; lockfile override only).
+- Plugin runtime: `wasmtime` 50.0.3 -> 50.0.4 with its `cranelift` 0.137.4 and `wiggle` crates (RUSTSEC-2026-0633 to RUSTSEC-2026-0648; patch release in the 50.x line, no API change).
+- Admin build tooling: `cross-spawn` 7.1.0 -> 7.1.2 (GHSA-w3gc-668g-rf8f, high; via `eslint`; lockfile override only).
+- Dependencies: `pin-project-lite` 0.2.19 and `sha2` 0.11.3 replace yanked releases.
+
 ### Added
 - Docs plugin 0.1.19: a "Maximum docs pages" setting (default 5,000, from 100 to 5,000) replaces the fixed 5,000-document cap of a sync. The refusal names the setting, and the sync status line in the plugin settings warns from 80% of the limit; `GET /api/v1/plugin/vyasa-docs/status` adds `documents`, `max_pages` and `near_limit`. The ceiling is both the host's docs sidebar limit (5,000 tree nodes) and the largest measured sync inside a quarter of the guest's 64 MiB (5,000 documents peak at about 12 MiB per run; 10,000 at about 24 MiB, past that margin).
 
@@ -19,6 +27,8 @@ follows [semantic versioning](https://semver.org) as described in
 - Site options are read from a cache instead of the database on every lookup (the most frequent query on a public page): a request's first option read costs one query, the rest none. The cache is checked against a counter that a trigger on the `options` table bumps on every write, by any instance or tool (migration `0056_options_version`), so a request sees every option write committed before its first option read; a request that sees a lower counter than the cache (a database restored to an earlier point) reads the database. A restore with triggers disabled needs the instances restarted, or any option saved. It does not rely on the cross-instance events, which a transaction pooler does not deliver. Jobs and other work outside a request read the database as before.
 - Saving a hierarchical entry (a docs page) with the slug, parent and position it already has no longer reads and checks the type's whole tree; a docs sync re-puts every page that way.
 - `db.statement_timeout_secs` (`VYASA_DB__STATEMENT_TIMEOUT_SECS`, default 30, `0` = off): PostgreSQL cancels a statement on a pooled connection after that long, so a runaway query frees its connection instead of holding one of the pool's few. Vyasa sends it as the `statement_timeout` startup parameter. A pooler that refuses it (PgBouncer, so Neon's pooled URL) gets a warning and a pool without it; set `ALTER ROLE <role> SET statement_timeout = '30s'` there. Migrations open a connection of their own with the limit off (no `SET` on a pooled session).
+- Saving a plugin's settings, a plugin trap, or the admin re-reading a plugin's settings form no longer compiles the plugin again: the host keeps each plugin's compiled component (by the sha-256 of its artifact) and the reload only links it. Every compile of the docs plugin left about 10 MiB with the allocator, so a site grew with each save or trap until a 512 MiB limit killed it (12 cores, 30 settings saves: 108 -> 247 MiB anonymous before, 102 -> 128 MiB now). An upgrade still compiles its new bytes.
+- The container image sets `MALLOC_ARENA_MAX=2`: glibc keeps up to eight malloc arenas per core and memory freed in one stays with it (80 MiB instead of 108 MiB at start with the docs plugin; 124 MiB instead of 237 MiB after 20 plugin reloads, before the fix above). For a systemd unit, set `Environment=MALLOC_ARENA_MAX=2`.
 
 ## [0.4.7] - 2026-11-30
 

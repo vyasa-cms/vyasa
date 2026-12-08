@@ -48,6 +48,11 @@ RUN useradd --system --uid 10001 vyasa \
     && mkdir -p /opt/vyasa/media /opt/vyasa/index \
     && chown -R vyasa:vyasa /opt/vyasa
 ENV VYASA_RUN_DIR=/tmp/vyasa-run
+# glibc keeps up to eight malloc arenas per core, and memory freed in one
+# stays with it. Two arenas: a fresh server with the docs plugin used 80 MiB
+# instead of 108 MiB, and 124 MiB instead of 237 MiB after 20 plugin reloads
+# (12 cores, 2026-12-02).
+ENV MALLOC_ARENA_MAX=2
 USER vyasa
 
 EXPOSE 3000
