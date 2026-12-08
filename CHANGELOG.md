@@ -7,6 +7,13 @@ follows [semantic versioning](https://semver.org) as described in
 
 ## [Unreleased]
 
+### Changed
+- Theme Studio on the Sarathi harness (`ai_harness = sarathi`) runs a model ladder by default: the cheapest registered text model priced below the default model runs first, and the default model runs from the unchanged draft only when that result fails the site's rules or changes nothing without saying the site already does it. An escalated request is billed for both runs. Settings > AI "Try a cheaper model first" (option `ai_ladder`) turns it off. A chain with one model, or no cheaper priced one, runs as before.
+- Sarathi runs on an Anthropic model use the prompt cache, and Theme Studio checks its own draft before it finishes.
+
+### Fixed
+- AI usage rows (`ai_logs.cost_usd`, the usage page and the month cap) price Anthropic prompt-cache reads at a tenth of the input price and cache writes at 1.25 times it, instead of the full input price. Other providers' cached input stays at the full input price (their discounts differ by model). A structured reply the server could not use is recorded with what the provider billed for it on registry models too.
+
 ## [0.4.8] - 2026-12-04
 
 ### Security

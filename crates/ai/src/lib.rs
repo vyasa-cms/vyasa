@@ -52,4 +52,4 @@ pub fn default_cost_table() -> std::collections::HashMap<String, ModelCost> {
         ),
     ])
 }
-pub use usage::AiUsageSink;
+pub use usage::{billed_cost, cache_multipliers, AiUsageSink, Billed};

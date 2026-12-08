@@ -315,19 +315,17 @@ pub async fn run_with<C: ModelCaller>(
                 .input_tokens
                 .saturating_add(usage.cache_creation_input_tokens)
                 .saturating_add(usage.cache_read_input_tokens);
-            sink.log_success(
+            sink.log_billed(
                 provider,
                 &model_name,
                 spec.purpose,
-                clamp_u32(prompt),
-                clamp_u32(usage.output_tokens),
-            );
-            sink.log_cache(
-                provider,
-                &model_name,
-                spec.purpose,
-                clamp_u32(usage.cache_creation_input_tokens),
-                clamp_u32(usage.cache_read_input_tokens),
+                crate::usage::Billed {
+                    prompt: clamp_u32(prompt),
+                    completion: clamp_u32(usage.output_tokens),
+                    cache_written: clamp_u32(usage.cache_creation_input_tokens),
+                    cache_read: clamp_u32(usage.cache_read_input_tokens),
+                },
+                true,
             );
         }
         Event::Error { kind, detail } => {
