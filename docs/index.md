@@ -12,6 +12,7 @@ plugins that run in a sandbox, and an official marketplace for both.
 - [Themes](THEMES.md) and [blocks](BLOCKS.md): how a site is designed and written.
 - [Plugin API](plugin-api.md): what a plugin can do, and the limits it runs under.
 - [Documentation sites](DOCS-SITES.md): serving a folder of Markdown as a docs site, the way this one is served.
+- [Docs bundles](DOCS-BUNDLES.md): a product's docs at one version, built once in CI and served as-is.
 
 ## Reference
 
