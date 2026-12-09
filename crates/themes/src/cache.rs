@@ -85,6 +85,14 @@ pub mod keys {
         format!("t{theme_version}:home")
     }
 
+    /// A later page of the home list, or a home search (`/?s=`):
+    /// `t{v}:home:{page}:{term}`. It starts with [`home`], so a purge of the
+    /// home prefix drops it too.
+    #[must_use]
+    pub fn home_page(theme_version: &str, page: u32, term: &str) -> String {
+        format!("{}:{page}:{term}", home(theme_version))
+    }
+
     /// Single entry incl. revision: `t{v}:single:{slug}:r{rev}`.
     #[must_use]
     pub fn single(theme_version: &str, slug: &str, revision: i64) -> String {
@@ -237,28 +245,28 @@ impl CacheService {
                 vec![format!("t{theme_version}:single:")]
             };
         }
-        let mut purges: Vec<(String, bool)> = vec![
-            // Exact key:
-            (keys::home(theme_version), true),
-            // Prefixes:
-            (format!("t{theme_version}:archive:"), false),
-            (format!("t{theme_version}:search:"), false),
-            (keys::feed(theme_version), true),
+        // Every post event, a publish included, can alter rendered singles: a
+        // page can list entries (a latest-posts or collection block, such as
+        // a /blog page), and an entry's page shows its neighbours. Without
+        // an id→slug map or a record of which pages hold a listing, all of
+        // them go (revision-bearing keys make this cheap for pure content
+        // edits once wired to revisions).
+        //
+        // Every group is a prefix: the site stores a page under its key plus
+        // `|{origin}|e{epoch}`, so an exact key never matches a stored one.
+        // The home prefix also covers later home pages and home searches
+        // (`keys::home_page`).
+        let purges = vec![
+            keys::home(theme_version),
+            format!("t{theme_version}:archive:"),
+            format!("t{theme_version}:search:"),
+            keys::feed(theme_version),
+            format!("t{theme_version}:single:"),
         ];
-        // Mutations can also alter rendered singles; without an id→slug map
-        // here we conservatively drop all of them (revision-bearing keys
-        // make this cheap for pure content edits once wired to revisions).
-        if !matches!(event, Event::Published(_)) {
-            purges.push((format!("t{theme_version}:single:"), false));
+        for target in &purges {
+            self.invalidate_prefix(target);
         }
-        for (target, exact) in &purges {
-            if *exact {
-                self.invalidate(target);
-            } else {
-                self.invalidate_prefix(target);
-            }
-        }
-        purges.into_iter().map(|(t, _)| t).collect()
+        purges
     }
 
     /// Purges listing caches after taxonomy changes (emitted by later

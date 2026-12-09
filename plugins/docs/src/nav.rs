@@ -844,9 +844,22 @@ mod tests {
             let payload = json!({"kind": kind, "settings": {}, "bound": [], "editor": false, "context": {
                 "entry": {"id": "v2g19p48", "ancestors": ["v2", "v2g19"]},
                 "toc": [], "tree": tree}});
-            let out = crate::sections::render(
-                &payload.to_string(),
-                &crate::settings::Settings::default(),
+            let payload = payload.to_string();
+            let (out, peak) = crate::memtest::peak_during(|| {
+                crate::sections::render(&payload, &crate::settings::Settings::default())
+            });
+            // The payload itself (about 1 MB here) is copied into the guest
+            // before the call; a render may hold an eighth of the 64 MiB.
+            assert!(
+                peak < crate::memtest::GUEST_MEMORY / 8,
+                "{kind} held {} KiB at once for a {} KiB payload",
+                peak / 1024,
+                payload.len() / 1024
+            );
+            eprintln!(
+                "{kind}: peak {} KiB, payload {} KiB",
+                peak / 1024,
+                payload.len() / 1024
             );
             if kind == "docs/sidebar" {
                 assert!(out.contains("docs-nav") && out.contains("aria-current"));

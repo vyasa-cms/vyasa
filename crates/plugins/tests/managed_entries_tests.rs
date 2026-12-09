@@ -318,6 +318,35 @@ async fn a_detached_key_is_never_written_again() {
         .is_empty());
 }
 
+/// A released docs version: its pages were `noindex` and pointed elsewhere;
+/// written again without those keys, they must lose them (review of
+/// ba768f031, P1), while meta the plugin does not own stays.
+#[tokio::test]
+async fn a_seo_key_left_out_of_a_later_put_is_removed() {
+    let e = setup().await;
+    let c = ctx(&e, e.plugin);
+    let mut en = entry("next/index.md", None, "Next", "h1");
+    en.seo_json = r#"{"noindex":true,"canonical-path":"/docs/a","title":"T"}"#.into();
+    let id = i64::try_from(hostdata::put_entry(&c, en).await.unwrap().id).unwrap();
+    sqlx::query("UPDATE posts SET meta = meta || '{\"other\":1}'::jsonb WHERE id = $1")
+        .bind(id)
+        .execute(&e.pool)
+        .await
+        .unwrap();
+    let mut en = entry("next/index.md", None, "Next", "h2");
+    en.seo_json = r#"{"title":"T2"}"#.into();
+    hostdata::put_entry(&c, en).await.unwrap();
+    let meta: serde_json::Value = sqlx::query_scalar("SELECT meta FROM posts WHERE id = $1")
+        .bind(id)
+        .fetch_one(&e.pool)
+        .await
+        .unwrap();
+    assert!(meta.get("seo_noindex").is_none(), "{meta}");
+    assert!(meta.get("seo_canonical_path").is_none(), "{meta}");
+    assert_eq!(meta["seo_title"], "T2");
+    assert_eq!(meta["other"], 1, "meta the plugin does not own stays");
+}
+
 #[tokio::test]
 async fn terms_fields_and_seo_land_where_they_belong() {
     let e = setup().await;
@@ -480,4 +509,32 @@ async fn a_scheduled_or_private_entry_is_never_repaired_to_published_or_draft() 
             assert_eq!(now, stored);
         }
     }
+}
+
+#[tokio::test]
+async fn deleting_a_page_already_in_the_trash_spends_no_quota_and_writes_no_audit_row() {
+    let e = setup().await;
+    let c = ctx(&e, e.plugin);
+    hostdata::put_entry(&c, entry("a.md", None, "A", "h1"))
+        .await
+        .unwrap();
+    let deletes = || async {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(*) FROM plugin_audit WHERE plugin_id = $1 AND detail = 'delete-entry a.md'",
+        )
+        .bind(e.plugin)
+        .fetch_one(&e.pool)
+        .await
+        .unwrap()
+    };
+    hostdata::delete_entry(&c, "a.md".into()).await.unwrap();
+    let after_first = deletes().await;
+    assert_eq!(after_first, 1, "the first delete is a write");
+    // A resumed prune deletes the same key again.
+    hostdata::delete_entry(&c, "a.md".into()).await.unwrap();
+    assert_eq!(
+        deletes().await,
+        after_first,
+        "a page already in the trash costs nothing"
+    );
 }
