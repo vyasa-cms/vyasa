@@ -29,6 +29,7 @@ pub fn router(state: &AppState) -> Router<AppState> {
     let router = if state.docs_bundles.is_some() {
         router
             .route("/docs/{product}", get(docs_bundles::product_root))
+            .route("/docs/{product}/", get(docs_bundles::product_root_slash))
             .route("/docs/{product}/{slug}", get(docs_bundles::version_root))
             .route(
                 "/docs/{product}/{slug}/",

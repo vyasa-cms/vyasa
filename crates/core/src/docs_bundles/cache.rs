@@ -223,6 +223,9 @@ impl Cache {
         }
         let mut html = String::from("<nav class=\"vy-docs-nav\"><ul>");
         for s in &index.scopes {
+            if super::chrome::site_path(&s.url).is_none() {
+                continue;
+            }
             let _ = write!(
                 html,
                 "<li><a href=\"{}\" data-p=\"{}\">{}</a></li>",
@@ -290,7 +293,9 @@ mod tests {
             ("nav/guides.html", "<nav>guides</nav>"),
             (
                 "nav/index.json",
-                r#"{"scopes":[{"scope":"guides","title":"G & co","url":"/docs/e/0-3/guides"}]}"#,
+                r#"{"scopes":[{"scope":"guides","title":"G & co","url":"/docs/e/0-3/guides"},
+                    {"scope":"js","title":"J","url":"javascript:alert(1)"},
+                    {"scope":"host","title":"H","url":"//evil.example/"}]}"#,
             ),
         ]);
         assert_eq!(
@@ -303,7 +308,8 @@ mod tests {
         );
         assert_eq!(
             cache.sidebar(&id, "").expect("sidebar"),
-            "<nav class=\"vy-docs-nav\"><ul><li><a href=\"/docs/e/0-3/guides\" data-p=\"guides\">G &amp; co</a></li></ul></nav>"
+            "<nav class=\"vy-docs-nav\"><ul><li><a href=\"/docs/e/0-3/guides\" data-p=\"guides\">G &amp; co</a></li></ul></nav>",
+            "the scopes whose url is not a path on this site are left out"
         );
         let (_d, bare, id) = cache_with(FILES);
         assert_eq!(

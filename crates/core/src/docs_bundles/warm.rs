@@ -384,7 +384,10 @@ mod tests {
         let storage = counting(store_dir.path());
         let (_, wrong) = bundle("9-9", &[]);
         let liar = "f".repeat(64);
-        storage.put(&storage_path(&liar), &wrong).await.expect("put");
+        storage
+            .put(&storage_path(&liar), &wrong)
+            .await
+            .expect("put");
         let cache = Arc::new(Cache::new(cache_dir.path()));
         // Even with no backoff a refusal stays: the bundle id names its content.
         let unpacking = Unpacking::with_retry(Duration::ZERO);
@@ -405,7 +408,10 @@ mod tests {
         let cache_dir = tempfile::tempdir().expect("tempdir");
         let storage = counting(store_dir.path());
         let cache = Arc::new(Cache::new(cache_dir.path()));
-        let (id, bytes) = bundle("0-1", &[("pages/_root.html", "r"), ("pages/_root.json", "{}")]);
+        let (id, bytes) = bundle(
+            "0-1",
+            &[("pages/_root.html", "r"), ("pages/_root.json", "{}")],
+        );
         let unpacking = Unpacking::default();
         // Not in the store yet: fails, and the next request within the backoff does not fetch.
         assert!(ensure(&id, &storage, &cache, &unpacking).await.is_err());
@@ -418,7 +424,9 @@ mod tests {
         let quick = Unpacking::with_retry(Duration::ZERO);
         assert!(ensure(&id, &storage, &cache, &quick).await.is_err());
         storage.put(&storage_path(&id), &bytes).await.expect("put");
-        ensure(&id, &storage, &cache, &quick).await.expect("unpacks");
+        ensure(&id, &storage, &cache, &quick)
+            .await
+            .expect("unpacks");
         assert!(cache.is_unpacked(&id));
         assert_eq!(gets(&storage), 3);
     }

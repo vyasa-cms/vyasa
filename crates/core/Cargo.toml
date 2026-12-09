@@ -47,7 +47,12 @@ unicode-general-category = "1.1.0"
 tar = { version = "0.4", default-features = false }
 zstd = { version = "0.13", default-features = false }
 
+[features]
+# Test bundles (a manifest and a packed `tar.zst`) for the tests of this crate and of vyasa-api.
+test-util = []
+
 [dev-dependencies]
+vyasa-core = { path = ".", features = ["test-util"] }
 futures = "0.3.34"
 vyasa-themes = { path = "../themes" }
 vyasa-testkit = { path = "../testkit" }

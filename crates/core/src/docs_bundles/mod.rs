@@ -13,10 +13,11 @@ pub mod manifest;
 pub mod unpack;
 pub mod warm;
 
-#[cfg(test)]
-pub(crate) mod test_bundle;
+#[cfg(any(test, feature = "test-util"))]
+#[doc(hidden)]
+pub mod test_bundle;
 
-pub use activate::{activate_unpacked, check_unpacked, ActivateRequest};
+pub use activate::{activate_archive, activate_unpacked, check_unpacked, ActivateRequest};
 pub use cache::{Cache, Lookup, Page, Scope};
 pub use channels::{Channel, ChannelMap, Channels, Resolve};
 pub use chrome::{chrome, Chrome, Context};

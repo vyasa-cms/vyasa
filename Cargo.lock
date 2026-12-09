@@ -5979,6 +5979,7 @@ dependencies = [
  "unicode-normalization",
  "unicode-script",
  "vyasa-common",
+ "vyasa-core",
  "vyasa-db",
  "vyasa-testkit",
  "vyasa-themes",

@@ -63,7 +63,9 @@ impl<R: Read> Read for Capped<R> {
         let n = self.inner.read(buf)?;
         let n64 = n as u64;
         if n64 > self.left {
-            return Err(std::io::Error::other("the tar stream is longer than the limits allow"));
+            return Err(std::io::Error::other(
+                "the tar stream is longer than the limits allow",
+            ));
         }
         self.left -= n64;
         Ok(n)
@@ -118,8 +120,10 @@ pub(crate) fn unpack_with(
     std::fs::create_dir_all(cache).map_err(|e| io(cache, &e))?;
     let tmp = tempdir_in(cache)?;
     let result = unpack_into(archive, &tmp, expect, limits).and_then(|m| {
-        // The files were synced as they were written; the folder is synced before the rename, so after a crash
-        // the renamed folder never names a file whose data is not on disk.
+        // Every file and the folder are synced before the rename, so after a crash the renamed folder never names a
+        // file whose data is not on disk. Once, at the end and in parallel, and only for a bundle that checked out:
+        // a sync per file as it is written cost about 1 ms each (70 s for 60,000 files).
+        sync_files(&tmp, &m)?;
         sync_dir(&tmp)?;
         Ok(m)
     });
@@ -145,6 +149,46 @@ pub(crate) fn unpack_with(
     }
     sync_dir(cache)?;
     Ok(manifest)
+}
+
+/// How many threads sync an unpacked bundle's files.
+const SYNC_THREADS: usize = 16;
+
+/// Syncs the data of every file of `m` (and its manifest) below `dir`, [`SYNC_THREADS`] at a time.
+fn sync_files(dir: &Path, m: &Manifest) -> Result<(), AppError> {
+    let mut paths: Vec<PathBuf> = m.files.iter().map(|f| dir.join(&f.path)).collect();
+    paths.push(dir.join("manifest.json"));
+    let chunk = paths.len().div_ceil(SYNC_THREADS).max(1);
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = paths
+            .chunks(chunk)
+            .map(|part| {
+                scope.spawn(move || {
+                    for path in part {
+                        std::fs::File::open(path)
+                            .and_then(|f| f.sync_data())
+                            .map_err(|e| io(path, &e))?;
+                    }
+                    Ok::<(), AppError>(())
+                })
+            })
+            .collect();
+        for w in workers {
+            w.join()
+                .map_err(|_| AppError::internal_msg("docs bundle: a sync thread panicked"))??;
+        }
+        Ok::<(), AppError>(())
+    })?;
+    // The entries of the subfolders (`pages/guides/…`); `dir` itself is synced by the caller.
+    let folders: std::collections::BTreeSet<&Path> = paths
+        .iter()
+        .filter_map(|p| p.parent())
+        .filter(|p| *p != dir)
+        .collect();
+    for folder in folders {
+        sync_dir(folder)?;
+    }
+    Ok(())
 }
 
 /// Syncs the folder `dir` itself (its entries), where the platform allows opening a folder.
@@ -180,13 +224,20 @@ fn tempdir_in(cache: &Path) -> Result<PathBuf, AppError> {
 /// Returns how many were removed; a folder that cannot be read or removed is skipped.
 #[must_use]
 pub fn sweep_stale(cache: &Path, older_than: std::time::Duration) -> usize {
-    let Ok(entries) = std::fs::read_dir(cache) else {
+    sweep_prefixed(cache, UNPACK_PREFIX, older_than)
+}
+
+/// Removes the folders in `dir` whose name starts with `prefix` and that were last changed more than `older_than`
+/// ago (the leftovers of a killed unpack or index build); returns how many it removed.
+#[must_use]
+pub fn sweep_prefixed(dir: &Path, prefix: &str, older_than: std::time::Duration) -> usize {
+    let Ok(entries) = std::fs::read_dir(dir) else {
         return 0;
     };
     let now = std::time::SystemTime::now();
     let mut removed = 0;
     for entry in entries.flatten() {
-        if !entry.file_name().to_string_lossy().starts_with(UNPACK_PREFIX) {
+        if !entry.file_name().to_string_lossy().starts_with(prefix) {
             continue;
         }
         let old = entry
@@ -273,7 +324,9 @@ fn unpack_into(
         if seen.len() >= limits.files {
             return Err(refused(format!("more than {} files", limits.files)));
         }
-        let raw = long_name.take().unwrap_or_else(|| entry.path_bytes().into_owned());
+        let raw = long_name
+            .take()
+            .unwrap_or_else(|| entry.path_bytes().into_owned());
         let name = String::from_utf8(raw).map_err(|_| refused("a path that is not UTF-8"))?;
         let segs = safe_segments(&name).ok_or_else(|| refused(format!("unsafe path {name:?}")))?;
         let [product, slug, rest @ ..] = segs.as_slice() else {
@@ -321,7 +374,7 @@ fn unpack_into(
         return Err(refused("a long name with no entry after it"));
     }
     let root = root.ok_or_else(|| refused("an empty archive"))?;
-    check(dir, &root, &seen, total, expect)
+    check(dir, Some(&root), &seen, total, expect)
 }
 
 /// The path of a GNU long-name entry: at most [`MAX_LONG_NAME`] bytes, read with a cap, its trailing NULs dropped.
@@ -372,7 +425,88 @@ fn copy_checked(
         hash.update(&buf[..n]);
         out.write_all(&buf[..n]).map_err(|e| io(to, &e))?;
     }
-    out.sync_all().map_err(|e| io(to, &e))?;
+    Ok(Some((size, hex::encode(hash.finalize()))))
+}
+
+/// Checks a bundle folder already in the cache as an unpack would: only folders and regular files (no link, no
+/// device), safe names within the limits, exactly the files the manifest lists with their sizes and sha256, and
+/// the manifest's id equal to `expect`. Used before an activation trusts a folder it did not unpack itself.
+///
+/// # Errors
+/// A validation error (`docs bundle refused: …`) naming the first thing that does not match; an internal error
+/// when the folder cannot be read.
+pub fn verify_unpacked(dir: &Path, expect: &str) -> Result<Manifest, AppError> {
+    verify_unpacked_with(dir, expect, Limits::BUNDLE)
+}
+
+fn verify_unpacked_with(dir: &Path, expect: &str, limits: Limits) -> Result<Manifest, AppError> {
+    let mut seen = Seen::new();
+    let mut total: u64 = 0;
+    let mut stack = vec![(dir.to_path_buf(), String::new())];
+    while let Some((folder, prefix)) = stack.pop() {
+        let entries = std::fs::read_dir(&folder).map_err(|e| io(&folder, &e))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| io(&folder, &e))?;
+            let name = entry.file_name();
+            let name = name
+                .to_str()
+                .ok_or_else(|| refused("a path that is not UTF-8"))?;
+            let rel = if prefix.is_empty() {
+                name.to_owned()
+            } else {
+                format!("{prefix}/{name}")
+            };
+            if safe_segments(&rel).is_none() {
+                return Err(refused(format!("unsafe path {rel:?}")));
+            }
+            // The entry itself, never what a link points at.
+            let kind = entry.file_type().map_err(|e| io(&entry.path(), &e))?;
+            if kind.is_dir() {
+                stack.push((entry.path(), rel));
+                continue;
+            }
+            if !kind.is_file() {
+                return Err(refused(format!("{rel} is not a regular file")));
+            }
+            if seen.len() >= limits.files {
+                return Err(refused(format!("more than {} files", limits.files)));
+            }
+            let left = limits.bytes - total;
+            let limit = if rel == "manifest.json" {
+                left.min(limits.manifest)
+            } else {
+                left
+            };
+            let (size, sha) = hash_file(&entry.path(), limit)?
+                .ok_or_else(|| refused(format!("{rel}: over the size limits")))?;
+            total += size;
+            seen.insert(rel, (size, sha));
+        }
+    }
+    if !seen.contains_key("manifest.json") {
+        return Err(refused("no manifest.json"));
+    }
+    check(dir, None, &seen, total, Some(expect))
+}
+
+/// The size and sha256 of the file at `path`, or none when it holds more than `limit` bytes.
+fn hash_file(path: &Path, limit: u64) -> Result<Option<(u64, String)>, AppError> {
+    let file = std::fs::File::open(path).map_err(|e| io(path, &e))?;
+    let mut limited = file.take(limit.saturating_add(1));
+    let mut hash = Sha256::new();
+    let mut size: u64 = 0;
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = limited.read(&mut buf).map_err(|e| io(path, &e))?;
+        if n == 0 {
+            break;
+        }
+        size += n as u64;
+        if size > limit {
+            return Ok(None);
+        }
+        hash.update(&buf[..n]);
+    }
     Ok(Some((size, hex::encode(hash.finalize()))))
 }
 
@@ -395,7 +529,7 @@ pub(crate) fn read_manifest_file(dir: &Path) -> Result<Vec<u8>, AppError> {
 /// The unpacked folder against its manifest: same root, exactly the listed files, each with its size and sha256.
 fn check(
     dir: &Path,
-    root: &str,
+    root: Option<&str>,
     seen: &Seen,
     total: u64,
     expect: Option<&str>,
@@ -412,7 +546,7 @@ fn check(
         }
     }
     let want_root = format!("{}/{}", m.product, m.version_slug);
-    if root != want_root {
+    if let Some(root) = root.filter(|r| *r != want_root) {
         return Err(refused(format!(
             "archive root {root}, manifest says {want_root}"
         )));
@@ -424,14 +558,15 @@ fn check(
         }
     }
     for page in &m.pages {
-        let stem = if page.path.is_empty() { "_root" } else { page.path.as_str() };
+        let stem = if page.path.is_empty() {
+            "_root"
+        } else {
+            page.path.as_str()
+        };
         for ext in ["html", "json"] {
             let file = format!("pages/{stem}.{ext}");
             if !listed.contains_key(file.as_str()) {
-                return Err(refused(format!(
-                    "page {:?} has no {file}",
-                    page.path
-                )));
+                return Err(refused(format!("page {:?} has no {file}", page.path)));
             }
         }
     }
@@ -675,23 +810,61 @@ mod tests {
         };
         let dir = tempfile::tempdir().expect("tempdir");
         unpack_with(bytes.as_slice(), dir.path(), None, exact).expect("at the limits");
-        let err = refusal_with(&bytes, Limits { bytes: total - 1, ..exact });
-        assert!(err.contains(&format!("more than {} bytes", total - 1)), "{err}");
-        let err = refusal_with(&bytes, Limits { files: files - 1, ..exact });
-        assert!(err.contains(&format!("more than {} files", files - 1)), "{err}");
-        let err = refusal_with(&bytes, Limits { manifest: manifest - 1, ..exact });
+        let err = refusal_with(
+            &bytes,
+            Limits {
+                bytes: total - 1,
+                ..exact
+            },
+        );
+        assert!(
+            err.contains(&format!("more than {} bytes", total - 1)),
+            "{err}"
+        );
+        let err = refusal_with(
+            &bytes,
+            Limits {
+                files: files - 1,
+                ..exact
+            },
+        );
+        assert!(
+            err.contains(&format!("more than {} files", files - 1)),
+            "{err}"
+        );
+        let err = refusal_with(
+            &bytes,
+            Limits {
+                manifest: manifest - 1,
+                ..exact
+            },
+        );
         assert!(err.contains("manifest.json over"), "{err}");
         // One file larger than all that is left: refused from its header, before any byte of it is read.
         let big = "x".repeat(4096);
-        let one = [("pages/_root.html", big.as_str()), ("pages/_root.json", "{}")];
+        let one = [
+            ("pages/_root.html", big.as_str()),
+            ("pages/_root.json", "{}"),
+        ];
         let (_, bytes) = bundle("0-3", &one);
-        let err = refusal_with(&bytes, Limits { bytes: 100, ..exact });
+        let err = refusal_with(
+            &bytes,
+            Limits {
+                bytes: 100,
+                ..exact
+            },
+        );
         assert!(err.contains("more than 100 bytes"), "{err}");
     }
 
     #[test]
     fn refuses_paths_that_collide() {
-        for (a, b) in [("a", "a/b"), ("a/b", "a"), ("A.html", "a.html"), ("D/x", "d")] {
+        for (a, b) in [
+            ("a", "a/b"),
+            ("a/b", "a"),
+            ("A.html", "a.html"),
+            ("D/x", "d"),
+        ] {
             let entries = vec![
                 (format!("engine/0-3/{a}"), b"1".to_vec()),
                 (format!("engine/0-3/{b}"), b"2".to_vec()),

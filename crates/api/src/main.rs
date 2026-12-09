@@ -351,6 +351,11 @@ enum DocsCommand {
         channel: String,
         /// The bundle id (64 hex digits; the folder name in the docs cache).
         bundle_id: String,
+        /// The bundle's archive (`<id>.tar.zst`): unpacked with every check and stored in the media storage,
+        /// where every node's warm-up fetches it. Without it the bundle must already be unpacked here (each file
+        /// is checked again) and its archive already in storage.
+        #[arg(long)]
+        archive: Option<std::path::PathBuf>,
         /// The switcher label (a new channel takes the bundle's own).
         #[arg(long)]
         label: Option<String>,
@@ -671,6 +676,7 @@ async fn cmd_docs(config: &VyasaConfig, command: DocsCommand) -> ExitCode {
     let DocsCommand::Activate {
         channel,
         bundle_id,
+        archive,
         label,
         position,
         latest,
@@ -690,8 +696,12 @@ async fn cmd_docs(config: &VyasaConfig, command: DocsCommand) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let repo = vyasa_db::repo::DocsBundlesRepo::new(pg_pool);
-    let cache = vyasa_core::docs_bundles::Cache::new(dir);
+    let repo = vyasa_db::repo::DocsBundlesRepo::new(pg_pool.clone());
+    let cache = std::sync::Arc::new(vyasa_core::docs_bundles::Cache::new(dir));
+    // The storage the server uses, saved admin settings included, so the archive lands where the nodes look.
+    let state = AppState::new(config.clone(), pg_pool);
+    media_storage::apply_saved(&state).await;
+    let storage = state.media_storage.as_ref();
     let req = vyasa_core::docs_bundles::ActivateRequest {
         product,
         slug,
@@ -700,7 +710,13 @@ async fn cmd_docs(config: &VyasaConfig, command: DocsCommand) -> ExitCode {
         position,
         latest,
     };
-    match vyasa_core::docs_bundles::activate_unpacked(&repo, &cache, &req).await {
+    let done = match &archive {
+        Some(file) => {
+            vyasa_core::docs_bundles::activate_archive(&repo, &cache, storage, file, &req).await
+        }
+        None => vyasa_core::docs_bundles::activate_unpacked(&repo, &cache, storage, &req).await,
+    };
+    match done {
         Ok(vyasa_db::repo::Activation::Activated) => {
             println!("vyasa docs activate: {product}/{slug} serves {bundle_id}");
             ExitCode::SUCCESS

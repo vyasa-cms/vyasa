@@ -76,16 +76,23 @@ Constructs the importer degrades (unknown components and the like) are listed in
 
 With `docs_bundles = true` (`VYASA_DOCS_BUNDLES=true`) Vyasa serves `/docs/<product>/<slug>/…` from the bundle the
 channel `<product>/<slug>` points at, unpacked under `docs_cache_dir` as `<bundle_id>/`. A path with no channel, an
-inactive one, or a bundle not unpacked yet falls through to the site's own handler. Until the import job lands, a
-bundle unpacked on the node is put live with
+inactive one, or a bundle not unpacked yet falls through to the site's own handler (a node that lacks an active
+bundle fetches `docs-bundles/<bundle_id>.tar.zst` from the media storage and unpacks it in the background). Until the
+import job lands, a bundle is put live from its archive with
 
 ```sh
-vyasa docs activate engine/0-3 <bundle_id> --latest
+vyasa docs activate engine/0-3 <bundle_id> --archive engine-0-3.tar.zst --latest
 ```
 
+which unpacks the archive with every check (its id must be `<bundle_id>`), stores it in the media storage, where the
+other nodes fetch it, and activates it. Without `--archive` the bundle must already be unpacked on this node and its
+archive already in storage; every file of the folder is checked against the manifest again (regular files only, the
+listed set, sizes and sha256), so a folder extracted or changed by hand is refused.
+
 The slug must be the bundle's `version_slug` (its pages link there). The first activation creates the channel (label
-from the manifest, position 0); `--label`, `--position` and `--latest` change an existing one. The channel's previous
-bundle is kept as last-good; a frozen channel refuses a new bundle.
+from the manifest, position 0); `--label`, `--position` and `--latest` change an existing one. The bundle record,
+the channel change and the activation are one transaction: a failed activation changes nothing. The channel's
+previous bundle is kept as last-good; a frozen channel refuses a new bundle.
 
 A page is drawn in the active theme's `page-docs.html` (a built-in a theme may override): the theme's header and
 footer, the bundle's body in `regions.content`, and beside it, built at serve time:

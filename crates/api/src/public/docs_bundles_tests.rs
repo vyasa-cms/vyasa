@@ -282,3 +282,82 @@ fn assets_have_their_type() {
     assert_eq!(content_type("svg"), "image/svg+xml");
     assert_eq!(content_type("html"), "application/octet-stream");
 }
+
+/// Docs bundles over `dir` whose database never answers (a closed port).
+fn offline(dir: &std::path::Path) -> DocsBundles {
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .acquire_timeout(std::time::Duration::from_millis(100))
+        .connect_lazy("postgres://vyasa:vyasa@127.0.0.1:1/none")
+        .expect("lazy pool");
+    DocsBundles::new(dir.to_path_buf(), DocsBundlesRepo::new(pool))
+}
+
+#[tokio::test]
+async fn a_request_serves_from_the_held_map_while_the_database_is_down() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let id = unpacked(dir.path(), "0-3", FILES);
+    let docs = offline(dir.path());
+    assert!(
+        docs.map_for_request().await.is_none(),
+        "no map was ever read: hand off"
+    );
+    docs.channels.install(ChannelMap::from_rows(
+        7,
+        vec![row("0-3", true, Some(&id), false)],
+    ));
+    let started = std::time::Instant::now();
+    let map = docs.map_for_request().await.expect("the held map");
+    assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    assert_eq!(map.version, Some(7));
+    assert!(matches!(
+        decide(
+            &map,
+            &docs.cache,
+            Address {
+                product: "engine",
+                slug: Some("0-3"),
+                path: "guides/install",
+                trailing: false
+            }
+        )
+        .expect("decides"),
+        Decision::Page { .. }
+    ));
+}
+
+#[tokio::test]
+async fn a_map_change_forgets_the_bundles_no_channel_holds() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let corpus = [("", "Engine 0.3"), ("guides/install", "Install")]
+        .iter()
+        .map(|(p, t)| {
+            json!({"id": p, "url": format!("/docs/engine/0-3/{p}"), "title": t, "headings": [], "body": t})
+                .to_string()
+                + "\n"
+        })
+        .collect::<String>();
+    let mut files = FILES.to_vec();
+    files.push(("search/docs.jsonl", corpus.as_str()));
+    let old = unpacked(dir.path(), "0-3", &files);
+    files.push(("pages/more.html", "<p>more</p>"));
+    files.push(("pages/more.json", r#"{"title":"More"}"#));
+    files.retain(|(p, _)| *p != "search/docs.jsonl");
+    let new = unpacked(dir.path(), "0-3", &files);
+    let docs = offline(dir.path());
+    docs.search.ensure(&docs.cache, &old).expect("index built");
+    assert!(docs.search.is_open(&old));
+
+    let mut kept = row("0-3", true, Some(&new), false);
+    kept.previous_bundle = Some(old.clone());
+    docs.forget_unheld(&ChannelMap::from_rows(2, vec![kept]));
+    assert!(docs.search.is_open(&old), "the last-good bundle stays");
+
+    docs.forget_unheld(&ChannelMap::from_rows(
+        3,
+        vec![row("0-3", true, Some(&new), false)],
+    ));
+    assert!(
+        !docs.search.is_open(&old),
+        "a bundle no channel holds is closed"
+    );
+}

@@ -11,7 +11,8 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use axum::extract::{Path, Query, State};
+use axum::extract::rejection::QueryRejection;
+use axum::extract::{Path, Query, RawQuery, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use vyasa_core::docs_bundles::chrome::address;
@@ -39,7 +40,15 @@ pub struct DocsBundles {
     pub repo: DocsBundlesRepo,
     /// The bundles' search indexes.
     pub search: DocsSearch,
+    /// When the last "channels could not be read" warning was logged (unix seconds), so a database outage logs
+    /// once per [`STALE_WARN_EVERY`], not once per request.
+    stale_warned: std::sync::atomic::AtomicU64,
 }
+
+/// How long a request waits for the channel counter before it serves from the map it holds.
+const CHANNEL_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
+/// The least time between two "channels could not be read" warnings.
+const STALE_WARN_EVERY: u64 = 60;
 
 impl DocsBundles {
     /// Bundles unpacked under `cache_dir`, channels read through `repo`.
@@ -51,7 +60,63 @@ impl DocsBundles {
             channels: Channels::new(),
             unpacking: Arc::new(warm::Unpacking::default()),
             repo,
+            stale_warned: std::sync::atomic::AtomicU64::new(0),
         }
+    }
+
+    /// The current channel map from the database. When it is a new map, the bundles no channel serves or keeps as
+    /// last-good any more are forgotten: their page index and their open search index.
+    ///
+    /// # Errors
+    /// A database error.
+    pub async fn reload(&self) -> Result<Arc<ChannelMap>, vyasa_common::AppError> {
+        let before = self.channels.snapshot().version;
+        let map = self.channels.current(&self.repo).await?;
+        if map.version != before {
+            self.forget_unheld(&map);
+        }
+        Ok(map)
+    }
+
+    /// Drops the page and search indexes of the bundles `map` neither serves nor keeps as last-good.
+    fn forget_unheld(&self, map: &ChannelMap) {
+        let keep = map.held_bundles();
+        self.cache.retain(&keep);
+        self.search.retain(&keep);
+    }
+
+    /// The channel map a request serves from: [`Self::reload`] within [`CHANNEL_READ_TIMEOUT`], else the map held
+    /// since the last read, so docs pages stay up while the database is slow or down. `None` only when no map was
+    /// ever read.
+    pub async fn map_for_request(&self) -> Option<Arc<ChannelMap>> {
+        let error = match tokio::time::timeout(CHANNEL_READ_TIMEOUT, self.reload()).await {
+            Ok(Ok(map)) => return Some(map),
+            Ok(Err(e)) => e.to_string(),
+            Err(_) => format!("no answer within {} ms", CHANNEL_READ_TIMEOUT.as_millis()),
+        };
+        let held = self.channels.snapshot();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let last = self.stale_warned.load(std::sync::atomic::Ordering::Relaxed);
+        if now.saturating_sub(last) >= STALE_WARN_EVERY
+            && self
+                .stale_warned
+                .compare_exchange(
+                    last,
+                    now,
+                    std::sync::atomic::Ordering::Relaxed,
+                    std::sync::atomic::Ordering::Relaxed,
+                )
+                .is_ok()
+        {
+            tracing::warn!(
+                error = %error,
+                serving_held_map = held.version.is_some(),
+                "docs channels could not be read"
+            );
+        }
+        held.version.is_some().then_some(held)
     }
 }
 
@@ -175,7 +240,8 @@ pub fn decide(
 pub async fn product_root(
     State(state): State<AppState>,
     Path(product): Path<String>,
-    query: Query<EntryParams>,
+    RawQuery(raw): RawQuery,
+    query: Result<Query<EntryParams>, QueryRejection>,
     headers: HeaderMap,
 ) -> Response {
     let addr = Address {
@@ -184,14 +250,44 @@ pub async fn product_root(
         path: "",
         trailing: false,
     };
-    serve(state, addr, product.clone(), query, None, headers).await
+    let req = Req {
+        rest: product.clone(),
+        raw,
+        query,
+        headers,
+    };
+    serve(state, addr, req, None).await
+}
+
+/// `GET /docs/{product}/`: as `/docs/{product}`.
+pub async fn product_root_slash(
+    State(state): State<AppState>,
+    Path(product): Path<String>,
+    RawQuery(raw): RawQuery,
+    query: Result<Query<EntryParams>, QueryRejection>,
+    headers: HeaderMap,
+) -> Response {
+    let addr = Address {
+        product: &product,
+        slug: None,
+        path: "",
+        trailing: true,
+    };
+    let req = Req {
+        rest: format!("{product}/"),
+        raw,
+        query,
+        headers,
+    };
+    serve(state, addr, req, None).await
 }
 
 /// `GET /docs/{product}/{slug}`.
 pub async fn version_root(
     State(state): State<AppState>,
     Path((product, slug)): Path<(String, String)>,
-    query: Query<EntryParams>,
+    RawQuery(raw): RawQuery,
+    query: Result<Query<EntryParams>, QueryRejection>,
     headers: HeaderMap,
 ) -> Response {
     let addr = Address {
@@ -200,15 +296,21 @@ pub async fn version_root(
         path: "",
         trailing: false,
     };
-    let rest = format!("{product}/{slug}");
-    serve(state, addr, rest, query, None, headers).await
+    let req = Req {
+        rest: format!("{product}/{slug}"),
+        raw,
+        query,
+        headers,
+    };
+    serve(state, addr, req, None).await
 }
 
 /// `GET /docs/{product}/{slug}/`.
 pub async fn version_root_slash(
     State(state): State<AppState>,
     Path((product, slug)): Path<(String, String)>,
-    query: Query<EntryParams>,
+    RawQuery(raw): RawQuery,
+    query: Result<Query<EntryParams>, QueryRejection>,
     headers: HeaderMap,
 ) -> Response {
     let addr = Address {
@@ -217,16 +319,22 @@ pub async fn version_root_slash(
         path: "",
         trailing: true,
     };
-    let rest = format!("{product}/{slug}/");
-    serve(state, addr, rest, query, None, headers).await
+    let req = Req {
+        rest: format!("{product}/{slug}/"),
+        raw,
+        query,
+        headers,
+    };
+    serve(state, addr, req, None).await
 }
 
 /// `GET /docs/{product}/{slug}/{*path}`, `_search` included.
 pub async fn page(
     State(state): State<AppState>,
     Path((product, slug, path)): Path<(String, String, String)>,
-    query: Query<EntryParams>,
-    search: Result<Query<SearchParams>, axum::extract::rejection::QueryRejection>,
+    RawQuery(raw): RawQuery,
+    query: Result<Query<EntryParams>, QueryRejection>,
+    search: Result<Query<SearchParams>, QueryRejection>,
     headers: HeaderMap,
 ) -> Response {
     let addr = Address {
@@ -235,30 +343,51 @@ pub async fn page(
         path: &path,
         trailing: false,
     };
-    let rest = format!("{product}/{slug}/{path}");
+    let req = Req {
+        rest: format!("{product}/{slug}/{path}"),
+        raw,
+        query,
+        headers,
+    };
     let search = search.map(|Query(p)| p).unwrap_or_default();
-    serve(state, addr, rest, query, Some(search), headers).await
+    serve(state, addr, req, Some(search)).await
 }
 
-/// Carries out [`decide`]; `rest` is the address below `/docs/` for the hand-off.
+/// What a docs request carries besides its address.
+struct Req {
+    /// The address below `/docs/`, for the hand-off.
+    rest: String,
+    /// The query string as sent, kept on a redirect.
+    raw: Option<String>,
+    /// The query as the site's entry route reads it; a bundle page and `_search` do not read it, so a value it
+    /// refuses (`?page=x`) matters only on a hand-off.
+    query: Result<Query<EntryParams>, QueryRejection>,
+    headers: HeaderMap,
+}
+
+impl Req {
+    /// `to` with the request's query string.
+    fn with_query(&self, to: &str) -> String {
+        match self.raw.as_deref().filter(|q| !q.is_empty()) {
+            Some(q) => format!("{to}?{q}"),
+            None => to.to_owned(),
+        }
+    }
+}
+
+/// Carries out [`decide`].
 async fn serve(
     state: AppState,
     addr: Address<'_>,
-    rest: String,
-    query: Query<EntryParams>,
+    req: Req,
     search: Option<SearchParams>,
-    headers: HeaderMap,
 ) -> Response {
     let Some(docs) = state.docs_bundles.clone() else {
-        return hand_off(state, rest, query, headers).await;
+        return hand_off(state, req).await;
     };
-    let map = match docs.channels.current(&docs.repo).await {
-        Ok(map) => map,
-        Err(e) => {
-            // The site's own answer, rather than an error page, while the channels cannot be read.
-            tracing::warn!(error = %e, "docs channels could not be read");
-            return hand_off(state, rest, query, headers).await;
-        }
+    let Some(map) = docs.map_for_request().await else {
+        // No map was ever read: the site's own answer, rather than an error page.
+        return hand_off(state, req).await;
     };
     let decision = {
         let cache = Arc::clone(&docs.cache);
@@ -285,13 +414,15 @@ async fn serve(
         .await
     };
     match decision {
-        Ok(Ok(Decision::HandOff)) => hand_off(state, rest, query, headers).await,
+        Ok(Ok(Decision::HandOff)) => hand_off(state, req).await,
         Ok(Ok(Decision::Cold(bundle_id))) => {
             unpack_in_background(&state, &docs, bundle_id);
-            hand_off(state, rest, query, headers).await
+            hand_off(state, req).await
         }
-        Ok(Ok(Decision::Found(to))) => redirect(StatusCode::FOUND, &to),
-        Ok(Ok(Decision::Moved(to))) => redirect(StatusCode::MOVED_PERMANENTLY, &to),
+        Ok(Ok(Decision::Found(to))) => redirect(StatusCode::FOUND, &req.with_query(&to)),
+        Ok(Ok(Decision::Moved(to))) => {
+            redirect(StatusCode::MOVED_PERMANENTLY, &req.with_query(&to))
+        }
         Ok(Ok(Decision::Page {
             slug,
             bundle_id,
@@ -304,7 +435,7 @@ async fn serve(
                 bundle_id,
                 path,
             };
-            Box::pin(page_response(&state, &docs, &map, at, *page, &headers)).await
+            Box::pin(page_response(&state, &docs, &map, at, *page, &req.headers)).await
         }
         Ok(Ok(Decision::Asset(file))) => asset_response(file).await,
         Ok(Ok(Decision::Search { slug, bundle_id })) => {
@@ -315,7 +446,12 @@ async fn serve(
             };
             let params = search.unwrap_or_default();
             Box::pin(docs_search::respond(
-                &state, &docs, &map, at, params, &headers,
+                &state,
+                &docs,
+                &map,
+                at,
+                params,
+                &req.headers,
             ))
             .await
         }
@@ -332,17 +468,17 @@ async fn serve(
 }
 
 /// What `/docs/{rest}` answers without bundles.
-async fn hand_off(
-    state: AppState,
-    rest: String,
-    query: Query<EntryParams>,
-    headers: HeaderMap,
-) -> Response {
+async fn hand_off(state: AppState, req: Req) -> Response {
+    // A query the entry route cannot read is the answer the site's route gives it (axum's rejection).
+    let query = match req.query {
+        Ok(query) => query,
+        Err(rejection) => return rejection.into_response(),
+    };
     Box::pin(routes::custom_entry(
         State(state),
-        Path(("docs".to_owned(), rest)),
+        Path(("docs".to_owned(), req.rest)),
         query,
-        headers,
+        req.headers,
     ))
     .await
 }
@@ -359,16 +495,23 @@ pub fn warm_on_boot(state: &AppState) {
     let storage: Arc<dyn vyasa_core::media::StorageBackend> = state.media_storage.clone();
     tokio::spawn(async move {
         // What an unpack killed half-way left behind; younger folders may be another process's running unpack.
+        // The same for a killed search index build (`.build-*` in the search folder).
         let cache_dir = docs.cache.dir().to_path_buf();
+        let search_dir = DocsSearch::root_of(&cache_dir);
         let swept = tokio::task::spawn_blocking(move || {
             vyasa_core::docs_bundles::unpack::sweep_stale(&cache_dir, STALE_UNPACK)
+                + vyasa_core::docs_bundles::unpack::sweep_prefixed(
+                    &search_dir,
+                    ".build-",
+                    STALE_UNPACK,
+                )
         })
         .await
         .unwrap_or(0);
         if swept > 0 {
             tracing::info!(folders = swept, "docs: removed stale unpack folders");
         }
-        let map = match docs.channels.current(&docs.repo).await {
+        let map = match docs.reload().await {
             Ok(map) => map,
             Err(e) => {
                 tracing::warn!(error = %e, "docs channels could not be read at boot");
@@ -427,7 +570,7 @@ pub async fn status(State(state): State<AppState>) -> Response {
     let Some(docs) = state.docs_bundles.clone() else {
         return axum::Json(serde_json::json!({ "enabled": false, "channels": [] })).into_response();
     };
-    let map = match docs.channels.current(&docs.repo).await {
+    let map = match docs.reload().await {
         Ok(map) => map,
         Err(e) => {
             tracing::warn!(error = %e, "docs channels could not be read");
@@ -523,6 +666,15 @@ async fn page_response(
         at.path,
         map.version.unwrap_or_default()
     );
+    // The switcher, banner and canonical depend on which of the product's other bundles this node has unpacked,
+    // which the key does not hold: while one is still cold, render without the cache, so a page drawn without those
+    // links is not kept for the cache's lifetime.
+    let all_here = map
+        .channels(&at.product)
+        .iter()
+        .filter_map(|c| c.active_bundle.as_deref())
+        .all(|id| docs.cache.is_unpacked(id));
+    let key = all_here.then_some(key);
     let origin = crate::feeds::origin_from_headers(headers);
     let render = async {
         let chrome = {
@@ -566,7 +718,7 @@ async fn page_response(
         };
         routes::do_render(state, &theme, TemplateType::Page, &ctx, None).await
     };
-    routes::respond_cached(state, headers, Some(key), render).await
+    routes::respond_cached(state, headers, key, render).await
 }
 
 /// The chrome of a bundled page and its body.

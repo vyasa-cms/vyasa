@@ -1,19 +1,24 @@
-//! `vyasa docs activate`: point a channel at a bundle already unpacked in this node's cache (docs bundles stage 2a).
+//! `vyasa docs activate`: point a channel at a bundle (docs bundles stage 2a).
 //!
-//! Stage 2a has no import or verify job yet, so a bundle reaches the cache by [`super::warm::ensure`] or by an
-//! operator unpacking it; this records it (state `verified`: the unpack checked every file), creates the channel when
-//! it does not exist, and activates it in one transaction ([`DocsBundlesRepo::activate`]). The channel slug must be
-//! the bundle's `version_slug`: the pages link to `/docs/<product>/<version_slug>/…`, so another slug would break
-//! every internal link.
+//! Stage 2a has no import or verify job yet. With an archive ([`activate_archive`]) the bundle is unpacked with every
+//! check of [`unpack`], stored at [`storage_path`] (where every other node's warm-up fetches it) and activated.
+//! Without one ([`activate_unpacked`]) the folder already in this node's cache is checked file by file as an unpack
+//! would ([`verify_unpacked`]: regular files only, the manifest's file set, sizes and sha256) and the archive must
+//! already be in storage, so no node is left handing the version off for good. Either way the bundle is recorded
+//! (state `verified`), its channel created when it does not exist, and activated, in one transaction
+//! ([`DocsBundlesRepo::record_and_activate`]). The channel slug must be the bundle's `version_slug`: the pages link
+//! to `/docs/<product>/<version_slug>/…`, so another slug would break every internal link.
 
+use std::path::Path;
 use std::sync::Arc;
 
 use vyasa_common::AppError;
-use vyasa_db::repo::{Activation, DocsBundlesRepo, NewDocsBundle};
+use vyasa_db::repo::{Activation, ChannelSettings, DocsBundlesRepo, NewDocsBundle};
 
 use super::cache::{Cache, Index};
-use super::manifest::Manifest;
-use super::unpack::read_manifest_file;
+use super::unpack::{unpack, verify_unpacked};
+use super::warm::storage_path;
+use crate::media::storage::StorageBackend;
 
 /// What to activate.
 #[derive(Debug, Clone)]
@@ -22,7 +27,7 @@ pub struct ActivateRequest<'a> {
     pub product: &'a str,
     /// The channel slug; must equal the bundle's `version_slug`.
     pub slug: &'a str,
-    /// The unpacked bundle.
+    /// The bundle.
     pub bundle_id: &'a str,
     /// The switcher label; for a new channel the bundle's suggested label (or its version) when not given.
     pub label: Option<&'a str>,
@@ -32,11 +37,12 @@ pub struct ActivateRequest<'a> {
     pub latest: bool,
 }
 
-/// Checks that `req.bundle_id` is unpacked in `cache` and fits the channel, and returns its index.
+/// Checks that `req.bundle_id` is unpacked in `cache`, that every file matches its manifest, and that it fits the
+/// channel; returns its index.
 ///
 /// # Errors
-/// Not found when the bundle is not unpacked here; validation when it is for another product or another version
-/// slug.
+/// Not found when the bundle is not unpacked here; validation when a file does not match the manifest (a changed
+/// page, a link, a missing or extra file) or the bundle is for another product or another version slug.
 pub fn check_unpacked(cache: &Cache, req: &ActivateRequest<'_>) -> Result<Arc<Index>, AppError> {
     if !cache.is_unpacked(req.bundle_id) {
         return Err(AppError::not_found(
@@ -44,16 +50,9 @@ pub fn check_unpacked(cache: &Cache, req: &ActivateRequest<'_>) -> Result<Arc<In
             format!("{} in {}", req.bundle_id, cache.dir().display()),
         ));
     }
-    // Serving reads the manifest without recomputing its id; an activation does, so a manifest changed after the
-    // unpack is refused here.
-    let bytes = read_manifest_file(&cache.dir().join(req.bundle_id))?;
-    let m = Manifest::parse(&bytes)?;
-    if m.bundle_id != req.bundle_id {
-        return Err(AppError::validation(format!(
-            "the bundle folder {} holds bundle {}",
-            req.bundle_id, m.bundle_id
-        )));
-    }
+    // Serving trusts the folder; an activation checks every file, so a folder changed or extracted by hand after
+    // an unpack is refused here.
+    let m = verify_unpacked(&cache.dir().join(req.bundle_id), req.bundle_id)?;
     if m.product != req.product {
         return Err(AppError::validation(format!(
             "bundle {} is for product {}, not {}",
@@ -69,72 +68,120 @@ pub fn check_unpacked(cache: &Cache, req: &ActivateRequest<'_>) -> Result<Arc<In
     cache.index(req.bundle_id)
 }
 
-/// Records the unpacked bundle, creates or updates the channel, and activates the bundle on it.
+/// Unpacks the archive at `archive` (its id must be `req.bundle_id`), stores it where the warm-up of every node
+/// fetches it, and activates it as [`activate_unpacked`] does.
 ///
 /// # Errors
-/// The errors of [`check_unpacked`] and of [`DocsBundlesRepo::activate`] (a frozen channel is a conflict).
-pub async fn activate_unpacked(
+/// A refusal of the unpack, a storage or read error, and the errors of [`activate_unpacked`].
+pub async fn activate_archive(
     repo: &DocsBundlesRepo,
-    cache: &Cache,
+    cache: &Arc<Cache>,
+    storage: &dyn StorageBackend,
+    archive: &Path,
     req: &ActivateRequest<'_>,
 ) -> Result<Activation, AppError> {
-    let index = check_unpacked(cache, req)?;
+    let bytes = tokio::fs::read(archive).await.map_err(|e| {
+        AppError::validation(format!("docs bundle archive {}: {e}", archive.display()))
+    })?;
+    let dir = cache.dir().to_path_buf();
+    let id = req.bundle_id.to_owned();
+    let bytes = tokio::task::spawn_blocking(move || {
+        unpack(bytes.as_slice(), &dir, Some(&id)).map(|_| bytes)
+    })
+    .await
+    .map_err(|e| AppError::internal_msg(format!("docs bundle unpack task: {e}")))??;
+    storage.put(&storage_path(req.bundle_id), &bytes).await?;
+    activate_unpacked(repo, cache, storage, req).await
+}
+
+/// Checks the bundle unpacked in `cache` ([`check_unpacked`]) and that its archive is in `storage`, then records
+/// it, creates or updates the channel, and activates the bundle on it in one transaction.
+///
+/// # Errors
+/// The errors of [`check_unpacked`]; not found when the archive is not in storage; the errors of
+/// [`DocsBundlesRepo::record_and_activate`] (a frozen channel is a conflict). Nothing is written on an error.
+pub async fn activate_unpacked(
+    repo: &DocsBundlesRepo,
+    cache: &Arc<Cache>,
+    storage: &dyn StorageBackend,
+    req: &ActivateRequest<'_>,
+) -> Result<Activation, AppError> {
+    let index = {
+        let cache = Arc::clone(cache);
+        let owned = OwnedRequest::from(req);
+        tokio::task::spawn_blocking(move || check_unpacked(&cache, &owned.as_request()))
+            .await
+            .map_err(|e| AppError::internal_msg(format!("docs bundle check task: {e}")))??
+    };
+    // Every other node (and this one after a restart on an empty disk) unpacks the bundle from storage.
+    if storage.get(&storage_path(req.bundle_id)).await.is_err() {
+        return Err(AppError::not_found(
+            "docs bundle archive in storage",
+            format!(
+                "{}; activate with --archive <file.tar.zst> to store it",
+                storage_path(req.bundle_id)
+            ),
+        ));
+    }
     let m = &index.manifest;
     let count = |n: u64, what: &str| {
         i64::try_from(n)
             .map_err(|_| AppError::validation(format!("bundle {what} {n} is too large")))
     };
-    repo.insert_bundle(&NewDocsBundle {
-        bundle_id: req.bundle_id,
-        product: &m.product,
-        version: &m.version,
-        source_commit: &m.source.commit,
-        page_count: count(m.page_count, "page count")?,
-        bytes: count(m.total_bytes, "size")?,
-        state: "verified",
-    })
-    .await?;
-    let (_, channels) = repo.channels_at_version().await?;
-    let existing = channels
-        .iter()
-        .find(|c| c.product == req.product && c.slug == req.slug);
-    if existing.is_some_and(|c| c.frozen && c.active_bundle.as_deref() != Some(req.bundle_id)) {
-        // Refuse before touching the channel's label or latest mark.
-        return Err(AppError::conflict(format!(
-            "docs channel {}/{} is frozen",
-            req.product, req.slug
-        )));
-    }
-    let changes = req.label.is_some() || req.position.is_some() || req.latest;
-    match existing {
-        None => {
-            let fallback = if m.label.is_empty() {
-                &m.version
-            } else {
-                &m.label
-            };
-            repo.upsert_channel(
-                req.product,
-                req.slug,
-                req.label.unwrap_or(fallback),
-                req.position.unwrap_or(0),
-                req.latest,
-            )
-            .await?;
+    let new_label = if m.label.is_empty() {
+        &m.version
+    } else {
+        &m.label
+    };
+    repo.record_and_activate(
+        &NewDocsBundle {
+            bundle_id: req.bundle_id,
+            product: &m.product,
+            version: &m.version,
+            source_commit: &m.source.commit,
+            page_count: count(m.page_count, "page count")?,
+            bytes: count(m.total_bytes, "size")?,
+            state: "verified",
+        },
+        req.slug,
+        &ChannelSettings {
+            label: req.label,
+            new_label,
+            position: req.position,
+            latest: req.latest,
+        },
+    )
+    .await
+}
+
+/// An [`ActivateRequest`] that a blocking task can own.
+struct OwnedRequest {
+    product: String,
+    slug: String,
+    bundle_id: String,
+}
+
+impl From<&ActivateRequest<'_>> for OwnedRequest {
+    fn from(r: &ActivateRequest<'_>) -> Self {
+        Self {
+            product: r.product.to_owned(),
+            slug: r.slug.to_owned(),
+            bundle_id: r.bundle_id.to_owned(),
         }
-        Some(c) if changes => {
-            repo.upsert_channel(
-                req.product,
-                req.slug,
-                req.label.unwrap_or(&c.label),
-                req.position.unwrap_or(c.position),
-                req.latest || c.latest,
-            )
-            .await?;
-        }
-        Some(_) => {}
     }
-    repo.activate(req.product, req.slug, req.bundle_id).await
+}
+
+impl OwnedRequest {
+    fn as_request(&self) -> ActivateRequest<'_> {
+        ActivateRequest {
+            product: &self.product,
+            slug: &self.slug,
+            bundle_id: &self.bundle_id,
+            label: None,
+            position: None,
+            latest: false,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -211,6 +258,39 @@ mod tests {
         let moved = "b".repeat(64);
         std::fs::rename(d.path().join(&id), d.path().join(&moved)).expect("rename");
         let err = check_unpacked(&cache, &req("engine", "0-3", &moved)).expect_err("mismatch");
-        assert!(err.to_string().contains("holds bundle"), "{err}");
+        assert!(err.to_string().contains("was expected"), "{err}");
+    }
+
+    #[test]
+    fn a_page_changed_after_the_unpack_is_refused() {
+        let (_d, cache, id) = unpacked();
+        let page = cache.dir().join(&id).join("pages/_root.html");
+        std::fs::write(&page, "<p>ROOT</p>").expect("write");
+        let err = check_unpacked(&cache, &req("engine", "0-3", &id)).expect_err("changed");
+        assert!(
+            err.to_string().contains("pages/_root.html does not match"),
+            "{err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_in_the_folder_is_refused() {
+        let (d, cache, id) = unpacked();
+        let page = cache.dir().join(&id).join("pages/_root.html");
+        let target = d.path().join("outside.html");
+        std::fs::write(&target, "<p>root</p>").expect("write");
+        std::fs::remove_file(&page).expect("rm");
+        std::os::unix::fs::symlink(&target, &page).expect("symlink");
+        let err = check_unpacked(&cache, &req("engine", "0-3", &id)).expect_err("link");
+        assert!(err.to_string().contains("not a regular file"), "{err}");
+    }
+
+    #[test]
+    fn a_file_the_manifest_does_not_list_is_refused() {
+        let (_d, cache, id) = unpacked();
+        std::fs::write(cache.dir().join(&id).join("pages/extra.html"), "x").expect("write");
+        let err = check_unpacked(&cache, &req("engine", "0-3", &id)).expect_err("extra");
+        assert!(err.to_string().contains("files in the archive"), "{err}");
     }
 }

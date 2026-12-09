@@ -77,6 +77,20 @@ impl DocsSearch {
         cache_dir.join(".search")
     }
 
+    /// Closes the indexes of bundles not in `keep` (after a channel change) and forgets their failures; their
+    /// folders stay on disk, so a rollback to one opens it again.
+    pub fn retain(&self, keep: &HashSet<&str>) {
+        lock(&self.open).retain(|id, _| keep.contains(id.as_str()));
+        lock(&self.failed).retain(|id| keep.contains(id.as_str()));
+    }
+
+    /// Whether `bundle_id`'s index is held open.
+    #[cfg(test)]
+    #[must_use]
+    pub fn is_open(&self, bundle_id: &str) -> bool {
+        lock(&self.open).contains_key(bundle_id)
+    }
+
     /// The open index of `bundle_id`, opened from disk on first use; `None` when it is not built.
     #[must_use]
     pub fn get(&self, bundle_id: &str) -> Option<Arc<DocsIndex>> {
@@ -155,10 +169,29 @@ impl DocsSearch {
     }
 }
 
+/// The hits of version `slug` whose target is a path on this site; any other is dropped, as the page chrome drops
+/// such links, so a corpus cannot put a `javascript:` or off-site link on the result page or in its JSON.
+fn on_site(found: Vec<DocsHit>, slug: &str) -> impl Iterator<Item = Hit> + '_ {
+    found
+        .into_iter()
+        .filter(|hit| vyasa_core::docs_bundles::chrome::site_path(&hit.url).is_some())
+        .map(move |hit| Hit {
+            version: slug.to_owned(),
+            hit,
+        })
+}
+
 /// The number of non-empty lines of a corpus, for the refusal message.
 fn index_count(corpus: &Path) -> usize {
-    std::fs::read_to_string(corpus)
-        .map_or(0, |s| s.lines().filter(|l| !l.trim().is_empty()).count())
+    use std::io::BufRead as _;
+    // Line by line: the corpus of a large bundle is tens of MB.
+    std::fs::File::open(corpus).map_or(0, |f| {
+        std::io::BufReader::new(f)
+            .lines()
+            .map_while(Result::ok)
+            .filter(|l| !l.trim().is_empty())
+            .count()
+    })
 }
 
 /// Builds the index of `bundle_id` in the background, logging a failure.
@@ -265,6 +298,10 @@ pub async fn respond(
     let hits = match found {
         Ok(Ok(hits)) => hits,
         Ok(Err(NotReady(id))) => {
+            // A failed build is not retried until the node restarts: say so, with no `Retry-After` to loop on.
+            if docs.search.state(&id) == IndexState::Failed {
+                return unavailable(json);
+            }
             build_in_background(docs, id);
             return not_ready(json);
         }
@@ -316,10 +353,7 @@ fn run(
             continue;
         };
         match index.search(q, limit) {
-            Ok(found) => hits.extend(found.into_iter().map(|hit| Hit {
-                version: slug.clone(),
-                hit,
-            })),
+            Ok(found) => hits.extend(on_site(found, slug)),
             Err(e) => tracing::warn!(bundle_id = %id, error = %e, "docs search failed"),
         }
     }
@@ -330,7 +364,18 @@ fn run(
 
 fn not_ready(json: bool) -> Response {
     let message = "The search index of these docs is being built. Try again in a few seconds.";
-    let mut r = if json {
+    let mut r = message_response(json, message);
+    r.headers_mut()
+        .insert(header::RETRY_AFTER, HeaderValue::from_static("10"));
+    r
+}
+
+fn unavailable(json: bool) -> Response {
+    message_response(json, "Search is not available for these docs.")
+}
+
+fn message_response(json: bool, message: &'static str) -> Response {
+    if json {
         (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(serde_json::json!({ "error": message })),
@@ -338,10 +383,7 @@ fn not_ready(json: bool) -> Response {
             .into_response()
     } else {
         (StatusCode::SERVICE_UNAVAILABLE, message).into_response()
-    };
-    r.headers_mut()
-        .insert(header::RETRY_AFTER, HeaderValue::from_static("10"));
-    r
+    }
 }
 
 /// The result list: the form (works without JS), then one item per hit.
@@ -449,6 +491,30 @@ mod tests {
                 score: 1.0,
             },
         }
+    }
+
+    #[test]
+    fn a_result_off_the_site_is_dropped() {
+        let at = |url: &str| DocsHit {
+            path: "p".to_owned(),
+            url: url.to_owned(),
+            title: "t".to_owned(),
+            snippet: String::new(),
+            score: 1.0,
+        };
+        let kept: Vec<String> = on_site(
+            vec![
+                at("/docs/engine/0-3/p"),
+                at("javascript:alert(1)"),
+                at("//evil.example/p"),
+                at("/\\evil.example/p"),
+                at("https://evil.example/p"),
+            ],
+            "0-3",
+        )
+        .map(|h| h.hit.url)
+        .collect();
+        assert_eq!(kept, ["/docs/engine/0-3/p"]);
     }
 
     #[test]

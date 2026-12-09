@@ -2,7 +2,7 @@
 //! `docs_channels` version counter once and reloads the map when it moved, so an activation or rollback reaches every
 //! instance on its next request (no LISTEN/NOTIFY, which a transaction pooler does not deliver).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock};
 
 use vyasa_common::AppError;
@@ -44,6 +44,8 @@ pub struct ChannelMap {
     /// The `docs_channels_version` it was read at; `None` before the first read.
     pub version: Option<i64>,
     products: HashMap<String, Vec<Channel>>,
+    /// Every bundle a channel serves or keeps as last-good.
+    held: HashSet<String>,
 }
 
 /// What a `(product, slug)` resolves to.
@@ -67,7 +69,9 @@ impl ChannelMap {
     #[must_use]
     pub fn from_rows(version: i64, rows: Vec<DocsChannelRow>) -> Self {
         let mut products: HashMap<String, Vec<Channel>> = HashMap::new();
+        let mut held = HashSet::new();
         for r in rows {
+            held.extend(r.active_bundle.iter().chain(&r.previous_bundle).cloned());
             products
                 .entry(r.product.clone())
                 .or_default()
@@ -83,7 +87,14 @@ impl ChannelMap {
         Self {
             version: Some(version),
             products,
+            held,
         }
+    }
+
+    /// Every bundle a channel serves or keeps as its last-good (a rollback target): what a node keeps in memory.
+    #[must_use]
+    pub fn held_bundles(&self) -> HashSet<&str> {
+        self.held.iter().map(String::as_str).collect()
     }
 
     /// The product's channels in switcher order (empty when it has none).
@@ -294,5 +305,21 @@ mod tests {
         assert_eq!(c.snapshot().channels("engine").len(), 3);
         assert!(c.install(ChannelMap::from_rows(4, vec![])));
         assert!(c.snapshot().channels("engine").is_empty());
+    }
+
+    #[test]
+    fn the_held_bundles_are_the_active_and_last_good_ones() {
+        let mut a = row("engine", "0-3", 0, true, Some("aaa"));
+        a.previous_bundle = Some("old".into());
+        let map = ChannelMap::from_rows(
+            1,
+            vec![
+                a,
+                row("engine", "0-2", 1, false, None),
+                row("platform", "1-0", 0, true, Some("ppp")),
+            ],
+        );
+        let held = map.held_bundles();
+        assert_eq!(held, HashSet::from(["aaa", "old", "ppp"]));
     }
 }
