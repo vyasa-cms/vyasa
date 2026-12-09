@@ -121,10 +121,8 @@ pub(crate) fn unpack_with(
     let tmp = tempdir_in(cache)?;
     let result = unpack_into(archive, &tmp, expect, limits).and_then(|m| {
         // Every file and the folder are synced before the rename, so after a crash the renamed folder never names a
-        // file whose data is not on disk. Once, at the end and in parallel, and only for a bundle that checked out:
-        // a sync per file as it is written cost about 1 ms each (70 s for 60,000 files).
-        sync_files(&tmp, &m)?;
-        sync_dir(&tmp)?;
+        // file whose data is not on disk. Once, at the end, and only for a bundle that checked out.
+        sync_unpacked(&tmp, &m)?;
         Ok(m)
     });
     let manifest = match result {
@@ -151,10 +149,31 @@ pub(crate) fn unpack_with(
     Ok(manifest)
 }
 
+/// Makes the unpacked folder `dir` (every file of `m`, its manifest and its folders) durable before the rename.
+///
+/// On Linux one `syncfs` of the cache's filesystem writes it all back in a single pass: a sync per file costs a
+/// journal commit each (14.6 s for 30,000 pages on a CI runner, 1.7 s with no sync at all), `syncfs` about the
+/// write-back time. Elsewhere each file and folder is synced, [`SYNC_THREADS`] at a time.
+fn sync_unpacked(dir: &Path, m: &Manifest) -> Result<(), AppError> {
+    #[cfg(target_os = "linux")]
+    {
+        let _ = m;
+        let f = std::fs::File::open(dir).map_err(|e| io(dir, &e))?;
+        rustix::fs::syncfs(&f).map_err(|e| io(dir, &std::io::Error::from(e)))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        sync_files(dir, m)?;
+        sync_dir(dir)
+    }
+}
+
 /// How many threads sync an unpacked bundle's files.
+#[cfg(not(target_os = "linux"))]
 const SYNC_THREADS: usize = 16;
 
 /// Syncs the data of every file of `m` (and its manifest) below `dir`, [`SYNC_THREADS`] at a time.
+#[cfg(not(target_os = "linux"))]
 fn sync_files(dir: &Path, m: &Manifest) -> Result<(), AppError> {
     let mut paths: Vec<PathBuf> = m.files.iter().map(|f| dir.join(&f.path)).collect();
     paths.push(dir.join("manifest.json"));
