@@ -10,6 +10,7 @@ follows [semantic versioning](https://semver.org) as described in
 ### Security
 - serde_json 1.0.157 (RUSTSEC-2026-0649, RUSTSEC-2026-0650, RUSTSEC-2026-0659) in the host, the docs plugin, the plugin SDK template and the examples.
 - Security checks in CI: an OSV scan of every lockfile fails on a high, critical or unscored finding; every advisory exception has a reason and an expiry date (`osv-scanner.toml`); CodeQL analyses the TypeScript and JavaScript; GitHub Actions are pinned by commit SHA; a draft pull request runs no CI job and stays red. `rustix` is updated to 1.1.6.
+- deploy/cloudflare: wrangler 4.172.1 (lockfile only), which brings ws 8.23.1 (GHSA-37g9-w4hg-h9qr, memory exhaustion through unbounded pong replies; the OSV gate fails on ws 8.21.0).
 
 ### Fixed
 - The sitemap lists a custom type's archive at the address that serves it, the type's URL base (`/docs` for a `doc` type whose base is `docs`), not its slug (`/doc`, which answered 404). A hierarchical type's archive, which redirects to its first page, and an archive whose address a page holds are left out. The archive page's canonical address and pagination links use the base too.
