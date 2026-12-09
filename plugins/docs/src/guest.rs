@@ -325,7 +325,8 @@ impl Guest for Docs {
         let budget = Budget {
             deadline_ms: now + usable,
             max_requests: if long { 250 } else { 12 },
-            max_writes: if long { 500 } else { 30 },
+            // 100, not 500: on a slow database a run of 500 page writes is what outlasted the minute (live, 2026-11-29).
+            max_writes: if long { 100 } else { 30 },
         };
         let report = match sync::run(&mut HostEnv, &cfg, pending.as_deref(), budget) {
             Ok(r) => r,
@@ -334,6 +335,14 @@ impl Guest for Docs {
                 return Err(e);
             }
         };
+        if report.overlapped {
+            // Another run holds the lease: it writes the status when it ends.
+            host::log(
+                host::LogLevel::Info,
+                "docs sync skipped: the previous run is still going",
+            );
+            return Ok(());
+        }
         record_status(&Status::after(&prev, now, Ok(&report)), &prev);
         if report.finished && pending.is_some() {
             host::kv_delete(PENDING_KEY)?;

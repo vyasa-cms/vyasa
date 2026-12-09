@@ -150,7 +150,7 @@ mod ai_complete {
             fetch: None,
             viewer: None,
             ai_window: window,
-            call_deadline: None,
+            call_clock: None,
             budget: vyasa_plugins::host::TaskBudget::Ordinary,
         }
     }

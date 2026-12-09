@@ -100,6 +100,119 @@ async fn hello_loads_from_db_and_init_logs() {
     pool.close().await;
 }
 
+/// An eviction (a settings save, a trap) drops the linked instance, not the compile: the reload links the kept
+/// component. Compiling on every eviction grew a 512 MiB site by about 10 MiB each time until the kernel killed it
+/// (a docs site, 2026-11-28). A new artifact of the same plugin is compiled, as before.
+#[tokio::test]
+async fn a_reload_after_eviction_reuses_the_compiled_component() {
+    let bytes = std::fs::read(FIXTURE).expect("fixture: see hello_loads_from_db_and_init_logs");
+    let db = TestDb::new().await;
+    let pool = db.pool().clone();
+    let repo = vyasa_db::repo::PluginsRepo::new(pool.clone());
+    let row = repo
+        .create(
+            "hello",
+            "0.1.0",
+            &bytes,
+            &sha256_hex(&bytes),
+            &serde_json::json!([]),
+        )
+        .await
+        .expect("create");
+    repo.set_enabled(row.id, true).await.expect("enable");
+    let host = vyasa_plugins::host::WasmtimeHost::new(repo.clone()).expect("engine");
+    let env = vyasa_plugins::host::HostEnv::background(
+        std::sync::Arc::new(vyasa_plugins::broker::Broker::new(
+            repo.clone(),
+            pool.clone(),
+        )),
+        pool.clone(),
+    );
+
+    host.load(row.id, &env).await.expect("first load");
+    assert_eq!(host.compile_count(), 1);
+    for _ in 0..3 {
+        host.evict(row.id).await;
+        host.load(row.id, &env).await.expect("reload");
+    }
+    assert_eq!(
+        host.compile_count(),
+        1,
+        "a reload of the same bytes links the kept compile"
+    );
+
+    // The same component with a custom section appended: other bytes, so another sha, so a new compile.
+    let mut upgraded = bytes.clone();
+    upgraded.extend_from_slice(&[0x00, 0x02, 0x01, b'x']);
+    repo.add_version(
+        row.id,
+        "0.1.1",
+        &upgraded,
+        &sha256_hex(&upgraded),
+        &serde_json::json!([]),
+    )
+    .await
+    .expect("upgrade");
+    repo.set_version(row.id, "0.1.1").await.expect("activate");
+    host.evict(row.id).await;
+    host.load(row.id, &env).await.expect("load the upgrade");
+    assert_eq!(host.compile_count(), 2, "an upgrade compiles its own bytes");
+    host.evict(row.id).await;
+    host.load(row.id, &env).await.expect("reload the upgrade");
+    assert_eq!(host.compile_count(), 2);
+    pool.close().await;
+}
+
+/// An uninstall forgets the compile: a reinstall gets a new id, so an entry kept under the old one would never be
+/// read again and would hold its compiled code until the cap pushed it out.
+#[tokio::test]
+async fn an_uninstall_forgets_the_compiled_component() {
+    let bytes = std::fs::read(FIXTURE).expect("fixture: see hello_loads_from_db_and_init_logs");
+    let db = TestDb::new().await;
+    let pool = db.pool().clone();
+    let repo = vyasa_db::repo::PluginsRepo::new(pool.clone());
+    let sha = sha256_hex(&bytes);
+    let host = vyasa_plugins::host::WasmtimeHost::new(repo.clone()).expect("engine");
+    let env = vyasa_plugins::host::HostEnv::background(
+        std::sync::Arc::new(vyasa_plugins::broker::Broker::new(
+            repo.clone(),
+            pool.clone(),
+        )),
+        pool.clone(),
+    );
+
+    let first = repo
+        .create("hello", "0.1.0", &bytes, &sha, &serde_json::json!([]))
+        .await
+        .expect("create");
+    repo.set_enabled(first.id, true).await.expect("enable");
+    host.load(first.id, &env).await.expect("load");
+    assert!(host.has_compiled(first.id));
+
+    // A disable (evict) keeps it: one per id, and turning the plugin back on is cheap.
+    host.evict(first.id).await;
+    assert!(host.has_compiled(first.id), "evict keeps the compile");
+
+    // The uninstall route: delete the rows, then forget.
+    repo.delete_plugin(first.id).await.expect("delete");
+    host.forget(first.id).await;
+    assert!(
+        !host.has_compiled(first.id),
+        "an uninstall forgets the compile"
+    );
+
+    let again = repo
+        .create("hello", "0.1.0", &bytes, &sha, &serde_json::json!([]))
+        .await
+        .expect("reinstall");
+    assert_ne!(again.id, first.id, "a reinstall gets a new id");
+    repo.set_enabled(again.id, true).await.expect("enable");
+    host.load(again.id, &env).await.expect("load the reinstall");
+    assert_eq!(host.compile_count(), 2);
+    assert!(host.has_compiled(again.id) && !host.has_compiled(first.id));
+    pool.close().await;
+}
+
 // --- Broker: allow/deny/audit/quota matrix -----------------------------------
 
 #[tokio::test]

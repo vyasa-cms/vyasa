@@ -82,6 +82,19 @@ fn create_type(base: &str, cookie: &str, slug: &str, singular: &str, plural: &st
     assert_eq!(status, 201, "create type {slug}: {body}");
 }
 
+/// Asks `get` until `done` holds or 10 s pass, and returns the last answer. The search index is filled from the
+/// event bus, so a write shows up in search a moment after it returns; a fixed sleep was too short under CI load.
+fn eventually<T>(done: impl Fn(&T) -> bool, mut get: impl FnMut() -> T) -> T {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let got = get();
+        if done(&got) || std::time::Instant::now() >= deadline {
+            return got;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
 #[tokio::test]
 async fn an_administrator_can_make_a_type_hierarchical_and_back() {
     let db = TestDb::new().await;
@@ -508,6 +521,57 @@ async fn nested_entries_are_served_at_their_paths_and_the_mirror_and_listings_ag
     assert_eq!(s, 404, "a nested entry is not at its bare slug");
 }
 
+/// The sitemap lists an archive only where one is served: not for a
+/// hierarchical type (its address redirects to the first root) and not where
+/// a page of the same name takes the address.
+#[tokio::test]
+async fn the_sitemap_lists_only_archive_addresses_that_serve_an_archive() {
+    let (_db, server, a) = site().await;
+    let base = server.base();
+    create_type(base, &a, "note", "Note", "Notes");
+    create_type(base, &a, "memo", "Memo", "Memos");
+    post(base, &a, "guide", "Guides", None);
+    post(base, &a, "note", "A Note", None);
+    post(base, &a, "memo", "A Memo", None);
+    let (s, page) = call(
+        "POST",
+        base,
+        &a,
+        "/api/v1/posts",
+        Some(
+            json!({"type": "page", "title": "Memo", "slug": "memo", "status": "draft", "content": doc("m")}),
+        ),
+    );
+    assert_eq!(s, 201, "{page}");
+
+    let (_, sitemap) = get_public(base, "/sitemap.xml");
+    let paths: Vec<&str> = sitemap
+        .split("<loc>")
+        .skip(1)
+        .filter_map(|s| s.split("</loc>").next())
+        .filter_map(|url| {
+            let rest = url.split_once("://")?.1;
+            rest.find('/').map(|i| &rest[i..])
+        })
+        .collect();
+    assert!(paths.contains(&"/note"), "{sitemap}");
+    assert!(!paths.contains(&"/guide"), "{sitemap}");
+    assert!(paths.contains(&"/guide/guides"), "{sitemap}");
+    assert!(
+        !paths.contains(&"/memo"),
+        "a page holds the address: {sitemap}"
+    );
+    // Every address listed answers itself, with no redirect.
+    let agent = ureq::AgentBuilder::new().redirects(0).build();
+    for path in paths {
+        let status = match agent.get(&format!("{base}{path}")).call() {
+            Ok(r) | Err(ureq::Error::Status(_, r)) => r.status(),
+            Err(e) => panic!("{e}"),
+        };
+        assert_eq!(status, 200, "{path}");
+    }
+}
+
 #[tokio::test]
 async fn the_archive_of_a_hierarchical_type_redirects_to_its_first_root_and_search_is_a_redirect() {
     let (_db, server, a) = site().await;
@@ -632,8 +696,6 @@ async fn search_is_scoped_by_type_and_term_on_rest_graphql_and_the_public_page()
     mk("post", "A post about zebra", &news);
     mk("guide", "Guide zebra news", &news);
     mk("guide", "Guide zebra reference", &ref_);
-    std::thread::sleep(std::time::Duration::from_millis(800)); // the indexer runs on the event bus
-
     let titles = |v: &Value| -> Vec<String> {
         let mut t: Vec<String> = v["hits"]
             .as_array()
@@ -644,7 +706,11 @@ async fn search_is_scoped_by_type_and_term_on_rest_graphql_and_the_public_page()
         t.sort();
         t
     };
-    let (_, all) = call("GET", base, &a, "/api/v1/search?q=zebra", None);
+    // The indexer runs on the event bus: wait for all three.
+    let all = eventually(
+        |v: &Value| titles(v).len() == 3,
+        || call("GET", base, &a, "/api/v1/search?q=zebra", None).1,
+    );
     assert_eq!(titles(&all).len(), 3, "{all}");
     let (_, only_guides) = call("GET", base, &a, "/api/v1/search?q=zebra&type=guide", None);
     assert_eq!(
@@ -722,7 +788,6 @@ async fn a_term_change_reaches_the_index() {
     );
     assert_eq!(status, 201, "{created}");
     let id = sid(&created["id"]);
-    std::thread::sleep(std::time::Duration::from_millis(800));
     let hits = |term: &str| -> usize {
         let (_, v) = call(
             "GET",
@@ -733,7 +798,8 @@ async fn a_term_change_reaches_the_index() {
         );
         v["hits"].as_array().unwrap().len()
     };
-    assert_eq!((hits("category:news"), hits("category:reference")), (1, 0));
+    let both = || (hits("category:news"), hits("category:reference"));
+    assert_eq!(eventually(|h: &(usize, usize)| *h == (1, 0), both), (1, 0));
     let (status, _) = call(
         "PUT",
         base,
@@ -742,8 +808,7 @@ async fn a_term_change_reaches_the_index() {
         Some(json!({"term_ids": [sid(&reference["id"])]})),
     );
     assert_eq!(status, 200);
-    std::thread::sleep(std::time::Duration::from_millis(800));
-    assert_eq!((hits("category:news"), hits("category:reference")), (0, 1));
+    assert_eq!(eventually(|h: &(usize, usize)| *h == (0, 1), both), (0, 1));
 }
 
 #[tokio::test]
@@ -811,4 +876,101 @@ async fn a_managed_entry_is_read_only_until_detached() {
         Some(json!({"title": "Mine now"})),
     );
     assert_eq!(status, 200, "{body}");
+}
+
+#[tokio::test]
+async fn the_redirect_list_pages_and_says_the_total() {
+    let (db, server, a) = site().await;
+    let base = server.base();
+    for (i, from) in ["/old/a", "/old/b", "/old/c"].iter().enumerate() {
+        sqlx::query(
+            "INSERT INTO redirects (from_path, to_path, created_at)
+             VALUES ($1, '/new', now() - make_interval(mins => $2))",
+        )
+        .bind(from)
+        .bind(i32::try_from(i).unwrap())
+        .execute(db.pool())
+        .await
+        .unwrap();
+    }
+    let page = |q: &str| {
+        let resp = http(
+            ureq::get(&format!("{base}/api/v1/redirects{q}"))
+                .set("cookie", &a)
+                .call(),
+        );
+        let total = resp.header("x-total-count").map(str::to_owned);
+        let rows: Vec<String> = json_of(resp)
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["from_path"].as_str().unwrap().to_owned())
+            .collect();
+        (total, rows)
+    };
+    assert_eq!(
+        page(""),
+        (
+            Some("3".into()),
+            vec!["/old/a".into(), "/old/b".into(), "/old/c".into()]
+        )
+    );
+    assert_eq!(
+        page("?limit=2"),
+        (Some("3".into()), vec!["/old/a".into(), "/old/b".into()])
+    );
+    assert_eq!(
+        page("?limit=2&offset=2"),
+        (Some("3".into()), vec!["/old/c".into()])
+    );
+}
+
+/// An entry that asks search engines to skip it (`seo_noindex`, set by the
+/// docs plugin on a hidden page, an unreleased version or the product root
+/// of its sections) is left out of both llms files, as it is left out of the
+/// site's own search; so is one whose canonical is another page (an older
+/// docs version), by the sitemap's rule. A self canonical stays listed.
+#[tokio::test]
+async fn a_noindex_entry_is_not_listed_in_the_llms_files() {
+    let (db, server, a) = site().await;
+    let base = server.base();
+    post(base, &a, "guide", "Shown guide", None);
+    let skipped = post(base, &a, "guide", "Skipped guide", None);
+    sqlx::query("UPDATE posts SET meta = COALESCE(meta, '{}'::jsonb) || '{\"seo_noindex\":true}'::jsonb WHERE id = $1")
+        .bind(skipped.parse::<i64>().unwrap())
+        .execute(db.pool())
+        .await
+        .unwrap();
+    let older = post(base, &a, "guide", "Older guide", None);
+    sqlx::query("UPDATE posts SET meta = COALESCE(meta, '{}'::jsonb) || '{\"seo_canonical_path\":\"/guide/shown-guide\"}'::jsonb WHERE id = $1")
+        .bind(older.parse::<i64>().unwrap())
+        .execute(db.pool())
+        .await
+        .unwrap();
+    let selfc = post(base, &a, "guide", "Self guide", None);
+    sqlx::query("UPDATE posts SET meta = COALESCE(meta, '{}'::jsonb) || '{\"seo_canonical_path\":\"/guide/self-guide\"}'::jsonb WHERE id = $1")
+        .bind(selfc.parse::<i64>().unwrap())
+        .execute(db.pool())
+        .await
+        .unwrap();
+    for path in ["/llms.txt", "/llms-full.txt"] {
+        let (status, body) = get_public(base, path);
+        assert_eq!(status, 200, "{path}");
+        assert!(
+            body.contains("shown-guide") || body.contains("Shown guide"),
+            "{path}: {body}"
+        );
+        assert!(
+            !body.contains("skipped-guide") && !body.contains("Skipped guide"),
+            "{path}: {body}"
+        );
+        assert!(
+            !body.contains("Older guide"),
+            "{path}: canonical elsewhere: {body}"
+        );
+        assert!(
+            body.contains("Self guide"),
+            "{path}: a self canonical stays: {body}"
+        );
+    }
 }

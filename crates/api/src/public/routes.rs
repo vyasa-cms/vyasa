@@ -739,10 +739,10 @@ pub async fn home(
     let page_no = q.page.unwrap_or(1).max(1);
     let search_term = q.search.clone().filter(|s| !s.is_empty());
     let key = if search_term.is_some() || page_no > 1 {
-        format!(
-            "{}:home:{page_no}:{}",
-            bundle.version,
-            search_term.as_deref().unwrap_or("")
+        keys::home_page(
+            &bundle.version,
+            page_no,
+            search_term.as_deref().unwrap_or(""),
         )
     } else {
         keys::home(&bundle.version)
@@ -1635,7 +1635,7 @@ async fn custom_archive(
     // purged a custom-type archive.
     let key = keys::archive(&bundle.version, "type", &decl.slug, page_no);
     let plural = decl.plural.clone();
-    let base = format!("/{}", decl.slug);
+    let base = decl.archive_path();
     let origin = crate::feeds::origin_from_headers(headers);
     respond_cached(state, headers, Some(key), async move {
         let site = page_meta::SiteContext::load(state, &origin).await;

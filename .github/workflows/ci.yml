@@ -45,6 +45,15 @@ jobs:
           --health-retries 5
         ports:
           - 5432:5432
+      # Transaction pooling, as Neon's pooled endpoint: crates/db/tests/pgbouncer.rs.
+      pgbouncer:
+        image: edoburu/pgbouncer:v1.26.1-p0
+        env:
+          DATABASE_URL: postgres://postgres:postgres@postgres:5432/vyasa_test
+          POOL_MODE: transaction
+          AUTH_TYPE: scram-sha-256
+        ports:
+          - 6432:5432
     env:
       # The whole workspace's test binaries with full debug info overflow the
       # runner's disk; line tables keep backtraces readable.
@@ -75,6 +84,7 @@ jobs:
       - name: Tests
         env:
           VYASA_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/vyasa_test
+          VYASA_TEST_PGBOUNCER_URL: postgres://postgres:postgres@localhost:6432/vyasa_test
         run: cargo test --workspace
 
   # The declared rust-version (Cargo.toml) must stay true: the workspace builds
@@ -126,6 +136,38 @@ jobs:
         run: |
           cargo build --locked --release --target wasm32-wasip2
           wasm-tools validate target/wasm32-wasip2/release/vyasa_docs.wasm
+
+  docs-build:
+    # Its own workspace (the root one excludes it), so no other job builds it. It links vyasa-themes, vyasa-core and
+    # the docs plugin, so it runs on every PR: a change there that breaks the builder fails here.
+    name: vyasa-docs-build
+    needs: draft
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: crates/docs-build
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@263313d2989f864a2b8613f97277288638e7d8f8 # 1.99
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: crates/docs-build
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        with:
+          tool: cargo-audit
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+      # The root audit job reads only the root Cargo.lock. Exceptions: the root .cargo/audit.toml.
+      - name: Audit the builder's and the plugin's lock files
+        # Runs after a failed test too: an advisory is worth knowing about on a red run.
+        if: success() || failure()
+        working-directory: .
+        run: |
+          cargo audit --file crates/docs-build/Cargo.lock
+          cargo audit --file plugins/docs/Cargo.lock
 
   admin:
     name: Admin SPA gates
@@ -208,11 +250,21 @@ jobs:
         with:
           command: check
       - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        # Runs after a red root check too, so a root-lock advisory does not hide this lock's result.
+        if: success() || failure()
         env:
           RUSTUP_TOOLCHAIN: stable
         with:
           command: check
           manifest-path: plugins/docs/Cargo.toml
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        # Runs after a red root check too, so a root-lock advisory does not hide this lock's result.
+        if: success() || failure()
+        env:
+          RUSTUP_TOOLCHAIN: stable
+        with:
+          command: check
+          manifest-path: crates/docs-build/Cargo.toml
 
   osv:
     name: Advisory scan (OSV)
