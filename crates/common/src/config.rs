@@ -298,6 +298,19 @@ pub struct DbConfig {
     /// Seconds to wait when acquiring a connection (includes establishing
     /// new connections) before failing.
     pub acquire_timeout_secs: u64,
+    /// Seconds one SQL statement may run before PostgreSQL cancels it
+    /// (`statement_timeout` on every pooled connection); `0` turns it off.
+    /// Migrations run without it. Default 30: a stuck or runaway query
+    /// frees its connection instead of holding one of the pool's few.
+    ///
+    /// It is sent as a startup parameter after any `options=` in the
+    /// database URL, so it wins over a `-c statement_timeout` there. A
+    /// pooler that refuses it (PgBouncer, Neon's pooled endpoint) gets a
+    /// warning and a pool without it: set
+    /// `ALTER ROLE <role> SET statement_timeout = '30s'` there. The longest
+    /// single request statement today is a full export's read of every
+    /// comment of one status (up to 100,000 rows), seconds on a large site.
+    pub statement_timeout_secs: u64,
 }
 
 impl Default for DbConfig {
@@ -305,6 +318,7 @@ impl Default for DbConfig {
         Self {
             max_connections: 10,
             acquire_timeout_secs: 5,
+            statement_timeout_secs: 30,
         }
     }
 }
@@ -375,6 +389,14 @@ pub struct VyasaConfig {
     /// `VYASA_TRUSTED_PROXIES=127.0.0.1,::1` plus this.
     #[serde(default)]
     pub trust_cf_connecting_ip: bool,
+    /// Let `script-src` also allow `https://static.cloudflareinsights.com`
+    /// (`VYASA_CSP_CLOUDFLARE_WEB_ANALYTICS=true`), the origin of Cloudflare's
+    /// Web Analytics beacon. Off by default: `script-src` stays `'self'`.
+    /// Covers Cloudflare's automatic (edge-injected) setup only, whose reports
+    /// go to `/cdn-cgi/rum` on the site's own origin; the manual snippet
+    /// reports to `cloudflareinsights.com`, which `default-src 'self'` blocks.
+    #[serde(default)]
+    pub csp_cloudflare_web_analytics: bool,
     /// Public sandbox mode; off unless configured.
     pub demo: DemoConfig,
     /// The memory the social card cache may hold, in bytes
@@ -478,6 +500,7 @@ struct RawConfig {
     secret_key: Option<String>,
     trusted_proxies: Option<Vec<String>>,
     trust_cf_connecting_ip: Option<bool>,
+    csp_cloudflare_web_analytics: Option<bool>,
     demo: Option<DemoConfig>,
     social_card_cache_bytes: Option<u64>,
     plugin_quotas: Option<String>,
@@ -571,6 +594,7 @@ impl TryFrom<RawConfig> for VyasaConfig {
                 .map(Secret::new),
             trusted_proxies,
             trust_cf_connecting_ip: raw.trust_cf_connecting_ip.unwrap_or(false),
+            csp_cloudflare_web_analytics: raw.csp_cloudflare_web_analytics.unwrap_or(false),
             social_card_cache_bytes,
             plugin_quotas,
             demo: raw.demo.unwrap_or_default(),
@@ -886,6 +910,7 @@ mod tests {
         assert_eq!(cfg.jobs.workers, 2);
         assert_eq!(cfg.db.max_connections, 10);
         assert_eq!(cfg.db.acquire_timeout_secs, 5);
+        assert_eq!(cfg.db.statement_timeout_secs, 30);
         assert!((cfg.ai.monthly_budget_usd - 25.0).abs() < 1e-9);
         assert!(cfg.smtp.is_none());
         assert!(!cfg.demo.enabled, "demo mode is off unless asked for");

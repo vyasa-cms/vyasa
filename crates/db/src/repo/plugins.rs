@@ -285,6 +285,30 @@ impl PluginsRepo {
         Ok(())
     }
 
+    /// Marks a plugin `degraded` with a reason, unless it is already
+    /// `errored` or `disabled`.
+    ///
+    /// A failed action reports `degraded` from a spawned task, so it can land
+    /// after a trap has marked the plugin `errored` and switched it off: the
+    /// errored status and its cause must stay what the plugins page shows.
+    ///
+    /// Returns whether the row changed.
+    ///
+    /// # Errors
+    /// [`AppError::Db`] on failure.
+    pub async fn mark_degraded(&self, plugin_id: i64, reason: &str) -> Result<bool, AppError> {
+        let done = sqlx::query(
+            "UPDATE plugins SET status = 'degraded', status_reason = $2
+             WHERE id = $1 AND status NOT IN ('errored', 'disabled')",
+        )
+        .bind(plugin_id)
+        .bind(reason.chars().take(500).collect::<String>())
+        .execute(&self.pool)
+        .await
+        .map_err(|e| AppError::db(format!("plugin status failed: {e}")))?;
+        Ok(done.rows_affected() > 0)
+    }
+
     /// The newest audit rows for a plugin.
     ///
     /// # Errors
@@ -317,6 +341,27 @@ impl PluginsRepo {
             .await
             .map_err(|e| AppError::db(format!("plugin status update failed: {e}")))?;
         Ok(())
+    }
+
+    /// Sets the status to `to` only while it is still `from`; whether it changed. A write that raced a newer one
+    /// (a fresh `degraded`, an `errored`) then leaves that one in place.
+    ///
+    /// # Errors
+    /// [`AppError::Db`] on failure.
+    pub async fn set_status_from(
+        &self,
+        plugin_id: i64,
+        from: &str,
+        to: &str,
+    ) -> Result<bool, AppError> {
+        let done = sqlx::query("UPDATE plugins SET status = $3 WHERE id = $1 AND status = $2")
+            .bind(plugin_id)
+            .bind(from)
+            .bind(to)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| AppError::db(format!("plugin status update failed: {e}")))?;
+        Ok(done.rows_affected() > 0)
     }
 
     /// Enable/disable; disabled plugins are excluded at load time.

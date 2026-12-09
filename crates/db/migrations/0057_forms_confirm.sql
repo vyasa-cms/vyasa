@@ -1,4 +1,4 @@
--- 0056_forms_confirm: a defined form can require the submitter to confirm
+-- 0057_forms_confirm: a defined form can require the submitter to confirm
 -- by email. A row with a token and no confirmed_at is pending: the inbox,
 -- the CSV and the unread counts leave it out, and it expires.
 

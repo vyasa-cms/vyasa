@@ -9,6 +9,16 @@ const POST_COLUMNS: &str = "id, type AS post_type, status, slug, title, content,
                             author_id, parent_id, meta, published_at, scheduled_for,
                             password_hash, created_at, updated_at, sticky, lang, translation_group, position, path";
 
+/// [`POST_COLUMNS`] for a navigation tree: no blocks, layout or excerpt, and
+/// of `meta` only the field values ([`PostsRepo::published_tree`]).
+const TREE_COLUMNS: &str = "id, type AS post_type, status, slug, title, '{}'::jsonb AS content,
+                            NULL::jsonb AS layout, NULL::text AS excerpt, author_id, parent_id,
+                            CASE WHEN jsonb_typeof(meta->'fields') = 'object'
+                                 THEN jsonb_build_object('fields', meta->'fields')
+                                 ELSE '{}'::jsonb END AS meta,
+                            published_at, scheduled_for, password_hash, created_at, updated_at,
+                            sticky, lang, translation_group, position, path";
+
 /// Filter + pagination for post listing.
 #[derive(Clone, Debug, Default)]
 pub struct PostFilter {
@@ -1145,6 +1155,73 @@ impl PostsRepo {
         .map_err(|e| AppError::db(format!("tree read failed: {e}")))
     }
 
+    /// How deep the live entry `id` of `post_type` sits (a root entry, or an
+    /// orphan whose parent is trashed, is 1), counting at most `limit`
+    /// levels; `None` when `id` is not a live entry of that type.
+    ///
+    /// Walks the parents only, so a create in a large tree reads a handful
+    /// of rows instead of the whole tree ([`Self::tree_rows`]). A loop stops
+    /// at `limit`.
+    ///
+    /// # Errors
+    /// [`AppError::Db`] when the query fails.
+    pub async fn tree_depth(
+        &self,
+        post_type: PostType,
+        id: i64,
+        limit: i32,
+    ) -> Result<Option<i32>, AppError> {
+        let depth: Option<i32> = sqlx::query_scalar(
+            "WITH RECURSIVE up(id, parent_id, depth) AS (
+                 SELECT id, parent_id, 1 FROM posts
+                  WHERE id = $2 AND type = $1 AND status <> 'trash'
+                 UNION ALL
+                 SELECT p.id, p.parent_id, up.depth + 1
+                   FROM posts p JOIN up ON p.id = up.parent_id
+                  WHERE p.type = $1 AND p.status <> 'trash' AND up.depth < $3
+             )
+             SELECT MAX(depth) FROM up",
+        )
+        .bind(post_type.as_str())
+        .bind(id)
+        .bind(limit)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| AppError::db(format!("tree depth read failed: {e}")))?;
+        Ok(depth)
+    }
+
+    /// The highest position among the live children of `parent_id` (the
+    /// root entries for `None`) of `post_type`, or `None` when there are no
+    /// such children. Both forms are answered by `posts_parent_position_idx`
+    /// (`IS NOT DISTINCT FROM` would not be).
+    ///
+    /// # Errors
+    /// [`AppError::Db`] when the query fails.
+    pub async fn max_sibling_position(
+        &self,
+        post_type: PostType,
+        parent_id: Option<i64>,
+    ) -> Result<Option<i32>, AppError> {
+        let query = match parent_id {
+            Some(pid) => sqlx::query_scalar(
+                "SELECT MAX(position) FROM posts
+                  WHERE type = $1 AND status <> 'trash' AND parent_id = $2",
+            )
+            .bind(post_type.as_str())
+            .bind(pid),
+            None => sqlx::query_scalar(
+                "SELECT MAX(position) FROM posts
+                  WHERE type = $1 AND status <> 'trash' AND parent_id IS NULL",
+            )
+            .bind(post_type.as_str()),
+        };
+        query
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|e| AppError::db(format!("sibling position read failed: {e}")))
+    }
+
     /// Writes new parents, positions and paths in one transaction.
     ///
     /// Two entries may be exchanging addresses, so writing them one by one
@@ -1187,6 +1264,11 @@ impl PostsRepo {
     /// id), at most `limit`. An entry whose parent is not itself published
     /// and open is left out with everything below it.
     ///
+    /// The rows are navigation rows: `content` is `{}`, `layout` and
+    /// `excerpt` are `None` and `meta` holds only its `fields` object. A
+    /// docs site's tree spans every page, and decoding each page's blocks
+    /// per tree build held hundreds of MiB live on a 1,300-page site.
+    ///
     /// # Errors
     /// [`AppError::Db`] on failure.
     pub async fn published_tree(
@@ -1223,12 +1305,19 @@ impl PostsRepo {
                 stack.extend(children);
             }
         }
-        let mut rows: std::collections::HashMap<i64, PostRow> = self
-            .get_many(&order)
-            .await?
-            .into_iter()
-            .map(|p| (p.id, p))
-            .collect();
+        let rows: Vec<PostRow> = if order.is_empty() {
+            Vec::new()
+        } else {
+            sqlx::query_as(sqlx::AssertSqlSafe(format!(
+                "SELECT {TREE_COLUMNS} FROM posts WHERE id = ANY($1)"
+            )))
+            .bind(&order)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| AppError::db(format!("published tree failed: {e}")))?
+        };
+        let mut rows: std::collections::HashMap<i64, PostRow> =
+            rows.into_iter().map(|p| (p.id, p)).collect();
         Ok(order
             .into_iter()
             .filter_map(|id| rows.remove(&id))

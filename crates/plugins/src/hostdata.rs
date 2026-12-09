@@ -592,7 +592,11 @@ async fn term_ids_for(pool: &PgPool, terms: &[String]) -> Result<Vec<i64>, Strin
     Ok(ids)
 }
 
-/// Applies the `seo-json` keys to a meta object.
+/// Applies the `seo-json` keys to a meta object. `seo-json` is the whole set
+/// of plugin-owned SEO keys of the entry: a mapped key it does not carry is
+/// removed, so a page that stops being `noindex` (a docs version that is
+/// released) or stops pointing elsewhere does not keep the old value.
+/// Other meta keys are left alone.
 fn apply_seo(
     meta: &mut serde_json::Map<String, serde_json::Value>,
     seo: &serde_json::Map<String, serde_json::Value>,
@@ -603,8 +607,13 @@ fn apply_seo(
         ("title", "seo_title"),
         ("description", "seo_description"),
     ] {
-        if let Some(v) = seo.get(from) {
-            meta.insert(to.to_owned(), v.clone());
+        match seo.get(from) {
+            Some(v) => {
+                meta.insert(to.to_owned(), v.clone());
+            }
+            None => {
+                meta.remove(to);
+            }
         }
     }
 }
@@ -850,8 +859,9 @@ pub async fn list_managed(ctx: &Ctx<'_>, post_type: String) -> Result<Vec<Manage
         .collect())
 }
 
-/// Moves a managed entry to the trash. A key the plugin never wrote, or
-/// one an author detached, is left alone.
+/// Moves a managed entry to the trash. A key the plugin never wrote, one
+/// an author detached, or one already in the trash is left alone, and
+/// spends no write quota.
 ///
 /// # Errors
 /// `capability-denied` without `entries:sync`, or a storage message.
@@ -870,21 +880,25 @@ pub async fn delete_entry(ctx: &Ctx<'_>, key: String) -> Result<(), String> {
     if row.detached {
         return Ok(());
     }
-    ctx.allow_write(&Capability::EntriesSync, &format!("delete-entry {key}"))
-        .await?;
     let svc = PostService::new(vyasa_db::repo::PostsRepo::new(ctx.pool.clone()));
     let current = svc.get(row.post_id).await.map_err(|e| e.to_string())?;
-    if current.status != PostStatus::Trash {
-        svc.update(
-            row.post_id,
-            UpdatePost {
-                status: Some(PostStatus::Trash),
-                ..UpdatePost::default()
-            },
-        )
-        .await
-        .map_err(|e| e.to_string())?;
+    if current.status == PostStatus::Trash {
+        // Nothing to write: a prune that resumes after a stop deletes the
+        // same keys again, and must not spend the write quota or add an
+        // audit row for pages already in the trash.
+        return Ok(());
     }
+    ctx.allow_write(&Capability::EntriesSync, &format!("delete-entry {key}"))
+        .await?;
+    svc.update(
+        row.post_id,
+        UpdatePost {
+            status: Some(PostStatus::Trash),
+            ..UpdatePost::default()
+        },
+    )
+    .await
+    .map_err(|e| e.to_string())?;
     Ok(())
 }
 

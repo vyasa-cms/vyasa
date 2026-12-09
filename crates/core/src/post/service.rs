@@ -277,6 +277,7 @@ impl PostService {
                 parent_id: r.parent_id,
                 position: r.position,
                 slug: r.slug,
+                path: r.path,
             })
             .collect())
     }
@@ -290,7 +291,9 @@ impl PostService {
         slug: &str,
         position: Option<i32>,
     ) -> Result<(Option<String>, i32), AppError> {
-        let nodes = self.hierarchy_nodes(post_type).await?;
+        // Only the parent's ancestry and its children's top position are
+        // read: a create in a 2,600-entry docs tree used to load the whole
+        // tree (`hierarchy_nodes`) for these two numbers.
         let prefix = match parent_id {
             None => {
                 if hierarchy::RESERVED_ROOT_SLUGS.contains(&slug) {
@@ -315,25 +318,41 @@ impl PostService {
                         "parent must be a live entry of the same type",
                     ));
                 }
-                let depth = hierarchy::depth_of(&nodes, pid).unwrap_or(1);
+                // One level past the limit is enough to refuse (and stops a loop).
+                let limit = i32::try_from(hierarchy::MAX_DEPTH + 1).unwrap_or(i32::MAX);
+                let depth = self
+                    .posts
+                    .tree_depth(post_type, pid, limit)
+                    .await?
+                    .and_then(|d| usize::try_from(d).ok())
+                    .unwrap_or(1);
                 if depth + 1 > hierarchy::MAX_DEPTH {
+                    // The walk stops at `limit`: a chain that long is too
+                    // deep or loops back on itself.
+                    let reach = if depth > hierarchy::MAX_DEPTH {
+                        format!(
+                            "more than {} levels deep (or its parent chain loops back on itself)",
+                            hierarchy::MAX_DEPTH
+                        )
+                    } else {
+                        format!("{} levels deep", depth + 1)
+                    };
                     return Err(AppError::validation(format!(
-                        "an entry would sit {} levels deep; the limit is {}",
-                        depth + 1,
+                        "an entry would sit {reach}; the limit is {}",
                         hierarchy::MAX_DEPTH
                     )));
                 }
                 format!("{}/", parent.path.as_deref().unwrap_or(&parent.slug))
             }
         };
-        let position = position.unwrap_or_else(|| {
-            nodes
-                .iter()
-                .filter(|n| n.parent_id == parent_id)
-                .map(|n| n.position)
-                .max()
-                .map_or(10, |max| max.saturating_add(10))
-        });
+        let position = match position {
+            Some(p) => p,
+            None => self
+                .posts
+                .max_sibling_position(post_type, parent_id)
+                .await?
+                .map_or(10, |max| max.saturating_add(10)),
+        };
         Ok((Some(prefix), position))
     }
 
@@ -506,12 +525,20 @@ impl PostService {
 
         // A hierarchical entry that changes slug, parent or position (or
         // comes back from the trash) gets its subtree's paths rewritten.
-        let tree_changes = if hier
-            && (slug.is_some()
-                || leaving_trash
-                || input.parent_id.is_some()
-                || input.position.is_some())
-        {
+        // A write that repeats them (a docs sync re-puts every entry with
+        // its parent and position) moves nothing: the whole-tree read and
+        // check are skipped, which made each such write cost the type's
+        // entire tree.
+        let places = leaving_trash
+            || slug.is_some()
+            || input.parent_id.is_some()
+            || input.position.is_some();
+        let moves = leaving_trash
+            || current.path.is_none()
+            || slug.as_deref().is_some_and(|s| s != current.slug)
+            || input.parent_id.is_some_and(|p| p != current.parent_id)
+            || input.position.is_some_and(|p| p != current.position);
+        let tree_changes = if hier && places && moves {
             Some(
                 self.subtree_changes(&current, slug.as_deref(), input.parent_id, input.position)
                     .await?,
@@ -865,6 +892,7 @@ impl PostService {
                 parent_id: current.parent_id,
                 position: current.position,
                 slug: current.slug.clone(),
+                path: current.path.clone(),
             });
         }
         for node in &mut nodes {
@@ -889,9 +917,10 @@ impl PostService {
             hierarchy::check_parent(&nodes, current.id).map_err(AppError::validation)?;
         }
         hierarchy::validate_tree(&nodes).map_err(AppError::validation)?;
-        // Only the position changes (a sync re-puts every entry with its
-        // parent and position): no path moves, so the stored one is kept.
-        // Recomputing it would put an orphan's subtree at the root.
+        // Parent and slug unchanged (a sync re-puts every entry with its
+        // parent and position, or a PUT changes nothing about the tree): no
+        // path moves, so the stored one is kept and the subtree is not
+        // rewritten.
         let slug_changed = new_slug.is_some_and(|s| s != current.slug);
         if !joining && !reparented && !slug_changed {
             if let (Some(path), Some(node)) = (

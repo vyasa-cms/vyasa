@@ -155,6 +155,7 @@ interface host {
         /// A JSON object of field values, checked against the type's fields.
         fields-json: string,
         /// A JSON object: `canonical-path`, `noindex`, `title`, `description`.
+        /// The whole set: on an update, a key left out is removed from the entry.
         seo-json: string,
         /// Opaque. An entry whose stored hash equals this is not written.
         source-hash: string,
