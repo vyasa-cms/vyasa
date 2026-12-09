@@ -131,6 +131,37 @@ jobs:
           cargo build --locked --release --target wasm32-wasip2
           wasm-tools validate target/wasm32-wasip2/release/vyasa_docs.wasm
 
+  docs-build:
+    # Its own workspace (the root one excludes it), so no other job builds it. It links vyasa-themes, vyasa-core and
+    # the docs plugin, so it runs on every PR: a change there that breaks the builder fails here.
+    name: vyasa-docs-build
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: crates/docs-build
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.99
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates/docs-build
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+      # The root audit job reads only the root Cargo.lock. Exceptions: the root .cargo/audit.toml.
+      - name: Audit the builder's and the plugin's lock files
+        # Runs after a failed test too: an advisory is worth knowing about on a red run.
+        if: success() || failure()
+        working-directory: .
+        run: |
+          cargo audit --file crates/docs-build/Cargo.lock
+          cargo audit --file plugins/docs/Cargo.lock
+
   admin:
     name: Admin SPA gates
     runs-on: ubuntu-latest
@@ -207,11 +238,21 @@ jobs:
         with:
           command: check
       - uses: EmbarkStudios/cargo-deny-action@v2
+        # Runs after a red root check too, so a root-lock advisory does not hide this lock's result.
+        if: success() || failure()
         env:
           RUSTUP_TOOLCHAIN: stable
         with:
           command: check
           manifest-path: plugins/docs/Cargo.toml
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        # Runs after a red root check too, so a root-lock advisory does not hide this lock's result.
+        if: success() || failure()
+        env:
+          RUSTUP_TOOLCHAIN: stable
+        with:
+          command: check
+          manifest-path: crates/docs-build/Cargo.toml
 
   links:
     name: Markdown links

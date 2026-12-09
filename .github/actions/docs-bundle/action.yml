@@ -32,7 +32,7 @@ inputs:
     description: The caller's checkout
     default: ${{ github.workspace }}
   vyasa-ref:
-    description: The Vyasa ref whose builder and renderer to use
+    description: The Vyasa ref whose builder and renderer to use. Callers pin a commit sha, so a bundle is rebuilt with the same renderer
     default: main
 outputs:
   bundle:

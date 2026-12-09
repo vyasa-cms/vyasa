@@ -26,7 +26,8 @@ from git), tar entries with mode 0644, mtime 0 and uid/gid 0.
 
 ```text
 engine/0-3/
-├── manifest.json         format, bundle_id, product, title, version, version_slug, label, url, source {repo, folder,
+├── manifest.json         format, bundle_id, product, title, version, version_slug, label (the plain version), url,
+│                         source {repo, folder,
 │                         ref, commit}, tool, renderer, page_count, total_bytes, pages[], files[], warnings[]
 ├── pages/<path>.html     the page body as the block renderer writes it (no theme layout)
 ├── pages/<path>.json     path, url, parent, slug, title, excerpt, order, hidden, noindex, content (blocks), toc,

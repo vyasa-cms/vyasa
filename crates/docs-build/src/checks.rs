@@ -1,5 +1,6 @@
 //! Checks that fail the build, so a broken bundle never leaves CI (design note §2 "Checks that fail the build", §8
-//! limits): page paths are unique and none starts with `_` (reserved for Vyasa's own routes), every link into this
+//! limits): page paths are unique, none starts with `_` (reserved for Vyasa's own routes) and none is `index` (its
+//! sidebar scope file would be `nav/index.json`, the scope list), every link into this
 //! version resolves to one of its pages, a link to another product's docs names an allowed product, and the bundle
 //! stays inside its size limits.
 
@@ -12,7 +13,7 @@ pub const MAX_FILES: usize = 200_000;
 /// Most links one sidebar may hold.
 pub const MAX_NAV_LINKS: usize = 1_500;
 
-/// Paths: each once, none starting with `_`.
+/// Paths: each once, none starting with `_`, none `index`.
 ///
 /// # Errors
 /// Every duplicate and reserved path, one per line.
@@ -22,6 +23,11 @@ pub fn paths<'a>(paths: impl IntoIterator<Item = &'a str>) -> Result<(), String>
     for p in paths {
         if p.starts_with('_') {
             bad.push(format!("{p}: a page path starting with `_` is reserved"));
+        }
+        if p == "index" {
+            bad.push(format!(
+                "{p}: the page path `index` is reserved (nav/index.json lists the sidebar scopes)"
+            ));
         }
         if !seen.insert(p) {
             bad.push(format!("{p}: two pages have this path"));
@@ -132,6 +138,8 @@ mod tests {
             err,
             "_search: a page path starting with `_` is reserved\na: two pages have this path"
         );
+        assert!(paths(["index"]).is_err_and(|e| e.contains("`index` is reserved")));
+        assert!(paths(["index-page", "guides/index"]).is_ok());
     }
 
     #[test]
