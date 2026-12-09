@@ -739,10 +739,10 @@ pub async fn home(
     let page_no = q.page.unwrap_or(1).max(1);
     let search_term = q.search.clone().filter(|s| !s.is_empty());
     let key = if search_term.is_some() || page_no > 1 {
-        format!(
-            "{}:home:{page_no}:{}",
-            bundle.version,
-            search_term.as_deref().unwrap_or("")
+        keys::home_page(
+            &bundle.version,
+            page_no,
+            search_term.as_deref().unwrap_or(""),
         )
     } else {
         keys::home(&bundle.version)
