@@ -10,6 +10,16 @@ follows [semantic versioning](https://semver.org) as described in
 ### Security
 - serde_json 1.0.157 (RUSTSEC-2026-0649, RUSTSEC-2026-0650, RUSTSEC-2026-0659) in the host, the docs plugin, the plugin SDK template and the examples.
 
+### Added
+- Forms can hold each entry until its sender confirms by email (double opt-in). A held entry stays out of the
+  inbox, the CSV and the unread counts. The confirmation mail's links (`/form/confirm`, `/form/delete`) open a page
+  with a button, so a mail scanner that fetches them changes nothing; one confirms the entry and one deletes it. One
+  address gets at most three confirmation mails an hour (the registration budget); past it the form answers as
+  usual and sends nothing. The owner is mailed only after the click, with the form's name, the count of confirmed
+  entries and an admin link, never the answers. A `consent` field kind (required, stored with its time under
+  `<key>_consent_at`, optional privacy link), `?held=true` on the submissions listing, and a forms docs page. Every
+  form's email fields now refuse lists and angle brackets, newsletter sign-up included.
+
 ### Fixed
 - The sitemap lists a custom type's archive at the address that serves it, the type's URL base (`/docs` for a `doc` type whose base is `docs`), not its slug (`/doc`, which answered 404). A hierarchical type's archive, which redirects to its first page, and an archive whose address a page holds are left out. The archive page's canonical address and pagination links use the base too.
 - Render cache: publishing a post now drops the cached single pages too, not only archives and search. A page that lists posts through a latest-posts or collection block (a `/blog` page) kept its cached copy without the new post for up to the cache's 5-minute TTL; a scheduled post was missing from such a list after it went out.
