@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use vyasa_common::AppError;
 
 use super::manifest::{read_listing, Header};
-use super::unpack::safe_segments;
+use super::unpack::{read_manifest_file, safe_segments};
 
 /// A page read from a bundle.
 #[derive(Debug, Clone)]
@@ -136,9 +136,7 @@ impl Cache {
             });
         }
         let root = self.dir.join(bundle_id);
-        let path = root.join("manifest.json");
-        let (manifest, page_paths, file_paths) =
-            read_listing(&std::fs::read(&path).map_err(|e| io(&path, &e))?)?;
+        let (manifest, page_paths, file_paths) = read_listing(&read_manifest_file(&root)?)?;
         let path = root.join("redirects.json");
         let redirects = match std::fs::read(&path) {
             Ok(b) => serde_json::from_slice(&b).map_err(|e| {

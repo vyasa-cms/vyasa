@@ -2,7 +2,7 @@
 //! limits, every path is checked, every file's size and sha256 must match the manifest, and the folder is renamed
 //! into place only when all of it checked out, so a half-unpacked bundle is never served.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::io::{Read, Write as _};
 use std::path::{Path, PathBuf};
 
@@ -15,6 +15,60 @@ use super::manifest::Manifest;
 pub const MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// The most files a bundle holds, its manifest included (the builder's limit).
 pub const MAX_FILES: usize = 200_000;
+/// The largest `manifest.json` (a 200,000-file manifest is about 40 MiB). Every later read of it checks this first.
+pub const MAX_MANIFEST_BYTES: u64 = 64 * 1024 * 1024;
+/// The longest GNU long-name (`L`) entry: a 1,024-byte path and its NUL.
+const MAX_LONG_NAME: u64 = 1025;
+/// The tar framing allowed per file on top of its bytes: its header, a long-name header and name, and padding.
+const FRAMING_PER_FILE: u64 = 4096;
+/// The tar framing allowed once per archive: the end blocks and the record padding.
+const FRAMING_SLACK: u64 = 64 * 1024;
+
+/// The hard limits an unpack holds a bundle to.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Limits {
+    /// The most bytes of file content, the manifest's included.
+    pub bytes: u64,
+    /// The most files, the manifest included.
+    pub files: usize,
+    /// The largest `manifest.json`.
+    pub manifest: u64,
+}
+
+impl Limits {
+    /// The builder's limits.
+    pub const BUNDLE: Self = Self {
+        bytes: MAX_BYTES,
+        files: MAX_FILES,
+        manifest: MAX_MANIFEST_BYTES,
+    };
+
+    /// The most bytes the decompressed tar stream may hold.
+    fn stream(self) -> u64 {
+        let files = u64::try_from(self.files).unwrap_or(u64::MAX);
+        self.bytes
+            .saturating_add(files.saturating_mul(FRAMING_PER_FILE))
+            .saturating_add(FRAMING_SLACK)
+    }
+}
+
+/// A reader that fails once more than `left` bytes were read through it, so nothing `tar` reads is unbounded.
+struct Capped<R> {
+    inner: R,
+    left: u64,
+}
+
+impl<R: Read> Read for Capped<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        let n64 = n as u64;
+        if n64 > self.left {
+            return Err(std::io::Error::other("the tar stream is longer than the limits allow"));
+        }
+        self.left -= n64;
+        Ok(n)
+    }
+}
 
 fn refused(message: impl std::fmt::Display) -> AppError {
     AppError::validation(format!("docs bundle refused: {message}"))
@@ -51,9 +105,24 @@ pub fn unpack(
     cache: &Path,
     expect: Option<&str>,
 ) -> Result<Manifest, AppError> {
+    unpack_with(archive, cache, expect, Limits::BUNDLE)
+}
+
+/// [`unpack`] with the given limits.
+pub(crate) fn unpack_with(
+    archive: impl Read,
+    cache: &Path,
+    expect: Option<&str>,
+    limits: Limits,
+) -> Result<Manifest, AppError> {
     std::fs::create_dir_all(cache).map_err(|e| io(cache, &e))?;
     let tmp = tempdir_in(cache)?;
-    let result = unpack_into(archive, &tmp, expect);
+    let result = unpack_into(archive, &tmp, expect, limits).and_then(|m| {
+        // The files were synced as they were written; the folder is synced before the rename, so after a crash
+        // the renamed folder never names a file whose data is not on disk.
+        sync_dir(&tmp)?;
+        Ok(m)
+    });
     let manifest = match result {
         Ok(m) => m,
         Err(e) => {
@@ -74,13 +143,29 @@ pub fn unpack(
         }
         return Err(io(&dest, &e));
     }
+    sync_dir(cache)?;
     Ok(manifest)
 }
+
+/// Syncs the folder `dir` itself (its entries), where the platform allows opening a folder.
+fn sync_dir(dir: &Path) -> Result<(), AppError> {
+    #[cfg(unix)]
+    {
+        let f = std::fs::File::open(dir).map_err(|e| io(dir, &e))?;
+        f.sync_all().map_err(|e| io(dir, &e))?;
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
+}
+
+/// The prefix of the folders an unpack writes into; [`sweep_stale`] removes old ones.
+const UNPACK_PREFIX: &str = ".unpack-";
 
 /// A fresh `.unpack-<n>` folder in `cache` (hidden, so never a bundle id).
 fn tempdir_in(cache: &Path) -> Result<PathBuf, AppError> {
     for _ in 0..16 {
-        let dir = cache.join(format!(".unpack-{:016x}", rand::random::<u64>()));
+        let dir = cache.join(format!("{UNPACK_PREFIX}{:016x}", rand::random::<u64>()));
         match std::fs::create_dir(&dir) {
             Ok(()) => return Ok(dir),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
@@ -90,29 +175,106 @@ fn tempdir_in(cache: &Path) -> Result<PathBuf, AppError> {
     Err(AppError::internal_msg("docs bundle: no free unpack folder"))
 }
 
+/// Removes the `.unpack-*` folders in `cache` last changed more than `older_than` ago: what an unpack killed
+/// half-way left. Younger ones may belong to a running unpack of another process on the same folder and stay.
+/// Returns how many were removed; a folder that cannot be read or removed is skipped.
+#[must_use]
+pub fn sweep_stale(cache: &Path, older_than: std::time::Duration) -> usize {
+    let Ok(entries) = std::fs::read_dir(cache) else {
+        return 0;
+    };
+    let now = std::time::SystemTime::now();
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        if !entry.file_name().to_string_lossy().starts_with(UNPACK_PREFIX) {
+            continue;
+        }
+        let old = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .is_ok_and(|t| now.duration_since(t).is_ok_and(|age| age > older_than));
+        if old && std::fs::remove_dir_all(entry.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
 /// What the stream held: path below the version folder -> (size, sha256).
 type Seen = BTreeMap<String, (u64, String)>;
 
-fn unpack_into(archive: impl Read, dir: &Path, expect: Option<&str>) -> Result<Manifest, AppError> {
+/// The paths written so far, lowercased, so that two that would collide (`a` and `a/b`, or `A` and `a` on a
+/// case-insensitive disk) are a refusal rather than a write error.
+#[derive(Default)]
+struct Taken {
+    files: HashSet<String>,
+    folders: HashSet<String>,
+}
+
+impl Taken {
+    fn take(&mut self, rel: &str) -> Result<(), AppError> {
+        let lower = rel.to_lowercase();
+        let mut folders = Vec::new();
+        let mut at = 0;
+        while let Some(i) = lower[at..].find('/') {
+            folders.push(&lower[..at + i]);
+            at += i + 1;
+        }
+        if self.files.contains(&lower)
+            || self.folders.contains(&lower)
+            || folders.iter().any(|f| self.files.contains(*f))
+        {
+            return Err(refused(format!("{rel} collides with another path")));
+        }
+        for f in folders {
+            self.folders.insert(f.to_owned());
+        }
+        self.files.insert(lower);
+        Ok(())
+    }
+}
+
+fn tar_error(e: &std::io::Error) -> AppError {
+    refused(format!("tar: {e}"))
+}
+
+fn unpack_into(
+    archive: impl Read,
+    dir: &Path,
+    expect: Option<&str>,
+    limits: Limits,
+) -> Result<Manifest, AppError> {
     let decoder = zstd::Decoder::new(archive).map_err(|e| refused(format!("zstd: {e}")))?;
-    let mut tar = tar::Archive::new(decoder);
-    let entries = tar.entries().map_err(|e| refused(format!("tar: {e}")))?;
+    let mut tar = tar::Archive::new(Capped {
+        inner: decoder,
+        left: limits.stream(),
+    });
+    // Raw: `tar` itself would read long-name and pax entries into memory without a cap.
+    let entries = tar.entries().map_err(|e| tar_error(&e))?.raw(true);
     let mut root: Option<String> = None;
     let mut seen = Seen::new();
+    let mut taken = Taken::default();
+    let mut long_name: Option<Vec<u8>> = None;
     let mut total: u64 = 0;
     for entry in entries {
-        let mut entry = entry.map_err(|e| refused(format!("tar: {e}")))?;
-        if seen.len() >= MAX_FILES {
-            return Err(refused(format!("more than {MAX_FILES} files")));
-        }
+        let mut entry = entry.map_err(|e| tar_error(&e))?;
         let kind = entry.header().entry_type();
+        let declared = entry.header().size().map_err(|e| tar_error(&e))?;
+        if kind.is_gnu_longname() {
+            if long_name.is_some() {
+                return Err(refused("two long names for one entry"));
+            }
+            long_name = Some(read_long_name(&mut entry, declared)?);
+            continue;
+        }
         if !kind.is_file() {
             return Err(refused(format!("entry of type {kind:?}: only files")));
         }
-        let raw = entry.path_bytes();
-        let name = std::str::from_utf8(&raw)
-            .map_err(|_| refused("a path that is not UTF-8"))?
-            .to_owned();
+        if seen.len() >= limits.files {
+            return Err(refused(format!("more than {} files", limits.files)));
+        }
+        let raw = long_name.take().unwrap_or_else(|| entry.path_bytes().into_owned());
+        let name = String::from_utf8(raw).map_err(|_| refused("a path that is not UTF-8"))?;
         let segs = safe_segments(&name).ok_or_else(|| refused(format!("unsafe path {name:?}")))?;
         let [product, slug, rest @ ..] = segs.as_slice() else {
             return Err(refused(format!(
@@ -134,24 +296,60 @@ fn unpack_into(archive: impl Read, dir: &Path, expect: Option<&str>) -> Result<M
         if seen.contains_key(&rel) {
             return Err(refused(format!("{rel} twice")));
         }
-        let declared = entry
-            .header()
-            .size()
-            .map_err(|e| refused(format!("tar: {e}")))?;
-        let left = MAX_BYTES - total;
-        if declared > left {
-            return Err(refused(format!("more than {MAX_BYTES} bytes")));
+        taken.take(&rel)?;
+        let left = limits.bytes - total;
+        let limit = if rel == "manifest.json" {
+            left.min(limits.manifest)
+        } else {
+            left
+        };
+        let over = || {
+            if limit < left {
+                refused(format!("manifest.json over {} bytes", limits.manifest))
+            } else {
+                refused(format!("more than {} bytes", limits.bytes))
+            }
+        };
+        if declared > limit {
+            return Err(over());
         }
-        let (size, sha) = copy_checked(&mut entry, &dir.join(&rel), left)?;
+        let (size, sha) = copy_checked(&mut entry, &dir.join(&rel), limit)?.ok_or_else(over)?;
         total += size;
         seen.insert(rel, (size, sha));
+    }
+    if long_name.is_some() {
+        return Err(refused("a long name with no entry after it"));
     }
     let root = root.ok_or_else(|| refused("an empty archive"))?;
     check(dir, &root, &seen, total, expect)
 }
 
-/// Writes `entry` to `to`, reading at most `limit` bytes; returns its size and sha256.
-fn copy_checked(entry: &mut impl Read, to: &Path, limit: u64) -> Result<(u64, String), AppError> {
+/// The path of a GNU long-name entry: at most [`MAX_LONG_NAME`] bytes, read with a cap, its trailing NULs dropped.
+fn read_long_name(entry: &mut impl Read, declared: u64) -> Result<Vec<u8>, AppError> {
+    if declared > MAX_LONG_NAME {
+        return Err(refused(format!("a long name of {declared} bytes")));
+    }
+    let mut name = Vec::new();
+    entry
+        .take(MAX_LONG_NAME + 1)
+        .read_to_end(&mut name)
+        .map_err(|e| tar_error(&e))?;
+    if name.len() as u64 > MAX_LONG_NAME {
+        return Err(refused("a long name over its declared size"));
+    }
+    while name.last() == Some(&0) {
+        name.pop();
+    }
+    Ok(name)
+}
+
+/// Writes `entry` to `to`, reading at most `limit` bytes, and syncs it; returns its size and sha256, or `None` when
+/// the entry holds more than `limit`.
+fn copy_checked(
+    entry: &mut impl Read,
+    to: &Path,
+    limit: u64,
+) -> Result<Option<(u64, String)>, AppError> {
     if let Some(parent) = to.parent() {
         std::fs::create_dir_all(parent).map_err(|e| io(parent, &e))?;
     }
@@ -169,13 +367,29 @@ fn copy_checked(entry: &mut impl Read, to: &Path, limit: u64) -> Result<(u64, St
         }
         size += n as u64;
         if size > limit {
-            return Err(refused(format!("more than {MAX_BYTES} bytes")));
+            return Ok(None);
         }
         hash.update(&buf[..n]);
         out.write_all(&buf[..n]).map_err(|e| io(to, &e))?;
     }
-    out.flush().map_err(|e| io(to, &e))?;
-    Ok((size, hex::encode(hash.finalize())))
+    out.sync_all().map_err(|e| io(to, &e))?;
+    Ok(Some((size, hex::encode(hash.finalize()))))
+}
+
+/// Reads `manifest.json` in `dir`, refusing one over [`MAX_MANIFEST_BYTES`] before reading it.
+///
+/// # Errors
+/// An internal error naming the file when it is missing, too large or unreadable.
+pub(crate) fn read_manifest_file(dir: &Path) -> Result<Vec<u8>, AppError> {
+    let path = dir.join("manifest.json");
+    let len = std::fs::metadata(&path).map_err(|e| io(&path, &e))?.len();
+    if len > MAX_MANIFEST_BYTES {
+        return Err(AppError::internal_msg(format!(
+            "docs bundle: {}: {len} bytes, over {MAX_MANIFEST_BYTES}",
+            path.display()
+        )));
+    }
+    std::fs::read(&path).map_err(|e| io(&path, &e))
 }
 
 /// The unpacked folder against its manifest: same root, exactly the listed files, each with its size and sha256.
@@ -207,6 +421,18 @@ fn check(
     for f in &m.files {
         if f.path == "manifest.json" || listed.insert(f.path.as_str(), f).is_some() {
             return Err(refused(format!("manifest lists {} twice", f.path)));
+        }
+    }
+    for page in &m.pages {
+        let stem = if page.path.is_empty() { "_root" } else { page.path.as_str() };
+        for ext in ["html", "json"] {
+            let file = format!("pages/{stem}.{ext}");
+            if !listed.contains_key(file.as_str()) {
+                return Err(refused(format!(
+                    "page {:?} has no {file}",
+                    page.path
+                )));
+            }
         }
     }
     let files = seen.len() - 1;

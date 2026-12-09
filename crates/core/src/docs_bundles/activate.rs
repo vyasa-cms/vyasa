@@ -13,6 +13,7 @@ use vyasa_db::repo::{Activation, DocsBundlesRepo, NewDocsBundle};
 
 use super::cache::{Cache, Index};
 use super::manifest::Manifest;
+use super::unpack::read_manifest_file;
 
 /// What to activate.
 #[derive(Debug, Clone)]
@@ -45,9 +46,7 @@ pub fn check_unpacked(cache: &Cache, req: &ActivateRequest<'_>) -> Result<Arc<In
     }
     // Serving reads the manifest without recomputing its id; an activation does, so a manifest changed after the
     // unpack is refused here.
-    let path = cache.dir().join(req.bundle_id).join("manifest.json");
-    let bytes = std::fs::read(&path)
-        .map_err(|e| AppError::internal_msg(format!("docs cache: {}: {e}", path.display())))?;
+    let bytes = read_manifest_file(&cache.dir().join(req.bundle_id))?;
     let m = Manifest::parse(&bytes)?;
     if m.bundle_id != req.bundle_id {
         return Err(AppError::validation(format!(
