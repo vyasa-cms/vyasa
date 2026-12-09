@@ -146,6 +146,22 @@ async fn purge(
     match themes.get_active().await {
         Ok(Some(active)) => {
             let namespace = crate::render_cache::theme_namespace(&active.name, active.version);
+            // A tree changes every page that shows it, not only the
+            // entry's own. The trees go before any page: a request between
+            // a page purge and the tree drop would render the purged page
+            // again with the old tree and store it past the tree's TTL.
+            // An entry that cannot be read (a hard delete) may have been in a
+            // tree; a spurious rebuild costs one query, a kept tree names the
+            // deleted entry until it expires.
+            let tree_changed = match post_id_of(event) {
+                Some(id) => posts.get(id).await.map_or(true, |p| {
+                    purges_singles(p.post_type.is_hierarchical(), event)
+                }),
+                None => false,
+            };
+            if tree_changed {
+                queries.forget_trees();
+            }
             let purged = cache.apply_domain_event(event, &namespace);
             if !purged.is_empty() {
                 tracing::debug!("render cache purged {} key groups", purged.len());
@@ -168,17 +184,8 @@ async fn purge(
                     cache.invalidate_entries(&namespace);
                 }
             }
-            // A tree changes every page that shows it, not only the
-            // entry's own.
-            if let Some(id) = post_id_of(event) {
-                if posts
-                    .get(id)
-                    .await
-                    .is_ok_and(|p| purges_singles(p.post_type.is_hierarchical(), event))
-                {
-                    cache.invalidate_entries(&namespace);
-                    queries.forget_trees();
-                }
+            if tree_changed {
+                cache.invalidate_entries(&namespace);
             }
         }
         _ => cache.invalidate_theme(),
