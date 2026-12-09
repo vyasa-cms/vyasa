@@ -110,6 +110,14 @@ fn check(input: &FormInput) -> Result<(), AppError> {
                 f.key
             )));
         }
+        if f.key.ends_with("_consent_at") {
+            // A consent field stores its time under `<key>_consent_at`;
+            // a field of that name would overwrite it.
+            return Err(AppError::validation(format!(
+                "field key {:?} must not end in \"_consent_at\" (consent times are stored under that name)",
+                f.key
+            )));
+        }
         if !seen.insert(f.key.as_str()) {
             return Err(AppError::validation(format!(
                 "field key {:?} is used twice",
@@ -357,7 +365,7 @@ pub async fn accept(
         if f.required && value.is_empty() {
             return Err(AppError::validation(format!("{} is required", f.label)));
         }
-        if f.kind == "email" && !value.is_empty() && !value.contains('@') {
+        if f.kind == "email" && !value.is_empty() && !crate::public::form_submit::email_ok(&value) {
             return Err(AppError::validation(format!(
                 "{} must be an email address",
                 f.label
@@ -440,6 +448,25 @@ async fn hold_entry(
         .take(40)
         .map(char::from)
         .collect();
+    // One address gets at most a few confirmation mails an hour, the
+    // budget registration mails count against too: the sender picks the
+    // recipient, and the per-IP form limit alone would let one client
+    // mail an address thousands of times a day. Over it the sender sees
+    // the usual answer and nothing is stored or sent, so the held entry
+    // and its link from the last mail stay as they were.
+    let under_limit = crate::middleware::rate_limit::address_key(to).is_some_and(|key| {
+        state
+            .rate_limiter
+            .check(crate::middleware::rate_limit::CONFIRMATION_MAIL, &key)
+    });
+    if !under_limit {
+        tracing::info!(
+            form = %form.slug,
+            limit = crate::middleware::rate_limit::CONFIRMATION_MAIL,
+            "form confirmation suppressed: over the per-address limit"
+        );
+        return Ok(String::from(CHECK_INBOX));
+    }
     // A repeat submission from the same address replaces its held entry.
     state.audience.drop_pending_for(&form.slug, to).await?;
     state
@@ -470,8 +497,12 @@ async fn hold_entry(
         return Err(AppError::internal(e, "confirmation not queued"));
     }
     state.publisher_notify.notify_one();
-    Ok(String::from("Check your inbox to confirm your entry."))
+    Ok(String::from(CHECK_INBOX))
 }
+
+/// The answer to a held entry, also when the confirmation mail was
+/// suppressed, so a sender cannot tell the two apart.
+const CHECK_INBOX: &str = "Check your inbox to confirm your entry.";
 
 async fn site_title(state: &AppState) -> String {
     state
@@ -503,11 +534,11 @@ pub async fn notify_owner(
     if !include_answers {
         // The notice of a confirmed entry: how many entries the form has now, and where to read
         // them. Nothing the submitter wrote.
-        ctx["count"] = serde_json::json!(state
-            .audience
-            .counted_submissions(&form.slug)
-            .await
-            .unwrap_or(0));
+        // A failed count is left out rather than mailed as 0.
+        match state.audience.counted_submissions(&form.slug).await {
+            Ok(count) => ctx["count"] = serde_json::json!(count),
+            Err(e) => tracing::warn!("form notice: confirmed-entry count failed: {e}"),
+        }
         let base = state.options_service.site_url().await.unwrap_or_default();
         ctx["admin_url"] = serde_json::json!(format!("{}/admin/forms", base.trim_end_matches('/')));
     }

@@ -3,6 +3,7 @@ import { createFileRoute } from "@tanstack/react-router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ClipboardList, Plus } from "lucide-react";
 import { api, type FormDef, type FormField, type FormSubmission } from "@/api/client";
+import { kindChange } from "@/lib/form-fields";
 import { Button } from "@/components/ui/button";
 import { DataList, type Column } from "@/components/ui/data-list";
 import { Modal, useConfirm } from "@/components/ui/dialog";
@@ -111,9 +112,9 @@ function FormEditor({ form, onClose, onSaved }: { form: FormDef | null; onClose:
               <li key={i} className="grid gap-2 rounded-md border p-2 sm:grid-cols-[1fr_1fr_9rem_auto]">
                 <Input aria-label="Field label" value={f.label} onChange={(e) => setField(i, { label: e.target.value })} placeholder="Label" />
                 <Input aria-label="Field key" value={f.key} onChange={(e) => setField(i, { key: e.target.value.replace(/[^a-zA-Z0-9_-]/g, "") })} placeholder="key" className="font-mono text-sm" />
-                <select aria-label="Field kind" value={f.kind} onChange={(e) => setField(i, { kind: e.target.value as FormField["kind"] })} className="h-9 rounded-md border bg-background px-2 text-sm">{KINDS.map((k) => <option key={k.value} value={k.value}>{k.label}</option>)}</select>
+                <select aria-label="Field kind" value={f.kind} onChange={(e) => setField(i, kindChange(f, e.target.value as FormField["kind"]))} className="h-9 rounded-md border bg-background px-2 text-sm">{KINDS.map((k) => <option key={k.value} value={k.value}>{k.label}</option>)}</select>
                 <span className="flex items-center gap-1">
-                  <label className="flex items-center gap-1 text-xs"><input type="checkbox" className="accent-primary" checked={f.required} onChange={(e) => setField(i, { required: e.target.checked })} />Required</label>
+                  <label className="flex items-center gap-1 text-xs"><input type="checkbox" className="accent-primary" checked={f.required || f.kind === "consent"} disabled={f.kind === "consent"} onChange={(e) => setField(i, { required: e.target.checked })} />Required</label>
                   <button type="button" aria-label="Move up" className="px-1 text-muted-foreground" onClick={() => move(i, -1)}>↑</button>
                   <button type="button" aria-label="Move down" className="px-1 text-muted-foreground" onClick={() => move(i, 1)}>↓</button>
                   <button type="button" aria-label="Remove field" className="px-1 text-destructive" onClick={() => setFields((fs) => fs.filter((_, j) => j !== i))}>×</button>

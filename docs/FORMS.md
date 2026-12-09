@@ -9,7 +9,7 @@ form block.
 `text`, `email`, `textarea`, `number`, `select` (with choices) and `checkbox` (stored as yes or no). A form
 that asks for a promise adds a `consent` field: a checkbox the sender must tick, which can link your privacy
 page (an address starting with `/` or `https://`). The entry stores the answer and, as `<key>_consent_at`, the
-time it was given.
+time it was given, so no field key may end in `_consent_at`.
 
 ## Hold entries until the sender confirms (double opt-in)
 
@@ -24,6 +24,9 @@ field, and your site address must be set (Settings). What happens:
 4. Every mail to the sender carries a link that deletes the entry.
 5. A held entry that is not confirmed within seven days is removed by the hourly job. A second submission from
    the same address replaces the held one.
+6. One address gets at most three confirmation mails an hour, a budget it shares with registration mails. Past
+   it the sender sees the usual "Check your inbox" answer, and nothing is stored or sent: the held entry and the
+   link in the last mail stay valid.
 
 The owner can list the held entries with `GET /api/v1/forms/{id}/submissions?held=true` (also on
 `submissions.csv`).

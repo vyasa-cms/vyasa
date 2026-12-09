@@ -474,3 +474,108 @@ async fn the_early_access_form_collects_confirms_and_exports() {
     );
     assert!(lines.next().is_none(), "one confirmed entry: {csv}");
 }
+
+/// One address gets at most three confirmation mails an hour (the registration budget): a fourth
+/// entry for it answers as usual and sends and stores nothing. A form without confirmation refuses
+/// an email field holding a list, and a field key that would overwrite a consent time is refused.
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn confirmation_mails_are_capped_per_address_and_every_email_field_is_one_address() {
+    let db = TestDb::new().await;
+    sqlx::query("INSERT INTO options (key, value) VALUES ('site_url', to_jsonb($1::text))")
+        .bind("http://example.test")
+        .execute(db.pool())
+        .await
+        .unwrap();
+    let server = TestServer::builder(common::BIN, &db)
+        .env("VYASA_SETUP_TOKEN", TOKEN)
+        .start();
+    let base = server.base();
+    let claimed = http(
+        ureq::post(format!("{base}/api/v1/setup/claim").as_str())
+            .send_json(json!({"token": TOKEN})),
+    );
+    let setup_cookie = cookie_of(&claimed, "vy_setup").unwrap();
+    let created = http(
+        ureq::post(format!("{base}/api/v1/setup/account").as_str())
+            .set("cookie", &setup_cookie)
+            .send_json(json!({"email": "x@example.com", "password": "twelve-char-password"})),
+    );
+    let session = cookie_of(&created, "vy_session").unwrap();
+    let make = |payload: Value| {
+        http(
+            ureq::post(format!("{base}/api/v1/forms").as_str())
+                .set("cookie", &session)
+                .send_json(payload),
+        )
+        .status()
+    };
+
+    let shadow = make(json!({"name": "Shadow", "fields": [
+        {"key": "ok", "label": "I agree", "kind": "consent", "required": true},
+        {"key": "ok_consent_at", "label": "When", "kind": "text"}
+    ]}));
+    assert_eq!(shadow, 400);
+    assert_eq!(
+        make(json!({"name": "Waitlist", "confirm": true, "fields": [
+            {"key": "email", "label": "Email", "kind": "email", "required": true}
+        ]})),
+        201
+    );
+    assert_eq!(
+        make(json!({"name": "Contact", "fields": [
+            {"key": "email", "label": "Email", "kind": "email"}
+        ]})),
+        201
+    );
+
+    // Four entries for one address (the per-IP form limit is five a minute): three mails.
+    let mails = || async {
+        count(
+            &db,
+            "SELECT count(*) FROM jobs WHERE kind = 'send_email' AND payload->>'template' = 'form_confirm'",
+        )
+        .await
+    };
+    for _ in 0..3 {
+        let sent = body(http(
+            ureq::post(format!("{base}/form").as_str())
+                .send_string("form=waitlist&email=ada%40example.com&path=%2F"),
+        ));
+        assert!(sent.contains("Check your inbox"), "{sent}");
+    }
+    assert_eq!(mails().await, 3);
+    let token_before: String =
+        sqlx::query_scalar("SELECT token FROM form_submissions WHERE form = 'waitlist'")
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+    let fourth = body(http(
+        ureq::post(format!("{base}/form").as_str())
+            .send_string("form=waitlist&email=ADA%40example.com&path=%2F"),
+    ));
+    assert!(fourth.contains("Check your inbox"), "{fourth}");
+    assert_eq!(mails().await, 3, "a fourth mail went out");
+    // The held entry and the link of the last mail are left as they were.
+    let token_after: String =
+        sqlx::query_scalar("SELECT token FROM form_submissions WHERE form = 'waitlist'")
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+    assert_eq!(token_before, token_after);
+
+    // Without confirmation an email field still holds one address, not a list.
+    let list = body(http(
+        ureq::post(format!("{base}/form").as_str())
+            .send_string("form=contact&email=a%40x.co%2Cb%40y.co&path=%2F"),
+    ));
+    assert!(list.contains("must be an email address"), "{list}");
+    assert_eq!(
+        count(
+            &db,
+            "SELECT count(*) FROM form_submissions WHERE form = 'contact'"
+        )
+        .await,
+        0
+    );
+}
