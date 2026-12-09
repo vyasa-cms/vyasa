@@ -595,6 +595,145 @@ mod tests {
         assert!(refusal(&pack(&entries)).contains("twice"));
     }
 
+    /// A GNU long-name header declaring `size` bytes, followed by that many bytes of name and the end blocks.
+    fn long_name_entry(size: usize) -> Vec<u8> {
+        let mut h = tar::Header::new_gnu();
+        h.as_gnu_mut().expect("gnu").name[..13].copy_from_slice(b"././@LongLink");
+        h.set_entry_type(tar::EntryType::GNULongName);
+        h.set_size(size as u64);
+        h.set_mode(0o644);
+        h.set_cksum();
+        let mut tar = h.as_bytes().to_vec();
+        tar.resize(512 + size.div_ceil(512) * 512, b'a');
+        tar.extend_from_slice(&[0u8; 1024]);
+        zstd::encode_all(tar.as_slice(), 3).expect("zstd")
+    }
+
+    #[test]
+    fn long_names_are_capped_and_pax_headers_refused() {
+        let err = refusal(&long_name_entry(2000));
+        assert!(err.contains("a long name of 2000 bytes"), "{err}");
+        let err = refusal(&raw_entry("engine/0-3/x", tar::EntryType::XHeader));
+        assert!(err.contains("only files"), "{err}");
+        let err = refusal(&raw_entry("engine/0-3/x", tar::EntryType::XGlobalHeader));
+        assert!(err.contains("only files"), "{err}");
+        // A path over 100 bytes goes through a long-name entry and unpacks.
+        let long = format!("pages/{}.html", "n".repeat(150));
+        let long_json = long.replace(".html", ".json");
+        let mut files = FILES.to_vec();
+        files.push((&long, "<p>long</p>"));
+        files.push((&long_json, "{}"));
+        let (id, bytes) = bundle("0-3", &files);
+        let dir = tempfile::tempdir().expect("tempdir");
+        unpack(bytes.as_slice(), dir.path(), Some(&id)).expect("unpacks");
+        assert!(dir.path().join(&id).join(&long).is_file());
+    }
+
+    #[test]
+    fn the_stream_is_capped() {
+        let mut capped = Capped {
+            inner: [7u8; 10].as_slice(),
+            left: 5,
+        };
+        let mut out = Vec::new();
+        assert!(capped.read_to_end(&mut out).is_err());
+        let mut fits = Capped {
+            inner: [7u8; 10].as_slice(),
+            left: 10,
+        };
+        assert_eq!(fits.read_to_end(&mut out).expect("fits"), 10);
+        let small = Limits {
+            bytes: 10,
+            files: 2,
+            manifest: 5,
+        };
+        assert_eq!(small.stream(), 10 + 2 * FRAMING_PER_FILE + FRAMING_SLACK);
+    }
+
+    fn total_and_manifest(files: &[(&str, &str)]) -> (u64, u64) {
+        let manifest = manifest_for("0-3", files).len() as u64;
+        let content: usize = files.iter().map(|(_, t)| t.len()).sum();
+        (content as u64 + manifest, manifest)
+    }
+
+    fn refusal_with(bytes: &[u8], limits: Limits) -> String {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let err = unpack_with(bytes, dir.path(), None, limits).expect_err("refused");
+        assert_eq!(std::fs::read_dir(dir.path()).expect("dir").count(), 0);
+        err.to_string()
+    }
+
+    #[test]
+    fn the_limits_hold() {
+        let (_, bytes) = bundle("0-3", FILES);
+        let (total, manifest) = total_and_manifest(FILES);
+        let files = FILES.len() + 1;
+        let exact = Limits {
+            bytes: total,
+            files,
+            manifest,
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        unpack_with(bytes.as_slice(), dir.path(), None, exact).expect("at the limits");
+        let err = refusal_with(&bytes, Limits { bytes: total - 1, ..exact });
+        assert!(err.contains(&format!("more than {} bytes", total - 1)), "{err}");
+        let err = refusal_with(&bytes, Limits { files: files - 1, ..exact });
+        assert!(err.contains(&format!("more than {} files", files - 1)), "{err}");
+        let err = refusal_with(&bytes, Limits { manifest: manifest - 1, ..exact });
+        assert!(err.contains("manifest.json over"), "{err}");
+        // One file larger than all that is left: refused from its header, before any byte of it is read.
+        let big = "x".repeat(4096);
+        let one = [("pages/_root.html", big.as_str()), ("pages/_root.json", "{}")];
+        let (_, bytes) = bundle("0-3", &one);
+        let err = refusal_with(&bytes, Limits { bytes: 100, ..exact });
+        assert!(err.contains("more than 100 bytes"), "{err}");
+    }
+
+    #[test]
+    fn refuses_paths_that_collide() {
+        for (a, b) in [("a", "a/b"), ("a/b", "a"), ("A.html", "a.html"), ("D/x", "d")] {
+            let entries = vec![
+                (format!("engine/0-3/{a}"), b"1".to_vec()),
+                (format!("engine/0-3/{b}"), b"2".to_vec()),
+            ];
+            let err = refusal(&pack(&entries));
+            assert!(err.contains("collides"), "{a} vs {b}: {err}");
+        }
+    }
+
+    #[test]
+    fn refuses_a_page_without_its_files() {
+        let files = [
+            ("pages/_root.html", "<p>root</p>"),
+            ("pages/_root.json", "{}"),
+            ("pages/x.html", "<p>x</p>"),
+        ];
+        let (_, bytes) = bundle("0-3", &files);
+        let err = refusal(&bytes);
+        assert!(err.contains("has no pages/x.json"), "{err}");
+    }
+
+    #[test]
+    fn sweep_removes_only_old_unpack_folders() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let hour_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(7200);
+        for name in [".unpack-old", ".unpack-new", "bundle"] {
+            std::fs::create_dir(dir.path().join(name)).expect("mkdir");
+            std::fs::write(dir.path().join(name).join("f"), b"x").expect("write");
+        }
+        for name in [".unpack-old", "bundle"] {
+            std::fs::File::open(dir.path().join(name))
+                .and_then(|f| f.set_modified(hour_ago))
+                .expect("mtime");
+        }
+        let one_hour = std::time::Duration::from_secs(3600);
+        assert_eq!(sweep_stale(dir.path(), one_hour), 1);
+        assert!(!dir.path().join(".unpack-old").exists());
+        assert!(dir.path().join(".unpack-new").is_dir());
+        assert!(dir.path().join("bundle").is_dir());
+        assert_eq!(sweep_stale(&dir.path().join("missing"), one_hour), 0);
+    }
+
     #[test]
     fn safe_segments_rules() {
         assert_eq!(safe_segments("a/b.html"), Some(vec!["a", "b.html"]));
