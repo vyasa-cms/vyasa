@@ -1635,7 +1635,7 @@ async fn custom_archive(
     // purged a custom-type archive.
     let key = keys::archive(&bundle.version, "type", &decl.slug, page_no);
     let plural = decl.plural.clone();
-    let base = format!("/{}", decl.slug);
+    let base = decl.archive_path();
     let origin = crate::feeds::origin_from_headers(headers);
     respond_cached(state, headers, Some(key), async move {
         let site = page_meta::SiteContext::load(state, &origin).await;
