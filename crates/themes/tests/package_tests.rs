@@ -7,6 +7,7 @@ use std::io::Write as _;
 use std::path::Path;
 
 use vyasa_themes::package::parse_vytheme;
+use vyasa_themes::Engine;
 
 const STARTER_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../themes-starter/blog");
 
@@ -165,6 +166,127 @@ fn invalid_layout_is_rejected() {
     }
     let err = parse_vytheme(&zip_files(&entries)).expect_err("bad layout rejected");
     assert!(err.to_string().contains("layout.json"), "{err}");
+}
+
+#[test]
+fn a_template_may_include_a_sibling_template_of_the_same_package() {
+    let with_include = |include: &str, ship_card: bool| {
+        let mut entries = blog_entries();
+        for e in &mut entries {
+            if e.0 == "templates/single.tera" {
+                e.1 = format!(
+                    r#"{{% extends "base.html" %}}{{% block body %}}{{% include "{include}" %}}{{% endblock body %}}"#
+                )
+                .into_bytes();
+            }
+        }
+        if ship_card {
+            entries.push(("templates/card.tera".into(), b"<div>card</div>".to_vec()));
+        }
+        parse_vytheme(&zip_files(&entries))
+    };
+    let parsed = with_include("card.html", true).expect("sibling include installs");
+    assert!(parsed.templates.contains_key("card.html"));
+    // Still refused when the package does not ship what it includes.
+    let err = with_include("card.html", false).expect_err("unknown include");
+    assert!(err.to_string().contains("unknown template"), "{err}");
+}
+
+/// A package with these templates in place of the fixture's own.
+fn with_templates(
+    templates: &[(&str, &str)],
+) -> Result<vyasa_themes::package::ParsedTheme, vyasa_themes::package::PackageError> {
+    let mut entries = blog_entries();
+    entries.retain(|e| !e.0.starts_with("templates/"));
+    for (name, src) in templates {
+        entries.push((format!("templates/{name}"), src.as_bytes().to_vec()));
+    }
+    parse_vytheme(&zip_files(&entries))
+}
+
+#[test]
+fn a_template_may_extend_a_sibling_of_the_same_package() {
+    // `layout` sorts before `single`; `aside` sorts before the parent it needs.
+    let layout = r#"{% extends "base.html" %}{% block body %}{% block main %}{% endblock main %}{% endblock body %}"#;
+    let child = r#"{% extends "layout.html" %}{% block main %}x{% endblock main %}"#;
+    let parsed = with_templates(&[
+        ("aside.tera", child),
+        ("layout.tera", layout),
+        ("single.tera", child),
+    ])
+    .expect("sibling extends installs");
+    let mut engine = Engine::builtin().expect("builtin");
+    let set: Vec<(&str, &str)> = parsed
+        .templates
+        .iter()
+        .map(|(n, s)| (n.as_str(), s.as_str()))
+        .collect();
+    engine.install_theme_templates(&set).expect("installs");
+}
+
+#[test]
+fn templates_that_include_themselves_are_refused() {
+    let cases: [&[(&str, &str)]; 4] = [
+        &[
+            ("single.tera", r#"{% include "a.html" %}"#),
+            ("a.tera", r#"{% include "b.html" %}"#),
+            (
+                "b.tera",
+                r#"{% if true %}{% include "a.html" %}{% endif %}"#,
+            ),
+        ],
+        &[("single.tera", r#"{% include "single.html" %}"#)],
+        &[(
+            "card.tera",
+            r#"{% for i in range(end=1) %}{% include 'card.html' %}{% endfor %}"#,
+        )],
+        &[("base.tera", r#"{% include "single.html" %}"#)],
+    ];
+    for case in cases {
+        let err = with_templates(case).expect_err("circle refused");
+        assert!(err.to_string().contains("itself"), "{case:?}: {err}");
+        let set: Vec<(&str, &str)> = case
+            .iter()
+            .map(|(n, s)| (n.strip_suffix(".tera").expect("tera"), *s))
+            .collect();
+        let set: Vec<(String, &str)> = set.iter().map(|(n, s)| (format!("{n}.html"), *s)).collect();
+        let set: Vec<(&str, &str)> = set.iter().map(|(n, s)| (n.as_str(), *s)).collect();
+        let mut engine = Engine::builtin().expect("builtin");
+        assert!(engine.install_theme_templates(&set).is_err(), "{case:?}");
+    }
+}
+
+#[test]
+fn a_chain_too_deep_to_render_is_refused() {
+    let chain = |length: usize| {
+        let mut templates: Vec<(String, String)> = (0..length)
+            .map(|i| {
+                (
+                    format!("t{i:03}.tera"),
+                    format!(r#"{{% include "t{:03}.html" %}}"#, i + 1),
+                )
+            })
+            .collect();
+        templates.push((format!("t{length:03}.tera"), "end".to_owned()));
+        let set: Vec<(&str, &str)> = templates
+            .iter()
+            .map(|(n, s)| (n.as_str(), s.as_str()))
+            .collect();
+        with_templates(&set)
+    };
+    chain(20).expect("a chain themes can use");
+    let err = chain(40).expect_err("too deep");
+    assert!(err.to_string().contains("nested"), "{err}");
+}
+
+#[test]
+fn an_upper_case_suffix_registers_the_same_name() {
+    let parsed = with_templates(&[
+        ("single.tera", r#"{% include "card.html" %}"#),
+        ("card.TERA", "card"),
+    ])
+    .expect("installs");
+    assert!(parsed.templates.contains_key("card.html"));
 }
 
 #[test]
