@@ -347,7 +347,10 @@ async fn hand_off(
     .await
 }
 
-/// Unpacks every active bundle missing from this node, the latest channels first ([`warm::PARALLEL`] at a time),
+/// How old a `.unpack-*` folder in the docs cache must be before the boot sweep removes it.
+const STALE_UNPACK: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// Removes stale unpack folders, then unpacks every active bundle missing from this node, the latest channels first ([`warm::PARALLEL`] at a time),
 /// without holding up the boot. Nothing when docs bundles are off.
 pub fn warm_on_boot(state: &AppState) {
     let Some(docs) = state.docs_bundles.clone() else {
@@ -355,6 +358,16 @@ pub fn warm_on_boot(state: &AppState) {
     };
     let storage: Arc<dyn vyasa_core::media::StorageBackend> = state.media_storage.clone();
     tokio::spawn(async move {
+        // What an unpack killed half-way left behind; younger folders may be another process's running unpack.
+        let cache_dir = docs.cache.dir().to_path_buf();
+        let swept = tokio::task::spawn_blocking(move || {
+            vyasa_core::docs_bundles::unpack::sweep_stale(&cache_dir, STALE_UNPACK)
+        })
+        .await
+        .unwrap_or(0);
+        if swept > 0 {
+            tracing::info!(folders = swept, "docs: removed stale unpack folders");
+        }
         let map = match docs.channels.current(&docs.repo).await {
             Ok(map) => map,
             Err(e) => {
@@ -388,9 +401,11 @@ pub fn warm_on_boot(state: &AppState) {
     });
 }
 
-/// Starts unpacking `bundle_id` unless that is already running.
+/// Starts unpacking `bundle_id` unless that is already running or failed recently; it waits for one of the
+/// [`warm::PARALLEL`] slots it shares with the boot warm-up.
 fn unpack_in_background(state: &AppState, docs: &Arc<DocsBundles>, bundle_id: String) {
-    if docs.unpacking.contains(&bundle_id) {
+    // Running, refused, or failed within the backoff: nothing to start, and nothing to log on every request.
+    if docs.unpacking.contains(&bundle_id) || docs.unpacking.waits_after_failure(&bundle_id) {
         return;
     }
     let storage = Arc::clone(&state.media_storage);

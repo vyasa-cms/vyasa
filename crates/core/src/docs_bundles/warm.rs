@@ -1,18 +1,22 @@
 //! Cold nodes: unpacking the active bundles from storage in the background, the latest channels first, two at a time.
 //! The rest of the site serves meanwhile; a docs request for a bundle not unpacked yet is handed off (stages 1-4).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use vyasa_common::AppError;
 
 use super::cache::Cache;
 use super::unpack::unpack;
 use crate::media::storage::StorageBackend;
 
-/// How many bundles unpack at once.
+/// How many bundles unpack at once, the boot warm-up and request-started unpacks together.
 pub const PARALLEL: usize = 2;
+
+/// How long a bundle whose fetch or unpack failed for another reason than a refusal waits before the next try.
+pub const RETRY_AFTER: Duration = Duration::from_secs(60);
 
 /// Where a bundle's archive is kept in the media storage.
 #[must_use]
@@ -20,13 +24,112 @@ pub fn storage_path(bundle_id: &str) -> String {
     format!("docs-bundles/{bundle_id}.tar.zst")
 }
 
-/// The bundles being unpacked now, for the status route.
+/// Why a bundle did not unpack, kept so a request does not start the same failing unpack again.
+#[derive(Debug, Clone)]
+struct Failure {
+    /// A refused bundle: its id names its content, so it never unpacks; a new bundle has a new id.
+    refused: bool,
+    message: String,
+    at: Instant,
+}
+
+impl Failure {
+    fn of(e: &AppError) -> Self {
+        match e {
+            AppError::Validation { message } => Self {
+                refused: true,
+                message: message.clone(),
+                at: Instant::now(),
+            },
+            other => Self {
+                refused: false,
+                message: other.to_string(),
+                at: Instant::now(),
+            },
+        }
+    }
+
+    fn error(&self) -> AppError {
+        if self.refused {
+            AppError::validation(self.message.clone())
+        } else {
+            AppError::internal_msg(format!(
+                "{} (the next try is at most {} s after it)",
+                self.message,
+                RETRY_AFTER.as_secs()
+            ))
+        }
+    }
+}
+
 #[derive(Debug, Default)]
-pub struct Unpacking(Mutex<HashSet<String>>);
+struct State {
+    running: HashSet<String>,
+    failed: HashMap<String, Failure>,
+}
+
+/// The bundles being unpacked now (for the status route), the failures remembered, and the gate every unpack of
+/// this node goes through.
+#[derive(Debug)]
+pub struct Unpacking {
+    state: Mutex<State>,
+    gate: Arc<Semaphore>,
+    retry_after: Duration,
+}
+
+impl Default for Unpacking {
+    fn default() -> Self {
+        Self::with_retry(RETRY_AFTER)
+    }
+}
+
+/// What [`Unpacking::start`] found.
+enum Start<'a> {
+    /// This call unpacks; the guard ends the claim when dropped, a cancelled unpack included.
+    Claimed(Running<'a>),
+    /// Another call is unpacking it.
+    Running,
+    /// It failed recently (or was refused): this error, without a fetch.
+    Failed(AppError),
+}
+
+/// The claim on one bundle id; dropping it marks the bundle as no longer being unpacked.
+struct Running<'a> {
+    unpacking: &'a Unpacking,
+    id: String,
+}
+
+impl Running<'_> {
+    /// Ends the claim with `result`, remembering a failure.
+    fn finish(self, result: &Result<(), AppError>) {
+        if let Err(e) = result {
+            self.unpacking
+                .lock()
+                .failed
+                .insert(self.id.clone(), Failure::of(e));
+        }
+    }
+}
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        self.unpacking.lock().running.remove(&self.id);
+    }
+}
 
 impl Unpacking {
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashSet<String>> {
-        self.0
+    /// An `Unpacking` that retries a failure other than a refusal after `retry_after`.
+    #[must_use]
+    pub fn with_retry(retry_after: Duration) -> Self {
+        Self {
+            state: Mutex::default(),
+            gate: Arc::new(Semaphore::new(PARALLEL)),
+            retry_after,
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -34,34 +137,80 @@ impl Unpacking {
     /// Whether `bundle_id` is being unpacked.
     #[must_use]
     pub fn contains(&self, bundle_id: &str) -> bool {
-        self.lock().contains(bundle_id)
+        self.lock().running.contains(bundle_id)
     }
 
-    /// Marks `bundle_id` as being unpacked; false when it already was.
-    fn start(&self, bundle_id: &str) -> bool {
-        self.lock().insert(bundle_id.to_owned())
+    /// Whether `bundle_id` failed and is not to be tried again yet (a refusal never is).
+    #[must_use]
+    pub fn waits_after_failure(&self, bundle_id: &str) -> bool {
+        self.lock()
+            .failed
+            .get(bundle_id)
+            .is_some_and(|f| f.refused || f.at.elapsed() < self.retry_after)
     }
 
-    fn done(&self, bundle_id: &str) {
-        self.lock().remove(bundle_id);
+    /// Claims `bundle_id` for an unpack, unless it is running or failed too recently to try again.
+    fn start(&self, bundle_id: &str) -> Start<'_> {
+        let mut state = self.lock();
+        if let Some(f) = state.failed.get(bundle_id) {
+            if f.refused || f.at.elapsed() < self.retry_after {
+                return Start::Failed(f.error());
+            }
+            state.failed.remove(bundle_id);
+        }
+        if !state.running.insert(bundle_id.to_owned()) {
+            return Start::Running;
+        }
+        Start::Claimed(Running {
+            unpacking: self,
+            id: bundle_id.to_owned(),
+        })
     }
 }
 
-/// Fetches `bundle_id` from `storage` and unpacks it into `cache`, unless it is unpacked or being unpacked.
+/// Fetches `bundle_id` from `storage` and unpacks it into `cache`, unless it is unpacked or being unpacked. The
+/// unpack waits for one of the [`PARALLEL`] slots it shares with [`warm`]. A bundle that was refused is not fetched
+/// again (its refusal is returned); one that failed otherwise is not fetched again for [`RETRY_AFTER`].
 ///
 /// # Errors
-/// The storage error, or the refusal or write error of the unpack.
+/// The storage error, or the refusal or write error of the unpack, or the one remembered.
 pub async fn ensure(
     bundle_id: &str,
     storage: &dyn StorageBackend,
     cache: &Arc<Cache>,
     unpacking: &Unpacking,
 ) -> Result<(), AppError> {
-    if cache.is_unpacked(bundle_id) || !unpacking.start(bundle_id) {
+    ensure_with(bundle_id, storage, cache, unpacking, None).await
+}
+
+async fn ensure_with(
+    bundle_id: &str,
+    storage: &dyn StorageBackend,
+    cache: &Arc<Cache>,
+    unpacking: &Unpacking,
+    permit: Option<OwnedSemaphorePermit>,
+) -> Result<(), AppError> {
+    if cache.is_unpacked(bundle_id) {
+        return Ok(());
+    }
+    let running = match unpacking.start(bundle_id) {
+        Start::Claimed(r) => r,
+        Start::Running => return Ok(()),
+        Start::Failed(e) => return Err(e),
+    };
+    let _permit = match permit {
+        Some(p) => p,
+        None => Arc::clone(&unpacking.gate)
+            .acquire_owned()
+            .await
+            .map_err(|e| AppError::internal_msg(format!("docs bundle unpack gate: {e}")))?,
+    };
+    // Unpacked by another node's folder or an operator while this one waited for a slot.
+    if cache.is_unpacked(bundle_id) {
         return Ok(());
     }
     let result = fetch_and_unpack(bundle_id, storage, cache).await;
-    unpacking.done(bundle_id);
+    running.finish(&result);
     result
 }
 
@@ -70,6 +219,7 @@ async fn fetch_and_unpack(
     storage: &dyn StorageBackend,
     cache: &Arc<Cache>,
 ) -> Result<(), AppError> {
+    // The whole archive in memory: the storage backends offer no size check before a get; a bundle is about 60 MB.
     let bytes = storage.get(&storage_path(bundle_id)).await?;
     let cache = Arc::clone(cache);
     let id = bundle_id.to_owned();
@@ -80,22 +230,21 @@ async fn fetch_and_unpack(
     .map_err(|e| AppError::internal_msg(format!("docs bundle unpack task: {e}")))?
 }
 
-/// Unpacks every bundle of `order` that is not unpacked yet, [`PARALLEL`] at a time, in that order. Returns the
-/// failures by bundle id; one failure does not stop the others.
+/// Unpacks every bundle of `order` that is not unpacked yet, through the [`PARALLEL`] slots of `unpacking`, in that
+/// order. Returns the failures by bundle id; one failure does not stop the others.
 pub async fn warm(
     order: Vec<String>,
     storage: Arc<dyn StorageBackend>,
     cache: Arc<Cache>,
     unpacking: Arc<Unpacking>,
 ) -> Vec<(String, AppError)> {
-    let gate = Arc::new(Semaphore::new(PARALLEL));
     let mut tasks = Vec::new();
     for id in order {
         if cache.is_unpacked(&id) {
             continue;
         }
         // Acquired here, in order, so the latest channels start first.
-        let Ok(permit) = Arc::clone(&gate).acquire_owned().await else {
+        let Ok(permit) = Arc::clone(&unpacking.gate).acquire_owned().await else {
             break;
         };
         let (storage, cache, unpacking) = (
@@ -104,8 +253,7 @@ pub async fn warm(
             Arc::clone(&unpacking),
         );
         tasks.push(tokio::spawn(async move {
-            let r = ensure(&id, storage.as_ref(), &cache, &unpacking).await;
-            drop(permit);
+            let r = ensure_with(&id, storage.as_ref(), &cache, &unpacking, Some(permit)).await;
             r.err().map(|e| (id, e))
         }));
     }
@@ -179,15 +327,118 @@ mod tests {
         let store_dir = tempfile::tempdir().expect("tempdir");
         let storage = LocalFsBackend::new(store_dir.path());
         let cache = Arc::new(Cache::new(cache_dir.path()));
-        let unpacking = Unpacking::default();
+        let unpacking = Unpacking::with_retry(Duration::ZERO);
         let id = "a".repeat(64);
-        assert!(unpacking.start(&id));
+        let Start::Claimed(claim) = unpacking.start(&id) else {
+            panic!("claimed");
+        };
+        assert!(unpacking.contains(&id));
         // Not fetched (the store is empty, so a fetch would fail).
         ensure(&id, &storage, &cache, &unpacking)
             .await
             .expect("skipped");
-        unpacking.done(&id);
+        drop(claim);
+        assert!(!unpacking.contains(&id));
         assert!(ensure(&id, &storage, &cache, &unpacking).await.is_err());
+        assert!(!unpacking.contains(&id));
+    }
+
+    /// A store that counts its gets.
+    struct Counting {
+        inner: LocalFsBackend,
+        gets: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl StorageBackend for Counting {
+        async fn put(&self, path: &str, bytes: &[u8]) -> Result<(), AppError> {
+            self.inner.put(path, bytes).await
+        }
+        async fn get(&self, path: &str) -> Result<Vec<u8>, AppError> {
+            self.gets.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.get(path).await
+        }
+        async fn delete(&self, path: &str) -> Result<(), AppError> {
+            self.inner.delete(path).await
+        }
+        fn kind(&self) -> vyasa_db::content_models::MediaStorage {
+            self.inner.kind()
+        }
+    }
+
+    fn counting(dir: &std::path::Path) -> Counting {
+        Counting {
+            inner: LocalFsBackend::new(dir),
+            gets: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    fn gets(c: &Counting) -> usize {
+        c.gets.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    #[tokio::test]
+    async fn a_refused_bundle_is_fetched_once() {
+        let store_dir = tempfile::tempdir().expect("tempdir");
+        let cache_dir = tempfile::tempdir().expect("tempdir");
+        let storage = counting(store_dir.path());
+        let (_, wrong) = bundle("9-9", &[]);
+        let liar = "f".repeat(64);
+        storage.put(&storage_path(&liar), &wrong).await.expect("put");
+        let cache = Arc::new(Cache::new(cache_dir.path()));
+        // Even with no backoff a refusal stays: the bundle id names its content.
+        let unpacking = Unpacking::with_retry(Duration::ZERO);
+        for _ in 0..2 {
+            let err = ensure(&liar, &storage, &cache, &unpacking)
+                .await
+                .expect_err("refused");
+            assert!(matches!(err, AppError::Validation { .. }), "{err}");
+        }
+        assert_eq!(gets(&storage), 1);
+        assert!(!unpacking.contains(&liar));
+        assert!(unpacking.waits_after_failure(&liar));
+    }
+
+    #[tokio::test]
+    async fn another_failure_waits_for_the_backoff() {
+        let store_dir = tempfile::tempdir().expect("tempdir");
+        let cache_dir = tempfile::tempdir().expect("tempdir");
+        let storage = counting(store_dir.path());
+        let cache = Arc::new(Cache::new(cache_dir.path()));
+        let (id, bytes) = bundle("0-1", &[("pages/_root.html", "r"), ("pages/_root.json", "{}")]);
+        let unpacking = Unpacking::default();
+        // Not in the store yet: fails, and the next request within the backoff does not fetch.
+        assert!(ensure(&id, &storage, &cache, &unpacking).await.is_err());
+        let err = ensure(&id, &storage, &cache, &unpacking)
+            .await
+            .expect_err("remembered");
+        assert!(err.to_string().contains("next try"), "{err}");
+        assert_eq!(gets(&storage), 1);
+        // Past the backoff it is fetched again and unpacks.
+        let quick = Unpacking::with_retry(Duration::ZERO);
+        assert!(ensure(&id, &storage, &cache, &quick).await.is_err());
+        storage.put(&storage_path(&id), &bytes).await.expect("put");
+        ensure(&id, &storage, &cache, &quick).await.expect("unpacks");
+        assert!(cache.is_unpacked(&id));
+        assert_eq!(gets(&storage), 3);
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_unpack_releases_its_claim() {
+        let store_dir = tempfile::tempdir().expect("tempdir");
+        let cache_dir = tempfile::tempdir().expect("tempdir");
+        let storage = LocalFsBackend::new(store_dir.path());
+        let cache = Arc::new(Cache::new(cache_dir.path()));
+        let unpacking = Unpacking::default();
+        let id = "b".repeat(64);
+        // Both slots taken, so the unpack waits for one and is dropped while it waits.
+        let _held = Arc::clone(&unpacking.gate)
+            .acquire_many_owned(u32::try_from(PARALLEL).expect("small"))
+            .await
+            .expect("permits");
+        let waiting = ensure(&id, &storage, &cache, &unpacking);
+        let timed_out = tokio::time::timeout(Duration::from_millis(50), waiting).await;
+        assert!(timed_out.is_err());
         assert!(!unpacking.contains(&id));
     }
 }
