@@ -168,7 +168,11 @@ async fn purge(
             }
             // The pages linking to the entry as a neighbour or a related
             // entry show its title and address; when they cannot be named,
-            // every entry page goes.
+            // every entry page goes. In the render cache this and the tree
+            // purge below are redundant today: `apply_domain_event` above
+            // already drops every single page on a post event. They stay for
+            // the day that sweep narrows; `forget_trees` is the one call here
+            // that still does work of its own.
             match linked {
                 Some(rows) => {
                     for row in rows {
@@ -426,10 +430,10 @@ mod tests {
     }
 
     #[test]
-    fn publishing_a_post_does_not_purge_singles() {
-        assert!(
-            !purges_singles(false, &published(1)),
-            "a blog must not start re-rendering every page on publish"
-        );
+    fn publishing_a_post_needs_no_tree_refresh() {
+        // The render cache drops every single on a publish already
+        // (`CacheService::apply_domain_event`: a page can list entries);
+        // the tree sweep and `forget_trees` are for hierarchical types only.
+        assert!(!purges_singles(false, &published(1)));
     }
 }
