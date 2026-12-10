@@ -11,7 +11,6 @@ follows [semantic versioning](https://semver.org) as described in
 - The Docker image's base images (rust, node, debian) are pinned by digest; Dependabot moves the digests after a 7-day cooldown.
 - serde_json 1.0.157 (RUSTSEC-2026-0649, RUSTSEC-2026-0650, RUSTSEC-2026-0659) in the host, the docs plugin, the plugin SDK template and the examples.
 - lettre 0.11.26 (RUSTSEC-2026-0665, RUSTSEC-2026-0666, RUSTSEC-2026-0667, RUSTSEC-2026-0668, RUSTSEC-2026-0669) for the mail jobs: SMTP command and header injection through line breaks, a path traversal in the file transport, a quadratic line-ending conversion and predictable MIME boundaries on wasm32.
-- wasmtime and wasmtime-wasi 51.0.1 for the plugin runtime: 14 advisories fixed in 51.0.1 (GHSA-ww46-ggg6-p7m4 among them: a guest could crash the host through a call hook, which the plugin time limit uses to charge only guest time). No plugin or manifest changes.
 
 ### Added
 - Forms can hold each entry until its sender confirms by email (double opt-in). A held entry stays out of the
@@ -22,6 +21,9 @@ follows [semantic versioning](https://semver.org) as described in
   entries and an admin link, never the answers. A `consent` field kind (required, stored with its time under
   `<key>_consent_at`, optional privacy link), `?held=true` on the submissions listing, and a forms docs page. Every
   form's email fields now refuse lists and angle brackets, newsletter sign-up included.
+
+### Changed
+- wasmtime and wasmtime-wasi 51.0.1 for the plugin runtime (50.0.4 already carried the December advisory fixes). No plugin or manifest changes.
 
 ### Fixed
 - The sitemap lists a custom type's archive at the address that serves it, the type's URL base (`/docs` for a `doc` type whose base is `docs`), not its slug (`/doc`, which answered 404). A hierarchical type's archive, which redirects to its first page, and an archive whose address a page holds are left out. The archive page's canonical address and pagination links use the base too.
