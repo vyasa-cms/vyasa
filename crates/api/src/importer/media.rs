@@ -41,8 +41,8 @@ async fn fetch(url: &str) -> Result<Vec<u8>, AppError> {
             .call();
         match resp {
             Ok(r) => {
-                let mut buf = Vec::new();
                 use std::io::Read as _;
+                let mut buf = Vec::new();
                 let mut reader = r.into_reader();
                 if reader.read_to_end(&mut buf).is_err() {
                     return Err(AppError::internal_msg(format!("media read {url}")));
@@ -87,7 +87,7 @@ pub async fn download_many(
             }
             Ok((name, url, Err(e))) => {
                 let _ = url;
-                out.push((name, Err(e.to_string())))
+                out.push((name, Err(e.to_string())));
             }
             Err(e) => out.push((String::new(), Err(format!("join: {e}")))),
         }

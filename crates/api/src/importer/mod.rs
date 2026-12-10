@@ -77,6 +77,7 @@ pub fn meta_with(kind: &str, source_id: i64) -> serde_json::Value {
 /// # Errors
 /// Returns [`AppError::Db`] on repository failures; per-entity problems are
 /// collected into [`ImportReport::warnings`] instead of aborting.
+#[allow(clippy::too_many_lines)] // one pass per entity kind, in dependency order
 pub async fn run<S: wp::WpSource>(
     source: &S,
     dest: &sqlx::PgPool,
@@ -115,10 +116,18 @@ pub async fn run<S: wp::WpSource>(
             report.users += 1;
             continue;
         }
-        // Random unusable password: hashes of random bytes; reset flow is
-        // external to this phase.
-        let hash = vyasa_core::user::password::hash_password(&crate::importer::random_password())
-            .unwrap_or_default();
+        // A random password nobody knows: the imported author signs in by
+        // resetting it. No account is created without a real hash.
+        let hash =
+            match vyasa_core::user::password::hash_password(&crate::importer::random_password()) {
+                Ok(h) => h,
+                Err(e) => {
+                    report
+                        .warnings
+                        .push(format!("user {}: password hash: {e}", wu.login));
+                    continue;
+                }
+            };
         match users_repo
             .insert(&vyasa_db::repo::NewUser {
                 id: vyasa_common::next_id_i64(),
@@ -339,14 +348,13 @@ async fn first_admin_id(pool: &sqlx::PgPool) -> Result<i64, AppError> {
     .ok_or_else(|| AppError::validation("destination has no admin user; create one first"))
 }
 
-/// Cryptographically-random ASCII password (unusable-by-design accounts).
+/// A random password (256 bits from the OS) for an imported account; it is
+/// never shown, so the account is usable only after a password reset.
 fn random_password() -> String {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.subsec_nanos())
-        .unwrap_or(0);
-    format!("!wp-import-{nanos}-disabled")
+    use rand::RngCore as _;
+    let mut bytes = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    hex::encode(bytes)
 }
 
 /// CLI entry: `vyasa import wp --database-url … [--media-url …] [--dry-run]`.

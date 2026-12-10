@@ -125,6 +125,7 @@ impl<'r> sqlx::FromRow<'r, sqlx::postgres::PgRow> for WpPostRaw {
     }
 }
 
+#[allow(clippy::struct_field_names)] // the wp_comments column names
 struct WpCommentRaw {
     comment_id: i64,
     comment_post_id: i64,

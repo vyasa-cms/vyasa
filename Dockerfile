@@ -17,7 +17,8 @@ COPY crates ./crates
 # Compiled into the binary: the starter themes and the logo marks.
 COPY themes-starter ./themes-starter
 COPY assets ./assets
-RUN cargo build --release --bin vyasa
+# `importer`: `vyasa import wp` (WordPress import) ships in every release.
+RUN cargo build --release --bin vyasa --features vyasa-api/importer
 
 FROM node:22-slim AS admin-builder
 WORKDIR /admin

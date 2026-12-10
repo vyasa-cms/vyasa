@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Tests for scripts/package-release.sh and scripts/release-notes.sh.
+# Tests for scripts/package-release.sh, release-notes.sh, check-release-version.sh and check-importer.sh.
 set -euo pipefail
 ROOT="$(git rev-parse --show-toplevel)"
 T="$(mktemp -d)"
@@ -57,3 +57,25 @@ TOML
 CARGO_TOML="$T/Cargo.toml" "$ROOT/scripts/check-release-version.sh" 0.1.0-rc.1 >/dev/null || fail "matching version refused"
 if CARGO_TOML="$T/Cargo.toml" "$ROOT/scripts/check-release-version.sh" 0.1.0 >/dev/null 2>&1; then fail "mismatched version accepted"; fi
 echo "check-release-version: ok"
+
+# --- check-importer.sh ----------------------------------------------------
+# Fake binaries: one with the importer (help lists --database-url, the dry
+# run fails on the connection), one built without it.
+cat > "$T/vyasa-with" <<'SH'
+#!/bin/sh
+case "$*" in
+  *--help*) echo "Usage: vyasa import wp [OPTIONS] --database-url <DATABASE_URL>" ;;
+  *) echo "vyasa import: connection refused" >&2; exit 1 ;;
+esac
+SH
+cat > "$T/vyasa-without" <<'SH'
+#!/bin/sh
+case "$*" in
+  *--help*) echo "Usage: vyasa import wp [OPTIONS] --database-url <DATABASE_URL>" ;;
+  *) echo 'vyasa: built without the `importer` feature' >&2; exit 1 ;;
+esac
+SH
+chmod +x "$T/vyasa-with" "$T/vyasa-without"
+"$ROOT/scripts/check-importer.sh" "$T/vyasa-with" >/dev/null || fail "build with the importer refused"
+if "$ROOT/scripts/check-importer.sh" "$T/vyasa-without" >/dev/null 2>&1; then fail "build without the importer accepted"; fi
+echo "check-importer: ok"

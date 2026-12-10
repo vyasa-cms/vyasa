@@ -18,7 +18,10 @@
     missing_docs,
     clippy::all,
     clippy::pedantic,
-    clippy::nursery
+    clippy::nursery,
+    // Vendored as-is: the expects are html5ever TreeSink invariants upstream relies on.
+    clippy::expect_used,
+    clippy::unwrap_used
 )]
 
 //! A simple reference-counted DOM.
