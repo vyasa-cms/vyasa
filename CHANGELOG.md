@@ -9,7 +9,7 @@ follows [semantic versioning](https://semver.org) as described in
 
 ### Security
 - serde_json 1.0.157 (RUSTSEC-2026-0649, RUSTSEC-2026-0650, RUSTSEC-2026-0659) in the host, the docs plugin, the plugin SDK template and the examples.
-- lettre 0.11.26 (RUSTSEC-2026-0665, RUSTSEC-2026-0666, RUSTSEC-2026-0667) for the mail jobs.
+- lettre 0.11.26 (RUSTSEC-2026-0665, RUSTSEC-2026-0666, RUSTSEC-2026-0667, RUSTSEC-2026-0668, RUSTSEC-2026-0669) for the mail jobs: SMTP command and header injection through line breaks, a path traversal in the file transport, a quadratic line-ending conversion and predictable MIME boundaries on wasm32.
 
 ### Added
 - Forms can hold each entry until its sender confirms by email (double opt-in). A held entry stays out of the
