@@ -30,7 +30,7 @@ async fn base_url(state: &AppState, headers: &HeaderMap) -> String {
     }
 }
 
-use vyasa_db::content_models::PostStatus;
+use vyasa_db::content_models::{PostStatus, PostType};
 use vyasa_db::repo::PostFilter;
 
 /// An entry that asks search engines to skip it (`seo_noindex`), or whose
@@ -81,12 +81,14 @@ pub async fn sitemap(State(state): State<AppState>, headers: HeaderMap) -> Respo
     }
     xml.push_str("</url>");
 
-    // Custom-type archives: /{type} lists a plugin type's entries, and a
+    // Custom-type archives: /{base} lists a type's entries, and a
     // crawler that only ever sees entry URLs never learns the shelf they
     // sit on. Only public types with archives — the same rule the router
     // applies.
     for decl in crate::entry_fields::served_types(&state.plugin_surface, &state.pool).await {
-        if !decl.public || !decl.has_archive {
+        // A hierarchical type has no listing: its address redirects to the
+        // first root, which the entries below already list.
+        if !decl.public || !decl.has_archive || decl.hierarchical {
             continue;
         }
         // Only archives that hold something: an empty listing wastes a
@@ -100,8 +102,17 @@ pub async fn sitemap(State(state): State<AppState>, headers: HeaderMap) -> Respo
         else {
             continue;
         };
+        // The router serves a page of the same name instead of the archive.
+        if state
+            .posts
+            .get_by_slug(PostType::Page, &decl.base)
+            .await
+            .is_ok()
+        {
+            continue;
+        }
         xml.push_str("<url><loc>");
-        xml.push_str(&esc(&format!("{base}/{}", decl.slug)));
+        xml.push_str(&esc(&format!("{base}{}", decl.archive_path())));
         xml.push_str("</loc><lastmod>");
         xml.push_str(&newest.format("%Y-%m-%d").to_string());
         xml.push_str("</lastmod></url>");

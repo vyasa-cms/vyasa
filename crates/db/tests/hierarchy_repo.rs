@@ -271,6 +271,10 @@ async fn published_tree_lists_published_unprotected_rows_in_preorder() {
         .unwrap();
     let mut first = new(61, "a", None, Some(""), ty);
     first.position = -5;
+    first.content = serde_json::json!({"schema_version": 1, "blocks": [{"type": "paragraph"}]});
+    first.layout = Some(serde_json::json!({"rows": []}));
+    first.excerpt = Some("an excerpt".into());
+    first.meta = serde_json::json!({"seo": {"title": "x"}, "fields": {"order": 3}});
     repo.insert_with_unique_slug(&first, None).await.unwrap();
     repo.insert_with_unique_slug(&new(62, "a1", Some(61), Some("a/"), ty), None)
         .await
@@ -287,6 +291,14 @@ async fn published_tree_lists_published_unprotected_rows_in_preorder() {
         [61, 62, 60],
         "preorder; no draft, no protected row"
     );
+    // Navigation rows: no blocks, layout or excerpt; of meta only fields.
+    let a = &rows[0];
+    assert_eq!(a.content, serde_json::json!({}));
+    assert_eq!(a.layout, None);
+    assert_eq!(a.excerpt, None);
+    assert_eq!(a.meta, serde_json::json!({"fields": {"order": 3}}));
+    assert_eq!((a.slug.as_str(), a.path.as_deref()), ("a", Some("a")));
+    assert_eq!(rows[2].meta, serde_json::json!({}), "no fields, empty meta");
     let capped = repo.published_tree(ty, 2).await.unwrap();
     assert_eq!(capped.len(), 2);
 }
