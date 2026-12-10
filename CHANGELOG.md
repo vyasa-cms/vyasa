@@ -7,11 +7,29 @@ follows [semantic versioning](https://semver.org) as described in
 
 ## [Unreleased]
 
+### Security
+- serde_json 1.0.157 (RUSTSEC-2026-0649, RUSTSEC-2026-0650, RUSTSEC-2026-0659) in the host, the docs plugin, the plugin SDK template and the examples.
+
+### Added
+- Forms can hold each entry until its sender confirms by email (double opt-in). A held entry stays out of the
+  inbox, the CSV and the unread counts. The confirmation mail's links (`/form/confirm`, `/form/delete`) open a page
+  with a button, so a mail scanner that fetches them changes nothing; one confirms the entry and one deletes it. One
+  address gets at most three confirmation mails an hour (the registration budget); past it the form answers as
+  usual and sends nothing. The owner is mailed only after the click, with the form's name, the count of confirmed
+  entries and an admin link, never the answers. A `consent` field kind (required, stored with its time under
+  `<key>_consent_at`, optional privacy link), `?held=true` on the submissions listing, and a forms docs page. Every
+  form's email fields now refuse lists and angle brackets, newsletter sign-up included.
+
 ### Changed
 - Theme Studio on the Sarathi harness (`ai_harness = sarathi`) runs a model ladder by default: the cheapest registered text model priced below the default model runs first, and the default model runs from the unchanged draft only when that result fails the site's rules or changes nothing without saying the site already does it. An escalated request is billed for both runs. Settings > AI "Try a cheaper model first" (option `ai_ladder`) turns it off. A chain with one model, or no cheaper priced one, runs as before.
 - Sarathi runs on an Anthropic model use the prompt cache, and Theme Studio checks its own draft before it finishes.
 
 ### Fixed
+- The sitemap lists a custom type's archive at the address that serves it, the type's URL base (`/docs` for a `doc` type whose base is `docs`), not its slug (`/doc`, which answered 404). A hierarchical type's archive, which redirects to its first page, and an archive whose address a page holds are left out. The archive page's canonical address and pagination links use the base too.
+- Render cache: publishing a post now drops the cached single pages too, not only archives and search. A page that lists posts through a latest-posts or collection block (a `/blog` page) kept its cached copy without the new post for up to the cache's 5-minute TTL; a scheduled post was missing from such a list after it went out.
+- Render cache: a post event now drops the cached home page, its later pages and home searches. The site stores each page under its key plus the request's origin and plugin epoch, so the exact-key purge of the home page matched nothing, and `/?page=2` and `/?s=` were keyed outside the theme's namespace; all three stayed until the TTL.
+- Themes: a packaged theme whose templates include or extend one another now passes the install check. Templates that include or extend themselves, directly or indirectly, or nest very deeply are refused with a message.
+- Themes: a theme that overrides `base.html` and keeps the built-in `components.js` script tag no longer needs a signature for that tag. Any other script still does.
 - AI usage rows (`ai_logs.cost_usd`, the usage page and the month cap) price Anthropic prompt-cache reads at a tenth of the input price and cache writes at 1.25 times it, instead of the full input price. Other providers' cached input stays at the full input price (their discounts differ by model). A structured reply the server could not use is recorded with what the provider billed for it on registry models too.
 
 ## [0.4.8] - 2026-12-04

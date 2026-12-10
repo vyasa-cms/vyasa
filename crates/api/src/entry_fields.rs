@@ -94,6 +94,33 @@ pub async fn served_type(surface: &PluginSurface, pool: &PgPool, slug: &str) -> 
     }
 }
 
+impl TypeDecl {
+    /// Where the type's archive is served: `/{base}`, which differs from
+    /// the slug when a plugin declares a base.
+    #[must_use]
+    pub fn archive_path(&self) -> String {
+        format!("/{}", self.base)
+    }
+}
+
+#[cfg(test)]
+mod archive_path_tests {
+    #[test]
+    fn the_archive_is_served_at_the_base_not_the_slug() {
+        let decl = super::TypeDecl {
+            slug: "doc".into(),
+            singular: "Doc".into(),
+            plural: "Docs".into(),
+            public: true,
+            has_archive: true,
+            hierarchical: false,
+            base: "docs".into(),
+            admin: false,
+        };
+        assert_eq!(decl.archive_path(), "/docs");
+    }
+}
+
 /// The live custom type whose public addresses start with `base`.
 pub async fn served_type_by_base(
     surface: &PluginSurface,
