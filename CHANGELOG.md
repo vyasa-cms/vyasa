@@ -22,6 +22,9 @@ follows [semantic versioning](https://semver.org) as described in
   `<key>_consent_at`, optional privacy link), `?held=true` on the submissions listing, and a forms docs page. Every
   form's email fields now refuse lists and angle brackets, newsletter sign-up included.
 
+### Changed
+- Plugin runtime: `wasmtime` and `wasmtime-wasi` 50.0.4 -> 51.0.1 together (they share a major). No host code change; the plugin tests pass on it. `serde` 1.0.229, which was yanked, -> 1.0.230.
+
 ### Fixed
 - The sitemap lists a custom type's archive at the address that serves it, the type's URL base (`/docs` for a `doc` type whose base is `docs`), not its slug (`/doc`, which answered 404). A hierarchical type's archive, which redirects to its first page, and an archive whose address a page holds are left out. The archive page's canonical address and pagination links use the base too.
 - Render cache: publishing a post now drops the cached single pages too, not only archives and search. A page that lists posts through a latest-posts or collection block (a `/blog` page) kept its cached copy without the new post for up to the cache's 5-minute TTL; a scheduled post was missing from such a list after it went out.
