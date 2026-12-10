@@ -44,62 +44,104 @@ fn read_capped(reader: impl std::io::Read, url: &str) -> Result<Vec<u8>, AppErro
     Ok(buf)
 }
 
-async fn fetch(url: &str) -> Result<Vec<u8>, AppError> {
-    check_media_url(url)?;
+/// The agent every media fetch uses: https only, for the first request
+/// and for every redirect (an `https://` to `http://` redirect is refused),
+/// with a 60 s timeout.
+fn agent() -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .https_only(true)
+        .timeout(std::time::Duration::from_secs(60))
+        .build()
+}
+
+async fn fetch(agent: ureq::Agent, url: String) -> Result<Vec<u8>, AppError> {
+    check_media_url(&url)?;
     // Blocking IO inside spawn_blocking keeps the async surface honest.
-    let url = url.to_owned();
-    tokio::task::spawn_blocking(move || {
-        match ureq::get(&url)
-            .timeout(std::time::Duration::from_secs(60))
-            .call()
-        {
-            Ok(r) => read_capped(r.into_reader(), &url),
-            Err(e) => Err(AppError::internal_msg(format!("media fetch {url}: {e}"))),
-        }
+    tokio::task::spawn_blocking(move || match agent.get(&url).call() {
+        Ok(r) => read_capped(r.into_reader(), &url),
+        Err(e) => Err(AppError::internal_msg(format!("media fetch {url}: {e}"))),
     })
     .await
     .map_err(|e| AppError::internal_msg(format!("media task: {e}")))?
 }
 
-/// Fetches many urls with bounded concurrency (fetches run in parallel;
-/// stores serialize through the service).
+/// What happened to one attachment.
+#[derive(Debug, PartialEq, Eq)]
+pub enum MediaOutcome {
+    /// Stored as a new media row.
+    Stored(i64),
+    /// The same bytes are already stored (an earlier run of the import);
+    /// nothing was written.
+    AlreadyThere(i64),
+    /// Fetching or storing failed.
+    Failed(String),
+}
+
+/// Stores fetched bytes unless a media row already holds the same bytes,
+/// so running the import again does not store every file twice.
+pub(crate) async fn store(
+    service: &vyasa_core::media::MediaService,
+    owner_id: i64,
+    name: &str,
+    bytes: Vec<u8>,
+) -> MediaOutcome {
+    match service.duplicate_of(&bytes).await {
+        Ok(Some(row)) => return MediaOutcome::AlreadyThere(row.id),
+        Ok(None) => {}
+        Err(e) => return MediaOutcome::Failed(e.to_string()),
+    }
+    match service.upload(owner_id, name, bytes, None, None).await {
+        Ok(row) => MediaOutcome::Stored(row.id),
+        Err(e) => MediaOutcome::Failed(e.to_string()),
+    }
+}
+
+/// Fetches `(name, url)` items, at most `concurrency` at a time, and
+/// stores each in order. At most `concurrency` fetched bodies exist at
+/// once: a finished fetch waits for its turn to be stored, and no new
+/// fetch starts until a stored item frees its slot.
 pub async fn download_many(
     service: &vyasa_core::media::MediaService,
     owner_id: i64,
     items: Vec<(String, String)>,
     concurrency: usize,
-) -> Vec<(String, Result<i64, String>)> {
-    let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(concurrency.max(1)));
-    let mut fetched = Vec::with_capacity(items.len());
-    for (name, url) in &items {
-        let permit = std::sync::Arc::clone(&sem);
-        let url = url.clone();
-        let name = name.clone();
-        fetched.push(tokio::spawn(async move {
-            let _permit = permit.acquire_owned().await;
-            let bytes = fetch(&url).await;
-            (name, url, bytes)
-        }));
-    }
-    let mut out = Vec::with_capacity(fetched.len());
-    for f in fetched {
-        match f.await {
-            Ok((name, _url, Ok(bytes))) => {
-                match service.upload(owner_id, &name, bytes, None, None).await {
-                    Ok(row) => out.push((name, Ok(row.id))),
-                    Err(e) => out.push((name, Err(e.to_string()))),
-                }
-            }
-            Ok((name, _url, Err(e))) => out.push((name, Err(e.to_string()))),
-            Err(e) => out.push((String::new(), Err(format!("join: {e}")))),
-        }
+) -> Vec<(String, MediaOutcome)> {
+    use futures_util::StreamExt as _;
+    let agent = agent();
+    let mut fetched = futures_util::stream::iter(items)
+        .map(|(name, url)| {
+            let agent = agent.clone();
+            async move { (name, fetch(agent, url).await) }
+        })
+        .buffered(concurrency.max(1));
+    let mut out = Vec::new();
+    while let Some((name, bytes)) = fetched.next().await {
+        let outcome = match bytes {
+            Ok(bytes) => store(service, owner_id, &name, bytes).await,
+            Err(e) => MediaOutcome::Failed(e.to_string()),
+        };
+        out.push((name, outcome));
     }
     out
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{check_media_url, read_capped, MAX_BYTES};
+    use super::{agent, check_media_url, read_capped, MAX_BYTES};
+
+    #[test]
+    fn the_fetch_agent_refuses_plain_http() {
+        // The same check runs on every redirect hop, so an https URL that
+        // redirects to http is refused too (ureq `https_only`).
+        let err = agent()
+            .get("http://127.0.0.1:9/never-contacted")
+            .call()
+            .expect_err("plain http refused");
+        assert!(
+            err.to_string().contains("https_only"),
+            "unexpected error: {err}"
+        );
+    }
 
     #[test]
     fn only_https_media_urls_are_accepted() {

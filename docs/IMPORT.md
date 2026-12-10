@@ -23,8 +23,13 @@ server. Make the copy with [pgloader](https://pgloader.io) and its default setti
 names (`ID` becomes `id`) and turn WordPress's zero dates into NULL:
 
 ```sh
+psql postgresql://reader@localhost/wp_copy -c "ALTER ROLE reader SET timezone = 'UTC'"
 pgloader mysql://wp_user:secret@old-host/wordpress postgresql://reader@localhost/wp_copy
 ```
+
+Load the copy with the session time zone set to UTC, as the first line does for the role that loads it. pgloader
+writes WordPress's dates into time-zone-aware columns using the loading session's time zone; on a server that is not
+on UTC every date would move by the server's offset, and the importer cannot tell.
 
 The importer expects the standard table prefix `wp_` (`wp_posts`, `wp_users`, …). A site with another prefix
 needs its tables renamed in the copy first. The importer only reads: it sets every session on the source to
@@ -36,12 +41,12 @@ read-only.
 |---|---|
 | Users | Accounts with the Author role, matched by email address. An address that already has a confirmed account here is that account; an unconfirmed account with the same address is not used, and its posts go to the administrator. |
 | Posts and pages (not revisions, attachments, trash or auto-drafts) | Posts and pages. Published ones keep WordPress's publication date (`post_date_gmt`); every other status becomes a draft. Content is converted to blocks; anything the converter cannot place is reported as a warning. A post with no slug gets `wp-<id>`. |
-| Categories and tags | Categories and tags, attached to the posts that carried them. |
-| Approved comments | Approved comments with their dates and threads (a reply stays under its parent). Pending, spam and trashed comments are left out. |
+| Categories and tags | Categories and tags, attached to the posts that carried them. A category or tag whose slug already exists here is not created again: the posts get the existing one, and the summary counts it as matched by slug. |
+| Approved comments | Approved comments with their dates and threads (a reply stays under its parent). Pending, spam and trashed comments, pingbacks and trackbacks are left out, and so are comments on a post that is not imported (the summary counts those). |
 | Media (with `--media-url`) | Media items, fetched from `--media-url` joined with each attachment's `_wp_attached_file` path. |
 
-Not imported: menus, widgets, plugin data, custom post types, post meta, featured images, page hierarchy and
-WordPress settings.
+Not imported: menus, widgets, plugin data, custom post types, post meta, featured images, page hierarchy, category
+hierarchy (every imported category is top-level) and WordPress settings.
 
 ### Imported authors sign in through a password reset
 
@@ -51,8 +56,10 @@ on the sign-in page, so mail delivery must work before you tell authors about th
 ### Media
 
 `--media-url` is the https address of the old site's uploads folder. Plain http is refused before anything is
-imported. Four files are fetched at a time, and a file over the media upload limit (10 MB) is skipped with a
-warning. Without `--media-url` no media is fetched.
+imported, and so is a redirect from https to http. Four files are fetched at a time, and at most four fetched files
+are held in memory while they wait to be stored. A file over the media upload limit (10 MB) is skipped with a
+warning. A file whose exact bytes are already in the media library (from an earlier run) is not stored again and is
+counted as skipped. Without `--media-url` no media is fetched.
 
 ### Dry runs, warnings and re-runs
 
@@ -60,8 +67,9 @@ warning. Without `--media-url` no media is fetched.
 and writes nothing. A real run prints the same summary, then one line per warning (a block the converter could not
 place, a user that could not be created, a file that failed to download); check those items by hand.
 
-Running the import again is safe: everything imported carries a pointer to its WordPress id, so items already
-there are skipped and counted, and only new ones are added. A post imported earlier is not updated, even if it
+Running the import again is safe: everything imported carries a pointer to its WordPress id, and a media file is
+recognised by its bytes, so items already there are skipped and counted, and only new ones are added. Each run with
+`--media-url` downloads every file again to compare it. A post imported earlier is not updated, even if it
 changed in WordPress.
 
 ## From a Vyasa archive

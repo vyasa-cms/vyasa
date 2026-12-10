@@ -45,6 +45,12 @@ pub struct ImportReport {
     pub warnings: Vec<String>,
     /// Entities skipped because already imported (idempotency).
     pub skipped: usize,
+    /// Categories and tags whose slug already existed here: posts get the
+    /// existing term instead of a new one.
+    pub terms_matched: usize,
+    /// Approved comments on a post that is not imported (a custom post
+    /// type or a trashed post); they are left out.
+    pub comments_without_post: usize,
 }
 
 impl ImportReport {
@@ -53,8 +59,16 @@ impl ImportReport {
     pub fn summary(&self) -> String {
         format!(
             "import complete: {} users, {} posts, {} terms, {} comments, \
-             {} media, {} skipped",
-            self.users, self.posts, self.terms, self.comments, self.media, self.skipped,
+             {} media, {} skipped, {} terms matched by slug, \
+             {} comments on posts that were not imported",
+            self.users,
+            self.posts,
+            self.terms,
+            self.comments,
+            self.media,
+            self.skipped,
+            self.terms_matched,
+            self.comments_without_post,
         )
     }
 }
@@ -163,14 +177,25 @@ pub async fn run<S: wp::WpSource>(
             report.skipped += 1;
             continue;
         }
-        if opts.dry_run {
-            report.terms += 1;
-            continue;
-        }
         let taxonomy = match wt.taxonomy.as_str() {
             "category" => vyasa_db::content_models::Taxonomy::Category,
             _ => vyasa_db::content_models::Taxonomy::Tag,
         };
+        // A term of the same taxonomy and slug made here before the import
+        // is the one posts get (slugs are unique per taxonomy).
+        match terms_repo.get_by_slug(taxonomy, &wt.slug).await {
+            Ok(row) => {
+                term_map.insert(wt.id, row.id);
+                report.terms_matched += 1;
+                continue;
+            }
+            Err(AppError::NotFound { .. }) => {}
+            Err(e) => return Err(e),
+        }
+        if opts.dry_run {
+            report.terms += 1;
+            continue;
+        }
         let meta = meta_with("term", wt.id);
         match terms_repo
             .insert(&vyasa_db::repo::NewTerm {
@@ -212,6 +237,9 @@ pub async fn run<S: wp::WpSource>(
             }
         }
         if opts.dry_run {
+            // No row is written; the entry lets the comment pass count the
+            // comments the real run would import.
+            post_map.insert(wp.id, 0);
             report.posts += 1;
             continue;
         }
@@ -296,13 +324,14 @@ pub async fn run<S: wp::WpSource>(
             report.skipped += 1;
             continue;
         }
+        let Some(post_id) = post_map.get(&wc.post_id) else {
+            report.comments_without_post += 1;
+            continue;
+        };
         if opts.dry_run {
             report.comments += 1;
             continue;
         }
-        let Some(post_id) = post_map.get(&wc.post_id) else {
-            continue;
-        };
         let parent = wc.parent_id.and_then(|p| comment_map.get(&p).copied());
         match comments_repo
             .insert_imported(
@@ -356,8 +385,11 @@ pub async fn run<S: wp::WpSource>(
         .await
         {
             match result {
-                Ok(_) => report.media += 1,
-                Err(e) => report.warnings.push(format!("media {name}: {e}")),
+                crate::importer::media::MediaOutcome::Stored(_) => report.media += 1,
+                crate::importer::media::MediaOutcome::AlreadyThere(_) => report.skipped += 1,
+                crate::importer::media::MediaOutcome::Failed(e) => {
+                    report.warnings.push(format!("media {name}: {e}"));
+                }
             }
         }
     }
@@ -588,6 +620,92 @@ mod wp_import_tests {
         pool.close().await;
     }
 
+    /// A category whose slug already exists here is the one the posts get,
+    /// and a comment on a post that is not imported is counted, the same
+    /// way in the dry run and the real run.
+    #[tokio::test]
+    async fn an_existing_term_is_reused_and_orphan_comments_are_counted() {
+        let db = TestDb::new().await;
+        let pool = db.pool().clone();
+        seed_admin(&pool).await;
+        let terms = vyasa_db::repo::TermsRepo::new(pool.clone());
+        let existing = terms
+            .insert(&vyasa_db::repo::NewTerm {
+                id: vyasa_common::next_id_i64(),
+                taxonomy: vyasa_db::content_models::Taxonomy::Category,
+                name: "News here",
+                slug: "news",
+                parent_id: None,
+                meta: serde_json::json!({}),
+            })
+            .await
+            .expect("existing term");
+
+        let mut source = fixture();
+        source.posts[0].term_ids = vec![10];
+        source.comments.push(crate::importer::wp::WpComment {
+            id: 501,
+            post_id: 999,
+            parent_id: None,
+            author_name: "Eve".into(),
+            author_email: "eve@example.com".into(),
+            content_html: "<p>on a custom post type</p>".into(),
+            created_at: None,
+        });
+
+        let dry = run(&source, &pool, &opts(true)).await.expect("dry run");
+        let report = run(&source, &pool, &opts(false)).await.expect("import");
+        for r in [&dry, &report] {
+            assert_eq!(r.terms, 1, "only the tag is new");
+            assert_eq!(r.terms_matched, 1);
+            assert_eq!(r.comments, 1);
+            assert_eq!(r.comments_without_post, 1);
+        }
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+        let post_id: i64 = sqlx::query_scalar("SELECT id FROM posts WHERE slug = 'wp-hello'")
+            .fetch_one(&pool)
+            .await
+            .expect("post");
+        assert_eq!(
+            terms.list_for_post(post_id).await.expect("post terms"),
+            vec![existing.id]
+        );
+        pool.close().await;
+    }
+
+    /// Storing the same fetched file again (a second run of the import)
+    /// writes nothing and points at the first copy.
+    #[tokio::test]
+    async fn a_file_already_stored_is_not_stored_again() {
+        use crate::importer::media::{store, MediaOutcome};
+        let db = TestDb::new().await;
+        let pool = db.pool().clone();
+        seed_admin(&pool).await;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let service = vyasa_core::media::MediaService::new(
+            vyasa_db::repo::MediaRepo::new(pool.clone()),
+            std::sync::Arc::new(vyasa_core::media::storage::LocalFsBackend::new(
+                dir.path().to_path_buf(),
+            )),
+            pool.clone(),
+        );
+        let bytes = b"%PDF-1.4 imported attachment".to_vec();
+        let MediaOutcome::Stored(first) = store(&service, 83_001, "doc.pdf", bytes.clone()).await
+        else {
+            panic!("first store");
+        };
+        assert_eq!(
+            store(&service, 83_001, "doc.pdf", bytes).await,
+            MediaOutcome::AlreadyThere(first)
+        );
+        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM media")
+            .fetch_one(&pool)
+            .await
+            .expect("count");
+        assert_eq!(rows, 1);
+        pool.close().await;
+    }
+
     /// A WordPress author whose address belongs to an account here that
     /// has not confirmed it does not become that account: the posts go to
     /// the administrator, and the report says so.
@@ -733,7 +851,10 @@ mod wp_import_tests {
             "post, draft and page; no revision or attachment"
         );
         assert_eq!(report.terms, 3, "two categories and a tag; no menu");
-        assert_eq!(report.comments, 2, "spam and pending comments are left out");
+        assert_eq!(
+            report.comments, 2,
+            "spam, pending and pingback comments are left out"
+        );
         assert!(report.warnings.is_empty(), "{:?}", report.warnings);
 
         let (post_id, published_at): (i64, Option<chrono::DateTime<chrono::Utc>>) =

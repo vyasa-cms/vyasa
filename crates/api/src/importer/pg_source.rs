@@ -151,7 +151,8 @@ const COMMENTS_SQL: &str = "SELECT comment_ID::bigint AS id, comment_post_ID::bi
                 comment_author_email AS author_email, comment_content AS content, \
                 (comment_date_gmt::timestamp AT TIME ZONE 'UTC') AS created_at
          FROM wp_comments
-         WHERE comment_approved = '1'
+         WHERE comment_approved = '1' \
+           AND COALESCE(comment_type, '') NOT IN ('pingback', 'trackback')
          ORDER BY comment_ID";
 
 const ATTACHMENTS_SQL: &str = "SELECT p.ID::bigint AS id, pm.meta_value AS path

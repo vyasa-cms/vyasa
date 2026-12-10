@@ -75,4 +75,5 @@ INSERT INTO wp_comments VALUES
     (4, 3, 'Alice Author', 'alice@example.com', '', '2024-05-06 09:00:00+02',
      '2024-05-06 07:00:00+00', 'Thanks, Bob.', '1', 'comment', 3, 7),
     (5, 3, 'spammer', 'spam@example.com', '', NULL, NULL, 'buy now', 'spam', 'comment', 0, 0),
-    (6, 3, 'Carol', 'carol@example.com', '', NULL, NULL, 'awaiting moderation', '0', 'comment', 0, 0);
+    (6, 3, 'Carol', 'carol@example.com', '', NULL, NULL, 'awaiting moderation', '0', 'comment', 0, 0),
+    (7, 3, 'Other blog', '', 'https://other.example.com/post', NULL, NULL, 'linked here', '1', 'pingback', 0, 0);
