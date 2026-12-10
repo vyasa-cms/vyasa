@@ -3,6 +3,8 @@
 
 mod common;
 
+use std::time::{Duration, Instant};
+
 use serde_json::{json, Value};
 use vyasa_testkit::{TestDb, TestServer};
 
@@ -122,17 +124,24 @@ async fn personal_data_is_exported_and_then_erased() {
         .unwrap();
     assert_eq!(name, "Anonymous", "the comment stays, without the person");
 
-    // The audit log knows.
-    let log = json_body(http(
-        ureq::get(format!("{base}/api/v1/audit-log?limit=20").as_str())
-            .set("cookie", &session)
-            .call(),
-    ));
-    assert!(
-        log.as_array()
+    // The audit log knows. The row is written after the response
+    // (`audit::record` spawns the write), so wait for it.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let log = json_body(http(
+            ureq::get(format!("{base}/api/v1/audit-log?limit=20").as_str())
+                .set("cookie", &session)
+                .call(),
+        ));
+        let recorded = log
+            .as_array()
             .unwrap()
             .iter()
-            .any(|r| r["action"] == "privacy.erase"),
-        "{log}"
-    );
+            .any(|r| r["action"] == "privacy.erase");
+        if recorded {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{log}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }

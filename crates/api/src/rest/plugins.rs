@@ -494,6 +494,8 @@ pub async fn delete(
         .await
         .map_err(ApiError)?;
     let _ = refresh(&state, id, crate::plugin_surface::Collect::Boot).await;
+    // Uninstalled for good: its compiled component goes too (a reinstall gets a new id).
+    state.plugin_host.forget(id).await;
     crate::audit::record(
         &state,
         principal.user(),

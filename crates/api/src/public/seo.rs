@@ -6,6 +6,17 @@ use axum::response::{IntoResponse, Response};
 
 use crate::state::AppState;
 
+/// Whether a published entry is listed in the llms files: not
+/// password-protected, not marked `noindex` (`seo_noindex` in its meta, the
+/// rule the site's own search applies), and not pointing at another address
+/// as its canonical (an older docs version, whose text the latest already
+/// carries), the rule the sitemap applies. `own_path` is the entry's path.
+fn advertised(p: &vyasa_db::content_models::PostRow, base: &str, own_path: &str) -> bool {
+    p.password_hash.is_none()
+        && !crate::search_indexer::asks_noindex(&p.meta)
+        && !crate::public::page_meta::canonical_is_elsewhere(&p.meta, base, own_path)
+}
+
 /// The site's absolute base URL.
 ///
 /// Both documents here are consumed by machines that follow the URLs they
@@ -19,8 +30,19 @@ async fn base_url(state: &AppState, headers: &HeaderMap) -> String {
     }
 }
 
-use vyasa_db::content_models::PostStatus;
+use vyasa_db::content_models::{PostStatus, PostType};
 use vyasa_db::repo::PostFilter;
+
+/// An entry that asks search engines to skip it (`seo_noindex`), or whose
+/// head names another address as its canonical (an older docs version), is
+/// not listed: the sitemap names the pages worth indexing, and a crawler sent
+/// to a page that points elsewhere wastes the visit. A canonical equal to the
+/// entry's own address, or one the head ignores, leaves it listed.
+fn kept_out_of_sitemap(meta: &serde_json::Value, base: &str, own_path: &str) -> bool {
+    // One noindex rule for the sitemap, search and the llms files.
+    crate::search_indexer::asks_noindex(meta)
+        || crate::public::page_meta::canonical_is_elsewhere(meta, base, own_path)
+}
 
 /// `GET /sitemap.xml` — published posts and pages.
 pub async fn sitemap(State(state): State<AppState>, headers: HeaderMap) -> Response {
@@ -59,12 +81,14 @@ pub async fn sitemap(State(state): State<AppState>, headers: HeaderMap) -> Respo
     }
     xml.push_str("</url>");
 
-    // Custom-type archives: /{type} lists a plugin type's entries, and a
+    // Custom-type archives: /{base} lists a type's entries, and a
     // crawler that only ever sees entry URLs never learns the shelf they
     // sit on. Only public types with archives — the same rule the router
     // applies.
     for decl in crate::entry_fields::served_types(&state.plugin_surface, &state.pool).await {
-        if !decl.public || !decl.has_archive {
+        // A hierarchical type has no listing: its address redirects to the
+        // first root, which the entries below already list.
+        if !decl.public || !decl.has_archive || decl.hierarchical {
             continue;
         }
         // Only archives that hold something: an empty listing wastes a
@@ -78,8 +102,17 @@ pub async fn sitemap(State(state): State<AppState>, headers: HeaderMap) -> Respo
         else {
             continue;
         };
+        // The router serves a page of the same name instead of the archive.
+        if state
+            .posts
+            .get_by_slug(PostType::Page, &decl.base)
+            .await
+            .is_ok()
+        {
+            continue;
+        }
         xml.push_str("<url><loc>");
-        xml.push_str(&esc(&format!("{base}/{}", decl.slug)));
+        xml.push_str(&esc(&format!("{base}{}", decl.archive_path())));
         xml.push_str("</loc><lastmod>");
         xml.push_str(&newest.format("%Y-%m-%d").to_string());
         xml.push_str("</lastmod></url>");
@@ -88,7 +121,8 @@ pub async fn sitemap(State(state): State<AppState>, headers: HeaderMap) -> Respo
     for p in &rows {
         // A protected entry is `noindex` when fetched, so listing it only
         // sends a crawler to a page that then refuses to be indexed.
-        if p.password_hash.is_some() {
+        let path = pattern.path_for(p);
+        if p.password_hash.is_some() || kept_out_of_sitemap(&p.meta, &base, &path) {
             continue;
         }
         // The one permalink rule, not a second copy of it. The copy here
@@ -96,7 +130,6 @@ pub async fn sitemap(State(state): State<AppState>, headers: HeaderMap) -> Respo
         // published at /book/{slug} — was advertised at /post/{slug}, and
         // every custom-type URL a crawler was handed was a 404. The feeds
         // had the same bug and the same fix.
-        let path = pattern.path_for(p);
         xml.push_str("<url><loc>");
         xml.push_str(&esc(&format!("{base}{path}")));
         // Without a `lastmod` a crawler has no way to tell an edited page
@@ -182,11 +215,13 @@ pub async fn llms_txt(State(state): State<AppState>, headers: HeaderMap) -> Resp
     let mut defs = crate::entry_fields::Definitions::default();
     for p in rows.iter().filter(|p| public_custom.opens(p.post_type)) {
         // Protected entries are password-gated on the HTML route and 404
-        // on the mirror; advertising them here would be a leak.
-        if p.password_hash.is_some() {
+        // on the mirror; advertising them here would be a leak. An entry
+        // that asks search engines to skip it is not offered to models
+        // either, nor one whose canonical is another page.
+        let path = pattern.path_for(p);
+        if !advertised(p, &base, &path) {
             continue;
         }
-        let path = pattern.path_for(p);
         let excerpt = p.excerpt.as_deref().unwrap_or("").trim().to_owned();
         let mut line = if excerpt.is_empty() {
             format!("- [{}]({base}{path}.md)", p.title)
@@ -257,7 +292,8 @@ pub async fn llms_full_txt(State(state): State<AppState>, headers: HeaderMap) ->
     }
     let public_custom = crate::policy::PublicTypes::load(&state.plugin_surface, &state.pool).await;
     for p in rows.iter().filter(|p| public_custom.opens(p.post_type)) {
-        if p.password_hash.is_some() {
+        let path = pattern.path_for(p);
+        if !advertised(p, &base, &path) {
             continue;
         }
         let doc: vyasa_core::BlockDocument = serde_json::from_value(p.content.clone())
@@ -267,7 +303,7 @@ pub async fn llms_full_txt(State(state): State<AppState>, headers: HeaderMap) ->
             out,
             "\n---\n\n## {}\n\nSource: {base}{}\n\n{}\n",
             p.title,
-            pattern.path_for(p),
+            path,
             body.trim()
         );
     }
@@ -304,4 +340,41 @@ fn esc(t: &str) -> String {
 
 fn internal() -> Response {
     (StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::kept_out_of_sitemap;
+    use serde_json::json;
+
+    const B: &str = "https://x.test";
+
+    fn out(m: &serde_json::Value) -> bool {
+        kept_out_of_sitemap(m, B, "/a")
+    }
+
+    #[test]
+    fn noindex_and_canonical_elsewhere_stay_out_of_the_sitemap() {
+        assert!(out(&json!({"seo_noindex": true})));
+        assert!(out(&json!({"seo_canonical_path": "/docs/a"})));
+        assert!(out(&json!({"seo_canonical": "https://x.test/other"})));
+    }
+
+    #[test]
+    fn an_ordinary_entry_is_listed() {
+        assert!(!out(&json!({})));
+        assert!(!out(&json!({"seo_noindex": false})));
+        assert!(!out(&json!({"seo_canonical_path": "  "})));
+        assert!(!out(&json!({"seo_noindex": "yes"})));
+    }
+
+    #[test]
+    fn a_self_canonical_or_one_the_head_ignores_stays_listed() {
+        assert!(!out(&json!({"seo_canonical": "https://x.test/a"})));
+        assert!(!out(&json!({"seo_canonical": "https://x.test/a/"})));
+        assert!(!out(&json!({"seo_canonical_path": "/a"})));
+        assert!(!out(&json!({"seo_canonical": "example.com/a"})));
+        assert!(!out(&json!({"seo_canonical_path": "docs/a"})));
+        assert!(!out(&json!({"seo_canonical_path": "//evil.test/a"})));
+    }
 }

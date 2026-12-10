@@ -9,8 +9,8 @@
 //! * entry pages, 404s with their referrers and internal search terms;
 //! * a unique-visitor count keyed by `sha256(day secret, client, agent,
 //!   host)`. The secret is random, lives in memory for one UTC day and is
-//!   never written anywhere; the day's hashes are deleted when the next
-//!   day's first visit arrives. A restart mid-day starts a new secret, so a
+//!   never written anywhere; the day's hashes are deleted once the day
+//!   ends (a purge at startup and every ten minutes). A restart mid-day starts a new secret, so a
 //!   visitor can count twice that day, never twice across days.
 //!
 //! Not counted at all: requests carrying `X-Vyasa-Internal: 1` (link
@@ -77,6 +77,9 @@ fn countable_path(path: &str) -> bool {
         || path.starts_with("/api")
         || path.starts_with("/preview")
         || path.starts_with("/metrics")
+        // Form posts and the confirm/delete pages behind a mailed link.
+        || path == "/form"
+        || path.starts_with("/form/")
         || path == "/favicon.ico")
 }
 
@@ -182,7 +185,47 @@ fn tag_value(raw: &str) -> Option<String> {
         .take(60)
         .collect::<String>()
         .to_lowercase();
-    (!v.is_empty()).then_some(v)
+    if v.is_empty() {
+        return None;
+    }
+    Some(if looks_personal(&v) {
+        REDACTED.to_owned()
+    } else {
+        v
+    })
+}
+
+/// What a stored free-text value becomes when it may name a person.
+const REDACTED: &str = "(redacted)";
+
+/// Whether free text a visitor typed or linked to may carry personal data: an email address (any `@`) or a phone or
+/// account number (nine or more digits in a row, spaces, `-`, `.`, `(`, `)` and `+` between them allowed). Dates and
+/// version numbers stay below that.
+fn looks_personal(text: &str) -> bool {
+    if text.contains('@') {
+        return true;
+    }
+    let mut run = 0;
+    for c in text.chars() {
+        if c.is_ascii_digit() {
+            run += 1;
+            if run >= 9 {
+                return true;
+            }
+        } else if !matches!(c, ' ' | '-' | '.' | '(' | ')' | '+') {
+            run = 0;
+        }
+    }
+    false
+}
+
+/// The path kept for a missing page: as requested, unless it may name a person.
+fn stored_path(path: &str) -> &str {
+    if looks_personal(path) {
+        REDACTED
+    } else {
+        path
+    }
 }
 
 /// The `utm_source`, `utm_medium` and `utm_campaign` values of a query string, as `(dimension, value)`.
@@ -352,7 +395,9 @@ async fn record(
     }
     let from_host = referrer_host(f.referer.as_deref(), &f.host);
     if !ok {
-        return audience.count(dim::NOT_FOUND, &f.path, &from_host, 1).await;
+        return audience
+            .count(dim::NOT_FOUND, stored_path(&f.path), &from_host, 1)
+            .await;
     }
     let ua = f.ua.as_deref().unwrap_or_default();
     audience.record_view(&f.path, &from_host).await?;
@@ -402,6 +447,9 @@ mod tests {
         assert!(!countable_path("/admin/posts"));
         assert!(!countable_path("/api/v1/posts"));
         assert!(!countable_path("/favicon.ico"));
+        assert!(!countable_path("/form"));
+        assert!(!countable_path("/form/confirm"));
+        assert!(countable_path("/forms-guide"));
     }
 
     #[test]
@@ -476,6 +524,34 @@ mod tests {
         );
         assert_eq!(super::search_term("/search", "s="), None);
         assert_eq!(super::search_term("/post/a", "s=x"), None);
+    }
+
+    #[test]
+    fn free_text_that_may_name_a_person_is_kept_as_redacted() {
+        assert_eq!(
+            super::search_term("/search", "s=jane.doe%40example.com"),
+            Some("(redacted)".to_owned())
+        );
+        assert_eq!(
+            super::search_term("/search", "s=call+%2B1+555-123-4567"),
+            Some("(redacted)".to_owned())
+        );
+        assert_eq!(
+            super::utm_tags("utm_source=me@example.com"),
+            vec![("utm_source", "(redacted)".to_owned())]
+        );
+        assert_eq!(super::stored_path("/users/jane@example.com"), "(redacted)");
+        assert_eq!(super::stored_path("/order/123456789"), "(redacted)");
+        // Dates, versions and short numbers are not personal.
+        assert_eq!(
+            super::search_term("/search", "s=release+2026-12-10"),
+            Some("release 2026-12-10".to_owned())
+        );
+        assert_eq!(super::stored_path("/2026/12/10/post-42"), "/2026/12/10/post-42");
+        assert_eq!(
+            super::search_term("/search", "s=vyasa+0.4.7"),
+            Some("vyasa 0.4.7".to_owned())
+        );
     }
 
     #[test]

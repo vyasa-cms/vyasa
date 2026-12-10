@@ -2513,7 +2513,10 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** `GET /api/v1/redirects` — every redirect, newest first. */
+        /**
+         * `GET /api/v1/redirects` — one page of redirects, newest first; the
+         *     `x-total-count` header says how many there are in all.
+         */
         get: operations["list_redirects"];
         put?: never;
         /** `POST /api/v1/redirects` — write one by hand. */
@@ -4728,7 +4731,10 @@ export interface components {
         Field: {
             /** @description The input name; letters, digits, dashes, underscores. */
             key: string;
-            /** @description `text`, `email`, `textarea`, `number`, `select`, `checkbox`. */
+            /**
+             * @description `text`, `email`, `textarea`, `number`, `select`, `checkbox`, `consent` (a required checkbox
+             *     whose acceptance is stored with its time; `options[0]` may link the privacy page).
+             */
             kind?: string;
             label: string;
             options?: string[];
@@ -4758,6 +4764,8 @@ export interface components {
         };
         /** @description What create and update take. */
         FormInput: {
+            /** @description Hold a submission until its sender confirms by email (needs an email field). */
+            confirm?: boolean;
             enabled?: boolean;
             fields: components["schemas"]["Field"][];
             name: string;
@@ -4766,6 +4774,8 @@ export interface components {
         };
         /** @description A form as stored and returned. */
         FormRow: {
+            /** @description Whether a submission waits for the submitter's email confirmation. */
+            confirm: boolean;
             /** Format: date-time */
             created_at: string;
             enabled: boolean;
@@ -8503,7 +8513,13 @@ export interface operations {
     };
     submissions: {
         parameters: {
-            query?: never;
+            query?: {
+                /**
+                 * @description `true` lists the entries still waiting for their sender to confirm by email, instead of
+                 *     the ones that count.
+                 */
+                held?: boolean;
+            };
             header?: never;
             path: {
                 id: number;
@@ -8525,7 +8541,13 @@ export interface operations {
     };
     submissions_csv: {
         parameters: {
-            query?: never;
+            query?: {
+                /**
+                 * @description `true` lists the entries still waiting for their sender to confirm by email, instead of
+                 *     the ones that count.
+                 */
+                held?: boolean;
+            };
             header?: never;
             path: {
                 id: number;
@@ -11638,14 +11660,19 @@ export interface operations {
     };
     list_redirects: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Page size, 1 to 500 (default 500). */
+                limit?: number | null;
+                /** @description Rows to skip (default 0). */
+                offset?: number | null;
+            };
             header?: never;
             path?: never;
             cookie?: never;
         };
         requestBody?: never;
         responses: {
-            /** @description Redirects */
+            /** @description Redirects; `x-total-count` is the total */
             200: {
                 headers: {
                     [name: string]: unknown;

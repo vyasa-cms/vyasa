@@ -25,6 +25,8 @@ A `GET` that leaves with an HTML `200` on a public path (not `/admin`, `/api`, `
 - One (day, dimension) holds at most 500 distinct keys; the rest are counted under `(other)`.
 - A request counts one value per `utm_*` dimension.
 - Conversions are keyed by a defined form's slug, `contact` or `newsletter`.
+- A search term, `utm_*` value or missing path that may name a person (it holds an `@`, or nine or more digits in a
+  row such as a phone or account number) is counted as `(redacted)`, not as typed.
 - Visitor hashes are deleted when their UTC day ends (at startup and every ten minutes); day counters are kept 400 days.
 
 ## What is never counted
@@ -37,7 +39,7 @@ A `GET` that leaves with an HTML `200` on a public path (not `/admin`, `/api`, `
 
 A visitor is `sha256(day secret, client address, user agent, host)`. The day secret is random, lives in the process's
 memory for one UTC day and is never written anywhere. The day's hashes are kept only to count each visitor once, and
-they are deleted when the next day's first visit arrives. No identifier outlives its day. A restart in the middle of
+they are deleted once the day ends (a purge runs at startup and every ten minutes). No identifier outlives its day. A restart in the middle of
 a day starts a new secret, so a visitor can then count twice that day; never across days. The address is read only
 to make the hash (an IPv6 address by its /64) and is not stored.
 
@@ -51,7 +53,7 @@ a target is an absolute `http` or `https` URL. A link marked `conversion` also c
 
 ## Text for a privacy page
 
-> We count visits on our server. No cookies, no tracking scripts, no IP addresses or user agents stored. Search terms typed into our search box and addresses that were not found are kept as text, without any link to a person.
+> We count visits on our server. No cookies, no tracking scripts, no IP addresses or user agents stored. Search terms typed into our search box and addresses that were not found are kept as text, without any link to a person; one that looks like an email address or a phone number is not kept.
 
 ## Not yet
 

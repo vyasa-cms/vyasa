@@ -95,6 +95,71 @@ pub struct PluginSection {
     host: Arc<vyasa_plugins::host::WasmtimeHost>,
     broker: Arc<vyasa_plugins::broker::Broker>,
     pool: sqlx::PgPool,
+    /// Shared with the plugin surface: the registry is rebuilt on every
+    /// render, so the last good HTML cannot live on the adapter.
+    last_good: Arc<LastGood>,
+}
+
+/// Bytes of last-good HTML kept across all sections; past this the store is
+/// cleared rather than evicted.
+const LAST_GOOD_BYTES: usize = 8 * 1024 * 1024;
+
+/// Key of one cached render: plugin, kind, post, editor flag, settings.
+type LastGoodKey = (i64, String, String, bool, String);
+
+/// Last good HTML per (plugin, kind, post, editor, settings): a render that
+/// fails (a trap, a timeout) serves this instead of an empty hole. Studio
+/// previews (`editor`) are keyed apart so a public request never gets one.
+#[derive(Default)]
+pub struct LastGood {
+    inner: std::sync::Mutex<LastGoodInner>,
+}
+
+#[derive(Default)]
+struct LastGoodInner {
+    map: std::collections::HashMap<LastGoodKey, String>,
+    bytes: usize,
+}
+
+impl LastGood {
+    fn get(&self, key: &LastGoodKey) -> Option<String> {
+        self.inner.lock().ok()?.map.get(key).cloned()
+    }
+
+    fn put(&self, key: LastGoodKey, html: &str) {
+        self.put_capped(key, html, LAST_GOOD_BYTES);
+    }
+
+    fn put_capped(&self, key: LastGoodKey, html: &str, cap: usize) {
+        if html.len() > cap {
+            return;
+        }
+        let Ok(mut g) = self.inner.lock() else { return };
+        if let Some(old) = g.map.remove(&key) {
+            g.bytes -= old.len();
+        }
+        if g.bytes + html.len() > cap {
+            g.map.clear();
+            g.bytes = 0;
+        }
+        g.bytes += html.len();
+        g.map.insert(key, html.to_owned());
+    }
+
+    /// Drops every entry of one plugin (its sections were dropped).
+    pub fn forget_plugin(&self, plugin_id: i64) {
+        if let Ok(mut g) = self.inner.lock() {
+            let mut freed = 0;
+            g.map.retain(|k, v| {
+                let keep = k.0 != plugin_id;
+                if !keep {
+                    freed += v.len();
+                }
+                keep
+            });
+            g.bytes -= freed;
+        }
+    }
 }
 
 impl PluginSection {
@@ -120,6 +185,7 @@ impl PluginSection {
             host: Arc::clone(&state.plugin_host),
             broker: Arc::clone(&state.broker),
             pool: state.pool.clone(),
+            last_good: state.plugin_surface.last_good(),
         })
     }
 }
@@ -219,12 +285,19 @@ impl DynamicBlock for PluginSection {
                     payload["context"] = context;
                 }
             }
+            let cache_key: LastGoodKey = (
+                self.decl.plugin_id,
+                self.decl.kind.clone(),
+                ctx.post_id.map(|p| p.to_string()).unwrap_or_default(),
+                ctx.editor,
+                payload["settings"].to_string(),
+            );
             let payload = payload.to_string();
 
             let env = HostEnv::background(Arc::clone(&self.broker), self.pool.clone());
             let reply = self
                 .host
-                .call_filter_at(
+                .call_filter_at_render(
                     self.decl.plugin_id,
                     crate::plugin_hooks::filters::RENDER_SECTION,
                     &payload,
@@ -234,27 +307,94 @@ impl DynamicBlock for PluginSection {
             // An unchanged payload is the contract's way of saying "not
             // mine"; empty is a render that chose to show nothing; a trap
             // or an old binary reads the same. All of them degrade instead
-            // of erroring — one broken section must not take the page down.
-            let html = match reply {
-                V2Outcome::Ok(html) if html != payload && !html.trim().is_empty() => html,
-                V2Outcome::Ok(_) | V2Outcome::Unsupported | V2Outcome::Failed(_) => {
-                    return Ok(BlockPayload::Html(format!(
-                        "<!-- vyasa: unresolved plugin section {} -->",
-                        vyasa_themes::renderer::esc(&self.decl.kind)
-                    )));
-                }
-            };
-            // Same widened allowlist plugin blocks pass through, wrapped so
-            // the theme's custom properties cascade into the markup. The
-            // wrapper attribute is `data-plugin`, not `data-section` —
-            // that name belongs to section *ids* and the studio's canvas
-            // resolves clicks by it.
-            Ok(BlockPayload::Html(format!(
-                "<div class=\"vy-plugin-section\" data-plugin=\"{}\">{}</div>",
-                vyasa_themes::renderer::esc(&self.decl.kind),
-                vyasa_themes::renderer::sanitize_plugin_html(&html)
+            // of erroring: one broken section must not take the page down.
+            Ok(BlockPayload::Html(settle(
+                &self.last_good,
+                cache_key,
+                &self.decl.kind,
+                self.decl.plugin_id,
+                &payload,
+                reply,
             )))
         })
+    }
+}
+
+/// True at most once a minute for each plugin and section kind, so a section that always fails logs once a minute,
+/// not once per page view.
+fn first_failure_this_minute(plugin_id: i64, kind: &str) -> bool {
+    static LAST: std::sync::Mutex<
+        Option<std::collections::HashMap<(i64, String), std::time::Instant>>,
+    > = std::sync::Mutex::new(None);
+    let mut guard = LAST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let all = guard.get_or_insert_with(std::collections::HashMap::new);
+    let now = std::time::Instant::now();
+    all.retain(|_, at| now.duration_since(*at) < std::time::Duration::from_secs(60));
+    let key = (plugin_id, kind.to_string());
+    if all.contains_key(&key) {
+        return false;
+    }
+    all.insert(key, now);
+    true
+}
+
+/// Turns a render reply into the section's HTML. A good reply is stored as
+/// the last good copy; a failed one (a trap or a timeout) is logged at most
+/// once a minute and serves the stored copy when there is one, else the
+/// unresolved comment. An empty (or blank) reply is a render that chose to
+/// show nothing, such as a table of contents for a page without headings:
+/// it renders as nothing at all, and is stored as the last good copy (empty),
+/// so a later failure of the same key shows nothing too, not older HTML. An
+/// echo and an old binary give the unresolved comment; neither touches the
+/// store.
+fn settle(
+    store: &LastGood,
+    key: LastGoodKey,
+    kind: &str,
+    plugin_id: i64,
+    payload: &str,
+    reply: V2Outcome<String>,
+) -> String {
+    // Same widened allowlist plugin blocks pass through, wrapped so the
+    // theme's custom properties cascade into the markup. The wrapper
+    // attribute is `data-plugin`, not `data-section`: that name belongs to
+    // section *ids* and the studio's canvas resolves clicks by it.
+    let wrap = |html: &str| {
+        format!(
+            "<div class=\"vy-plugin-section\" data-plugin=\"{}\">{}</div>",
+            vyasa_themes::renderer::esc(kind),
+            vyasa_themes::renderer::sanitize_plugin_html(html)
+        )
+    };
+    let unresolved = || {
+        format!(
+            "<!-- vyasa: unresolved plugin section {} -->",
+            vyasa_themes::renderer::esc(kind)
+        )
+    };
+    match reply {
+        V2Outcome::Ok(html) if html.trim().is_empty() => {
+            store.put(key, "");
+            String::new()
+        }
+        V2Outcome::Ok(html) if html != payload => {
+            let out = wrap(&html);
+            store.put(key, &html);
+            out
+        }
+        V2Outcome::Failed(reason) => {
+            if first_failure_this_minute(plugin_id, kind) {
+                tracing::warn!(plugin_id, kind, "plugin section render failed: {reason}");
+            }
+            match store.get(&key) {
+                Some(h) if h.is_empty() => String::new(),
+                Some(h) => wrap(&h),
+                None => unresolved(),
+            }
+        }
+        V2Outcome::Ok(_) | V2Outcome::Unsupported => unresolved(),
     }
 }
 
@@ -329,6 +469,115 @@ pub async fn registry_with_plugins(state: &AppState) -> DynBlockRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failing_section_logs_once_a_minute() {
+        assert!(first_failure_this_minute(-7, "t/once"));
+        assert!(!first_failure_this_minute(-7, "t/once"));
+        assert!(first_failure_this_minute(-7, "t/other"), "per kind");
+        assert!(first_failure_this_minute(-8, "t/once"), "per plugin");
+    }
+
+    fn key(plugin: i64, editor: bool) -> LastGoodKey {
+        (
+            plugin,
+            "docs/sidebar".into(),
+            "7".into(),
+            editor,
+            "{}".into(),
+        )
+    }
+
+    fn run(store: &LastGood, reply: V2Outcome<String>) -> String {
+        settle(store, key(1, false), "hero", 1, "{}", reply)
+    }
+
+    #[test]
+    fn a_good_reply_is_wrapped_and_stored() {
+        let s = LastGood::default();
+        let out = run(&s, V2Outcome::Ok("<p>hi</p>".into()));
+        assert!(out.contains("vy-plugin-section") && out.contains("<p>hi</p>"));
+        assert_eq!(s.get(&key(1, false)).as_deref(), Some("<p>hi</p>"));
+    }
+
+    #[test]
+    fn a_failure_serves_the_stored_copy_wrapped() {
+        let s = LastGood::default();
+        s.put(key(1, false), "<p>old</p><script>x</script>");
+        let out = run(&s, V2Outcome::Failed("trap".into()));
+        assert!(out.contains("vy-plugin-section") && out.contains("<p>old</p>"));
+        assert!(!out.contains("<script"));
+    }
+
+    #[test]
+    fn a_failure_with_nothing_stored_is_the_comment() {
+        let s = LastGood::default();
+        let out = run(&s, V2Outcome::Failed("trap".into()));
+        assert_eq!(out, "<!-- vyasa: unresolved plugin section hero -->");
+    }
+
+    #[test]
+    fn echo_and_unsupported_leave_the_store_alone_and_blank_replaces_it() {
+        let s = LastGood::default();
+        s.put(key(1, false), "<p>old</p>");
+        for reply in [V2Outcome::Ok("{}".into()), V2Outcome::Unsupported] {
+            let out = run(&s, reply);
+            assert!(out.starts_with("<!-- vyasa: unresolved"));
+            assert_eq!(s.get(&key(1, false)).as_deref(), Some("<p>old</p>"));
+        }
+        // A blank reply is a render that chose to show nothing: no comment,
+        // and it is the last good copy now, so a later failure shows nothing
+        // rather than the older HTML.
+        for blank in ["", " \n"] {
+            s.put(key(1, false), "<p>old</p>");
+            assert_eq!(run(&s, V2Outcome::Ok(blank.into())), "");
+            assert_eq!(s.get(&key(1, false)).as_deref(), Some(""));
+            assert_eq!(run(&s, V2Outcome::Failed("trap".into())), "");
+        }
+        let empty = LastGood::default();
+        run(&empty, V2Outcome::Ok("{}".into()));
+        assert!(empty.get(&key(1, false)).is_none());
+    }
+
+    #[test]
+    fn an_empty_store_has_nothing_to_serve() {
+        assert!(LastGood::default().get(&key(1, false)).is_none());
+    }
+
+    #[test]
+    fn a_failed_render_reads_back_the_last_good_one_from_the_shared_store() {
+        // The registry is rebuilt per render; the store outlives it.
+        let shared = Arc::new(LastGood::default());
+        shared.put(key(1, false), "<nav>ok</nav>");
+        let again = Arc::clone(&shared);
+        assert_eq!(again.get(&key(1, false)).as_deref(), Some("<nav>ok</nav>"));
+    }
+
+    #[test]
+    fn a_studio_preview_is_never_served_to_the_public() {
+        let s = LastGood::default();
+        s.put(key(1, true), "<nav>draft</nav>");
+        assert!(s.get(&key(1, false)).is_none());
+        assert!(s.get(&key(1, true)).is_some());
+    }
+
+    #[test]
+    fn the_store_is_bounded_by_bytes_and_forgets_a_plugin() {
+        let s = LastGood::default();
+        s.put_capped(key(1, false), "aaaa", 10);
+        s.put_capped(key(2, false), "bbbbbb", 10);
+        s.put_capped(key(3, false), "cccccc", 10);
+        assert!(s.get(&key(1, false)).is_none(), "cleared past the cap");
+        assert!(s.get(&key(3, false)).is_some());
+        s.put_capped(key(9, false), &"x".repeat(11), 10);
+        assert!(
+            s.get(&key(9, false)).is_none(),
+            "one entry over the cap is not kept"
+        );
+        s.forget_plugin(3);
+        assert!(s.get(&key(3, false)).is_none());
+        assert_eq!(s.inner.lock().unwrap().bytes, 0);
+    }
 
     fn node(id: i64, parent: Option<i64>, title: &str) -> TreeNodeData {
         TreeNodeData {

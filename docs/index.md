@@ -11,8 +11,10 @@ plugins that run in a sandbox, and an official marketplace for both.
 - [Operations](OPERATIONS.md): configuration, backups, upgrades.
 - [Audience analytics](ANALYTICS.md): cookieless counting, what is and is not counted.
 - [Themes](THEMES.md) and [blocks](BLOCKS.md): how a site is designed and written.
+- [Forms](FORMS.md): fields, consent and confirming entries by email.
 - [Plugin API](plugin-api.md): what a plugin can do, and the limits it runs under.
 - [Documentation sites](DOCS-SITES.md): serving a folder of Markdown as a docs site, the way this one is served.
+- [Docs bundles](DOCS-BUNDLES.md): a product's docs at one version, built once in CI and served as-is.
 
 ## Reference
 

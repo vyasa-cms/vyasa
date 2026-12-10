@@ -38,18 +38,28 @@ fn single_keys_are_revision_bearing() {
     assert_eq!(k1, format!("t{THEME}:single:hello-world:r1"));
 }
 
+/// A key as the site stores it: the render path appends the request's
+/// origin and the plugin-surface epoch (`respond_cached` in vyasa-api).
+fn stored(key: &str) -> String {
+    format!("{key}|https://example.org|e0")
+}
+
 #[test]
-fn publish_event_purges_home_archive_feed_but_not_singles() {
+fn publish_event_purges_home_archive_feed_search_and_singles() {
     let cache = service();
     let entries = [
-        (keys::home(THEME), "h"),
-        (keys::archive(THEME, "category", "news", 1), "a"),
-        (keys::feed(THEME), "f"),
-        (keys::search(THEME, "news", 1), "q"),
-        (keys::single(THEME, "post", 7), "s"),
+        stored(&keys::home(THEME)),
+        // Page 2 of the home list and a home search (`/?page=2`, `/?s=`).
+        stored(&keys::home_page(THEME, 2, "")),
+        stored(&keys::home_page(THEME, 1, "news")),
+        stored(&keys::archive(THEME, "category", "news", 1)),
+        stored(&keys::feed(THEME)),
+        stored(&keys::search(THEME, "news", 1)),
+        // A page whose latest-posts or collection block lists entries.
+        stored(&keys::single(THEME, "blog", 7)),
     ];
-    for (k, v) in &entries {
-        cache.insert(k, CachedPage::new(*v));
+    for k in &entries {
+        cache.insert(k, CachedPage::new("stale"));
     }
 
     let purged = cache.apply_domain_event(
@@ -60,24 +70,20 @@ fn publish_event_purges_home_archive_feed_but_not_singles() {
         THEME,
     );
 
-    assert!(cache.get(&keys::home(THEME)).is_none());
-    assert!(
-        cache
-            .get(&keys::archive(THEME, "category", "news", 1))
-            .is_none(),
-        "archive prefix purged"
-    );
-    assert!(cache.get(&keys::feed(THEME)).is_none());
-    // A search result that did not include the new post is stale now.
-    assert!(
-        cache.get(&keys::search(THEME, "news", 1)).is_none(),
-        "search prefix purged"
-    );
-    assert!(
-        cache.get(&keys::single(THEME, "post", 7)).is_some(),
-        "singles survive publish"
-    );
-    assert_eq!(purged.len(), 4);
+    // A list that did not include the new post is stale now, whichever page
+    // shows it: the home list (every page), an archive, a search, or a
+    // single page made of a latest-posts block (a /blog page, which kept
+    // its old list until the TTL ran out).
+    for k in &entries {
+        assert!(cache.get(k).is_none(), "{k} purged on publish");
+    }
+    assert_eq!(purged.len(), 5);
+}
+
+#[test]
+fn home_page_keys_start_with_the_home_key() {
+    assert_eq!(keys::home_page(THEME, 2, ""), format!("t{THEME}:home:2:"));
+    assert!(keys::home_page(THEME, 1, "news").starts_with(&keys::home(THEME)));
 }
 
 #[test]
