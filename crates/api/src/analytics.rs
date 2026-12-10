@@ -547,7 +547,10 @@ mod tests {
             super::search_term("/search", "s=release+2026-12-10"),
             Some("release 2026-12-10".to_owned())
         );
-        assert_eq!(super::stored_path("/2026/12/10/post-42"), "/2026/12/10/post-42");
+        assert_eq!(
+            super::stored_path("/2026/12/10/post-42"),
+            "/2026/12/10/post-42"
+        );
         assert_eq!(
             super::search_term("/search", "s=vyasa+0.4.7"),
             Some("vyasa 0.4.7".to_owned())
