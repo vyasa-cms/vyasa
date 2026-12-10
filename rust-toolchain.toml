@@ -1,5 +1,6 @@
 # Pinned so local builds, CI and the Docker image use one compiler and one
-# set of lints. Bump it here, in the Dockerfile (rust:X.Y-slim) and in the
+# set of lints. Bump it here, in the Dockerfile (rust:X.Y-slim-bookworm and
+# its @sha256 digest together: the build pulls by digest and ignores the tag) and in the
 # workflows' dtolnay/rust-toolchain@X.Y in the same pull request.
 [toolchain]
 channel = "1.99"

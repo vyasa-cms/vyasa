@@ -7,8 +7,11 @@
 #
 # Base images are pinned by digest (the multi-arch index) so a rebuild of the
 # same commit uses the same bytes. Dependabot (.github/dependabot.yml, docker)
-# moves the digests after a 7-day cooldown; the rust tag follows
-# rust-toolchain.toml and is bumped by hand with it.
+# moves the digests after a 7-day cooldown. The rust tag follows
+# rust-toolchain.toml and is bumped by hand with it, tag and digest together:
+# Docker pulls by digest and ignores the tag, so a new tag with the old digest
+# still builds with the old compiler. Take the new digest from
+# `docker buildx imagetools inspect rust:X.Y-slim-bookworm`.
 
 # Bookworm, like the runtime stage: a newer glibc in the builder can leave
 # the binary needing symbols the runtime does not have.
