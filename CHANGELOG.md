@@ -8,11 +8,14 @@ follows [semantic versioning](https://semver.org) as described in
 ## [Unreleased]
 
 ### Security
+- WordPress importer: an imported account now gets a random 256-bit password from the operating system's generator. Builds made from source with the `importer` feature before this release gave imported accounts guessable passwords: if you imported a WordPress site with one, reset the passwords of the imported accounts (or ask their owners to use the password reset).
+- WordPress importer: `--media-url` must be https, and a fetched file over the media upload limit is refused instead of being read into memory whole.
 - The Docker image's base images (rust, node, debian) are pinned by digest; Dependabot moves the digests after a 7-day cooldown.
 - serde_json 1.0.157 (RUSTSEC-2026-0649, RUSTSEC-2026-0650, RUSTSEC-2026-0659) in the host, the docs plugin, the plugin SDK template and the examples.
 - lettre 0.11.26 (RUSTSEC-2026-0665, RUSTSEC-2026-0666, RUSTSEC-2026-0667, RUSTSEC-2026-0668, RUSTSEC-2026-0669) for the mail jobs: SMTP command and header injection through line breaks, a path traversal in the file transport, a quadratic line-ending conversion and predictable MIME boundaries on wasm32.
 
 ### Added
+- Release binaries and the Docker image carry `vyasa import wp` (WordPress) and `vyasa import json` (Vyasa archive); both were left out of release builds before. The WordPress importer reads a Postgres copy of the WordPress database (pgloader's defaults): it keeps publication and comment dates, attaches categories and tags, keeps reply threads and fetches attachments by their upload path. New docs page: [Importing content](docs/IMPORT.md).
 - Forms can hold each entry until its sender confirms by email (double opt-in). A held entry stays out of the
   inbox, the CSV and the unread counts. The confirmation mail's links (`/form/confirm`, `/form/delete`) open a page
   with a button, so a mail scanner that fetches them changes nothing; one confirms the entry and one deletes it. One

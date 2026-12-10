@@ -7,48 +7,53 @@
 //! PHASE-29.md).
 
 use vyasa_common::AppError;
+use vyasa_core::media::MAX_BYTES;
 
-/// Downloads `url` and stores it as media owned by `owner_id`.
+/// Refuses a media base URL that is not https: attachments are fetched
+/// from it and stored as this site's media.
 ///
 /// # Errors
-/// Returns [`AppError::Validation`] for non-https URLs and network/IO
-/// failures surface as [`AppError::Internal`].
-#[allow(dead_code)] // single-item helper used by tests
-pub async fn download(
-    service: &vyasa_core::media::MediaService,
-    owner_id: i64,
-    file_name: &str,
-    url: &str,
-) -> Result<i64, AppError> {
-    if !url.starts_with("https://") {
+/// Returns [`AppError::Validation`] for any other scheme.
+pub fn check_media_url(url: &str) -> Result<(), AppError> {
+    if url.starts_with("https://") {
+        Ok(())
+    } else {
+        Err(AppError::validation(format!(
+            "--media-url must start with https://: {url}"
+        )))
+    }
+}
+
+/// Reads at most [`MAX_BYTES`] from `reader`; a longer body is refused
+/// without being held in memory.
+fn read_capped(reader: impl std::io::Read, url: &str) -> Result<Vec<u8>, AppError> {
+    use std::io::Read as _;
+    let mut buf = Vec::new();
+    let limit = u64::try_from(MAX_BYTES)
+        .unwrap_or(u64::MAX)
+        .saturating_add(1);
+    if reader.take(limit).read_to_end(&mut buf).is_err() {
+        return Err(AppError::internal_msg(format!("media read {url}")));
+    }
+    if buf.len() > MAX_BYTES {
         return Err(AppError::validation(format!(
-            "media url must be https: {url}"
+            "media {url} is larger than the {} MB upload limit",
+            MAX_BYTES / (1024 * 1024)
         )));
     }
-    let bytes = fetch(url).await?;
-    let row = service
-        .upload(owner_id, file_name, bytes, None, None)
-        .await?;
-    Ok(row.id)
+    Ok(buf)
 }
 
 async fn fetch(url: &str) -> Result<Vec<u8>, AppError> {
+    check_media_url(url)?;
     // Blocking IO inside spawn_blocking keeps the async surface honest.
     let url = url.to_owned();
     tokio::task::spawn_blocking(move || {
-        let resp = ureq::get(&url)
+        match ureq::get(&url)
             .timeout(std::time::Duration::from_secs(60))
-            .call();
-        match resp {
-            Ok(r) => {
-                use std::io::Read as _;
-                let mut buf = Vec::new();
-                let mut reader = r.into_reader();
-                if reader.read_to_end(&mut buf).is_err() {
-                    return Err(AppError::internal_msg(format!("media read {url}")));
-                }
-                Ok(buf)
-            }
+            .call()
+        {
+            Ok(r) => read_capped(r.into_reader(), &url),
             Err(e) => Err(AppError::internal_msg(format!("media fetch {url}: {e}"))),
         }
     })
@@ -85,12 +90,34 @@ pub async fn download_many(
                     Err(e) => out.push((name, Err(e.to_string()))),
                 }
             }
-            Ok((name, url, Err(e))) => {
-                let _ = url;
-                out.push((name, Err(e.to_string())));
-            }
+            Ok((name, _url, Err(e))) => out.push((name, Err(e.to_string()))),
             Err(e) => out.push((String::new(), Err(format!("join: {e}")))),
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{check_media_url, read_capped, MAX_BYTES};
+
+    #[test]
+    fn only_https_media_urls_are_accepted() {
+        assert!(check_media_url("https://old.example.com/wp-content/uploads").is_ok());
+        assert!(check_media_url("http://old.example.com/wp-content/uploads").is_err());
+        assert!(check_media_url("file:///etc/passwd").is_err());
+    }
+
+    #[test]
+    fn a_body_over_the_upload_limit_is_refused() {
+        let at_limit = vec![0u8; MAX_BYTES];
+        assert_eq!(
+            read_capped(at_limit.as_slice(), "u")
+                .expect("at limit")
+                .len(),
+            MAX_BYTES
+        );
+        let over = vec![0u8; MAX_BYTES + 1];
+        assert!(read_capped(over.as_slice(), "u").is_err());
+    }
 }

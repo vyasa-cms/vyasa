@@ -65,7 +65,7 @@ cat > "$T/vyasa-with" <<'SH'
 #!/bin/sh
 case "$*" in
   *--help*) echo "Usage: vyasa import wp [OPTIONS] --database-url <DATABASE_URL>" ;;
-  *) echo "vyasa import: connection refused" >&2; exit 1 ;;
+  *) echo "vyasa import wp: database error: wp source connect: connection refused" >&2; exit 1 ;;
 esac
 SH
 cat > "$T/vyasa-without" <<'SH'
@@ -75,7 +75,17 @@ case "$*" in
   *) echo 'vyasa: built without the `importer` feature' >&2; exit 1 ;;
 esac
 SH
-chmod +x "$T/vyasa-with" "$T/vyasa-without"
+# Fails before the command runs (as a bad configuration does): no proof
+# that the importer is there.
+cat > "$T/vyasa-config-error" <<'SH'
+#!/bin/sh
+case "$*" in
+  *--help*) echo "Usage: vyasa import wp [OPTIONS] --database-url <DATABASE_URL>" ;;
+  *) echo "vyasa: configuration error: VYASA_SECRET_KEY is not set" >&2; exit 1 ;;
+esac
+SH
+chmod +x "$T/vyasa-with" "$T/vyasa-without" "$T/vyasa-config-error"
 "$ROOT/scripts/check-importer.sh" "$T/vyasa-with" >/dev/null || fail "build with the importer refused"
 if "$ROOT/scripts/check-importer.sh" "$T/vyasa-without" >/dev/null 2>&1; then fail "build without the importer accepted"; fi
+if "$ROOT/scripts/check-importer.sh" "$T/vyasa-config-error" >/dev/null 2>&1; then fail "a configuration error accepted"; fi
 echo "check-importer: ok"

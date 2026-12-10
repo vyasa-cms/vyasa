@@ -1,7 +1,14 @@
-//! Postgres-backed WordPress source (schema imported via e.g. pgloader).
+//! Postgres-backed WordPress source: a copy of the WordPress MySQL database
+//! loaded into Postgres with pgloader's defaults (table prefix `wp_`,
+//! identifiers lower-cased, `bigint unsigned` ids as `numeric`, zero dates
+//! as NULL).
 //!
-//! Opens its own connection pool with a read-only session; nothing in this
-//! module ever writes to the source.
+//! Every query names its columns unquoted (so `ID` reads pgloader's `id`),
+//! casts ids to `bigint` and aliases each column to the name its row mapper
+//! reads. Opens its own connection pool with a read-only UTC session;
+//! nothing in this module ever writes to the source.
+
+use std::collections::HashMap;
 
 use vyasa_common::AppError;
 
@@ -30,7 +37,12 @@ impl PgWpSource {
             .after_connect(|conn, _meta| {
                 Box::pin(async move {
                     sqlx::query("SET default_transaction_read_only = on")
-                        .execute(conn)
+                        .execute(&mut *conn)
+                        .await?;
+                    // `*_gmt` columns are UTC wall times; read them as such
+                    // whether the copy holds them as timestamp or timestamptz.
+                    sqlx::query("SET TIME ZONE 'UTC'")
+                        .execute(&mut *conn)
                         .await?;
                     Ok(())
                 })
@@ -41,7 +53,7 @@ impl PgWpSource {
         Ok(Self { pool })
     }
 
-    async fn scalar_rows<T>(&self, sql: &'static str) -> Result<Vec<T>, AppError>
+    async fn rows<T>(&self, sql: &'static str) -> Result<Vec<T>, AppError>
     where
         T: for<'r> sqlx::FromRow<'r, sqlx::postgres::PgRow> + Send + Unpin,
     {
@@ -52,6 +64,9 @@ impl PgWpSource {
     }
 }
 
+type Utc = chrono::DateTime<chrono::Utc>;
+
+#[derive(sqlx::FromRow)]
 struct WpUserRow {
     id: i64,
     login: String,
@@ -59,105 +74,95 @@ struct WpUserRow {
     display_name: String,
 }
 
-impl<'r> sqlx::FromRow<'r, sqlx::postgres::PgRow> for WpUserRow {
-    fn from_row(row: &'r sqlx::postgres::PgRow) -> Result<Self, sqlx::Error> {
-        use sqlx::Row;
-        let raw_id: i64 = row.try_get("ID")?;
-        let id = i64::try_from(raw_id.unsigned_abs()).unwrap_or(raw_id);
-        Ok(Self {
-            id,
-            login: row.try_get("user_login")?,
-            email: row.try_get("user_email")?,
-            display_name: row.try_get("display_name")?,
-        })
-    }
-}
-
+#[derive(sqlx::FromRow)]
 struct WpTermRow {
-    term_id: i64,
+    id: i64,
     taxonomy: String,
     name: String,
     slug: String,
 }
 
-impl<'r> sqlx::FromRow<'r, sqlx::postgres::PgRow> for WpTermRow {
-    fn from_row(row: &'r sqlx::postgres::PgRow) -> Result<Self, sqlx::Error> {
-        use sqlx::Row;
-        Ok(Self {
-            term_id: row.try_get("term_id")?,
-            taxonomy: row.try_get("taxonomy")?,
-            name: row.try_get("name")?,
-            slug: row.try_get("slug")?,
-        })
-    }
-}
-
-struct WpPostRaw {
+#[derive(sqlx::FromRow)]
+struct WpPostRow {
     id: i64,
     post_type: String,
-    post_status: String,
-    post_name: String,
-    post_title: String,
-    post_content: String,
-    post_excerpt: String,
-    post_author: i64,
+    status: String,
+    slug: Option<String>,
+    title: Option<String>,
+    content: Option<String>,
+    excerpt: Option<String>,
+    author_id: i64,
+    published_at: Option<Utc>,
 }
 
-impl<'r> sqlx::FromRow<'r, sqlx::postgres::PgRow> for WpPostRaw {
-    fn from_row(row: &'r sqlx::postgres::PgRow) -> Result<Self, sqlx::Error> {
-        use sqlx::Row;
-        Ok(Self {
-            id: row.try_get("ID")?,
-            post_type: row.try_get("post_type")?,
-            post_status: row.try_get("post_status")?,
-            post_name: row
-                .try_get::<Option<String>, _>("post_name")?
-                .unwrap_or_default(),
-            post_title: row
-                .try_get::<Option<String>, _>("post_title")?
-                .unwrap_or_default(),
-            post_content: row.try_get("post_content")?,
-            post_excerpt: row
-                .try_get::<Option<String>, _>("post_excerpt")?
-                .unwrap_or_default(),
-            post_author: row.try_get("post_author")?,
-        })
-    }
+#[derive(sqlx::FromRow)]
+struct WpRelationRow {
+    post_id: i64,
+    term_id: i64,
 }
 
-#[allow(clippy::struct_field_names)] // the wp_comments column names
-struct WpCommentRaw {
-    comment_id: i64,
-    comment_post_id: i64,
-    comment_parent: i64,
-    comment_author: String,
-    comment_author_email: String,
-    comment_content: String,
+#[derive(sqlx::FromRow)]
+struct WpCommentRow {
+    id: i64,
+    post_id: i64,
+    parent_id: i64,
+    author_name: Option<String>,
+    author_email: Option<String>,
+    content: Option<String>,
+    created_at: Option<Utc>,
 }
 
-impl<'r> sqlx::FromRow<'r, sqlx::postgres::PgRow> for WpCommentRaw {
-    fn from_row(row: &'r sqlx::postgres::PgRow) -> Result<Self, sqlx::Error> {
-        use sqlx::Row;
-        Ok(Self {
-            comment_id: row.try_get("comment_ID")?,
-            comment_post_id: row.try_get("comment_post_ID")?,
-            comment_parent: row.try_get("comment_parent")?,
-            comment_author: row.try_get("comment_author")?,
-            comment_author_email: row
-                .try_get::<Option<String>, _>("comment_author_email")?
-                .unwrap_or_default(),
-            comment_content: row.try_get("comment_content")?,
-        })
-    }
+#[derive(sqlx::FromRow)]
+struct WpAttachmentRow {
+    id: i64,
+    path: Option<String>,
 }
+
+const USERS_SQL: &str = "SELECT ID::bigint AS id, user_login AS login, user_email AS email, \
+                display_name AS display_name
+         FROM wp_users ORDER BY ID";
+
+const POSTS_SQL: &str = "SELECT ID::bigint AS id, post_type AS post_type, post_status AS status, \
+                post_name AS slug, post_title AS title, post_content AS content, \
+                post_excerpt AS excerpt, post_author::bigint AS author_id, \
+                (post_date_gmt::timestamp AT TIME ZONE 'UTC') AS published_at
+         FROM wp_posts
+         WHERE post_type IN ('post', 'page')
+           AND post_status NOT IN ('trash', 'auto-draft', 'inherit')
+         ORDER BY ID";
+
+const RELATIONS_SQL: &str = "SELECT r.object_id::bigint AS post_id, \
+                r.term_taxonomy_id::bigint AS term_id
+         FROM wp_term_relationships r
+         JOIN wp_term_taxonomy tt ON tt.term_taxonomy_id = r.term_taxonomy_id
+         WHERE tt.taxonomy IN ('category', 'post_tag')
+         ORDER BY r.object_id, r.term_order, r.term_taxonomy_id";
+
+const TERMS_SQL: &str = "SELECT tt.term_taxonomy_id::bigint AS id, tt.taxonomy AS taxonomy, \
+                t.name AS name, t.slug AS slug
+         FROM wp_terms t JOIN wp_term_taxonomy tt ON tt.term_id = t.term_id
+         WHERE tt.taxonomy IN ('category', 'post_tag')
+         ORDER BY tt.term_taxonomy_id";
+
+// Only approved comments: Vyasa imports every comment as approved, so a
+// pending one ('0') would be published by the import.
+const COMMENTS_SQL: &str = "SELECT comment_ID::bigint AS id, comment_post_ID::bigint AS post_id, \
+                comment_parent::bigint AS parent_id, comment_author AS author_name, \
+                comment_author_email AS author_email, comment_content AS content, \
+                (comment_date_gmt::timestamp AT TIME ZONE 'UTC') AS created_at
+         FROM wp_comments
+         WHERE comment_approved = '1'
+         ORDER BY comment_ID";
+
+const ATTACHMENTS_SQL: &str = "SELECT p.ID::bigint AS id, pm.meta_value AS path
+         FROM wp_posts p
+         JOIN wp_postmeta pm ON pm.post_id = p.ID AND pm.meta_key = '_wp_attached_file'
+         WHERE p.post_type = 'attachment' AND p.post_status <> 'trash'
+         ORDER BY p.ID";
 
 impl WpSource for PgWpSource {
     async fn users(&self) -> Result<Vec<WpUser>, AppError> {
-        let rows = self
-            .scalar_rows::<WpUserRow>(
-                "SELECT ID, user_login, user_email, display_name FROM wp_users ORDER BY ID",
-            )
-            .await?;
+        let rows = self.rows::<WpUserRow>(USERS_SQL).await?;
         Ok(rows
             .into_iter()
             .map(|r| WpUser {
@@ -170,54 +175,41 @@ impl WpSource for PgWpSource {
     }
 
     async fn posts(&self) -> Result<Vec<WpPost>, AppError> {
-        let rows = self
-            .scalar_rows::<WpPostRaw>(
-                "SELECT ID, post_type, post_status, post_name, post_title, post_content, \
-                        post_excerpt, post_author
-                 FROM wp_posts
-                 WHERE post_type IN ('post', 'page')
-                   AND post_status NOT IN ('trash', 'auto-draft', 'inherit')
-                 ORDER BY ID",
-            )
-            .await?;
+        let rows = self.rows::<WpPostRow>(POSTS_SQL).await?;
+        let mut terms: HashMap<i64, Vec<i64>> = HashMap::new();
+        for rel in self.rows::<WpRelationRow>(RELATIONS_SQL).await? {
+            terms.entry(rel.post_id).or_default().push(rel.term_id);
+        }
         Ok(rows
             .into_iter()
             .map(|r| WpPost {
                 id: r.id,
                 post_type: r.post_type,
-                status: r.post_status,
-                slug: if r.post_name.is_empty() {
-                    format!("wp-{}", r.id)
-                } else {
-                    r.post_name
-                },
-                title: if r.post_title.is_empty() {
-                    format!("Untitled {}", r.id)
-                } else {
-                    r.post_title
-                },
-                content_html: r.post_content,
-                excerpt: r.post_excerpt,
-                author_id: r.post_author,
+                status: r.status,
+                slug: r
+                    .slug
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| format!("wp-{}", r.id)),
+                title: r
+                    .title
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| format!("Untitled {}", r.id)),
+                content_html: r.content.unwrap_or_default(),
+                excerpt: r.excerpt.unwrap_or_default(),
+                author_id: r.author_id,
                 meta: Vec::new(),
-                term_ids: Vec::new(),
+                term_ids: terms.remove(&r.id).unwrap_or_default(),
+                published_at: r.published_at,
             })
             .collect())
     }
 
     async fn terms(&self) -> Result<Vec<WpTerm>, AppError> {
-        let rows = self
-            .scalar_rows::<WpTermRow>(
-                "SELECT t.term_id, tt.taxonomy, t.name, t.slug
-                 FROM wp_terms t JOIN wp_term_taxonomy tt ON tt.term_id = t.term_id
-                 WHERE tt.taxonomy IN ('category', 'post_tag')
-                 ORDER BY t.term_id",
-            )
-            .await?;
+        let rows = self.rows::<WpTermRow>(TERMS_SQL).await?;
         Ok(rows
             .into_iter()
             .map(|r| WpTerm {
-                id: r.term_id,
+                id: r.id,
                 taxonomy: r.taxonomy,
                 name: r.name,
                 slug: r.slug,
@@ -226,50 +218,29 @@ impl WpSource for PgWpSource {
     }
 
     async fn comments(&self) -> Result<Vec<WpComment>, AppError> {
-        let rows = self
-            .scalar_rows::<WpCommentRaw>(
-                "SELECT comment_ID, comment_post_ID, comment_parent, comment_author, \
-                        comment_author_email, comment_content
-                 FROM wp_comments
-                 WHERE comment_approved NOT IN ('spam', 'trash')
-                 ORDER BY comment_ID",
-            )
-            .await?;
+        let rows = self.rows::<WpCommentRow>(COMMENTS_SQL).await?;
         Ok(rows
             .into_iter()
             .map(|r| WpComment {
-                id: r.comment_id,
-                post_id: r.comment_post_id,
-                parent_id: (r.comment_parent > 0).then_some(r.comment_parent),
-                author_name: r.comment_author,
-                author_email: r.comment_author_email,
-                content_html: r.comment_content,
+                id: r.id,
+                post_id: r.post_id,
+                parent_id: (r.parent_id > 0).then_some(r.parent_id),
+                author_name: r.author_name.unwrap_or_default(),
+                author_email: r.author_email.unwrap_or_default(),
+                content_html: r.content.unwrap_or_default(),
+                created_at: r.created_at,
             })
             .collect())
     }
 
     async fn attachments(&self) -> Result<Vec<(i64, String, String)>, AppError> {
-        self.attachment_rows().await
-    }
-}
-
-impl PgWpSource {
-    async fn attachment_rows(&self) -> Result<Vec<(i64, String, String)>, AppError> {
-        let rows: Vec<(i64, Option<String>, Option<String>)> = sqlx::query_as(
-            "SELECT p.ID, pm.meta_value, p.post_title
-             FROM wp_posts p
-             JOIN wp_postmeta pm ON pm.post_id = p.ID AND pm.meta_key = '_wp_attached_file'
-             WHERE p.post_type = 'attachment' AND p.post_status != 'trash'",
-        )
-        .fetch_all(&self.pool)
-        .await
-        .map_err(|e| AppError::db(format!("wp attachments query failed: {e}")))?;
+        let rows = self.rows::<WpAttachmentRow>(ATTACHMENTS_SQL).await?;
         Ok(rows
             .into_iter()
-            .filter_map(|(id, path, title)| {
-                let path = path?;
+            .filter_map(|r| {
+                let path = r.path.filter(|p| !p.is_empty())?;
                 let name = path.rsplit('/').next().unwrap_or("file").to_owned();
-                Some((id, name, title.filter(|t| !t.is_empty()).unwrap_or(path)))
+                Some((r.id, name, path))
             })
             .collect())
     }
