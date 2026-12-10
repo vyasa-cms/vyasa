@@ -21,6 +21,7 @@ follows [semantic versioning](https://semver.org) as described in
   entries and an admin link, never the answers. A `consent` field kind (required, stored with its time under
   `<key>_consent_at`, optional privacy link), `?held=true` on the submissions listing, and a forms docs page. Every
   form's email fields now refuse lists and angle brackets, newsletter sign-up included.
+- `POST /form` answers JSON to a request that sends `Accept: application/json`: `{ok, message, field_errors}` with 200, 422 for a wrong or missing answer (`field_errors` maps the input's `name` to its problem, so a script can show it beside the field), 413, 429 (the form rate limit, with `Retry-After`), 500 or 503 (newsletter not set up). A site theme's script can then send a form in place. Without that header the confirmation page is the no-JavaScript fallback, unchanged but for two texts: a defined form whose submission cannot be stored now says "Something went wrong on our side" instead of showing the database error, and a defined form's refusal of a wrong or missing answer no longer starts with `validation failed:` (the page reads "Topic is required — go back and try again.").
 
 ### Fixed
 - The sitemap lists a custom type's archive at the address that serves it, the type's URL base (`/docs` for a `doc` type whose base is `docs`), not its slug (`/doc`, which answered 404). A hierarchical type's archive, which redirects to its first page, and an archive whose address a page holds are left out. The archive page's canonical address and pagination links use the base too.
@@ -38,7 +39,6 @@ follows [semantic versioning](https://semver.org) as described in
 - Dependencies: `pin-project-lite` 0.2.19 and `sha2` 0.11.3 replace yanked releases.
 
 ### Added
-- `POST /form` answers JSON to a request that sends `Accept: application/json`: `{ok, message, field_errors}` with 200, 422 for a wrong or missing answer (`field_errors` maps the input's `name` to its problem, so a script can show it beside the field), 413, 429 (the form rate limit, with `Retry-After`), 500 or 503 (newsletter not set up). A site theme's script can then send a form in place. Without that header the confirmation page is the no-JavaScript fallback, unchanged but for two texts: a defined form whose submission cannot be stored now says "Something went wrong on our side" instead of showing the database error, and a defined form's refusal of a wrong or missing answer no longer starts with `validation failed:` (the page reads "Topic is required — go back and try again.").
 - Docs plugin 0.1.19: a "Maximum docs pages" setting (default 5,000, from 100 to 5,000) replaces the fixed 5,000-document cap of a sync. The refusal names the setting, and the sync status line in the plugin settings warns from 80% of the limit; `GET /api/v1/plugin/vyasa-docs/status` adds `documents`, `max_pages` and `near_limit`. The ceiling is both the host's docs sidebar limit (5,000 tree nodes) and the largest measured sync inside a quarter of the guest's 64 MiB (5,000 documents peak at about 12 MiB per run; 10,000 at about 24 MiB, past that margin).
 
 ### Fixed
