@@ -77,15 +77,16 @@ pub enum MediaOutcome {
     Failed(String),
 }
 
-/// Stores fetched bytes unless a media row already holds the same bytes,
-/// so running the import again does not store every file twice.
+/// Stores fetched bytes unless a media row already holds what they would
+/// be stored as (an SVG is compared in its sanitised form), so running the
+/// import again does not store every file twice.
 pub(crate) async fn store(
     service: &vyasa_core::media::MediaService,
     owner_id: i64,
     name: &str,
     bytes: Vec<u8>,
 ) -> MediaOutcome {
-    match service.duplicate_of(&bytes).await {
+    match service.duplicate_of_upload(name, &bytes).await {
         Ok(Some(row)) => return MediaOutcome::AlreadyThere(row.id),
         Ok(None) => {}
         Err(e) => return MediaOutcome::Failed(e.to_string()),

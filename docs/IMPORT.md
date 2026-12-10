@@ -41,7 +41,7 @@ read-only.
 |---|---|
 | Users | Accounts with the Author role, matched by email address. An address that already has a confirmed account here is that account; an unconfirmed account with the same address is not used, and its posts go to the administrator. |
 | Posts and pages (not revisions, attachments, trash or auto-drafts) | Posts and pages. Published ones keep WordPress's publication date (`post_date_gmt`); every other status becomes a draft. Content is converted to blocks; anything the converter cannot place is reported as a warning. A post with no slug gets `wp-<id>`. |
-| Categories and tags | Categories and tags, attached to the posts that carried them. A category or tag whose slug already exists here is not created again: the posts get the existing one, and the summary counts it as matched by slug. |
+| Categories and tags | Categories and tags, attached to the posts that carried them. A category or tag whose slug already exists here is not created again: the posts get the existing one, and the summary counts it as matched by slug (on every run, as such a term carries no pointer to WordPress, so the number is not "new this run"). |
 | Approved comments | Approved comments with their dates and threads (a reply stays under its parent). Pending, spam and trashed comments, pingbacks and trackbacks are left out, and so are comments on a post that is not imported (the summary counts those). |
 | Media (with `--media-url`) | Media items, fetched from `--media-url` joined with each attachment's `_wp_attached_file` path. |
 

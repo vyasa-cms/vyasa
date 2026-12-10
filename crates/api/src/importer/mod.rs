@@ -698,11 +698,26 @@ mod wp_import_tests {
             store(&service, 83_001, "doc.pdf", bytes).await,
             MediaOutcome::AlreadyThere(first)
         );
+        // An SVG is stored sanitised (no XML declaration, no comment), so
+        // its raw bytes never match the stored row; the check compares
+        // what would be stored.
+        let svg = b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!-- drawn in an editor -->\n\
+                    <svg xmlns=\"http://www.w3.org/2000/svg\" width=\"10\" height=\"10\">\
+                    <rect width=\"10\" height=\"10\" class=\"logo\"/></svg>"
+            .to_vec();
+        let MediaOutcome::Stored(logo) = store(&service, 83_001, "logo.svg", svg.clone()).await
+        else {
+            panic!("first svg store");
+        };
+        assert_eq!(
+            store(&service, 83_001, "logo.svg", svg).await,
+            MediaOutcome::AlreadyThere(logo)
+        );
         let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM media")
             .fetch_one(&pool)
             .await
             .expect("count");
-        assert_eq!(rows, 1);
+        assert_eq!(rows, 2);
         pool.close().await;
     }
 
