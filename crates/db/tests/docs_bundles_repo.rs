@@ -79,8 +79,27 @@ async fn activation_keeps_last_good_and_rollback_swaps_back() {
         ),
         "a rollback to a bundle that is no longer previous changes nothing"
     );
+    let at = repo.channels_version().await.unwrap();
+    // Two rollbacks that restore (b, a) still move the counter: a switch back at the old counter changes nothing.
+    repo.rollback_from("engine", "0-3", Some(&b), Some(&a))
+        .await
+        .unwrap();
+    repo.rollback_from("engine", "0-3", Some(&a), Some(&b))
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            repo.rollback_at("engine", "0-3", Some(&b), Some(&a), at)
+                .await,
+            Err(AppError::Conflict { .. })
+        ),
+        "the counter moved since it was read"
+    );
+    let (_, rows) = repo.channels_at_version().await.unwrap();
+    assert_eq!(rows[0].active_bundle.as_deref(), Some(b.as_str()));
+    let at = repo.channels_version().await.unwrap();
     assert_eq!(
-        repo.rollback_from("engine", "0-3", Some(&b), Some(&a))
+        repo.rollback_at("engine", "0-3", Some(&b), Some(&a), at)
             .await
             .unwrap(),
         Some((a.clone(), Some(b.clone())))

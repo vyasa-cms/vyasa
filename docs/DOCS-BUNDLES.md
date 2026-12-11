@@ -260,15 +260,16 @@ of the search corpus (its first document's title, else its headings, else its bo
 bundle and answer `200` (a page's body is not read, whatever its size), the search with at least one hit. When
 the probe fails, the channel goes back to the bundle it served before (recorded as `docs.rollback` with the
 problems), `vyasa_docs_probe_failures_total` counts it (alert `VyasaDocsProbeFailed`), and the route answers `409`
-with the problems found. The switch back happens only while the channel still serves the probed bundle, so it never
-undoes a later activation; a first activation has no bundle to go back to and keeps serving, with the same `409` and
+with the problems found. The switch back happens only while the channel still serves the probed bundle and no channel
+was written since the probe began (the channels' counter, checked under the channel's lock), so it never undoes a
+later activation or rollback; a first activation has no bundle to go back to and keeps serving, with the same `409` and
 alert. The switch back can also fail: the previous bundle is not cached on this node and its unpack fails or is
 already running, the channel was frozen meanwhile, or the database or disk errs. Then the failed bundle **stays
 active**, the route answers `409` saying "not switched back from <bundle>: <reason>", no `docs.rollback` is recorded,
 and the alert still fires. A later activation can also land between the probe's last read and the switch back: the
 switch back is then refused (it never moves a bundle it did not probe), the failure is still counted, and the later
 bundle stays active. So before a manual rollback (below), read the active bundle at `GET /api/v1/docs/status` and
-roll back only if it is still the bundle that failed: when a later bundle is active, the failed one is its previous
+roll back only if it is still the bundle that failed and the channel is not frozen: when a later bundle is active, the failed one is its previous
 bundle, and a rollback would put the failed bundle back. A frozen channel refuses rollback and activation alike (`409`); it stays on the
 failed bundle until it is unfrozen (there is no API for that yet: the `frozen` column of `docs_channels`). After a
 failed first activation there is nothing to roll back to (`409`): activate another checked bundle for the channel,

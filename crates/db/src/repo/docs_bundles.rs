@@ -429,6 +429,39 @@ impl DocsBundlesRepo {
         from: Option<&str>,
         to: Option<&str>,
     ) -> Result<Option<(String, Option<String>)>, AppError> {
+        self.swap_back(product, slug, from, to, None).await
+    }
+
+    /// [`Self::rollback_from`], and only while the channels' counter
+    /// (`docs_channels_version`) is still `version`: the post-activation
+    /// probe passes the counter it read when it began, so any switch since
+    /// then, of any channel and even two that restore the same pair, makes
+    /// the switch back a conflict. The counter row is locked in the same
+    /// transaction, so no channel write can land between the check and the
+    /// swap.
+    ///
+    /// # Errors
+    /// As [`Self::rollback_from`], and [`AppError::Conflict`] when the
+    /// counter moved (nothing changes).
+    pub async fn rollback_at(
+        &self,
+        product: &str,
+        slug: &str,
+        from: Option<&str>,
+        to: Option<&str>,
+        version: i64,
+    ) -> Result<Option<(String, Option<String>)>, AppError> {
+        self.swap_back(product, slug, from, to, Some(version)).await
+    }
+
+    async fn swap_back(
+        &self,
+        product: &str,
+        slug: &str,
+        from: Option<&str>,
+        to: Option<&str>,
+        version: Option<i64>,
+    ) -> Result<Option<(String, Option<String>)>, AppError> {
         let map = |e: sqlx::Error| AppError::db(format!("docs rollback failed: {e}"));
         let mut tx = self.pool.begin().await.map_err(map)?;
         let row: Option<(Option<String>, Option<String>, bool)> = sqlx::query_as(
@@ -450,6 +483,19 @@ impl DocsBundlesRepo {
             return Err(AppError::conflict(format!(
                 "docs channel {product}/{slug} is frozen"
             )));
+        }
+        if let Some(expected) = version {
+            // Locked after the channel row, the order every channel write takes (its trigger bumps this row).
+            let now: i64 =
+                sqlx::query_scalar("SELECT version FROM docs_channels_version FOR UPDATE")
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(map)?;
+            if now != expected {
+                return Err(AppError::conflict(format!(
+                    "docs channels changed since the probe of {product}/{slug} began"
+                )));
+            }
         }
         if let Some(from) = from {
             if active.as_deref() != Some(from) {

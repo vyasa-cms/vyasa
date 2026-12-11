@@ -186,7 +186,7 @@ where
     // Back to the previous bundle of the activation probed, and only that one. An activation with no previous bundle
     // (a channel's first) has nothing to go back to: whatever previous bundle the channel has later came from another
     // switch, which this probe must not undo.
-    let Ok((_, (_, Some(to)))) = &start else {
+    let Ok((version, (_, Some(to)))) = &start else {
         tracing::error!(channel = %channel, bundle_id = %bundle_id, problems = ?probe.problems,
             "docs post-activation probe failed; the channel had no previous bundle and still serves the bundle");
         return AfterProbe::Kept {
@@ -194,7 +194,19 @@ where
             reason: format!("docs channel {channel} had no previous bundle to go back to"),
         };
     };
-    let back = rollback_from(docs, storage, cdn, product, slug, Some(bundle_id), Some(to)).await;
+    // The switch back is also conditional on the counter read at the start, checked under the lock: a switch after the
+    // end read (two rollbacks that restore the pair included) makes it a conflict.
+    let back = rollback_from(
+        docs,
+        storage,
+        cdn,
+        product,
+        slug,
+        Some(bundle_id),
+        Some(to),
+        Some(*version),
+    )
+    .await;
     match back {
         Ok(back) => {
             tracing::error!(channel = %channel, bundle_id = %bundle_id, to = %back.active_bundle,
@@ -237,7 +249,7 @@ pub async fn rollback(
     product: &str,
     slug: &str,
 ) -> Result<RolledBack, AppError> {
-    rollback_from(docs, storage, cdn, product, slug, None, None).await
+    rollback_from(docs, storage, cdn, product, slug, None, None, None).await
 }
 
 /// The channels' counter and the channel's (active, previous) bundles, read in one snapshot.
@@ -254,7 +266,12 @@ async fn channel_pair(
         .ok_or_else(|| AppError::not_found("docs channel", format!("{product}/{slug}")))
 }
 
-/// [`rollback`], only while the channel serves `from` and goes back to `to` when they are given.
+/// [`rollback`], only while the channel serves `from`, goes back to `to` and the channels' counter is `version` when
+/// they are given.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the three guards of a conditional switch back, each optional"
+)]
 async fn rollback_from(
     docs: &Arc<DocsBundles>,
     storage: &dyn StorageBackend,
@@ -263,6 +280,7 @@ async fn rollback_from(
     slug: &str,
     from: Option<&str>,
     to: Option<&str>,
+    version: Option<i64>,
 ) -> Result<RolledBack, AppError> {
     let (_, channels) = docs.repo.channels_at_version().await?;
     let channel = channels
@@ -288,11 +306,19 @@ async fn rollback_from(
     };
     unpacked_here(docs, storage, &previous).await?;
     // The repo decides under the channel's row lock, and switches only to the bundle unpacked above.
-    let Some((now, previous_bundle)) = docs
-        .repo
-        .rollback_from(product, slug, from, Some(&previous))
-        .await?
-    else {
+    let swapped = match version {
+        Some(v) => {
+            docs.repo
+                .rollback_at(product, slug, from, Some(&previous), v)
+                .await?
+        }
+        None => {
+            docs.repo
+                .rollback_from(product, slug, from, Some(&previous))
+                .await?
+        }
+    };
+    let Some((now, previous_bundle)) = swapped else {
         return Err(AppError::conflict(format!(
             "docs channel {product}/{slug} has no previous bundle to go back to"
         )));

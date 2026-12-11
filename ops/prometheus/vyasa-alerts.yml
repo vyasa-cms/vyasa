@@ -76,8 +76,8 @@ groups:
             the log ("docs post-activation probe failed; the channel was
             switched back" versus "...; the channel still serves the
             bundle") and the active bundle at GET /api/v1/docs/status.
-            If the failed bundle is still active and the channel has a
-            previous bundle, roll back by hand (vyasa docs rollback or the
+            If the failed bundle is still active, the channel has a
+            previous bundle and the channel is not frozen, roll back by hand (vyasa docs rollback or the
             rollback route); if a later bundle is active, do nothing. A
             frozen channel refuses rollback and activation (409) and stays
             on the failed bundle until it is unfrozen (no API yet). After a
