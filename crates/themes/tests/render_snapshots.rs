@@ -1096,3 +1096,61 @@ fn the_markdown_mirror_uses_the_plugin_blocks_own_markdown_or_its_children() {
     let md = vyasa_themes::blocks_to_markdown(&[with_md, without]);
     assert_eq!(md, "| a | b |\n|---|---|\n\nkid\n");
 }
+
+#[test]
+fn a_finished_page_links_bundled_files_and_custom_css_by_hash() {
+    let engine = Engine::builtin().expect("engine");
+    let mut layout = Layout::default();
+    *layout.for_template_mut(TemplateType::Single) = vec![lb("body", "content")];
+    let render = |site: &SiteMeta| {
+        futures::executor::block_on(render_page(vyasa_themes::RenderRequest {
+            engine: &engine,
+            layout: &layout,
+            registry: &builtin_registry(),
+            tokens: &TokenSet::default(),
+            template: TemplateType::Single,
+            site,
+            page: &PageContext::default(),
+            queries: fake_queries::FakeQueries::shared(),
+            post_id: None,
+            content_blocks: None,
+            reply_to: None,
+            editor: false,
+        }))
+        .expect("renders")
+    };
+    let preload = "<link rel=\"preload\" href=\"/theme-assets/fonts/a.woff2\" as=\"font\">";
+    let site = SiteMeta {
+        asset_head: preload.to_owned(),
+        theme_files: vec![vyasa_themes::ThemeFileVersion {
+            path: "fonts/a.woff2".into(),
+            version: "00112233aabbccdd".into(),
+        }],
+        custom_css: vyasa_themes::CustomCssLink::Omit,
+        ..SiteMeta::default()
+    };
+    let html = render(&site);
+    assert!(
+        html.contains("href=\"/theme-assets/fonts/a.woff2?v=00112233aabbccdd\""),
+        "{html}"
+    );
+    assert!(!html.contains("/custom.css"), "{html}");
+    assert!(html.contains("/theme-assets/components.js?v="), "{html}");
+
+    let html = render(&SiteMeta {
+        custom_css: vyasa_themes::CustomCssLink::Versioned("feedface".into()),
+        ..SiteMeta::default()
+    });
+    assert!(html.contains("href=\"/custom.css?v=feedface\""), "{html}");
+
+    // A preview (no file list, plain link) keeps the URLs as written.
+    let html = render(&SiteMeta {
+        asset_head: preload.to_owned(),
+        ..SiteMeta::default()
+    });
+    assert!(html.contains(preload), "{html}");
+    assert!(
+        html.contains("<link rel=\"stylesheet\" href=\"/custom.css\">"),
+        "{html}"
+    );
+}

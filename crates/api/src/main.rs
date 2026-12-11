@@ -52,6 +52,7 @@ mod official;
 mod patterns;
 mod permalinks;
 mod plugin_blocks;
+mod plugin_css;
 mod plugin_fetch;
 mod plugin_hooks;
 mod plugin_sections;
