@@ -16,6 +16,9 @@ follows [semantic versioning](https://semver.org) as described in
 - deploy/cloudflare: wrangler 4.172.1 (lockfile only), which brings ws 8.23.1 (GHSA-37g9-w4hg-h9qr, memory exhaustion through unbounded pong replies; the OSV gate fails on ws 8.21.0).
 - lettre 0.11.26 (RUSTSEC-2026-0665, RUSTSEC-2026-0666, RUSTSEC-2026-0667, RUSTSEC-2026-0668, RUSTSEC-2026-0669) for the mail jobs: SMTP command and header injection through line breaks, a path traversal in the file transport, a quadratic line-ending conversion and predictable MIME boundaries on wasm32.
 
+### Changed
+- Rate limiting: requests carrying `Authorization: Bearer vy_...` on `/api/v1/` (outside `/api/v1/plugin/`) and `/api/graphql` get a separate `api-key` bucket (600/min per address) so automation does not exhaust the 60/min `write` bucket; strict path rules (`auth`, `form`), non-API routes, `Access::Public` REST endpoints, and `/api/graphql` requests whose key does not resolve keep their ordinary per-address limits.
+
 ### Added
 - Release binaries and the Docker image carry `vyasa import wp` (WordPress) and `vyasa import json` (Vyasa archive); both were left out of release builds before. The WordPress importer reads a Postgres copy of the WordPress database (pgloader's defaults): it keeps publication and comment dates, attaches categories and tags, keeps reply threads and fetches attachments by their upload path. A second run stores no file twice, a category or tag whose slug already exists is reused, and pingbacks, trackbacks and comments on posts that are not imported are left out (the summary counts the last). New docs page: [Importing content](docs/IMPORT.md).
 - Forms can hold each entry until its sender confirms by email (double opt-in). A held entry stays out of the

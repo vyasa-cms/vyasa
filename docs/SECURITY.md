@@ -243,9 +243,21 @@ See "Registration limits" under Brute force, below, for the rate limits,
 Two independent mechanisms, because each covers the other's gap:
 
 - **Rate limiting** — in-process per-client sliding window. Buckets: `auth`
-  (10/60s, login and user creation), `write` (60/60s, any mutating method),
-  `global` (300/60s), plus the registration and reset buckets below.
-  Single-node; a multi-instance deployment needs a shared store.
+  (10/60s, login and user creation), `form` (5/60s, `POST /form`), `write`
+  (60/60s, any mutating method), `api-key` (600/60s, `/api/v1/` except
+  plugin routes and `/api/graphql` with `Authorization: Bearer vy_...`,
+  separate from browsers' `write`/`global` buckets), `global` (300/60s),
+  plus the registration and reset buckets below. The bucket is chosen from
+  the path and header prefix before verification; any route that does not
+  reject an unknown key (`Access::Public` REST endpoints, public pages and
+  forms, and `/api/graphql` when the key does not resolve) still charges
+  its ordinary per-address bucket, so a forged key cannot gain the
+  `api-key` allowance there. On guarded `/api/v1/` routes an unknown key
+  is rejected with 401 and still counted per address against `api-key`; key
+  guessing is not a concern at 600/60s because keys are 32 random bytes
+  (`vy_` + 64 hex chars) looked up by SHA-256 digest in one indexed query
+  (no slow hash). Single-node; a multi-instance deployment needs a shared
+  store.
 - **Lockout** — progressive delay per `(account, IP)`: three free attempts,
   then doubling from one second to a five-minute cap, forgotten after
   fifteen minutes, cleared on success. The delay is returned as a rejection
