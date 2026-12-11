@@ -3,6 +3,7 @@ import { createFileRoute } from "@tanstack/react-router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ClipboardList, Plus } from "lucide-react";
 import { api, type FormDef, type FormField, type FormSubmission } from "@/api/client";
+import { kindChange } from "@/lib/form-fields";
 import { Button } from "@/components/ui/button";
 import { DataList, type Column } from "@/components/ui/data-list";
 import { Modal, useConfirm } from "@/components/ui/dialog";
@@ -19,6 +20,7 @@ const KINDS: { value: FormField["kind"]; label: string }[] = [
   { value: "number", label: "Number" },
   { value: "select", label: "Choice" },
   { value: "checkbox", label: "Checkbox" },
+  { value: "consent", label: "Consent (required, stored with its time)" },
 ];
 
 const NEW_FORM: FormField[] = [
@@ -79,11 +81,12 @@ function FormEditor({ form, onClose, onSaved }: { form: FormDef | null; onClose:
   const [notify_email, setNotify] = React.useState(form?.notify_email ?? "");
   const [success, setSuccess] = React.useState(form?.success_message ?? "");
   const [enabled, setEnabled] = React.useState(form?.enabled ?? true);
+  const [confirm, setConfirm] = React.useState(form?.confirm ?? false);
   const [choices, setChoices] = React.useState<Record<string, string>>({});
   const [fields, setFields] = React.useState<FormField[]>(form?.fields ?? NEW_FORM);
   const save = useMutation({
     mutationFn: () => {
-      const body = { name: name.trim(), fields: fields.map((f, i) => ({ ...f, options: choices[i] === undefined ? f.options : choices[i].split(",").map(s => s.trim()).filter(Boolean) })), notify_email: notify_email.trim(), success_message: success, enabled };
+      const body = { name: name.trim(), fields: fields.map((f, i) => ({ ...f, options: choices[i] === undefined ? f.options : choices[i].split(",").map(s => s.trim()).filter(Boolean) })), notify_email: notify_email.trim(), success_message: success, enabled, confirm };
       return form ? api.updateForm(form.id, body) : api.createForm(body);
     },
     onSuccess: (f) => { onSaved(); onClose(); notify.success(form ? "Form saved" : "Form created", `Add a Form block with the slug ${f.slug}.`); },
@@ -101,6 +104,7 @@ function FormEditor({ form, onClose, onSaved }: { form: FormDef | null; onClose:
           <div className="sm:col-span-2"><Field label="Message after sending" htmlFor="fm-ok"><Input id="fm-ok" value={success} onChange={(e) => setSuccess(e.target.value)} placeholder="Thanks — your message has been received." /></Field></div>
         </div>
         <label className="flex items-center gap-2 text-sm"><input type="checkbox" className="accent-primary" checked={enabled} onChange={(e) => setEnabled(e.target.checked)} />Live: the form accepts answers</label>
+        <label className="flex items-center gap-2 text-sm"><input type="checkbox" className="accent-primary" checked={confirm} onChange={(e) => setConfirm(e.target.checked)} />Hold each entry until its sender confirms by email (needs a required email field)</label>
         <div>
           <h3 className="mb-1 text-sm font-medium">Fields</h3>
           <ul className="space-y-2" data-testid="form-fields">
@@ -108,13 +112,14 @@ function FormEditor({ form, onClose, onSaved }: { form: FormDef | null; onClose:
               <li key={i} className="grid gap-2 rounded-md border p-2 sm:grid-cols-[1fr_1fr_9rem_auto]">
                 <Input aria-label="Field label" value={f.label} onChange={(e) => setField(i, { label: e.target.value })} placeholder="Label" />
                 <Input aria-label="Field key" value={f.key} onChange={(e) => setField(i, { key: e.target.value.replace(/[^a-zA-Z0-9_-]/g, "") })} placeholder="key" className="font-mono text-sm" />
-                <select aria-label="Field kind" value={f.kind} onChange={(e) => setField(i, { kind: e.target.value as FormField["kind"] })} className="h-9 rounded-md border bg-background px-2 text-sm">{KINDS.map((k) => <option key={k.value} value={k.value}>{k.label}</option>)}</select>
+                <select aria-label="Field kind" value={f.kind} onChange={(e) => setField(i, kindChange(f, e.target.value as FormField["kind"]))} className="h-9 rounded-md border bg-background px-2 text-sm">{KINDS.map((k) => <option key={k.value} value={k.value}>{k.label}</option>)}</select>
                 <span className="flex items-center gap-1">
-                  <label className="flex items-center gap-1 text-xs"><input type="checkbox" className="accent-primary" checked={f.required} onChange={(e) => setField(i, { required: e.target.checked })} />Required</label>
+                  <label className="flex items-center gap-1 text-xs"><input type="checkbox" className="accent-primary" checked={f.required || f.kind === "consent"} disabled={f.kind === "consent"} onChange={(e) => setField(i, { required: e.target.checked })} />Required</label>
                   <button type="button" aria-label="Move up" className="px-1 text-muted-foreground" onClick={() => move(i, -1)}>↑</button>
                   <button type="button" aria-label="Move down" className="px-1 text-muted-foreground" onClick={() => move(i, 1)}>↓</button>
                   <button type="button" aria-label="Remove field" className="px-1 text-destructive" onClick={() => setFields((fs) => fs.filter((_, j) => j !== i))}>×</button>
                 </span>
+                {f.kind === "consent" ? <div className="sm:col-span-4"><Input aria-label="Privacy page link" value={f.options[0] ?? ""} onChange={(e) => setField(i, { options: e.target.value.trim() ? [e.target.value.trim()] : [], required: true })} placeholder="Privacy page link (/privacy or https://…), optional" /></div> : null}
                 {f.kind === "select" ? <div className="sm:col-span-4"><Input aria-label="Choices" value={choices[i] ?? f.options.join(", ")} onChange={(e) => setChoices(c => ({ ...c, [i]: e.target.value }))} onBlur={() => { if (choices[i] !== undefined) setField(i, { options: choices[i].split(",").map(s => s.trim()).filter(Boolean) }); setChoices({}); }} placeholder="Choices, separated by commas" /></div> : null}
               </li>
             ))}

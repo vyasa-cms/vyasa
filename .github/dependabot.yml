@@ -24,3 +24,19 @@ updates:
     ignore:
       # Pinned to the Rust version in rust-toolchain.toml; bumped by hand.
       - dependency-name: dtolnay/rust-toolchain
+  - package-ecosystem: docker
+    directory: /
+    schedule: { interval: weekly }
+    # A new digest waits a week before its PR, so a bad base image is caught
+    # upstream first.
+    cooldown: { default-days: 7 }
+    open-pull-requests-limit: 3
+    ignore:
+      # rust follows rust-toolchain.toml and node stays on the 22 LTS line:
+      # only their digests move here. If dependabot-core's
+      # docker_digest_only_update_suppression experiment is ever turned on,
+      # these two digests stop moving: refresh them by hand then.
+      - dependency-name: rust
+        update-types: [version-update:semver-major, version-update:semver-minor, version-update:semver-patch]
+      - dependency-name: node
+        update-types: [version-update:semver-major]
