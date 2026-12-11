@@ -64,6 +64,50 @@ pub fn first_image(blocks: &[vyasa_core::block::Block]) -> Option<String> {
     None
 }
 
+/// Strips inline HTML tags and decodes standard entities into plain text.
+fn strip_inline_html(html: &str) -> String {
+    let mut out = String::with_capacity(html.len());
+    let mut rest = html;
+    while let Some(lt) = rest.find('<') {
+        out.push_str(&rest[..lt]);
+        let after_lt = &rest[lt + 1..];
+        let Some(gt) = after_lt.find('>') else {
+            out.push('<');
+            rest = after_lt;
+            return {
+                out.push_str(rest);
+                decode_inline_entities(&out)
+            };
+        };
+        let tag = &after_lt[..gt];
+        let name = tag
+            .trim_start_matches('/')
+            .split(|c: char| c.is_whitespace() || c == '/')
+            .next()
+            .unwrap_or("");
+        if name.eq_ignore_ascii_case("br") {
+            out.push(' ');
+        }
+        rest = &after_lt[gt + 1..];
+    }
+    out.push_str(rest);
+    decode_inline_entities(&out)
+}
+
+fn decode_inline_entities(text: &str) -> String {
+    // Decode `&amp;` last so double-encoded `&amp;lt;` becomes `&lt;`, not `<`.
+    text.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&#x27;", "'")
+        .replace("&nbsp;", " ")
+        .replace("&amp;", "&")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// The readable prose of a block document, for excerpts and meta
 /// descriptions. Structure and markup are dropped; block text is joined
 /// with spaces in document order.
@@ -72,12 +116,17 @@ pub fn blocks_to_text(blocks: &[vyasa_core::block::Block]) -> String {
     fn walk(blocks: &[vyasa_core::block::Block], out: &mut String) {
         for block in blocks {
             for field in ["text", "caption", "code"] {
-                let text = plain_text(block.attrs.get(field));
-                if !text.trim().is_empty() {
+                let raw = plain_text(block.attrs.get(field));
+                let text = if field == "code" {
+                    raw.trim().to_owned()
+                } else {
+                    strip_inline_html(&raw)
+                };
+                if !text.is_empty() {
                     if !out.is_empty() {
                         out.push(' ');
                     }
-                    out.push_str(text.trim());
+                    out.push_str(&text);
                 }
             }
             walk(&block.children, out);
@@ -160,4 +209,39 @@ pub(crate) fn sanitize_raw_html(html: &str) -> String {
         .link_rel(Some("noopener noreferrer"))
         .clean(html)
         .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use vyasa_core::block::{Block, BlockKind};
+
+    use super::blocks_to_text;
+
+    #[test]
+    fn blocks_to_text_strips_inline_markup_and_keeps_code_blocks_intact() {
+        let blocks = vec![
+            Block::new(
+                BlockKind::Paragraph,
+                serde_json::json!({
+                    "text": "One agent (<code>setu-agent.service</code>) &amp; <em>more</em><br>on `nodes`."
+                }),
+            ),
+            Block::new(
+                BlockKind::Image,
+                serde_json::json!({
+                    "caption": "Run <a href=\"/docs\"><code>x</code></a>"
+                }),
+            ),
+            Block::new(
+                BlockKind::Code,
+                serde_json::json!({
+                    "code": "let v: Vec<i32> = vec![];"
+                }),
+            ),
+        ];
+        assert_eq!(
+            blocks_to_text(&blocks),
+            "One agent (setu-agent.service) & more on `nodes`. Run x let v: Vec<i32> = vec![];"
+        );
+    }
 }

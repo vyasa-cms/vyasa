@@ -59,6 +59,7 @@ follows [semantic versioning](https://semver.org) as described in
   change, or kept by an edge cache, gets the current stylesheet under `public, max-age=60`).
 
 ### Fixed
+- Search and derived excerpts: `blocks_to_text` now strips inline HTML tags (`<code>`, `<em>`, links) and decodes entities from block text rather than leaving raw tags in fallback excerpts, and `search.html` renders `post.excerpt` consistently with `index.html` and `archive.html` instead of double-escaping it when a hit falls back to the excerpt (for example a title-only match).
 - The sitemap lists a custom type's archive at the address that serves it, the type's URL base (`/docs` for a `doc` type whose base is `docs`), not its slug (`/doc`, which answered 404). A hierarchical type's archive, which redirects to its first page, and an archive whose address a page holds are left out. The archive page's canonical address and pagination links use the base too.
 - Media: uploading the same SVG twice returns the library's copy instead of storing a second one. The duplicate check compared the bytes as sent, but an SVG is stored sanitised, so the two never matched.
 - Render cache: publishing a post now drops the cached single pages too, not only archives and search. A page that lists posts through a latest-posts or collection block (a `/blog` page) kept its cached copy without the new post for up to the cache's 5-minute TTL; a scheduled post was missing from such a list after it went out.

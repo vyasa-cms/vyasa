@@ -3484,3 +3484,118 @@ mod card_image_tests {
         assert_eq!(featured_media_id(&(serde_json::json!({}))), None);
     }
 }
+
+#[cfg(test)]
+mod search_excerpt_tests {
+    use chrono::Utc;
+    use vyasa_db::content_models::{PostRow, PostStatus, PostType};
+    use vyasa_themes::Engine;
+
+    use super::{escape_text, page_meta};
+
+    fn row(id: i64, excerpt: Option<&str>, block_text: &str) -> PostRow {
+        let now = Utc::now();
+        PostRow {
+            id,
+            post_type: PostType::Custom("doc"),
+            status: PostStatus::Published,
+            slug: format!("doc-{id}"),
+            title: format!("Doc {id}"),
+            content: serde_json::json!({
+                "schema_version": 1,
+                "blocks": [{"kind": "paragraph", "attrs": {"text": block_text}}]
+            }),
+            layout: None,
+            excerpt: excerpt.map(str::to_owned),
+            author_id: 1,
+            parent_id: None,
+            meta: serde_json::json!({}),
+            password_hash: None,
+            sticky: false,
+            published_at: Some(now),
+            scheduled_for: None,
+            created_at: now,
+            updated_at: now,
+            lang: String::new(),
+            translation_group: None,
+            path: None,
+            position: 0,
+        }
+    }
+
+    #[test]
+    fn search_renders_excerpts_without_literal_code_or_live_tags() {
+        let derived = row(
+            1,
+            None,
+            "One agent (<code>x</code>) on `y` &amp; <script>alert(1)</script>.",
+        );
+        let explicit = row(
+            2,
+            Some("Run <code>x</code> and `y` & <script>alert(2)</script>."),
+            "",
+        );
+        let escaped_code_text = row(3, None, "Literal <code>&lt;b&gt;tag&lt;/b&gt;</code>");
+
+        let posts: Vec<serde_json::Value> = [derived, explicit, escaped_code_text]
+            .into_iter()
+            .map(|r| {
+                serde_json::json!({
+                    "title": r.title,
+                    "url": format!("/docs/{}", r.slug),
+                    "excerpt": escape_text(&page_meta::excerpt_for(&r)),
+                    "snippet": "",
+                    "date": "2026-12-11",
+                })
+            })
+            .collect();
+
+        let engine = Engine::builtin().expect("builtin engine");
+        let html = engine
+            .render_json(
+                "search.html",
+                &serde_json::json!({
+                    "site": {"name": "Site", "tagline": "", "lang": "en"},
+                    "page": {
+                        "title": "Search",
+                        "archive_title": "agents",
+                        "direction": "ltr",
+                        "tokens_css": "",
+                    },
+                    "posts": posts,
+                    "pagination": {},
+                    "regions": {
+                        "header": "", "nav": "",
+                        "sidebar_left": "", "sidebar_right": "",
+                        "content": "", "footer": "",
+                    },
+                }),
+            )
+            .expect("renders");
+
+        assert!(
+            html.contains("One agent (x) on `y` &amp; alert(1)."),
+            "{html}"
+        );
+        assert!(html.contains("Run x and `y` &amp; alert(2)."), "{html}");
+        assert!(html.contains("Literal &lt;b&gt;tag&lt;/b&gt;"), "{html}");
+        assert!(
+            !html.contains("&lt;code&gt;"),
+            "escaped <code> in HTML: {html}"
+        );
+        assert!(!html.contains("&amp;lt;"), "double-escaped html: {html}");
+        assert!(
+            !html.contains("&amp;amp;"),
+            "double-escaped ampersand: {html}"
+        );
+        assert!(
+            !html.contains("<code>"),
+            "live <code> tag from user text: {html}"
+        );
+        assert!(
+            !html.contains("<b>"),
+            "live <b> tag from escaped user text: {html}"
+        );
+        assert!(!html.contains("<script>"), "live <script> tag: {html}");
+    }
+}

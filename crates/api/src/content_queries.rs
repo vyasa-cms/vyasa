@@ -122,6 +122,11 @@ impl<V: Clone + Send + Sync + 'static> BuildOnceCache<V> {
     }
 }
 
+fn clean_excerpt(raw: Option<&str>) -> String {
+    raw.map(|e| crate::public::page_meta::plain_text(e.trim()))
+        .unwrap_or_default()
+}
+
 impl ApiContentQueries {
     /// Builds the facade from repos already present in [`crate::state::AppState`].
     #[must_use]
@@ -373,7 +378,7 @@ impl ApiContentQueries {
                 id: p.id,
                 title: p.title.clone(),
                 url: pattern.path_for(&p),
-                excerpt: p.excerpt.clone().unwrap_or_default(),
+                excerpt: clean_excerpt(p.excerpt.as_deref()),
                 thumb_url: p
                     .meta
                     .get("featured_media_url")
@@ -749,7 +754,7 @@ impl ContentQueries for ApiContentQueries {
                             id: p.id,
                             title: p.title.clone(),
                             url: pattern.path_for(&p),
-                            excerpt: p.excerpt.clone().unwrap_or_default(),
+                            excerpt: clean_excerpt(p.excerpt.as_deref()),
                             thumb_url: None,
                             thumb_focal: None,
                             blurhash: None,
