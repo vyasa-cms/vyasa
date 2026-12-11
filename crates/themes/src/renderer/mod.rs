@@ -14,7 +14,7 @@ pub use blocks::{
     render_block, render_blocks, render_blocks_with_media, timed_boundary_within, toc_from_blocks,
     RenderError,
 };
-pub use plugin_html::{fill_child_slots, sanitize_plugin_html};
+pub use plugin_html::{fill_child_slots, sanitize_docs_html, sanitize_plugin_html};
 
 /// Plain-text projection of a JSON value (strings kept, others blanked);
 /// used for TOC labels.

@@ -61,3 +61,65 @@ pub fn login_cookie(base: &str, email: &str, password: &str) -> String {
         .find_map(|c| c.split(';').next().map(str::to_owned))
         .expect("a session cookie")
 }
+
+/// Installs and activates a minimal theme (built-in templates, one layout block per template) as the admin signed in
+/// with `cookie`; public pages answer `503` until a theme is active.
+pub fn install_and_activate_theme(base: &str, cookie: &str) {
+    use std::io::Write as _;
+    let manifest = "name = \"commontest\"\nversion = 1\nauthor = \"t\"\nrequired_api = 1\n";
+    let tokens = r##"{"version":1,"colors":{"primary":{"light":"#123456"}}}"##;
+    let layout = r#"{
+      "index":[{"id":"posts","kind":"latest-posts"}],
+      "single":[{"id":"body","kind":"post-content"}],
+      "archive":[{"id":"list","kind":"latest-posts"}],
+      "page":[{"id":"body","kind":"post-content"}],
+      "search":[{"id":"find","kind":"search-box"}],
+      "not-found":[{"id":"nf","kind":"content"}]}"#;
+    let mut zip = std::io::Cursor::new(Vec::new());
+    {
+        let mut w = zip::ZipWriter::new(&mut zip);
+        for (name, data) in [
+            ("manifest.toml", manifest),
+            ("tokens.json", tokens),
+            ("layout.json", layout),
+        ] {
+            w.start_file(name, zip::write::SimpleFileOptions::default())
+                .expect("zip entry");
+            w.write_all(data.as_bytes()).expect("zip write");
+        }
+        w.finish().expect("zip");
+    }
+    let boundary = "----vyasacommon";
+    let mut body = format!(
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"t.vytheme\"\r\n\
+         Content-Type: application/zip\r\n\r\n"
+    )
+    .into_bytes();
+    body.extend_from_slice(&zip.into_inner());
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    let resp = ureq::post(&format!("{base}/api/v1/themes"))
+        .set("Cookie", cookie)
+        .set(
+            "Content-Type",
+            &format!("multipart/form-data; boundary={boundary}"),
+        )
+        .send_bytes(&body)
+        .expect("theme install");
+    assert_eq!(resp.status(), 201, "theme install");
+    let themes: serde_json::Value = ureq::get(&format!("{base}/api/v1/themes"))
+        .set("Cookie", cookie)
+        .call()
+        .expect("themes")
+        .into_json()
+        .expect("json");
+    let id = themes
+        .as_array()
+        .and_then(|a| a.iter().find(|t| t["name"] == "commontest"))
+        .and_then(|t| t["id"].as_i64())
+        .expect("installed");
+    let resp = ureq::post(&format!("{base}/api/v1/themes/{id}/activate"))
+        .set("Cookie", cookie)
+        .send_string("")
+        .expect("activate");
+    assert_eq!(resp.status(), 200, "theme activate");
+}

@@ -44,8 +44,19 @@ unicode-script = "0.5"
 unicode-normalization = "0.1"
 unicode-bidi = "0.3"
 unicode-general-category = "1.1.0"
+tar = { version = "0.4", default-features = false }
+zstd = { version = "0.13", default-features = false }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# syncfs: one write-back of an unpacked docs bundle, in the background after its rename (already in the tree through tempfile).
+rustix = { version = "1", default-features = false, features = ["fs", "std"] }
+
+[features]
+# Test bundles (a manifest and a packed `tar.zst`) for the tests of this crate and of vyasa-api.
+test-util = []
 
 [dev-dependencies]
+vyasa-core = { path = ".", features = ["test-util"] }
 futures = "0.3.34"
 vyasa-themes = { path = "../themes" }
 vyasa-testkit = { path = "../testkit" }

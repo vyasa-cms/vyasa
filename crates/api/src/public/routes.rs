@@ -61,6 +61,13 @@ pub struct CardSource {
 
 type R = Response;
 
+impl ThemeBundle {
+    /// The active theme's version: the first part of every render cache key.
+    pub(super) fn version(&self) -> &str {
+        &self.version
+    }
+}
+
 /// Builds a bundle from stored documents. Templates are installed as one
 /// set, so an override that `include`s a sibling is checked against that
 /// sibling — the same atomic rule the package installer applies.
@@ -176,7 +183,7 @@ impl BundleCache {
     }
 }
 
-async fn load_bundle(state: &AppState) -> Result<std::sync::Arc<ThemeBundle>, R> {
+pub(super) async fn load_bundle(state: &AppState) -> Result<std::sync::Arc<ThemeBundle>, R> {
     match active_bundle(state).await? {
         Some(bundle) => Ok(bundle),
         None => Err((StatusCode::SERVICE_UNAVAILABLE, "no theme activated").into_response()),
@@ -292,7 +299,7 @@ pub(crate) async fn load_card(
     Ok(Some(loaded))
 }
 
-fn internal(e: impl std::fmt::Display) -> R {
+pub(super) fn internal(e: impl std::fmt::Display) -> R {
     tracing::error!("public render failed: {e}");
     crate::public::errors::internal_error()
 }
@@ -859,10 +866,22 @@ fn html_response(page: &CachedPage, cache_control: &str) -> R {
         .into_response()
 }
 
-async fn respond_cached(
+pub(super) async fn respond_cached(
     state: &AppState,
     headers: &HeaderMap,
     key: Option<String>,
+    render: impl std::future::Future<Output = Result<String, R>>,
+) -> R {
+    Box::pin(respond_cached_with_edge(state, headers, key, None, render)).await
+}
+
+/// [`respond_cached`] with the edge lifetime given (`Some`), or read from the site's options (`None`). A docs
+/// page served while the database is down gives `Some(0)`, so a render cache hit reads nothing from it.
+pub(super) async fn respond_cached_with_edge(
+    state: &AppState,
+    headers: &HeaderMap,
+    key: Option<String>,
+    edge_seconds: Option<u64>,
     render: impl std::future::Future<Output = Result<String, R>>,
 ) -> R {
     // The canonical URL falls back to the request's own origin when the
@@ -887,13 +906,15 @@ async fn respond_cached(
             crate::feeds::origin_from_headers(headers)
         )
     });
-    let cache_control = cache_control_for(
-        state
+    let edge_seconds = match edge_seconds {
+        Some(s) => s,
+        None => state
             .options_service
             .edge_cache_seconds()
             .await
             .unwrap_or(0),
-    );
+    };
+    let cache_control = cache_control_for(edge_seconds);
     let Some(cache_svc) = &state.render_cache else {
         return match render.await {
             // Still ETagged: a site running without the render cache
@@ -1044,7 +1065,7 @@ async fn filtered_page(state: &AppState, page: &PageContext) -> Option<PageConte
     })
 }
 
-async fn do_render(
+pub(super) async fn do_render(
     state: &AppState,
     bundle: &ThemeBundle,
     template: TemplateType,

@@ -509,6 +509,7 @@ pub fn build(o: &Options) -> Result<usize, String> {
         products: &products,
     };
     let mut broken = Vec::new();
+    let mut unsanitized = Vec::new();
 
     let dir = fresh_dir(o.out.join(&o.product).join(&version_slug))?;
     let nodes = meta_nodes(o, &pages, &base);
@@ -555,21 +556,20 @@ pub fn build(o: &Options) -> Result<usize, String> {
             "order": p.entry.position, "file": file, "sha256": hex(&Sha256::digest(body.as_bytes())),
         }));
         write(&dir.join(&file), &body)?;
-        write(&dir.join(format!("pages/{stem}.html")), &rendered.html)?;
-        if let Err(e) = links.check(&url(&base, &p.path), &rendered.html) {
-            broken.push(e);
-        }
+        let html = vyasa_themes::sanitize_docs_html(&rendered.html);
+        write(&dir.join(format!("pages/{stem}.html")), &html)?;
+        broken.extend(links.check(&url(&base, &p.path), &html).err());
+        unsanitized.extend(checks::sanitized(&format!("pages/{stem}.html"), &html).err());
         docs.push(search::Doc::new(
             &p.path,
             &url(&base, &p.path),
             &title,
-            &rendered.html,
+            &html,
             &rendered.toc,
         ));
     }
-    if !broken.is_empty() {
-        return Err(format!("broken links:\n{}", broken.join("\n")));
-    }
+    refuse("broken links", &broken)?;
+    refuse("HTML the site would refuse", &unsanitized)?;
     for (name, bytes) in &assets.files {
         write_bytes(&dir.join(format!("assets/{name}")), bytes)?;
     }
@@ -589,6 +589,14 @@ pub fn build(o: &Options) -> Result<usize, String> {
     )?;
     write_versions(o)?;
     Ok(pages.len())
+}
+
+/// An error listing `problems` under `what`, if there are any.
+fn refuse(what: &str, problems: &[String]) -> Result<(), String> {
+    if problems.is_empty() {
+        return Ok(());
+    }
+    Err(format!("{what}:\n{}", problems.join("\n")))
 }
 
 /// `dir`, emptied: a rebuild never keeps a file the new build did not write.
@@ -644,7 +652,10 @@ fn write_nav(o: &Options, dir: &Path, base: &str, index: &meta::Index<'_>) -> Re
             &dir.join(format!("nav/{}.json", scope.path)),
             &bytes_of(scope.json)?,
         )?;
-        write(&dir.join(format!("nav/{}.html", scope.path)), &scope.html)?;
+        let file = format!("nav/{}.html", scope.path);
+        let html = vyasa_themes::sanitize_docs_html(&scope.html);
+        checks::sanitized(&file, &html)?;
+        write(&dir.join(&file), &html)?;
     }
     write(&dir.join("nav/index.json"), &bytes_of(scope_list)?)?;
     Ok(())
