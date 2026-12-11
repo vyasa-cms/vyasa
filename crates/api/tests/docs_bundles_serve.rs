@@ -449,6 +449,8 @@ const SITE_PATHS: &[&str] = &[
     "/docs/engine/0-3/",
     "/docs/engine/0-3/install",
     "/docs/engine/0-3/install?page=2",
+    // A query the entry route refuses: the hand-off gives the answer the site's route gives it.
+    "/docs/engine/0-3/install?page=x",
     "/docs/engine/0-3/nope",
     "/docs/engine/0-3/guides/install",
 ];
@@ -564,4 +566,59 @@ async fn the_flag_hands_off_until_a_bundle_is_here_then_serves_and_redirects() {
         asset.header("cache-control"),
         Some("public, max-age=31536000, immutable")
     );
+}
+
+/// Closes `db` to new connections and ends every session on it, so the server's pool can neither use a connection
+/// nor open one; the test's own pool is closed too.
+async fn cut_off(db: &TestDb) {
+    use sqlx::Connection as _;
+    // From the admin database: Postgres refuses to close the database a session is on.
+    let admin_url = std::env::var("VYASA_TEST_DATABASE_URL").expect("admin url");
+    let mut admin = sqlx::PgConnection::connect(&admin_url)
+        .await
+        .expect("admin connection");
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        r#"ALTER DATABASE "{}" WITH ALLOW_CONNECTIONS false"#,
+        db.name()
+    )))
+    .execute(&mut admin)
+    .await
+    .expect("no new connections");
+    sqlx::query("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = $1")
+        .bind(db.name())
+        .execute(&mut admin)
+        .await
+        .expect("sessions ended");
+    db.pool().close().await;
+}
+
+#[tokio::test]
+async fn a_page_served_once_stays_up_while_the_database_is_down() {
+    let db = TestDb::new().await;
+    let seeded = common::seed_user(db.pool(), Role::Admin).await;
+    let dirs = Dirs::new();
+    let repo = DocsBundlesRepo::new(db.pool().clone());
+    let id = bundle(&dirs, "0-3", true).await;
+    activate(&repo, &dirs, "0-3", &id, 0, true).await;
+    let server = docs_server(&db, &dirs);
+    let base = server.base();
+    let cookie = common::login_cookie(base, &seeded.email, &seeded.password);
+    common::install_and_activate_theme(base, &cookie);
+    let url = format!("{base}/docs/engine/0-3/guides/install");
+    let first = http(ureq::get(&url).call());
+    assert_eq!(first.status(), 200);
+    let etag = first.header("etag").expect("etag").to_owned();
+
+    cut_off(&db).await;
+    for _ in 0..3 {
+        let started = std::time::Instant::now();
+        let res = http(ureq::get(&url).call());
+        let took = started.elapsed();
+        assert_eq!(res.status(), 200, "served from the held map and theme");
+        assert_eq!(res.header("etag"), Some(etag.as_str()), "the cached page");
+        assert!(
+            took < std::time::Duration::from_secs(1),
+            "within a second: {took:?}"
+        );
+    }
 }

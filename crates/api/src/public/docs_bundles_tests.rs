@@ -49,6 +49,8 @@ fn unpacked(dir: &std::path::Path, slug: &str, files: &[(&str, &str)]) -> String
         serde_json::to_vec_pretty(&manifest).expect("json"),
     )
     .expect("write manifest");
+    // Marked durable, as the background sync leaves an unpack.
+    std::fs::write(dir.join(format!("{id}.unpacked")), b"").expect("marker");
     id
 }
 
@@ -306,7 +308,8 @@ async fn a_request_serves_from_the_held_map_while_the_database_is_down() {
         vec![row("0-3", true, Some(&id), false)],
     ));
     let started = std::time::Instant::now();
-    let map = docs.map_for_request().await.expect("the held map");
+    let RequestMap { map, held } = docs.map_for_request().await.expect("the held map");
+    assert!(held);
     assert!(started.elapsed() < std::time::Duration::from_secs(2));
     assert_eq!(map.version, Some(7));
     assert!(matches!(
@@ -360,4 +363,167 @@ async fn a_map_change_forgets_the_bundles_no_channel_holds() {
         !docs.search.is_open(&old),
         "a bundle no channel holds is closed"
     );
+    // A build that ends after the map change (one started before it) does not open it again.
+    docs.search.ensure(&docs.cache, &old).expect("built");
+    assert!(!docs.search.is_open(&old), "not held: not put back");
+}
+
+#[tokio::test]
+async fn a_database_that_never_answers_gives_the_held_map_after_the_timeout_then_none_is_read() {
+    // Accepts connections and never answers, so a read waits for the pool's (long) acquire timeout.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .acquire_timeout(std::time::Duration::from_secs(30))
+        .connect_lazy(&format!("postgres://vyasa:vyasa@127.0.0.1:{port}/none"))
+        .expect("lazy pool");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let docs = DocsBundles::new(dir.path().to_path_buf(), DocsBundlesRepo::new(pool));
+    docs.channels.install(ChannelMap::from_rows(7, vec![]));
+    let started = std::time::Instant::now();
+    let first = docs.map_for_request().await.expect("the held map");
+    let waited = started.elapsed();
+    assert!(first.held);
+    assert!(waited >= CHANNEL_READ_TIMEOUT, "{waited:?}");
+    assert!(waited < std::time::Duration::from_secs(2), "{waited:?}");
+    // Within the pause after a failed read the held map is served at once.
+    let started = std::time::Instant::now();
+    assert!(docs.map_for_request().await.expect("held").held);
+    assert!(
+        started.elapsed() < CHANNEL_READ_TIMEOUT,
+        "{:?}",
+        started.elapsed()
+    );
+    drop(listener);
+}
+
+#[test]
+fn a_page_drawn_while_a_channel_is_cold_has_its_own_cache_entry() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let here = unpacked(dir.path(), "0-3", FILES);
+    let cold = "c".repeat(64);
+    let cache = Cache::new(dir.path());
+    let map = ChannelMap::from_rows(
+        4,
+        vec![
+            row("0-4", true, Some(&cold), false),
+            row("0-3", false, Some(&here), false),
+        ],
+    );
+    let at = Served {
+        product: "engine".into(),
+        slug: "0-3".into(),
+        bundle_id: here.clone(),
+        path: "guides/install".into(),
+    };
+    let before = page_key("7", &map, &cache, &at);
+    // The same while nothing changes: the second request is a render cache hit.
+    assert_eq!(page_key("7", &map, &cache, &at), before);
+    // The cold bundle arrives: a new key, so the next request draws the switcher link to it.
+    let arrived = unpacked(dir.path(), "0-4", FILES);
+    let map = ChannelMap::from_rows(
+        4,
+        vec![
+            row("0-4", true, Some(&arrived), false),
+            row("0-3", false, Some(&here), false),
+        ],
+    );
+    let after = page_key("7", &map, &cache, &at);
+    assert_ne!(after, before);
+    let digits = |k: &str| k.rsplit_once(":u").expect("unpacked digits").1.to_owned();
+    let mut was = digits(&before).into_bytes();
+    was.sort_unstable();
+    assert_eq!(
+        (was.as_slice(), digits(&after).as_str()),
+        (b"01".as_slice(), "11"),
+        "{before} {after}"
+    );
+}
+
+/// Packs `engine/0-3` with `body` as its root page and a search corpus, unpacks it into `docs`' cache and stores
+/// its archive; returns its id.
+async fn stored(
+    docs: &DocsBundles,
+    storage: &dyn vyasa_core::media::StorageBackend,
+    body: &str,
+) -> String {
+    let corpus =
+        json!({"id": "", "url": "/docs/engine/0-3", "title": body, "headings": [], "body": body})
+            .to_string()
+            + "\n";
+    let html = format!("<p>{body}</p>");
+    let (id, bytes) = vyasa_core::docs_bundles::test_bundle::bundle(
+        "0-3",
+        &[
+            ("pages/_root.html", html.as_str()),
+            ("pages/_root.json", r#"{"title":"Root"}"#),
+            ("search/docs.jsonl", corpus.as_str()),
+        ],
+    );
+    vyasa_core::docs_bundles::unpack::unpack(bytes.as_slice(), docs.cache.dir(), Some(&id))
+        .expect("unpacks");
+    storage
+        .put(&vyasa_core::docs_bundles::warm::storage_path(&id), &bytes)
+        .await
+        .expect("put");
+    id
+}
+
+#[tokio::test]
+async fn a_reload_after_a_map_change_drops_the_indexes_no_channel_holds() {
+    let db = vyasa_testkit::TestDb::new().await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let media = tempfile::tempdir().expect("tempdir");
+    let storage = vyasa_core::media::LocalFsBackend::new(media.path());
+    let docs = DocsBundles::new(
+        dir.path().to_path_buf(),
+        DocsBundlesRepo::new(db.pool().clone()),
+    );
+    let (a, b, c) = (
+        stored(&docs, &storage, "a").await,
+        stored(&docs, &storage, "b").await,
+        stored(&docs, &storage, "c").await,
+    );
+    let activate = |id: String| {
+        let (docs, storage) = (&docs, &storage);
+        async move {
+            vyasa_core::docs_bundles::activate_unpacked(
+                &docs.repo,
+                &docs.cache,
+                storage,
+                &vyasa_core::docs_bundles::ActivateRequest {
+                    product: "engine",
+                    slug: "0-3",
+                    bundle_id: &id,
+                    label: None,
+                    position: None,
+                    latest: true,
+                },
+            )
+            .await
+            .expect("activates");
+        }
+    };
+    // Each index built while a channel holds its bundle.
+    for id in [&a, &b] {
+        activate(id.clone()).await;
+        docs.map_for_request().await.expect("map");
+        docs.cache.index(id).expect("page index");
+        docs.search.ensure(&docs.cache, id).expect("search index");
+        assert!(docs.search.is_open(id));
+    }
+    activate(c.clone()).await;
+    let RequestMap { map, held } = docs.map_for_request().await.expect("map");
+    assert!(!held);
+    assert_eq!(
+        map.channels("engine")[0].active_bundle.as_deref(),
+        Some(c.as_str())
+    );
+    assert!(
+        !docs.search.is_open(&a),
+        "a bundle no channel holds is closed"
+    );
+    assert!(!docs.cache.holds_index(&a), "and its page index dropped");
+    assert!(docs.search.is_open(&b), "the last-good bundle stays");
+    assert!(docs.cache.holds_index(&b));
 }

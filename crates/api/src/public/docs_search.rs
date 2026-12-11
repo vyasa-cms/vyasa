@@ -38,6 +38,9 @@ pub struct DocsSearch {
     open: Mutex<HashMap<String, Arc<DocsIndex>>>,
     building: Mutex<HashSet<String>>,
     failed: Mutex<HashSet<String>>,
+    /// The bundles the last [`Self::retain`] kept (`None` before the first): a build that ends after a retain
+    /// dropped its bundle does not put the index back.
+    kept: Mutex<Option<HashSet<String>>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -68,6 +71,7 @@ impl DocsSearch {
             open: Mutex::new(HashMap::new()),
             building: Mutex::new(HashSet::new()),
             failed: Mutex::new(HashSet::new()),
+            kept: Mutex::new(None),
         }
     }
 
@@ -80,6 +84,7 @@ impl DocsSearch {
     /// Closes the indexes of bundles not in `keep` (after a channel change) and forgets their failures; their
     /// folders stay on disk, so a rollback to one opens it again.
     pub fn retain(&self, keep: &HashSet<&str>) {
+        *lock(&self.kept) = Some(keep.iter().map(|id| (*id).to_owned()).collect());
         lock(&self.open).retain(|id, _| keep.contains(id.as_str()));
         lock(&self.failed).retain(|id| keep.contains(id.as_str()));
     }
@@ -159,7 +164,14 @@ impl DocsSearch {
             );
         }
         let result = result.map(|index| {
-            lock(&self.open).insert(bundle_id.to_owned(), Arc::new(index));
+            // Checked under the `open` lock, which `retain` takes after setting `kept`.
+            let mut open = lock(&self.open);
+            let held = lock(&self.kept)
+                .as_ref()
+                .is_none_or(|k| k.contains(bundle_id));
+            if held {
+                open.insert(bundle_id.to_owned(), Arc::new(index));
+            }
         });
         if result.is_err() {
             lock(&self.failed).insert(bundle_id.to_owned());

@@ -722,7 +722,28 @@ async fn cmd_docs(config: &VyasaConfig, command: DocsCommand) -> ExitCode {
             ExitCode::SUCCESS
         }
         Ok(vyasa_db::repo::Activation::Unchanged) => {
-            println!("vyasa docs activate: {product}/{slug} already serves {bundle_id}");
+            println!(
+                "vyasa docs activate: {product}/{slug} already serves {bundle_id}; nothing changed"
+            );
+            ExitCode::SUCCESS
+        }
+        Ok(vyasa_db::repo::Activation::Updated {
+            label,
+            position,
+            latest,
+        }) => {
+            let changed: Vec<&str> = [
+                (label, "label"),
+                (position, "position"),
+                (latest, "latest mark"),
+            ]
+            .into_iter()
+            .filter_map(|(c, name)| c.then_some(name))
+            .collect();
+            println!(
+                "vyasa docs activate: {product}/{slug} already serves {bundle_id}; changed its {}",
+                changed.join(", ")
+            );
             ExitCode::SUCCESS
         }
         Err(err) => {

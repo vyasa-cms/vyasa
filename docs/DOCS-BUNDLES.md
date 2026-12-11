@@ -77,22 +77,36 @@ Constructs the importer degrades (unknown components and the like) are listed in
 With `docs_bundles = true` (`VYASA_DOCS_BUNDLES=true`) Vyasa serves `/docs/<product>/<slug>/…` from the bundle the
 channel `<product>/<slug>` points at, unpacked under `docs_cache_dir` as `<bundle_id>/`. A path with no channel, an
 inactive one, or a bundle not unpacked yet falls through to the site's own handler (a node that lacks an active
-bundle fetches `docs-bundles/<bundle_id>.tar.zst` from the media storage and unpacks it in the background). Until the
-import job lands, a bundle is put live from its archive with
+bundle fetches `docs-bundles/<bundle_id>.tar.zst` from the media storage and unpacks it in the background). A fetch
+or unpack that fails is tried again after a minute; a refused archive (one that breaks a limit or does not match its
+manifest) after an hour, so an object replaced in storage under the same id is picked up without a restart.
+
+An unpack writes into a hidden folder and renames it to `<bundle_id>/` once every file checked out, so a half-written
+bundle is never served. Serving does not wait for the files to reach the disk: on Linux the rename is recorded with
+the boot id (`<bundle_id>.boot`, beside the folder), and a background `syncfs` then writes the folder back and leaves
+the marker `<bundle_id>.unpacked`. Within one boot the page cache holds every byte; after a power loss or an OS crash
+(a new boot id) a folder with neither the marker nor this boot's record is not served, and the boot sweep removes it,
+so it is unpacked again from storage. Without a boot id (other systems) every file is synced before the rename.
+
+Until the import job lands, a bundle is put live from its archive with
 
 ```sh
 vyasa docs activate engine/0-3 <bundle_id> --archive engine-0-3.tar.zst --latest
 ```
 
 which unpacks the archive with every check (its id must be `<bundle_id>`), stores it in the media storage, where the
-other nodes fetch it, and activates it. Without `--archive` the bundle must already be unpacked on this node and its
+other nodes fetch it (unless storage holds the same bytes already: a rewrite would truncate the object while a node
+may be fetching it), and activates it. Without `--archive` the bundle must already be unpacked on this node and its
 archive already in storage; every file of the folder is checked against the manifest again (regular files only, the
-listed set, sizes and sha256), so a folder extracted or changed by hand is refused.
+listed set, sizes and sha256), so a folder extracted or changed by hand is refused, and the archive in storage gets
+every check of an unpack for that id (nothing written), so another bundle's or a truncated archive is refused before
+anything is recorded.
 
 The slug must be the bundle's `version_slug` (its pages link there). The first activation creates the channel (label
 from the manifest, position 0); `--label`, `--position` and `--latest` change an existing one. The bundle record,
 the channel change and the activation are one transaction: a failed activation changes nothing. The channel's
-previous bundle is kept as last-good; a frozen channel refuses a new bundle.
+previous bundle is kept as last-good; a frozen channel refuses a new bundle. Activating the bundle a channel already
+serves says so, and names the settings that changed, if any.
 
 A page is drawn in the active theme's `page-docs.html` (a built-in a theme may override): the theme's header and
 footer, the bundle's body in `regions.content`, and beside it, built at serve time:
@@ -105,8 +119,14 @@ footer, the bundle's body in `regions.content`, and beside it, built at serve ti
 | `breadcrumbs`, `toc`, `pager`, `docs_edit` | from the page's `.json`: the trail and the page heading, "On this page" (h2, h3), previous/next, "Edit this page" |
 
 The markup and classes are the docs plugin's, so a theme styled for its pages styles these. Rendered pages go through
-the render cache, keyed on the theme version, the bundle, the page and the channels' version; each has a strong ETag
-and answers `If-None-Match` with `304`.
+the render cache, keyed on the theme version, the bundle, the page, the channels' version and which of the product's
+active bundles this node has unpacked (a page drawn while one is cold is replaced once it arrives); each has a strong
+ETag and answers `If-None-Match` with `304`.
+
+While the database does not answer, docs pages stay up: a request waits at most 250 ms for the channels (then none
+for a second after a failed read) and serves from the channel map and the theme it holds, without reading the
+database before the render cache. A page served once is answered from the cache; one that is not gets half a second
+to render, else the error page.
 
 ### Search
 

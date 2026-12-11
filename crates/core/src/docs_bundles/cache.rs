@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use vyasa_common::AppError;
 
 use super::manifest::{read_listing, Header};
-use super::unpack::{read_manifest_file, safe_segments};
+use super::unpack::{boot_id, is_proven, read_manifest_file, safe_segments};
 
 /// A page read from a bundle.
 #[derive(Debug, Clone)]
@@ -85,6 +85,9 @@ impl Index {
 pub struct Cache {
     dir: PathBuf,
     indexes: Mutex<HashMap<String, Arc<Index>>>,
+    /// The bundles found unpacked: a folder that is there stays for the life of the process (only the boot sweep
+    /// removes one, and never one [`is_proven`] vouches for), so the hot path does not `stat` it again.
+    unpacked: Mutex<HashSet<String>>,
 }
 
 fn io(what: &Path, e: &std::io::Error) -> AppError {
@@ -106,6 +109,7 @@ impl Cache {
         Self {
             dir: dir.into(),
             indexes: Mutex::new(HashMap::new()),
+            unpacked: Mutex::new(HashSet::new()),
         }
     }
 
@@ -115,10 +119,28 @@ impl Cache {
         &self.dir
     }
 
-    /// Whether `bundle_id` is unpacked here. The folder appears by one rename, so it is whole when it exists.
+    /// Whether `bundle_id` is unpacked here. The folder appears by one rename, so it is whole when it exists, and
+    /// it must be durable or renamed in this boot ([`is_proven`]): after a crash an unmarked folder is not served.
     #[must_use]
     pub fn is_unpacked(&self, bundle_id: &str) -> bool {
-        is_bundle_id(bundle_id) && self.dir.join(bundle_id).join("manifest.json").is_file()
+        let known = |s: &Mutex<HashSet<String>>| {
+            s.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains(bundle_id)
+        };
+        if known(&self.unpacked) {
+            return true;
+        }
+        let here = is_bundle_id(bundle_id)
+            && self.dir.join(bundle_id).join("manifest.json").is_file()
+            && is_proven(&self.dir, bundle_id, boot_id());
+        if here {
+            self.unpacked
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(bundle_id.to_owned());
+        }
+        here
     }
 
     /// The index of an unpacked bundle, read on first use.
@@ -178,6 +200,13 @@ impl Cache {
     /// Forgets the indexes of bundles not in `keep` (after a channel change).
     pub fn retain(&self, keep: &HashSet<&str>) {
         self.lock().retain(|id, _| keep.contains(id.as_str()));
+    }
+
+    /// Whether the page index of `bundle_id` is held.
+    #[cfg(any(test, feature = "test-util"))]
+    #[must_use]
+    pub fn holds_index(&self, bundle_id: &str) -> bool {
+        self.lock().contains_key(bundle_id)
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Arc<Index>>> {

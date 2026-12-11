@@ -81,6 +81,15 @@ pub enum Activation {
     Activated,
     /// The channel already served it; nothing changed.
     Unchanged,
+    /// The channel already served it; these of its settings changed.
+    Updated {
+        /// Its switcher label.
+        label: bool,
+        /// Its switcher position.
+        position: bool,
+        /// It became the product's latest.
+        latest: bool,
+    },
 }
 
 const BUNDLE_COLUMNS: &str =
@@ -274,14 +283,14 @@ impl DocsBundlesRepo {
                 )));
             }
         }
-        let changes = settings.label.is_some() || settings.position.is_some() || settings.latest;
+        let asked = settings.label.is_some() || settings.position.is_some() || settings.latest;
         let upsert = match &existing {
             None => Some((
                 settings.label.unwrap_or(settings.new_label),
                 settings.position.unwrap_or(0),
                 settings.latest,
             )),
-            Some(c) if changes => Some((
+            Some(c) if asked => Some((
                 settings.label.unwrap_or(&c.label),
                 settings.position.unwrap_or(c.position),
                 settings.latest || c.latest,
@@ -293,6 +302,20 @@ impl DocsBundlesRepo {
         }
         let done = activate_in(&mut tx, product, slug, bundle.bundle_id).await?;
         tx.commit().await.map_err(activation_error)?;
+        // Already served: say which settings changed, if any.
+        if let (Activation::Unchanged, Some(c), Some((label, position, latest))) =
+            (done, &existing, upsert)
+        {
+            let (label, position, latest) =
+                (label != c.label, position != c.position, latest != c.latest);
+            if label || position || latest {
+                return Ok(Activation::Updated {
+                    label,
+                    position,
+                    latest,
+                });
+            }
+        }
         Ok(done)
     }
 

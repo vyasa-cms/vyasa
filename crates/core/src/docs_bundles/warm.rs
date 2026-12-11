@@ -18,6 +18,10 @@ pub const PARALLEL: usize = 2;
 /// How long a bundle whose fetch or unpack failed for another reason than a refusal waits before the next try.
 pub const RETRY_AFTER: Duration = Duration::from_secs(60);
 
+/// How long a refused bundle waits before the next try. The id names the manifest, not the bytes storage returned:
+/// an archive read while it was being rewritten, or replaced by an operator, can unpack later.
+pub const RETRY_REFUSED_AFTER: Duration = Duration::from_secs(3600);
+
 /// Where a bundle's archive is kept in the media storage.
 #[must_use]
 pub fn storage_path(bundle_id: &str) -> String {
@@ -27,7 +31,7 @@ pub fn storage_path(bundle_id: &str) -> String {
 /// Why a bundle did not unpack, kept so a request does not start the same failing unpack again.
 #[derive(Debug, Clone)]
 struct Failure {
-    /// A refused bundle: its id names its content, so it never unpacks; a new bundle has a new id.
+    /// A refused bundle, tried again only after the long backoff ([`RETRY_REFUSED_AFTER`]).
     refused: bool,
     message: String,
     at: Instant,
@@ -49,15 +53,12 @@ impl Failure {
         }
     }
 
-    fn error(&self) -> AppError {
+    fn error(&self, wait: Duration) -> AppError {
+        let note = format!("(the next try is at most {} s after it)", wait.as_secs());
         if self.refused {
-            AppError::validation(self.message.clone())
+            AppError::validation(format!("{} {note}", self.message))
         } else {
-            AppError::internal_msg(format!(
-                "{} (the next try is at most {} s after it)",
-                self.message,
-                RETRY_AFTER.as_secs()
-            ))
+            AppError::internal_msg(format!("{} {note}", self.message))
         }
     }
 }
@@ -75,11 +76,12 @@ pub struct Unpacking {
     state: Mutex<State>,
     gate: Arc<Semaphore>,
     retry_after: Duration,
+    retry_refused_after: Duration,
 }
 
 impl Default for Unpacking {
     fn default() -> Self {
-        Self::with_retry(RETRY_AFTER)
+        Self::with_retry(RETRY_AFTER, RETRY_REFUSED_AFTER)
     }
 }
 
@@ -118,13 +120,23 @@ impl Drop for Running<'_> {
 }
 
 impl Unpacking {
-    /// An `Unpacking` that retries a failure other than a refusal after `retry_after`.
+    /// An `Unpacking` that retries a refusal after `retry_refused_after` and any other failure after `retry_after`.
     #[must_use]
-    pub fn with_retry(retry_after: Duration) -> Self {
+    pub fn with_retry(retry_after: Duration, retry_refused_after: Duration) -> Self {
         Self {
             state: Mutex::default(),
             gate: Arc::new(Semaphore::new(PARALLEL)),
             retry_after,
+            retry_refused_after,
+        }
+    }
+
+    /// How long `f` waits before the next try.
+    fn wait_for(&self, f: &Failure) -> Duration {
+        if f.refused {
+            self.retry_refused_after
+        } else {
+            self.retry_after
         }
     }
 
@@ -140,21 +152,22 @@ impl Unpacking {
         self.lock().running.contains(bundle_id)
     }
 
-    /// Whether `bundle_id` failed and is not to be tried again yet (a refusal never is).
+    /// Whether `bundle_id` failed and is not to be tried again yet.
     #[must_use]
     pub fn waits_after_failure(&self, bundle_id: &str) -> bool {
         self.lock()
             .failed
             .get(bundle_id)
-            .is_some_and(|f| f.refused || f.at.elapsed() < self.retry_after)
+            .is_some_and(|f| f.at.elapsed() < self.wait_for(f))
     }
 
     /// Claims `bundle_id` for an unpack, unless it is running or failed too recently to try again.
     fn start(&self, bundle_id: &str) -> Start<'_> {
         let mut state = self.lock();
         if let Some(f) = state.failed.get(bundle_id) {
-            if f.refused || f.at.elapsed() < self.retry_after {
-                return Start::Failed(f.error());
+            let wait = self.wait_for(f);
+            if f.at.elapsed() < wait {
+                return Start::Failed(f.error(wait));
             }
             state.failed.remove(bundle_id);
         }
@@ -170,7 +183,7 @@ impl Unpacking {
 
 /// Fetches `bundle_id` from `storage` and unpacks it into `cache`, unless it is unpacked or being unpacked. The
 /// unpack waits for one of the [`PARALLEL`] slots it shares with [`warm`]. A bundle that was refused is not fetched
-/// again (its refusal is returned); one that failed otherwise is not fetched again for [`RETRY_AFTER`].
+/// again for [`RETRY_REFUSED_AFTER`] (its refusal is returned); one that failed otherwise for [`RETRY_AFTER`].
 ///
 /// # Errors
 /// The storage error, or the refusal or write error of the unpack, or the one remembered.
@@ -327,7 +340,7 @@ mod tests {
         let store_dir = tempfile::tempdir().expect("tempdir");
         let storage = LocalFsBackend::new(store_dir.path());
         let cache = Arc::new(Cache::new(cache_dir.path()));
-        let unpacking = Unpacking::with_retry(Duration::ZERO);
+        let unpacking = Unpacking::with_retry(Duration::ZERO, RETRY_REFUSED_AFTER);
         let id = "a".repeat(64);
         let Start::Claimed(claim) = unpacking.start(&id) else {
             panic!("claimed");
@@ -389,8 +402,8 @@ mod tests {
             .await
             .expect("put");
         let cache = Arc::new(Cache::new(cache_dir.path()));
-        // Even with no backoff a refusal stays: the bundle id names its content.
-        let unpacking = Unpacking::with_retry(Duration::ZERO);
+        // With the default long backoff a refusal stays, even when other failures are retried at once.
+        let unpacking = Unpacking::with_retry(Duration::ZERO, RETRY_REFUSED_AFTER);
         for _ in 0..2 {
             let err = ensure(&liar, &storage, &cache, &unpacking)
                 .await
@@ -400,6 +413,40 @@ mod tests {
         assert_eq!(gets(&storage), 1);
         assert!(!unpacking.contains(&liar));
         assert!(unpacking.waits_after_failure(&liar));
+        let err = ensure(&liar, &storage, &cache, &unpacking)
+            .await
+            .expect_err("remembered");
+        assert!(err.to_string().contains("3600 s"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_refused_bundle_is_fetched_again_after_the_long_backoff() {
+        let store_dir = tempfile::tempdir().expect("tempdir");
+        let cache_dir = tempfile::tempdir().expect("tempdir");
+        let storage = counting(store_dir.path());
+        let (id, bytes) = bundle(
+            "0-1",
+            &[("pages/_root.html", "r"), ("pages/_root.json", "{}")],
+        );
+        // A short archive, as a fetch during a rewrite of the object reads it.
+        storage
+            .put(&storage_path(&id), &bytes[..bytes.len() / 2])
+            .await
+            .expect("put");
+        let cache = Arc::new(Cache::new(cache_dir.path()));
+        let unpacking = Unpacking::with_retry(RETRY_AFTER, Duration::ZERO);
+        let err = ensure(&id, &storage, &cache, &unpacking)
+            .await
+            .expect_err("refused");
+        assert!(matches!(err, AppError::Validation { .. }), "{err}");
+        assert!(!unpacking.waits_after_failure(&id));
+        // The right archive is stored under the same id: fetched again, unpacked.
+        storage.put(&storage_path(&id), &bytes).await.expect("put");
+        ensure(&id, &storage, &cache, &unpacking)
+            .await
+            .expect("unpacks");
+        assert!(cache.is_unpacked(&id));
+        assert_eq!(gets(&storage), 2);
     }
 
     #[tokio::test]
@@ -421,7 +468,7 @@ mod tests {
         assert!(err.to_string().contains("next try"), "{err}");
         assert_eq!(gets(&storage), 1);
         // Past the backoff it is fetched again and unpacks.
-        let quick = Unpacking::with_retry(Duration::ZERO);
+        let quick = Unpacking::with_retry(Duration::ZERO, RETRY_REFUSED_AFTER);
         assert!(ensure(&id, &storage, &cache, &quick).await.is_err());
         storage.put(&storage_path(&id), &bytes).await.expect("put");
         ensure(&id, &storage, &cache, &quick)

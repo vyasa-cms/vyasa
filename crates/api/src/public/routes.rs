@@ -642,6 +642,18 @@ pub(super) async fn respond_cached(
     key: Option<String>,
     render: impl std::future::Future<Output = Result<String, R>>,
 ) -> R {
+    Box::pin(respond_cached_with_edge(state, headers, key, None, render)).await
+}
+
+/// [`respond_cached`] with the edge lifetime given (`Some`), or read from the site's options (`None`). A docs
+/// page served while the database is down gives `Some(0)`, so a render cache hit reads nothing from it.
+pub(super) async fn respond_cached_with_edge(
+    state: &AppState,
+    headers: &HeaderMap,
+    key: Option<String>,
+    edge_seconds: Option<u64>,
+    render: impl std::future::Future<Output = Result<String, R>>,
+) -> R {
     // The canonical URL falls back to the request's own origin when the
     // site has not been told its address, so a page genuinely differs by
     // host. Keying on it means a forged `Host` gets its own entry instead
@@ -664,13 +676,15 @@ pub(super) async fn respond_cached(
             crate::feeds::origin_from_headers(headers)
         )
     });
-    let cache_control = cache_control_for(
-        state
+    let edge_seconds = match edge_seconds {
+        Some(s) => s,
+        None => state
             .options_service
             .edge_cache_seconds()
             .await
             .unwrap_or(0),
-    );
+    };
+    let cache_control = cache_control_for(edge_seconds);
     let Some(cache_svc) = &state.render_cache else {
         return match render.await {
             // Still ETagged: a site running without the render cache

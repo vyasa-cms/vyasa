@@ -15,7 +15,7 @@ use vyasa_db::repo::{Activation, DocsBundlesRepo, NewDocsBundle};
 use vyasa_testkit::TestDb;
 
 struct Site {
-    _dirs: (tempfile::TempDir, tempfile::TempDir),
+    dirs: (tempfile::TempDir, tempfile::TempDir),
     cache: Arc<Cache>,
     storage: LocalFsBackend,
 }
@@ -26,7 +26,7 @@ fn site() -> Site {
     Site {
         cache: Arc::new(Cache::new(cache_dir.path())),
         storage: LocalFsBackend::new(store_dir.path()),
-        _dirs: (cache_dir, store_dir),
+        dirs: (cache_dir, store_dir),
     }
 }
 
@@ -87,6 +87,19 @@ async fn activate_records_creates_and_keeps_last_good() {
     assert_eq!(c.active_bundle.as_deref(), Some(a.as_str()));
 
     assert_eq!(activate(&a, false).await.unwrap(), Activation::Unchanged);
+    // A new label for the bundle it already serves: done, and said.
+    let mut renamed = req(&a, false);
+    renamed.label = Some("zero three");
+    assert_eq!(
+        activate_unpacked(&repo, &site.cache, &site.storage, &renamed)
+            .await
+            .unwrap(),
+        Activation::Updated {
+            label: true,
+            position: false,
+            latest: false
+        }
+    );
     // An existing channel keeps its latest mark when the flag is not given.
     activate(&b, false).await.unwrap();
     let (_, channels) = repo.channels_at_version().await.unwrap();
@@ -170,6 +183,30 @@ async fn a_bundle_whose_archive_is_not_in_storage_is_refused() {
 }
 
 #[tokio::test]
+async fn a_stored_archive_that_is_not_this_bundle_is_refused() {
+    let db = TestDb::new().await;
+    let repo = DocsBundlesRepo::new(db.pool().clone());
+    let site = site();
+    let (id, bytes) = archive("a");
+    unpack(bytes.as_slice(), site.cache.dir(), Some(&id)).expect("unpacks");
+    let (_, other_bytes) = archive("b");
+    // Another bundle's archive under this id, then a truncated copy of its own.
+    for stored in [other_bytes.as_slice(), &bytes[..bytes.len() / 2]] {
+        site.storage
+            .put(&storage_path(&id), stored)
+            .await
+            .expect("put");
+        let err = activate_unpacked(&repo, &site.cache, &site.storage, &req(&id, true))
+            .await
+            .expect_err("not this bundle");
+        assert!(matches!(err, AppError::Validation { .. }), "{err}");
+        assert!(err.to_string().contains("not this bundle's"), "{err}");
+        assert!(repo.channels_at_version().await.unwrap().1.is_empty());
+        assert!(repo.bundle(&id).await.unwrap().is_none());
+    }
+}
+
+#[tokio::test]
 async fn an_archive_is_unpacked_stored_and_activated() {
     let db = TestDb::new().await;
     let repo = DocsBundlesRepo::new(db.pool().clone());
@@ -190,6 +227,26 @@ async fn an_archive_is_unpacked_stored_and_activated() {
     assert_eq!(done, Activation::Activated);
     assert!(site.cache.is_unpacked(&id));
     assert_eq!(site.storage.get(&storage_path(&id)).await.unwrap(), bytes);
+
+    // Again with the same archive: the object already holds these bytes and is not rewritten (a rewrite truncates
+    // it first, and a node fetching meanwhile would read a short archive).
+    let object = site.dirs.1.path().join(storage_path(&id));
+    let written = std::fs::metadata(&object).unwrap().modified().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    let again = activate_archive(
+        &repo,
+        &site.cache,
+        &site.storage,
+        file.path(),
+        &req(&id, true),
+    )
+    .await
+    .unwrap();
+    assert_eq!(again, Activation::Unchanged);
+    assert_eq!(
+        std::fs::metadata(&object).unwrap().modified().unwrap(),
+        written
+    );
 
     // An archive that is not the named bundle is refused before anything is stored.
     let (other, other_bytes) = archive("b");

@@ -4,7 +4,8 @@
 //! check of [`unpack`], stored at [`storage_path`] (where every other node's warm-up fetches it) and activated.
 //! Without one ([`activate_unpacked`]) the folder already in this node's cache is checked file by file as an unpack
 //! would ([`verify_unpacked`]: regular files only, the manifest's file set, sizes and sha256) and the archive must
-//! already be in storage, so no node is left handing the version off for good. Either way the bundle is recorded
+//! already be in storage and pass every check of an unpack for this id ([`check_archive`]), so no other node is
+//! left refusing the version this one serves. Either way the bundle is recorded
 //! (state `verified`), its channel created when it does not exist, and activated, in one transaction
 //! ([`DocsBundlesRepo::record_and_activate`]). The channel slug must be the bundle's `version_slug`: the pages link
 //! to `/docs/<product>/<version_slug>/…`, so another slug would break every internal link.
@@ -16,7 +17,7 @@ use vyasa_common::AppError;
 use vyasa_db::repo::{Activation, ChannelSettings, DocsBundlesRepo, NewDocsBundle};
 
 use super::cache::{Cache, Index};
-use super::unpack::{unpack, verify_unpacked};
+use super::unpack::{check_archive, unpack, verify_unpacked, MAX_BYTES};
 use super::warm::storage_path;
 use crate::media::storage::StorageBackend;
 
@@ -68,11 +69,15 @@ pub fn check_unpacked(cache: &Cache, req: &ActivateRequest<'_>) -> Result<Arc<In
     cache.index(req.bundle_id)
 }
 
+/// The largest archive file `--archive` reads: twice the unpacked limit, far more than zstd adds to any input.
+pub const MAX_ARCHIVE_BYTES: u64 = 2 * MAX_BYTES;
+
 /// Unpacks the archive at `archive` (its id must be `req.bundle_id`), stores it where the warm-up of every node
-/// fetches it, and activates it as [`activate_unpacked`] does.
+/// fetches it (unless storage holds these bytes already), and activates it as [`activate_unpacked`] does.
 ///
 /// # Errors
-/// A refusal of the unpack, a storage or read error, and the errors of [`activate_unpacked`].
+/// A refusal of the unpack (an archive over [`MAX_ARCHIVE_BYTES`] included), a storage or read error, and the
+/// errors of [`activate_unpacked`].
 pub async fn activate_archive(
     repo: &DocsBundlesRepo,
     cache: &Arc<Cache>,
@@ -80,9 +85,20 @@ pub async fn activate_archive(
     archive: &Path,
     req: &ActivateRequest<'_>,
 ) -> Result<Activation, AppError> {
-    let bytes = tokio::fs::read(archive).await.map_err(|e| {
+    let read_error = |e: std::io::Error| {
         AppError::validation(format!("docs bundle archive {}: {e}", archive.display()))
-    })?;
+    };
+    let len = tokio::fs::metadata(archive)
+        .await
+        .map_err(read_error)?
+        .len();
+    if len > MAX_ARCHIVE_BYTES {
+        return Err(AppError::validation(format!(
+            "docs bundle archive {}: {len} bytes, over {MAX_ARCHIVE_BYTES}",
+            archive.display()
+        )));
+    }
+    let bytes = tokio::fs::read(archive).await.map_err(read_error)?;
     let dir = cache.dir().to_path_buf();
     let id = req.bundle_id.to_owned();
     let bytes = tokio::task::spawn_blocking(move || {
@@ -90,21 +106,50 @@ pub async fn activate_archive(
     })
     .await
     .map_err(|e| AppError::internal_msg(format!("docs bundle unpack task: {e}")))??;
-    storage.put(&storage_path(req.bundle_id), &bytes).await?;
-    activate_unpacked(repo, cache, storage, req).await
+    let path = storage_path(req.bundle_id);
+    // A rewrite truncates the object first: a node fetching meanwhile would read a short archive.
+    let stored = match storage.get(&path).await {
+        Ok(old) => old == bytes,
+        Err(AppError::NotFound { .. }) => false,
+        Err(e) => return Err(e),
+    };
+    if !stored {
+        storage.put(&path, &bytes).await?;
+    }
+    activate(repo, cache, storage, req, Stored::Checked).await
 }
 
-/// Checks the bundle unpacked in `cache` ([`check_unpacked`]) and that its archive is in `storage`, then records
-/// it, creates or updates the channel, and activates the bundle on it in one transaction.
+/// What [`activate`] knows of the archive in storage.
+enum Stored {
+    /// Stored (or found equal) by [`activate_archive`] from the bytes it unpacked.
+    Checked,
+    /// Not seen yet: fetched and checked before anything is recorded.
+    Unknown,
+}
+
+/// Checks the bundle unpacked in `cache` ([`check_unpacked`]) and that the archive in `storage` passes every check
+/// of an unpack for this id ([`check_archive`], nothing written), then records it, creates or updates the channel,
+/// and activates the bundle on it in one transaction.
 ///
 /// # Errors
-/// The errors of [`check_unpacked`]; not found when the archive is not in storage; the errors of
+/// The errors of [`check_unpacked`]; not found when the archive is not in storage, another storage error as it is,
+/// a refusal when the stored archive is not this bundle's (another bundle's, or truncated); the errors of
 /// [`DocsBundlesRepo::record_and_activate`] (a frozen channel is a conflict). Nothing is written on an error.
 pub async fn activate_unpacked(
     repo: &DocsBundlesRepo,
     cache: &Arc<Cache>,
     storage: &dyn StorageBackend,
     req: &ActivateRequest<'_>,
+) -> Result<Activation, AppError> {
+    activate(repo, cache, storage, req, Stored::Unknown).await
+}
+
+async fn activate(
+    repo: &DocsBundlesRepo,
+    cache: &Arc<Cache>,
+    storage: &dyn StorageBackend,
+    req: &ActivateRequest<'_>,
+    stored: Stored,
 ) -> Result<Activation, AppError> {
     let index = {
         let cache = Arc::clone(cache);
@@ -113,15 +158,30 @@ pub async fn activate_unpacked(
             .await
             .map_err(|e| AppError::internal_msg(format!("docs bundle check task: {e}")))??
     };
-    // Every other node (and this one after a restart on an empty disk) unpacks the bundle from storage.
-    if storage.get(&storage_path(req.bundle_id)).await.is_err() {
-        return Err(AppError::not_found(
-            "docs bundle archive in storage",
-            format!(
-                "{}; activate with --archive <file.tar.zst> to store it",
-                storage_path(req.bundle_id)
-            ),
-        ));
+    // Every other node (and this one after a restart on an empty disk) unpacks the bundle from storage: what is
+    // there must unpack as this bundle, or those nodes refuse the version this one serves.
+    if let Stored::Unknown = stored {
+        let path = storage_path(req.bundle_id);
+        let bytes = match storage.get(&path).await {
+            Ok(b) => b,
+            Err(AppError::NotFound { .. }) => {
+                return Err(AppError::not_found(
+                    "docs bundle archive in storage",
+                    format!("{path}; activate with --archive <file.tar.zst> to store it"),
+                ));
+            }
+            Err(e) => return Err(e),
+        };
+        let id = req.bundle_id.to_owned();
+        tokio::task::spawn_blocking(move || check_archive(bytes.as_slice(), &id).map(|_| ()))
+            .await
+            .map_err(|e| AppError::internal_msg(format!("docs bundle check task: {e}")))?
+            .map_err(|e| {
+                AppError::validation(format!(
+                    "the archive in storage at {path} is not this bundle's: {e}; activate with --archive \
+                     <file.tar.zst> to store it again"
+                ))
+            })?;
     }
     let m = &index.manifest;
     let count = |n: u64, what: &str| {
@@ -257,6 +317,8 @@ mod tests {
         let (d, cache, id) = unpacked();
         let moved = "b".repeat(64);
         std::fs::rename(d.path().join(&id), d.path().join(&moved)).expect("rename");
+        // Marked durable, so only the content check can refuse it.
+        std::fs::write(d.path().join(format!("{moved}.unpacked")), b"").expect("marker");
         let err = check_unpacked(&cache, &req("engine", "0-3", &moved)).expect_err("mismatch");
         assert!(err.to_string().contains("was expected"), "{err}");
     }

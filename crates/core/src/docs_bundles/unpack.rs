@@ -1,6 +1,7 @@
 //! Unpacking a bundle into the cache folder, with the verify limits: the stream is capped at the hard size and file
 //! limits, every path is checked, every file's size and sha256 must match the manifest, and the folder is renamed
-//! into place only when all of it checked out, so a half-unpacked bundle is never served.
+//! into place only when all of it checked out, so a half-unpacked bundle is never served. It is made durable after
+//! the rename (a marker beside it, a boot record until then): see [`unpack_at`].
 
 use std::collections::{BTreeMap, HashSet};
 use std::io::{Read, Write as _};
@@ -117,12 +118,32 @@ pub(crate) fn unpack_with(
     expect: Option<&str>,
     limits: Limits,
 ) -> Result<Manifest, AppError> {
+    unpack_at(archive, cache, expect, limits, boot_id())
+}
+
+/// [`unpack_with`] as if this boot's id were `boot`.
+///
+/// Serving does not wait for the files to reach the disk (that alone is about 9 s for 480 MiB on a CI runner, the
+/// whole budget of an unpack). With a boot id the folder is renamed into place once checked, beside a boot record
+/// `<id>.boot`; a background thread then makes it durable and writes the marker `<id>.unpacked`. Within one boot
+/// the page cache holds every written byte, so the folder is whole; only a power loss or an OS crash can lose
+/// unsynced data, and that changes the boot id, so after it [`is_proven`] refuses an unmarked folder and
+/// [`sweep_unproven`] removes it. Without a boot id the files are synced before the rename and the marker written
+/// at once.
+fn unpack_at(
+    archive: impl Read,
+    cache: &Path,
+    expect: Option<&str>,
+    limits: Limits,
+    boot: Option<&str>,
+) -> Result<Manifest, AppError> {
     std::fs::create_dir_all(cache).map_err(|e| io(cache, &e))?;
     let tmp = tempdir_in(cache)?;
-    let result = unpack_into(archive, &tmp, expect, limits).and_then(|m| {
-        // Every file and the folder are synced before the rename, so after a crash the renamed folder never names a
-        // file whose data is not on disk. Once, at the end, and only for a bundle that checked out.
-        sync_unpacked(&tmp, &m)?;
+    let result = unpack_into(archive, Some(&tmp), expect, limits).and_then(|m| {
+        if boot.is_none() {
+            sync_files(&tmp, &m)?;
+            sync_dir(&tmp)?;
+        }
         Ok(m)
     });
     let manifest = match result {
@@ -132,10 +153,27 @@ pub(crate) fn unpack_with(
             return Err(e);
         }
     };
-    let dest = cache.join(&manifest.bundle_id);
+    let id = manifest.bundle_id.clone();
+    let dest = cache.join(&id);
     if dest.is_dir() {
-        let _ = std::fs::remove_dir_all(&tmp);
-        return Ok(manifest);
+        if is_proven(cache, &id, boot) {
+            let _ = std::fs::remove_dir_all(&tmp);
+            return Ok(manifest);
+        }
+        // Left by another boot and never marked: its files may be short. Ours replace it.
+        if let Err(e) = std::fs::remove_dir_all(&dest) {
+            let _ = std::fs::remove_dir_all(&tmp);
+            return Err(io(&dest, &e));
+        }
+    }
+    // A marker left without its folder (a folder removed by hand) must not vouch for this one.
+    remove_if_present(&marker_path(cache, &id))?;
+    if let Some(boot) = boot {
+        let record = boot_record_path(cache, &id);
+        if let Err(e) = std::fs::write(&record, boot) {
+            let _ = std::fs::remove_dir_all(&tmp);
+            return Err(io(&record, &e));
+        }
     }
     if let Err(e) = std::fs::rename(&tmp, &dest) {
         let _ = std::fs::remove_dir_all(&tmp);
@@ -145,35 +183,152 @@ pub(crate) fn unpack_with(
         }
         return Err(io(&dest, &e));
     }
-    sync_dir(cache)?;
+    if boot.is_some() {
+        make_durable_in_background(cache.to_path_buf(), id);
+    } else {
+        sync_dir(cache)?;
+        mark_durable(cache, &id)?;
+    }
     Ok(manifest)
 }
 
-/// Makes the unpacked folder `dir` (every file of `m`, its manifest and its folders) durable before the rename.
-///
-/// On Linux one `syncfs` of the cache's filesystem writes it all back in a single pass: a sync per file costs a
-/// journal commit each (14.6 s for 30,000 pages on a CI runner, 1.7 s with no sync at all), `syncfs` about the
-/// write-back time. Elsewhere each file and folder is synced, [`SYNC_THREADS`] at a time.
-fn sync_unpacked(dir: &Path, m: &Manifest) -> Result<(), AppError> {
+/// The file whose presence says `cache/<id>` reached the disk whole.
+fn marker_path(cache: &Path, id: &str) -> PathBuf {
+    cache.join(format!("{id}.unpacked"))
+}
+
+/// The file naming the boot in which `cache/<id>` was renamed into place (until its marker is written).
+fn boot_record_path(cache: &Path, id: &str) -> PathBuf {
+    cache.join(format!("{id}.boot"))
+}
+
+fn remove_if_present(path: &Path) -> Result<(), AppError> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(io(path, &e)),
+    }
+}
+
+/// This boot's id (`/proc/sys/kernel/random/boot_id`), read once; none where there is no such file.
+#[must_use]
+pub fn boot_id() -> Option<&'static str> {
+    static BOOT: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    BOOT.get_or_init(|| {
+        std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+    })
+    .as_deref()
+}
+
+/// Whether the folder `cache/<id>` can be trusted to be whole: its marker is there, or it was renamed into place
+/// in this boot (`boot`), so what was written is still in the page cache.
+#[must_use]
+pub fn is_proven(cache: &Path, id: &str, boot: Option<&str>) -> bool {
+    if marker_path(cache, id).is_file() {
+        return true;
+    }
+    boot.is_some_and(|b| {
+        std::fs::read_to_string(boot_record_path(cache, id)).is_ok_and(|r| r.trim() == b)
+    })
+}
+
+/// Syncs `cache/<id>` and writes its marker, on a thread of its own; a failure is logged and leaves the folder
+/// unmarked (served for the rest of this boot, removed by the boot sweep after a crash).
+fn make_durable_in_background(cache: PathBuf, id: String) {
+    let spawned = std::thread::Builder::new()
+        .name("docs-bundle-sync".into())
+        .spawn(move || {
+            if let Err(e) = make_durable(&cache, &id) {
+                tracing::warn!(bundle = %id, error = %e, "docs bundle: the unpacked folder is not marked durable");
+            }
+        });
+    if let Err(e) = spawned {
+        tracing::warn!(error = %e, "docs bundle: no thread to sync an unpacked folder");
+    }
+}
+
+/// Writes `cache/<id>` back to the disk, then its marker; the boot record is removed last.
+fn make_durable(cache: &Path, id: &str) -> Result<(), AppError> {
+    let dir = cache.join(id);
+    sync_tree(&dir)?;
+    mark_durable(cache, id)?;
+    remove_if_present(&boot_record_path(cache, id))
+}
+
+/// Writes and syncs the marker of `cache/<id>`, then the cache folder's entries.
+fn mark_durable(cache: &Path, id: &str) -> Result<(), AppError> {
+    let marker = marker_path(cache, id);
+    let f = std::fs::File::create(&marker).map_err(|e| io(&marker, &e))?;
+    f.sync_all().map_err(|e| io(&marker, &e))?;
+    sync_dir(cache)
+}
+
+/// Makes the folder `dir` durable: on Linux one `syncfs` of its filesystem (one write-back pass; a sync per file
+/// costs a journal commit each), elsewhere every file and folder below it.
+fn sync_tree(dir: &Path) -> Result<(), AppError> {
     #[cfg(target_os = "linux")]
     {
-        let _ = m;
         let f = std::fs::File::open(dir).map_err(|e| io(dir, &e))?;
         rustix::fs::syncfs(&f).map_err(|e| io(dir, &std::io::Error::from(e)))
     }
     #[cfg(not(target_os = "linux"))]
     {
-        sync_files(dir, m)?;
+        let m = Manifest::parse(&read_manifest_file(dir)?)?;
+        sync_files(dir, &m)?;
         sync_dir(dir)
     }
 }
 
+/// Removes every bundle folder in `cache` that [`is_proven`] does not vouch for under `boot` (unpacked in another
+/// boot and never marked: after a crash its files may be short), with its boot record, and the markers and boot
+/// records whose folder is gone. A folder unpacked in this boot and not marked yet is synced and marked now.
+/// Returns how many folders it removed; anything it cannot read or remove is skipped.
+#[must_use]
+pub fn sweep_unproven(cache: &Path, boot: Option<&str>) -> usize {
+    let Ok(entries) = std::fs::read_dir(cache) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if name.starts_with('.') {
+            continue;
+        }
+        let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
+        if is_dir {
+            if marker_path(cache, name).is_file() {
+                continue;
+            }
+            if is_proven(cache, name, boot) {
+                make_durable_in_background(cache.to_path_buf(), name.to_owned());
+                continue;
+            }
+            if std::fs::remove_dir_all(entry.path()).is_ok() {
+                removed += 1;
+                let _ = std::fs::remove_file(boot_record_path(cache, name));
+            }
+        } else if let Some(id) = name
+            .strip_suffix(".unpacked")
+            .or_else(|| name.strip_suffix(".boot"))
+        {
+            if !cache.join(id).is_dir() {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+    removed
+}
+
 /// How many threads sync an unpacked bundle's files.
-#[cfg(not(target_os = "linux"))]
 const SYNC_THREADS: usize = 16;
 
-/// Syncs the data of every file of `m` (and its manifest) below `dir`, [`SYNC_THREADS`] at a time.
-#[cfg(not(target_os = "linux"))]
+/// Syncs the data of every file of `m` (and its manifest) below `dir`, [`SYNC_THREADS`] at a time, then the
+/// entries of its subfolders. Where there is no boot id (and on every platform but Linux, for the marker).
+#[cfg(unix)]
 fn sync_files(dir: &Path, m: &Manifest) -> Result<(), AppError> {
     let mut paths: Vec<PathBuf> = m.files.iter().map(|f| dir.join(&f.path)).collect();
     paths.push(dir.join("manifest.json"));
@@ -184,7 +339,10 @@ fn sync_files(dir: &Path, m: &Manifest) -> Result<(), AppError> {
             .map(|part| {
                 scope.spawn(move || {
                     for path in part {
-                        std::fs::File::open(path)
+                        // Opened for writing: some platforms refuse a sync of a read-only handle.
+                        std::fs::OpenOptions::new()
+                            .write(true)
+                            .open(path)
                             .and_then(|f| f.sync_data())
                             .map_err(|e| io(path, &e))?;
                     }
@@ -207,6 +365,12 @@ fn sync_files(dir: &Path, m: &Manifest) -> Result<(), AppError> {
     for folder in folders {
         sync_dir(folder)?;
     }
+    Ok(())
+}
+
+/// No file sync where the platform is not Unix (no such target is built).
+#[cfg(not(unix))]
+fn sync_files(_dir: &Path, _m: &Manifest) -> Result<(), AppError> {
     Ok(())
 }
 
@@ -283,6 +447,8 @@ struct Taken {
 
 impl Taken {
     fn take(&mut self, rel: &str) -> Result<(), AppError> {
+        // Case only: two Unicode spellings of one name (composed and decomposed) still collide on macOS, a
+        // development machine's case; the write then fails as an internal error instead of a refusal.
         let lower = rel.to_lowercase();
         let mut folders = Vec::new();
         let mut at = 0;
@@ -308,9 +474,20 @@ fn tar_error(e: &std::io::Error) -> AppError {
     refused(format!("tar: {e}"))
 }
 
+/// Runs every check of [`unpack`] over the `tar.zst` read from `archive` without writing a file: the stream within
+/// the limits, safe paths, every file's size and sha256 against the manifest, and the manifest's id equal to
+/// `expect`. For an archive already in storage that an activation is about to vouch for.
+///
+/// # Errors
+/// The validation errors of [`unpack`].
+pub fn check_archive(archive: impl Read, expect: &str) -> Result<Manifest, AppError> {
+    unpack_into(archive, None, Some(expect), Limits::BUNDLE)
+}
+
+/// Reads the archive, writing its files below `dir` when one is given, and checks it as [`unpack`] describes.
 fn unpack_into(
     archive: impl Read,
-    dir: &Path,
+    dir: Option<&Path>,
     expect: Option<&str>,
     limits: Limits,
 ) -> Result<Manifest, AppError> {
@@ -325,6 +502,7 @@ fn unpack_into(
     let mut seen = Seen::new();
     let mut taken = Taken::default();
     let mut long_name: Option<Vec<u8>> = None;
+    let mut manifest_bytes: Option<Vec<u8>> = None;
     let mut total: u64 = 0;
     for entry in entries {
         let mut entry = entry.map_err(|e| tar_error(&e))?;
@@ -385,7 +563,13 @@ fn unpack_into(
         if declared > limit {
             return Err(over());
         }
-        let (size, sha) = copy_checked(&mut entry, &dir.join(&rel), limit)?.ok_or_else(over)?;
+        let to = dir.map(|d| d.join(&rel));
+        let keep = (rel == "manifest.json").then(Vec::new);
+        let (size, sha, kept) =
+            copy_checked(&mut entry, to.as_deref(), limit, keep)?.ok_or_else(over)?;
+        if kept.is_some() {
+            manifest_bytes = kept;
+        }
         total += size;
         seen.insert(rel, (size, sha));
     }
@@ -393,7 +577,8 @@ fn unpack_into(
         return Err(refused("a long name with no entry after it"));
     }
     let root = root.ok_or_else(|| refused("an empty archive"))?;
-    check(dir, Some(&root), &seen, total, expect)
+    let manifest_bytes = manifest_bytes.ok_or_else(|| refused("no manifest.json"))?;
+    check(&manifest_bytes, Some(&root), &seen, total, expect)
 }
 
 /// The path of a GNU long-name entry: at most [`MAX_LONG_NAME`] bytes, read with a cap, its trailing NULs dropped.
@@ -415,17 +600,26 @@ fn read_long_name(entry: &mut impl Read, declared: u64) -> Result<Vec<u8>, AppEr
     Ok(name)
 }
 
-/// Writes `entry` to `to`, reading at most `limit` bytes, and syncs it; returns its size and sha256, or `None` when
-/// the entry holds more than `limit`.
+/// The size and sha256 of a copied entry, and its bytes when they were kept.
+type Copied = (u64, String, Option<Vec<u8>>);
+
+/// Reads `entry`, at most `limit` bytes, writing it to `to` when given and into `keep` when given; returns its size,
+/// sha256 and the kept bytes, or `None` when the entry holds more than `limit`.
 fn copy_checked(
     entry: &mut impl Read,
-    to: &Path,
+    to: Option<&Path>,
     limit: u64,
-) -> Result<Option<(u64, String)>, AppError> {
-    if let Some(parent) = to.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| io(parent, &e))?;
-    }
-    let mut out = std::fs::File::create_new(to).map_err(|e| io(to, &e))?;
+    mut keep: Option<Vec<u8>>,
+) -> Result<Option<Copied>, AppError> {
+    let mut out = match to {
+        Some(to) => {
+            if let Some(parent) = to.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| io(parent, &e))?;
+            }
+            Some((std::fs::File::create_new(to).map_err(|e| io(to, &e))?, to))
+        }
+        None => None,
+    };
     let mut hash = Sha256::new();
     let mut size: u64 = 0;
     let mut buf = vec![0u8; 64 * 1024];
@@ -442,9 +636,14 @@ fn copy_checked(
             return Ok(None);
         }
         hash.update(&buf[..n]);
-        out.write_all(&buf[..n]).map_err(|e| io(to, &e))?;
+        if let Some((file, to)) = out.as_mut() {
+            file.write_all(&buf[..n]).map_err(|e| io(to, &e))?;
+        }
+        if let Some(k) = keep.as_mut() {
+            k.extend_from_slice(&buf[..n]);
+        }
     }
-    Ok(Some((size, hex::encode(hash.finalize()))))
+    Ok(Some((size, hex::encode(hash.finalize()), keep)))
 }
 
 /// Checks a bundle folder already in the cache as an unpack would: only folders and regular files (no link, no
@@ -505,7 +704,8 @@ fn verify_unpacked_with(dir: &Path, expect: &str, limits: Limits) -> Result<Mani
     if !seen.contains_key("manifest.json") {
         return Err(refused("no manifest.json"));
     }
-    check(dir, None, &seen, total, Some(expect))
+    let manifest_bytes = read_manifest_file(dir).map_err(|_| refused("no manifest.json"))?;
+    check(&manifest_bytes, None, &seen, total, Some(expect))
 }
 
 /// The size and sha256 of the file at `path`, or none when it holds more than `limit` bytes.
@@ -545,17 +745,16 @@ pub(crate) fn read_manifest_file(dir: &Path) -> Result<Vec<u8>, AppError> {
     std::fs::read(&path).map_err(|e| io(&path, &e))
 }
 
-/// The unpacked folder against its manifest: same root, exactly the listed files, each with its size and sha256.
+/// The files seen against `manifest` (the bytes of `manifest.json`): same root, exactly the listed files, each with
+/// its size and sha256.
 fn check(
-    dir: &Path,
+    manifest: &[u8],
     root: Option<&str>,
     seen: &Seen,
     total: u64,
     expect: Option<&str>,
 ) -> Result<Manifest, AppError> {
-    let path = dir.join("manifest.json");
-    let bytes = std::fs::read(&path).map_err(|_| refused("no manifest.json"))?;
-    let m = Manifest::parse(&bytes)?;
+    let m = Manifest::parse(manifest)?;
     if let Some(id) = expect {
         if m.bundle_id != id {
             return Err(refused(format!(
@@ -650,7 +849,135 @@ mod tests {
         assert_eq!(html, "<p>install</p>");
         // Again: the folder is there, nothing changes and no unpack folder is left.
         unpack(bytes.as_slice(), dir.path(), None).expect("again");
-        assert_eq!(std::fs::read_dir(dir.path()).expect("dir").count(), 1);
+        let names: Vec<String> = std::fs::read_dir(dir.path())
+            .expect("dir")
+            .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            !names.iter().any(|n| n.starts_with(UNPACK_PREFIX)),
+            "{names:?}"
+        );
+        assert_eq!(
+            names.iter().filter(|n| dir.path().join(n).is_dir()).count(),
+            1,
+            "{names:?}"
+        );
+    }
+
+    /// Waits up to 30 s for the background sync to mark `cache/<id>`.
+    fn wait_for_marker(cache: &Path, id: &str) {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !marker_path(cache, id).is_file() {
+            assert!(std::time::Instant::now() < until, "no marker for {id}");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn a_folder_is_served_at_once_and_marked_durable_after_the_rename() {
+        let (id, bytes) = bundle("0-3", FILES);
+        let dir = tempfile::tempdir().expect("tempdir");
+        unpack_at(
+            bytes.as_slice(),
+            dir.path(),
+            Some(&id),
+            Limits::BUNDLE,
+            Some("boot-a"),
+        )
+        .expect("unpacks");
+        // Trusted in this boot at once, through its boot record or its marker.
+        assert!(is_proven(dir.path(), &id, Some("boot-a")));
+        wait_for_marker(dir.path(), &id);
+        // The marker vouches for it in any boot; the boot record is gone.
+        assert!(is_proven(dir.path(), &id, Some("boot-b")));
+        assert!(is_proven(dir.path(), &id, None));
+        assert!(!boot_record_path(dir.path(), &id).exists());
+    }
+
+    #[test]
+    fn without_a_boot_id_the_marker_is_written_before_unpack_returns() {
+        let (id, bytes) = bundle("0-3", FILES);
+        let dir = tempfile::tempdir().expect("tempdir");
+        unpack_at(
+            bytes.as_slice(),
+            dir.path(),
+            Some(&id),
+            Limits::BUNDLE,
+            None,
+        )
+        .expect("unpacks");
+        assert!(marker_path(dir.path(), &id).is_file());
+        assert!(!boot_record_path(dir.path(), &id).exists());
+    }
+
+    #[test]
+    fn an_unproven_folder_of_another_boot_is_replaced() {
+        let (id, bytes) = bundle("0-3", FILES);
+        let dir = tempfile::tempdir().expect("tempdir");
+        // What a crash can leave: the folder renamed, a page short, no marker, the boot record of that boot.
+        std::fs::create_dir_all(dir.path().join(&id).join("pages/guides")).expect("mkdir");
+        std::fs::write(dir.path().join(&id).join("pages/guides/install.html"), b"").expect("page");
+        std::fs::write(boot_record_path(dir.path(), &id), "boot-a").expect("record");
+        assert!(!is_proven(dir.path(), &id, Some("boot-b")));
+        unpack_at(
+            bytes.as_slice(),
+            dir.path(),
+            Some(&id),
+            Limits::BUNDLE,
+            Some("boot-b"),
+        )
+        .expect("unpacks");
+        let html = std::fs::read_to_string(dir.path().join(&id).join("pages/guides/install.html"))
+            .expect("page");
+        assert_eq!(html, "<p>install</p>");
+        wait_for_marker(dir.path(), &id);
+    }
+
+    #[test]
+    fn the_boot_sweep_removes_unproven_folders() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cache = dir.path();
+        for name in [
+            "marked",
+            "other-boot",
+            "this-boot",
+            "no-record",
+            ".unpack-x",
+        ] {
+            std::fs::create_dir(cache.join(name)).expect("mkdir");
+        }
+        std::fs::write(marker_path(cache, "marked"), b"").expect("marker");
+        std::fs::write(boot_record_path(cache, "other-boot"), "boot-a").expect("record");
+        std::fs::write(boot_record_path(cache, "this-boot"), "boot-b").expect("record");
+        std::fs::write(marker_path(cache, "gone"), b"").expect("orphan marker");
+        std::fs::write(boot_record_path(cache, "gone"), "boot-b").expect("orphan record");
+
+        assert_eq!(sweep_unproven(cache, Some("boot-b")), 2);
+        assert!(cache.join("marked").is_dir());
+        assert!(cache.join("this-boot").is_dir());
+        assert!(!cache.join("other-boot").exists());
+        assert!(!boot_record_path(cache, "other-boot").exists());
+        assert!(!cache.join("no-record").exists());
+        // Not a bundle folder: the stale-unpack sweep's.
+        assert!(cache.join(".unpack-x").is_dir());
+        // A marker or record whose folder is gone could vouch for a later folder of that id.
+        assert!(!marker_path(cache, "gone").exists());
+        assert!(!boot_record_path(cache, "gone").exists());
+        assert_eq!(sweep_unproven(&cache.join("missing"), Some("boot-b")), 0);
+    }
+
+    #[test]
+    fn without_a_boot_id_only_marked_folders_survive_the_sweep() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cache = dir.path();
+        for name in ["marked", "recorded"] {
+            std::fs::create_dir(cache.join(name)).expect("mkdir");
+        }
+        std::fs::write(marker_path(cache, "marked"), b"").expect("marker");
+        std::fs::write(boot_record_path(cache, "recorded"), "boot-b").expect("record");
+        assert_eq!(sweep_unproven(cache, None), 1);
+        assert!(cache.join("marked").is_dir());
+        assert!(!cache.join("recorded").exists());
     }
 
     #[test]
@@ -784,7 +1111,9 @@ mod tests {
     }
 
     #[test]
-    fn the_stream_is_capped() {
+    /// The `Capped` reader and the stream arithmetic only: with raw entries and the per-file limits no input reaches
+    /// the stream cap before another limit refuses it, so it is a second line, not tested through `unpack_into`.
+    fn the_capped_reader_and_the_stream_limit() {
         let mut capped = Capped {
             inner: [7u8; 10].as_slice(),
             left: 5,
@@ -815,6 +1144,58 @@ mod tests {
         let err = unpack_with(bytes, dir.path(), None, limits).expect_err("refused");
         assert_eq!(std::fs::read_dir(dir.path()).expect("dir").count(), 0);
         err.to_string()
+    }
+
+    #[test]
+    fn verify_holds_the_count_and_size_limits() {
+        let (id, bytes) = bundle("0-3", FILES);
+        let dir = tempfile::tempdir().expect("tempdir");
+        unpack(bytes.as_slice(), dir.path(), Some(&id)).expect("unpacks");
+        let folder = dir.path().join(&id);
+        let (total, manifest) = total_and_manifest(FILES);
+        let files = FILES.len() + 1;
+        let exact = Limits {
+            bytes: total,
+            files,
+            manifest,
+        };
+        verify_unpacked_with(&folder, &id, exact).expect("at the limits");
+        let err = verify_unpacked_with(
+            &folder,
+            &id,
+            Limits {
+                files: files - 1,
+                ..exact
+            },
+        )
+        .expect_err("files")
+        .to_string();
+        assert!(
+            err.contains(&format!("more than {} files", files - 1)),
+            "{err}"
+        );
+        let err = verify_unpacked_with(
+            &folder,
+            &id,
+            Limits {
+                bytes: total - 1,
+                ..exact
+            },
+        )
+        .expect_err("bytes")
+        .to_string();
+        assert!(err.contains("over the size limits"), "{err}");
+        let err = verify_unpacked_with(
+            &folder,
+            &id,
+            Limits {
+                manifest: manifest - 1,
+                ..exact
+            },
+        )
+        .expect_err("manifest")
+        .to_string();
+        assert!(err.contains("manifest.json: over the size limits"), "{err}");
     }
 
     #[test]
