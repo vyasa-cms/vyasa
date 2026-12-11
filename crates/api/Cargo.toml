@@ -47,7 +47,7 @@ base64 = "0.23"
 rand = "0.8"
 toml = "1"
 totp-rs = { version = "6", features = ["gen_secret", "otpauth"] }
-qrcode = { version = "0.14", default-features = false, features = ["svg"] }
+qrcode = { version = "0.15", default-features = false, features = ["svg"] }
 fs2 = "0.4"
 hex = "0.4"
 async-trait = "0.1"

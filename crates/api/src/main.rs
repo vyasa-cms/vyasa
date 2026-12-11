@@ -52,6 +52,7 @@ mod official;
 mod patterns;
 mod permalinks;
 mod plugin_blocks;
+mod plugin_css;
 mod plugin_fetch;
 mod plugin_hooks;
 mod plugin_sections;
@@ -302,10 +303,12 @@ enum ImportCommand {
     },
     /// WordPress database import.
     Wp {
-        /// Source WP database URL (postgres://… schema via pgloader).
+        /// A read-only Postgres copy of the WordPress database (loaded with
+        /// pgloader, table prefix `wp_`): postgres://… Not the MySQL server.
         #[arg(long)]
         database_url: String,
-        /// Base URL of the source uploads directory.
+        /// https base URL of the source uploads directory
+        /// (`https://old.example.com/wp-content/uploads`).
         #[arg(long)]
         media_url: Option<String>,
         /// Parse and report without writing.
@@ -1751,7 +1754,7 @@ async fn cmd_import(config: &VyasaConfig, command: ImportCommand) -> ExitCode {
                     ExitCode::SUCCESS
                 } else {
                     eprintln!(
-                        "{} posts need manual review (see warnings above)",
+                        "{} warnings: check those items by hand (listed above)",
                         report.warnings.len()
                     );
                     ExitCode::SUCCESS
@@ -1766,7 +1769,10 @@ async fn cmd_import(config: &VyasaConfig, command: ImportCommand) -> ExitCode {
 }
 
 #[cfg(not(feature = "importer"))]
-#[allow(clippy::unused_async)] // signature parity with the feature-gated version
+#[expect(
+    clippy::unused_async,
+    reason = "signature parity with the feature-gated version"
+)]
 async fn cmd_import(_config: &VyasaConfig, _command: ImportCommand) -> ExitCode {
     eprintln!("vyasa: built without the `importer` feature");
     ExitCode::FAILURE

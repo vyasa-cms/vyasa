@@ -521,6 +521,57 @@ async fn nested_entries_are_served_at_their_paths_and_the_mirror_and_listings_ag
     assert_eq!(s, 404, "a nested entry is not at its bare slug");
 }
 
+/// The sitemap lists an archive only where one is served: not for a
+/// hierarchical type (its address redirects to the first root) and not where
+/// a page of the same name takes the address.
+#[tokio::test]
+async fn the_sitemap_lists_only_archive_addresses_that_serve_an_archive() {
+    let (_db, server, a) = site().await;
+    let base = server.base();
+    create_type(base, &a, "note", "Note", "Notes");
+    create_type(base, &a, "memo", "Memo", "Memos");
+    post(base, &a, "guide", "Guides", None);
+    post(base, &a, "note", "A Note", None);
+    post(base, &a, "memo", "A Memo", None);
+    let (s, page) = call(
+        "POST",
+        base,
+        &a,
+        "/api/v1/posts",
+        Some(
+            json!({"type": "page", "title": "Memo", "slug": "memo", "status": "draft", "content": doc("m")}),
+        ),
+    );
+    assert_eq!(s, 201, "{page}");
+
+    let (_, sitemap) = get_public(base, "/sitemap.xml");
+    let paths: Vec<&str> = sitemap
+        .split("<loc>")
+        .skip(1)
+        .filter_map(|s| s.split("</loc>").next())
+        .filter_map(|url| {
+            let rest = url.split_once("://")?.1;
+            rest.find('/').map(|i| &rest[i..])
+        })
+        .collect();
+    assert!(paths.contains(&"/note"), "{sitemap}");
+    assert!(!paths.contains(&"/guide"), "{sitemap}");
+    assert!(paths.contains(&"/guide/guides"), "{sitemap}");
+    assert!(
+        !paths.contains(&"/memo"),
+        "a page holds the address: {sitemap}"
+    );
+    // Every address listed answers itself, with no redirect.
+    let agent = ureq::AgentBuilder::new().redirects(0).build();
+    for path in paths {
+        let status = match agent.get(&format!("{base}{path}")).call() {
+            Ok(r) | Err(ureq::Error::Status(_, r)) => r.status(),
+            Err(e) => panic!("{e}"),
+        };
+        assert_eq!(status, 200, "{path}");
+    }
+}
+
 #[tokio::test]
 async fn the_archive_of_a_hierarchical_type_redirects_to_its_first_root_and_search_is_a_redirect() {
     let (_db, server, a) = site().await;
