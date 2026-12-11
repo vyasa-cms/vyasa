@@ -404,8 +404,9 @@ impl ApiContentQueries {
 
     /// The size and `srcset` of each card picture the media library
     /// serves, in one query for the list, so a card reserves its space
-    /// before the picture arrives and offers only renditions that exist. A picture from elsewhere, or a lookup that fails, leaves
-    /// the size unknown and the card as it was.
+    /// before the picture arrives and offers only renditions that exist.
+    /// A picture from elsewhere, or a lookup that fails, leaves the size
+    /// unknown and the card as it was.
     async fn fill_thumb_sizes(&self, cards: &mut [PostCardData]) {
         let wanted: Vec<(usize, i64, Option<String>)> = cards
             .iter()

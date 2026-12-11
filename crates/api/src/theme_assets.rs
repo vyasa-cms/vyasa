@@ -194,8 +194,9 @@ pub struct ServedAsset {
 ///
 /// Computed once per bundle and kept with it, so the URL a page links and
 /// the body the route answers always come from the same snapshot of the
-/// theme's files: a file changed later cannot make a linked stylesheet
-/// disappear (the bundle is rebuilt, and pages relinked, instead).
+/// theme's files. A file changed later rebuilds the bundle and relinks
+/// pages; a page still linking the old hash gets the current body under a
+/// short cache policy (`find_kind`), never a 404.
 #[must_use]
 pub fn served_assets(
     assets: Option<&serde_json::Value>,
@@ -275,9 +276,16 @@ pub fn find<'a>(served: &'a [ServedAsset], hash: &str, ext: &str) -> Option<&'a 
     served.iter().find(|a| a.hash == hash && a.ext == ext)
 }
 
+/// The served asset of one kind (`css` or `js`), whatever its hash: a bundle
+/// serves at most one of each.
+#[must_use]
+pub fn find_kind<'a>(served: &'a [ServedAsset], ext: &str) -> Option<&'a ServedAsset> {
+    served.iter().find(|a| a.ext == ext)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{find, head_tags, names_file, served_assets};
+    use super::{find, find_kind, head_tags, names_file, served_assets};
     use serde_json::{json, Value};
     use vyasa_themes::ThemeFileVersion;
 
@@ -361,6 +369,12 @@ mod tests {
         );
         assert!(find(&served, &served[0].hash, "js").is_none());
         assert!(find(&served, "0000000000000000", "css").is_none());
+        assert_eq!(find_kind(&served, "css"), Some(&served[0]));
+        assert_eq!(
+            find_kind(&served, "js").map(|a| a.ext),
+            served.iter().find(|a| a.ext == "js").map(|a| a.ext)
+        );
+        assert!(find_kind(&served, "png").is_none());
     }
 
     #[test]

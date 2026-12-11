@@ -41,7 +41,8 @@ follows [semantic versioning](https://semver.org) as described in
   does not exist for that upload) answers `Cache-Control: public, max-age=300`, not `immutable`, so the original is not
   kept under the rendition's URL for a year.
 - Changing a bundled file of the active theme (the studio's file routes) relinks every page with the file's new
-  version and a new theme stylesheet URL; the stylesheet a page links is always served.
+  version and a new theme stylesheet URL; the stylesheet a page links is always served (a page rendered before the
+  change, or kept by an edge cache, gets the current stylesheet under `public, max-age=60`).
 
 ### Fixed
 - The sitemap lists a custom type's archive at the address that serves it, the type's URL base (`/docs` for a `doc` type whose base is `docs`), not its slug (`/doc`, which answered 404). A hierarchical type's archive, which redirects to its first page, and an archive whose address a page holds are left out. The archive page's canonical address and pagination links use the base too.

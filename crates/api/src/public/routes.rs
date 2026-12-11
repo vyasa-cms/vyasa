@@ -3209,15 +3209,24 @@ pub async fn theme_asset(
         Ok(None) => return StatusCode::NOT_FOUND.into_response(),
         Err(r) => return r,
     };
-    let Some(served) = crate::theme_assets::find(&bundle.served_assets, hash, ext) else {
-        return StatusCode::NOT_FOUND.into_response();
+    // The exact hash is immutable. Another hash of the same kind is a page
+    // rendered before a theme file changed (a render in flight during the
+    // purge, or an edge copy of the HTML): it gets today's body under the
+    // short policy, as an old `?v=` of custom.css does, never a 404.
+    let (served, cache_control) = match crate::theme_assets::find(&bundle.served_assets, hash, ext)
+    {
+        Some(s) => (s, "public, max-age=31536000, immutable"),
+        None => match crate::theme_assets::find_kind(&bundle.served_assets, ext) {
+            Some(s) => (s, "public, max-age=60"),
+            None => return StatusCode::NOT_FOUND.into_response(),
+        },
     };
     let asset = served.asset.clone();
     (
         StatusCode::OK,
         [
             (header::CONTENT_TYPE, asset.content_type),
-            (header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
+            (header::CACHE_CONTROL, cache_control),
             (
                 axum::http::HeaderName::from_static("x-content-type-options"),
                 "nosniff",
@@ -3226,6 +3235,35 @@ pub async fn theme_asset(
         asset.body,
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod bundle_cache_tests {
+    use super::{bundle_from_docs, BundleCache};
+
+    fn bundle(version: &str) -> std::sync::Arc<super::ThemeBundle> {
+        let tokens = serde_json::to_value(vyasa_themes::TokenSet::default()).unwrap();
+        let layout = serde_json::to_value(vyasa_themes::Layout::default()).unwrap();
+        std::sync::Arc::new(
+            bundle_from_docs(&tokens, &layout, None, None, version.to_owned(), Vec::new()).unwrap(),
+        )
+    }
+
+    #[test]
+    fn a_bundle_built_before_a_clear_is_not_kept() {
+        let c = BundleCache::default();
+        let g = c.generation();
+        c.clear();
+        c.put(g, bundle("t-v1"));
+        assert!(
+            c.get("t-v1").is_none(),
+            "built from files read before the clear"
+        );
+        let g = c.generation();
+        c.put(g, bundle("t-v1"));
+        assert!(c.get("t-v1").is_some());
+        assert!(c.get("t-v2").is_none());
+    }
 }
 
 #[cfg(test)]

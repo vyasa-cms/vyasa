@@ -165,9 +165,14 @@ fn append_versions(text: &str, marker: &str, versions: &HashMap<&str, &str>) -> 
         let (path, after) = rest.split_at(len);
         out.push_str(path);
         rest = after;
+        // A URL ends at a quote or `)`, at whitespace before `)` (CSS allows
+        // `url(a.woff2 )`), and inside a tag at whitespace, `,` or `>`. Text
+        // that ends right after the path is not a complete URL and is left
+        // as written.
         let ends = rest.chars().next().is_some_and(|c| {
             matches!(c, '"' | '\'' | ')')
                 || (in_tag && (c.is_whitespace() || matches!(c, ',' | '>')))
+                || (c.is_whitespace() && rest.trim_start().starts_with(')'))
         });
         if let (true, Some(version)) = (ends, versions.get(path)) {
             out.push_str("?v=");
@@ -193,6 +198,22 @@ mod tests {
                 version: "fedcba9876543210".into(),
             },
         ]
+    }
+
+    #[test]
+    fn whitespace_before_the_closing_paren_ends_a_css_url() {
+        let css = "@font-face{src:url(fonts/text.woff2 )}";
+        let out = version_theme_urls(css, &files(), true);
+        assert!(
+            out.contains("url(fonts/text.woff2?v=0123456789abcdef )"),
+            "{out}"
+        );
+        let tail = "x /theme-assets/images/logo.svg";
+        assert_eq!(
+            version_theme_urls(tail, &files(), false),
+            tail,
+            "not a complete URL"
+        );
     }
 
     #[test]

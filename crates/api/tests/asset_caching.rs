@@ -143,14 +143,24 @@ async fn pages_link_what_they_load_by_hash() {
     assert_eq!(cache_of(base, "/custom.css"), "public, max-age=60");
     assert_eq!(cache_of(base, "/custom.css?v=stale"), "public, max-age=60");
 
-    // A file the stylesheet names changes in the active theme, without a
-    // new theme version: the next page links a stylesheet that exists and
-    // names the new picture, so the site never goes unstyled.
+    a_theme_file_change_keeps_every_link_styled(base, &cookie, theme_id, &css_href);
+}
+
+/// A file the stylesheet names changes in the active theme, without a new
+/// theme version.
+fn a_theme_file_change_keeps_every_link_styled(
+    base: &str,
+    cookie: &str,
+    theme_id: i64,
+    css_href: &str,
+) {
+    // The next page links a stylesheet that exists and names the new
+    // picture, so the site never goes unstyled.
     let svg2 = b"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"2\"/>".to_vec();
     let v2 = hex::encode(Sha256::digest(&svg2))[..16].to_owned();
     let put = http(
         ureq::put(format!("{base}/api/v1/themes/{theme_id}/files/images/dot.svg").as_str())
-            .set("cookie", &cookie)
+            .set("cookie", cookie)
             .send_bytes(&svg2),
     );
     assert_eq!(put.status(), 200);
@@ -165,6 +175,20 @@ async fn pages_link_what_they_load_by_hash() {
         "{css}"
     );
     assert_eq!(cache_of(base, &new_href), IMMUTABLE);
+    // A page rendered before the change (in flight during the purge, or an
+    // edge copy) still links the old hash: it gets today's stylesheet under
+    // the short policy, not a 404.
+    let old = get(base, css_href);
+    assert_eq!(old.status(), 200, "{css_href}");
+    assert!(
+        old.into_string()
+            .unwrap()
+            .contains(&format!("url(images/dot.svg?v={v2})")),
+        "the old URL serves the current body"
+    );
+    assert_eq!(cache_of(base, css_href), "public, max-age=60");
+    // A theme with no script still answers 404 for a script hash.
+    assert_eq!(get(base, "/theme-assets/0000000000000000.js").status(), 404);
 }
 
 #[tokio::test]
