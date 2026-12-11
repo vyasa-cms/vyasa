@@ -21,11 +21,15 @@ pub fn valid_link_name(name: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
 }
 
-/// True for a redirect target the table may hold: an absolute `http` or `https` URL with a host.
+/// A redirect target the table may hold, as stored and sent: an absolute `http` or `https` URL with a host, in the
+/// parser's serialisation (ASCII, percent-encoded, no spaces or control characters), so it always fits a `Location`
+/// header. `None` for anything else.
 #[must_use]
-pub fn safe_target(url: &str) -> bool {
+pub fn safe_target(url: &str) -> Option<String> {
     url::Url::parse(url)
-        .is_ok_and(|u| matches!(u.scheme(), "http" | "https") && u.host_str().is_some())
+        .ok()
+        .filter(|u| matches!(u.scheme(), "http" | "https") && u.host_str().is_some())
+        .map(String::from)
 }
 
 /// `GET /go/{name}` — count the click and redirect; an unknown name is the site's 404.
@@ -34,8 +38,12 @@ pub async fn go(
     Path(name): Path<String>,
     headers: HeaderMap,
 ) -> Response {
-    let link = match state.audience.link(&name).await {
-        Ok(Some(link)) if safe_target(&link.url) => link,
+    // A row written before targets were stored serialised is serialised here.
+    let (link, target) = match state.audience.link(&name).await {
+        Ok(Some(link)) => match safe_target(&link.url) {
+            Some(target) => (link, target),
+            None => return crate::public::errors::not_found_themed(&state).await,
+        },
         _ => return crate::public::errors::not_found_themed(&state).await,
     };
     let ua = headers
@@ -56,7 +64,7 @@ pub async fn go(
             }
         });
     }
-    let mut response = Redirect::temporary(&link.url).into_response();
+    let mut response = Redirect::temporary(&target).into_response();
     response.headers_mut().insert(
         "x-robots-tag",
         axum::http::HeaderValue::from_static("noindex"),
@@ -80,11 +88,39 @@ mod tests {
 
     #[test]
     fn only_web_urls_are_targets() {
-        assert!(safe_target("https://github.com/vyasa-cms/vyasa"));
-        assert!(safe_target("http://example.com/x?y=1"));
-        assert!(!safe_target("javascript:alert(1)"));
-        assert!(!safe_target("/relative"));
-        assert!(!safe_target("ftp://example.com"));
-        assert!(!safe_target("https://"));
+        assert_eq!(
+            safe_target("https://github.com/vyasa-cms/vyasa").as_deref(),
+            Some("https://github.com/vyasa-cms/vyasa")
+        );
+        assert_eq!(
+            safe_target("http://example.com/x?y=1").as_deref(),
+            Some("http://example.com/x?y=1")
+        );
+        assert_eq!(safe_target("javascript:alert(1)"), None);
+        assert_eq!(safe_target("/relative"), None);
+        assert_eq!(safe_target("ftp://example.com"), None);
+        assert_eq!(safe_target("https://"), None);
+    }
+
+    #[test]
+    fn a_target_is_kept_in_a_form_a_location_header_can_carry() {
+        for (typed, kept) in [
+            ("https://example.com/café", "https://example.com/caf%C3%A9"),
+            ("  https://example.com/a", "https://example.com/a"),
+            ("https://exa\tmple.com/a\nb", "https://example.com/ab"),
+            ("https://bücher.example/", "https://xn--bcher-kva.example/"),
+        ] {
+            let target = safe_target(typed).expect(typed);
+            assert_eq!(target, kept);
+            let response = axum::response::IntoResponse::into_response(
+                axum::response::Redirect::temporary(&target),
+            );
+            assert_eq!(
+                response.status(),
+                axum::http::StatusCode::TEMPORARY_REDIRECT,
+                "{typed}"
+            );
+            assert_eq!(response.headers()[axum::http::header::LOCATION], kept);
+        }
     }
 }

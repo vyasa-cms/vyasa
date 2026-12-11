@@ -177,37 +177,32 @@ fn browser_family(user_agent: &str) -> &'static str {
     }
 }
 
-/// A tag value kept for the day counters: trimmed, lower-cased, at most 60 characters.
+/// A tag value kept for the day counters: trimmed, lower-cased, at most 60 characters. The whole value is checked
+/// before the cut, so personal text past the 60th character still redacts it.
 fn tag_value(raw: &str) -> Option<String> {
-    let v: String = raw
-        .trim()
-        .chars()
-        .take(60)
-        .collect::<String>()
-        .to_lowercase();
+    let v = raw.trim();
     if v.is_empty() {
         return None;
     }
-    Some(if looks_personal(&v) {
-        REDACTED.to_owned()
-    } else {
-        v
-    })
+    if looks_personal(v) {
+        return Some(REDACTED.to_owned());
+    }
+    Some(v.chars().take(60).collect::<String>().to_lowercase())
 }
 
 /// What a stored free-text value becomes when it may name a person.
 const REDACTED: &str = "(redacted)";
 
-/// Whether free text a visitor typed or linked to may carry personal data: an email address (any `@`) or a phone or
-/// account number (nine or more digits in a row, spaces, `-`, `.`, `(`, `)` and `+` between them allowed). Dates and
-/// version numbers stay below that.
+/// Whether free text a visitor typed or linked to may carry personal data: an email address (any `@`, the fullwidth
+/// `＠` included) or a phone or account number (nine or more digits in a row, of any script, spaces, `-`, `.`, `(`,
+/// `)` and `+` between them allowed). Dates and version numbers stay below that.
 fn looks_personal(text: &str) -> bool {
-    if text.contains('@') {
+    if text.contains(['@', '\u{FF20}']) {
         return true;
     }
     let mut run = 0;
     for c in text.chars() {
-        if c.is_ascii_digit() {
+        if c.is_numeric() {
             run += 1;
             if run >= 9 {
                 return true;
@@ -219,12 +214,59 @@ fn looks_personal(text: &str) -> bool {
     false
 }
 
-/// The path kept for a missing page: as requested, unless it may name a person.
-fn stored_path(path: &str) -> &str {
-    if looks_personal(path) {
-        REDACTED
+/// Characters of a path kept in a counter.
+const PATH_CHARS: usize = 200;
+
+/// The path kept for a missing page: as requested (at most [`PATH_CHARS`] characters), unless it may name a person.
+/// The check reads the whole path, percent-decoded, so `%40` for `@` or `%20` between digits does not hide it.
+fn stored_path(path: &str) -> String {
+    if looks_personal(&percent_decoded(path)) {
+        REDACTED.to_owned()
     } else {
-        path
+        path.chars().take(PATH_CHARS).collect()
+    }
+}
+
+/// `text` with every `%XX` escape decoded (invalid UTF-8 replaced); a `%` without two hex digits is kept as typed.
+fn percent_decoded(text: &str) -> String {
+    let hex = |b: u8| char::from(b).to_digit(16);
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let pair = bytes
+            .get(i + 1)
+            .zip(bytes.get(i + 2))
+            .and_then(|(&h, &l)| Some((hex(h)?, hex(l)?)));
+        match (bytes[i], pair) {
+            (b'%', Some((h, l))) => {
+                // Two hex digits: at most 0xFF.
+                out.push(u8::try_from(h * 16 + l).unwrap_or(b'%'));
+                i += 3;
+            }
+            (b, _) => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Bytes of a query string read for tags and search terms.
+const QUERY_BYTES: usize = 2000;
+
+/// The query string, cut to [`QUERY_BYTES`] at the end of a `key=value` pair: a value cut in half could hide what
+/// would mark it personal, so the pair the cut runs through is dropped whole.
+fn kept_query(query: &str) -> &str {
+    if query.len() <= QUERY_BYTES {
+        return query;
+    }
+    let head = &query.as_bytes()[..=QUERY_BYTES];
+    // `&` is ASCII, so the byte before it ends a character.
+    match head.iter().rposition(|&b| b == b'&') {
+        Some(i) => &query[..i],
+        None => "",
     }
 }
 
@@ -269,7 +311,9 @@ fn visitor_hash(day: NaiveDate, client: &str, user_agent: &str, host: &str) -> [
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         match *guard {
-            Some((d, s)) if d == day => s,
+            // A task that read the day before midnight keeps the new day's secret rather than putting its own day
+            // back (which would change the secret twice and count the boundary's visitors twice).
+            Some((d, s)) if d >= day => s,
             _ => {
                 let s: [u8; 32] = rand::random();
                 *guard = Some((day, s));
@@ -290,6 +334,8 @@ fn visitor_hash(day: NaiveDate, client: &str, user_agent: &str, host: &str) -> [
 struct Facts {
     is_get: bool,
     path: String,
+    /// The path a 404 is counted under: [`stored_path`] of the whole request path.
+    missing_path: String,
     query: String,
     ua: Option<String>,
     referer: Option<String>,
@@ -312,14 +358,9 @@ fn facts(state: &AppState, req: &Request) -> Facts {
     let client = crate::client_ip::for_request(state, peer, req.headers());
     Facts {
         is_get: req.method() == axum::http::Method::GET,
-        path: req.uri().path().chars().take(200).collect(),
-        query: req
-            .uri()
-            .query()
-            .unwrap_or_default()
-            .chars()
-            .take(500)
-            .collect(),
+        path: req.uri().path().chars().take(PATH_CHARS).collect(),
+        missing_path: stored_path(req.uri().path()),
+        query: kept_query(req.uri().query().unwrap_or_default()).to_owned(),
         ua: header("user-agent"),
         referer: header("referer"),
         // HTTP/2 carries the host in `:authority`, not in a `Host` header.
@@ -331,11 +372,48 @@ fn facts(state: &AppState, req: &Request) -> Facts {
     }
 }
 
-/// Counters older than this many days are deleted.
+/// Counters and view rows older than this many days are deleted.
 const KEEP_DAYS: i32 = 400;
 
-/// Spawns the purge: at startup and every ten minutes it deletes visitor hashes of earlier UTC days and day counters
-/// past [`KEEP_DAYS`], so no identifier outlives its day even when no visit arrives to trigger it.
+/// Counted responses whose writes may wait at once; past it a view is dropped, not queued (a lost count is
+/// accepted, a queue that grows with a burst is not).
+const MAX_QUEUED_VIEWS: usize = 256;
+
+/// Views writing at once, each on one pool connection, so a burst cannot take the connections pages render with.
+const MAX_WRITING_VIEWS: usize = 2;
+
+/// Views spawned and not yet written.
+static QUEUED_VIEWS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Permits to write, [`MAX_WRITING_VIEWS`] of them.
+static WRITING_VIEWS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(MAX_WRITING_VIEWS);
+
+/// Adds one to `counter` unless it is at `max`; true when it did.
+fn take_one(counter: &std::sync::atomic::AtomicUsize, max: usize) -> bool {
+    use std::sync::atomic::Ordering;
+    counter
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+            (n < max).then_some(n + 1)
+        })
+        .is_ok()
+}
+
+/// Takes a queue slot, or `None` when [`MAX_QUEUED_VIEWS`] views already wait.
+fn queue_slot() -> Option<QueueSlot> {
+    take_one(&QUEUED_VIEWS, MAX_QUEUED_VIEWS).then_some(QueueSlot)
+}
+
+/// A taken queue slot; dropping it frees the slot, whether the write ran, failed or its task was cancelled.
+struct QueueSlot;
+
+impl Drop for QueueSlot {
+    fn drop(&mut self) {
+        QUEUED_VIEWS.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+/// Spawns the purge: at startup and every ten minutes it deletes visitor hashes of earlier UTC days, and day counters
+/// and view rows past [`KEEP_DAYS`], so no identifier outlives its day even when no visit arrives to trigger it.
 pub fn spawn_purge(audience: vyasa_db::repo::AudienceRepo) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(600));
@@ -373,8 +451,16 @@ pub async fn middleware(State(state): State<AppState>, req: Request, next: Next)
     {
         return response;
     }
+    let Some(slot) = queue_slot() else {
+        tracing::debug!("view not recorded: {MAX_QUEUED_VIEWS} views already wait");
+        return response;
+    };
     let audience = state.audience.clone();
     tokio::spawn(async move {
+        let _slot = slot;
+        let Ok(_permit) = WRITING_VIEWS.acquire().await else {
+            return;
+        };
         if let Err(err) = record(&audience, &f, status == axum::http::StatusCode::OK).await {
             tracing::debug!("view not recorded: {err}");
         }
@@ -388,7 +474,7 @@ async fn record(
     f: &Facts,
     ok: bool,
 ) -> Result<(), vyasa_common::AppError> {
-    // One UTC day for the secret, the visitor row and every counter of this view.
+    // One UTC day, read once, for the secret, the visitor row, the view row and every counter of this view.
     let day = chrono::Utc::now().date_naive();
     if is_bot(f.ua.as_deref()) {
         return audience.count_on(day, dim::BOT, "", "", 1).await;
@@ -396,30 +482,25 @@ async fn record(
     let from_host = referrer_host(f.referer.as_deref(), &f.host);
     if !ok {
         return audience
-            .count(dim::NOT_FOUND, stored_path(&f.path), &from_host, 1)
+            .count_on(day, dim::NOT_FOUND, &f.missing_path, &from_host, 1)
             .await;
     }
     let ua = f.ua.as_deref().unwrap_or_default();
-    audience.record_view(&f.path, &from_host).await?;
-    audience.count(dim::DEVICE, device_class(ua), "", 1).await?;
-    audience
-        .count(dim::BROWSER, browser_family(ua), "", 1)
-        .await?;
-    for (d, v) in utm_tags(&f.query) {
-        audience.count(d, &v, "", 1).await?;
-    }
-    // An entry page is the first page of a visit: nothing on this site sent the visitor.
-    if !same_site_referrer(f.referer.as_deref(), &f.host) {
-        audience.count(dim::ENTRY, &f.path, "", 1).await?;
-    }
-    if let Some(term) = search_term(&f.path, &f.query) {
-        audience.count(dim::SEARCH, &term, "", 1).await?;
-    }
+    let tags = utm_tags(&f.query);
+    let search = search_term(&f.path, &f.query);
     let hash = visitor_hash(day, &f.client, ua, &f.host);
-    if audience.first_visit_on(day, &hash).await? {
-        audience.count(dim::VISITOR, "", "", 1).await?;
-    }
-    Ok(())
+    let view = vyasa_db::repo::audience::PageView {
+        path: &f.path,
+        referrer: &from_host,
+        device: device_class(ua),
+        browser: browser_family(ua),
+        tags: &tags,
+        // An entry page is the first page of a visit: nothing on this site sent the visitor.
+        entry: !same_site_referrer(f.referer.as_deref(), &f.host),
+        search: search.as_deref(),
+        hash: &hash,
+    };
+    audience.record_page_view(day, &view).await
 }
 
 #[cfg(test)]
@@ -542,6 +623,39 @@ mod tests {
         );
         assert_eq!(super::stored_path("/users/jane@example.com"), "(redacted)");
         assert_eq!(super::stored_path("/order/123456789"), "(redacted)");
+        // Percent-encoded: `%40` is `@`, `%20` a space between digits.
+        assert_eq!(
+            super::stored_path("/users/jane%40example.com"),
+            "(redacted)"
+        );
+        assert_eq!(super::stored_path("/tel/555%20123%204567"), "(redacted)");
+        // Past the cut: a path longer than the kept 200 characters is checked whole.
+        let long = format!("/{}/jane@example.com", "a".repeat(220));
+        assert_eq!(super::stored_path(&long), "(redacted)");
+        assert_eq!(super::stored_path(&"/a".repeat(150)).chars().count(), 200);
+        // Past the 60-character tag cut: the address and a phone number that crosses it still redact.
+        let s = format!("s={}+jane.doe%40example.com", "x".repeat(52));
+        assert_eq!(
+            super::search_term("/search", &s),
+            Some("(redacted)".to_owned())
+        );
+        let s = format!("s={}+555+123+4567", "x".repeat(55));
+        assert_eq!(
+            super::search_term("/search", &s),
+            Some("(redacted)".to_owned())
+        );
+        // Fullwidth `＠` and non-ASCII digits.
+        assert_eq!(
+            super::stored_path("/u/jane%EF%BC%A0example.com"),
+            "(redacted)"
+        );
+        assert_eq!(
+            super::search_term(
+                "/search",
+                "s=%D9%A5%D9%A5%D9%A5%D9%A1%D9%A2%D9%A3%D9%A4%D9%A5%D9%A6"
+            ),
+            Some("(redacted)".to_owned())
+        );
         // Dates, versions and short numbers are not personal.
         assert_eq!(
             super::search_term("/search", "s=release+2026-12-10"),
@@ -589,6 +703,36 @@ mod tests {
         );
         // No Host at all: nothing is "same site", and nothing panics.
         assert!(!super::same_site_referrer(Some("https://x.example/"), ""));
+    }
+
+    #[test]
+    fn percent_escapes_are_decoded() {
+        assert_eq!(super::percent_decoded("a%40b%20c"), "a@b c");
+        assert_eq!(super::percent_decoded("%E2%82%AC"), "€");
+        assert_eq!(super::percent_decoded("100%"), "100%");
+        assert_eq!(super::percent_decoded("%zz%4"), "%zz%4");
+        assert_eq!(super::percent_decoded("%FF"), "\u{FFFD}");
+    }
+
+    #[test]
+    fn a_long_query_is_cut_between_pairs() {
+        let q = format!("utm_source=a&s={}", "x".repeat(3000));
+        assert_eq!(super::kept_query(&q), "utm_source=a");
+        let q = format!("{}&utm_source=jane%40example.com", "x=1&".repeat(497));
+        // The cut lands inside the address: the pair goes whole, nothing of it is read.
+        let kept = super::kept_query(&q);
+        assert!(kept.len() <= 2000 && !kept.contains("utm_source"), "{kept}");
+        assert_eq!(super::kept_query("a=1&b=2"), "a=1&b=2");
+        assert_eq!(super::kept_query(&"x".repeat(2001)), "");
+    }
+
+    #[test]
+    fn the_queue_is_bounded() {
+        let n = std::sync::atomic::AtomicUsize::new(0);
+        assert!((0..3).all(|_| super::take_one(&n, 3)));
+        assert!(!super::take_one(&n, 3));
+        n.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        assert!(super::take_one(&n, 3));
     }
 
     #[test]

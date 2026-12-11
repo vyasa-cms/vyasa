@@ -289,15 +289,15 @@ pub async fn put_link(
         )
         .into());
     }
-    if !crate::public::go::safe_target(&body.url) {
+    let Some(target) = crate::public::go::safe_target(&body.url) else {
         return Err(vyasa_common::AppError::validation(
             "the target must be an absolute http or https URL",
         )
         .into());
-    }
+    };
     state
         .audience
-        .set_link(&name, &body.url, body.conversion)
+        .set_link(&name, &target, body.conversion)
         .await?;
     Ok(StatusCode::NO_CONTENT)
 }

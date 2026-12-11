@@ -3,8 +3,9 @@
 -- Aggregates only. `audience_counts` holds one counter per day, dimension and value (bot hits, device and browser
 -- classes, referrer campaign tags, entry pages, 404s with their referrers, search terms, outbound clicks,
 -- conversions, unique visitors). `audience_visitors` holds the day's visitor hashes so a visitor counts once;
--- a hash is keyed by a secret that exists only in memory for one UTC day, and rows of earlier days are deleted as
--- the next day's first visit arrives, so no identifier outlives its day. No IP address and no user agent is stored.
+-- a hash is keyed by a secret that exists only in memory for one UTC day, and rows of earlier days are deleted by a
+-- purge at startup and every ten minutes, so no identifier outlives its day. No IP address and no user agent is
+-- stored.
 
 CREATE TABLE audience_counts (
     day   DATE   NOT NULL,

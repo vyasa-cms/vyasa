@@ -95,23 +95,28 @@ impl AudienceRepo {
         Self { pool }
     }
 
-    /// Counts one view — an upsert, so writes never race each other.
+    /// Counts one view for today (UTC); see [`Self::record_view_on`].
     ///
     /// # Errors
     /// [`AppError::Db`] on failure.
     pub async fn record_view(&self, path: &str, referrer: &str) -> Result<(), AppError> {
-        sqlx::query(
-            "INSERT INTO page_views (day, path, referrer, views)
-             VALUES (CURRENT_DATE, $1, $2, 1)
-             ON CONFLICT (day, path, referrer)
-             DO UPDATE SET views = page_views.views + 1",
-        )
-        .bind(path)
-        .bind(referrer)
-        .execute(&self.pool)
-        .await
-        .map_err(|e| AppError::db(format!("record view: {e}")))?;
-        Ok(())
+        self.record_view_on(chrono::Utc::now().date_naive(), path, referrer)
+            .await
+    }
+
+    /// Counts one view of `path` from `referrer` on the UTC day `day` — an upsert, so writes never race each other.
+    /// The referrer is request text, so a day keeps at most [`MAX_KEYS_PER_DIM`] referring hosts and at most
+    /// [`MAX_VIEW_ROWS_PER_DAY`] (path, referrer) rows; past either, a new one is counted under `(other)`.
+    ///
+    /// # Errors
+    /// [`AppError::Db`] on failure.
+    pub async fn record_view_on(
+        &self,
+        day: NaiveDate,
+        path: &str,
+        referrer: &str,
+    ) -> Result<(), AppError> {
+        view_on(&self.pool, day, path, referrer).await
     }
 
     /// Daily totals for the last `days` days, oldest first.
@@ -121,7 +126,7 @@ impl AudienceRepo {
     pub async fn daily_views(&self, days: i32) -> Result<Vec<(NaiveDate, i64)>, AppError> {
         let rows: Vec<(NaiveDate, i64)> = sqlx::query_as(
             "SELECT day, sum(views)::BIGINT FROM page_views
-             WHERE day > CURRENT_DATE - $1::INT
+             WHERE day > (now() AT TIME ZONE 'utc')::date - $1::INT
              GROUP BY day ORDER BY day",
         )
         .bind(days)
@@ -138,7 +143,7 @@ impl AudienceRepo {
     pub async fn top_paths(&self, days: i32, limit: i64) -> Result<Vec<(String, i64)>, AppError> {
         let rows: Vec<(String, i64)> = sqlx::query_as(
             "SELECT path, sum(views)::BIGINT AS v FROM page_views
-             WHERE day > CURRENT_DATE - $1::INT
+             WHERE day > (now() AT TIME ZONE 'utc')::date - $1::INT
              GROUP BY path ORDER BY v DESC LIMIT $2",
         )
         .bind(days)
@@ -160,7 +165,7 @@ impl AudienceRepo {
     ) -> Result<Vec<(String, i64)>, AppError> {
         let rows: Vec<(String, i64)> = sqlx::query_as(
             "SELECT referrer, sum(views)::BIGINT AS v FROM page_views
-             WHERE day > CURRENT_DATE - $1::INT AND referrer <> ''
+             WHERE day > (now() AT TIME ZONE 'utc')::date - $1::INT AND referrer <> ''
              GROUP BY referrer ORDER BY v DESC LIMIT $2",
         )
         .bind(days)
@@ -585,6 +590,103 @@ pub const MAX_KEYS_PER_DIM: i64 = 500;
 /// The bucket for keys past [`MAX_KEYS_PER_DIM`].
 pub const OTHER_KEY: &str = "(other)";
 
+/// (path, referrer) rows one day of `page_views` may hold; a new pair past it is counted as `(other)`, `(other)`.
+pub const MAX_VIEW_ROWS_PER_DAY: i64 = 20_000;
+
+/// What one counted page view moves; see [`AudienceRepo::record_page_view`].
+#[derive(Debug, Clone, Copy)]
+pub struct PageView<'a> {
+    /// Site-relative path.
+    pub path: &'a str,
+    /// Referring host of another site, `""` for none.
+    pub referrer: &'a str,
+    /// Device class.
+    pub device: &'a str,
+    /// Browser family.
+    pub browser: &'a str,
+    /// Campaign tags as `(dimension, value)`.
+    pub tags: &'a [(&'static str, String)],
+    /// Whether the view starts a visit (no same-site referrer).
+    pub entry: bool,
+    /// The internal search term, on `/search`.
+    pub search: Option<&'a str>,
+    /// The day's visitor hash.
+    pub hash: &'a [u8],
+}
+
+/// [`AudienceRepo::record_view_on`] on any connection. The cap test runs once, in a CTE, and its counting subqueries
+/// only for a referrer or (path, referrer) pair that is new that day.
+async fn view_on<'e, E: sqlx::PgExecutor<'e>>(
+    ex: E,
+    day: NaiveDate,
+    path: &str,
+    referrer: &str,
+) -> Result<(), AppError> {
+    sqlx::query(
+        "WITH known AS (
+             SELECT EXISTS (SELECT 1 FROM page_views WHERE day = $1 AND path = $2 AND referrer = $3) AS pair,
+                    $3 = '' OR EXISTS (SELECT 1 FROM page_views WHERE day = $1 AND referrer = $3) AS host
+         ), fit AS (
+             SELECT pair OR (SELECT count(*) FROM page_views WHERE day = $1) < $5 AS row_fits,
+                    pair OR host
+                      OR (SELECT count(DISTINCT referrer) FROM page_views WHERE day = $1 AND referrer <> '') < $4
+                      AS host_fits
+             FROM known
+         )
+         INSERT INTO page_views (day, path, referrer, views)
+         SELECT $1,
+                CASE WHEN row_fits THEN $2 ELSE $6 END,
+                CASE WHEN row_fits AND host_fits THEN $3 ELSE $6 END,
+                1
+         FROM fit
+         ON CONFLICT (day, path, referrer)
+         DO UPDATE SET views = page_views.views + 1",
+    )
+    .bind(day)
+    .bind(path)
+    .bind(referrer)
+    .bind(MAX_KEYS_PER_DIM)
+    .bind(MAX_VIEW_ROWS_PER_DAY)
+    .bind(OTHER_KEY)
+    .execute(ex)
+    .await
+    .map_err(|e| AppError::db(format!("record view: {e}")))?;
+    Ok(())
+}
+
+/// [`AudienceRepo::count_on`] on any connection. The cap test runs once, in a CTE.
+async fn count_on<'e, E: sqlx::PgExecutor<'e>>(
+    ex: E,
+    day: NaiveDate,
+    dim: &str,
+    key: &str,
+    extra: &str,
+    by: i64,
+) -> Result<(), AppError> {
+    sqlx::query(
+        "WITH fit AS (
+             SELECT EXISTS (SELECT 1 FROM audience_counts WHERE day = $1 AND dim = $2 AND key = $3 AND extra = $4)
+                    OR (SELECT count(*) FROM audience_counts WHERE day = $1 AND dim = $2) < $6 AS ok
+         )
+         INSERT INTO audience_counts (day, dim, key, extra, n)
+         SELECT $1, $2, CASE WHEN ok THEN $3 ELSE $7 END, CASE WHEN ok THEN $4 ELSE '' END, $5
+         FROM fit
+         ON CONFLICT (day, dim, key, extra)
+         DO UPDATE SET n = audience_counts.n + EXCLUDED.n",
+    )
+    .bind(day)
+    .bind(dim)
+    .bind(key)
+    .bind(extra)
+    .bind(by)
+    .bind(MAX_KEYS_PER_DIM)
+    .bind(OTHER_KEY)
+    .execute(ex)
+    .await
+    .map_err(|e| AppError::db(format!("count {dim}: {e}")))?;
+    Ok(())
+}
+
 impl AudienceRepo {
     /// Adds `by` to the counter of `dim`/`key`/`extra` for the UTC day `day`. A key that would be the
     /// [`MAX_KEYS_PER_DIM`]th distinct one of its (day, dimension) is counted under `(other)` instead, so request
@@ -600,29 +702,53 @@ impl AudienceRepo {
         extra: &str,
         by: i64,
     ) -> Result<(), AppError> {
-        sqlx::query(
-            "INSERT INTO audience_counts (day, dim, key, extra, n)
-             SELECT $1, $2,
-                    CASE WHEN EXISTS (SELECT 1 FROM audience_counts WHERE day = $1 AND dim = $2 AND key = $3 AND extra = $4)
-                           OR (SELECT count(*) FROM audience_counts WHERE day = $1 AND dim = $2) < $6
-                         THEN $3 ELSE $7 END,
-                    CASE WHEN EXISTS (SELECT 1 FROM audience_counts WHERE day = $1 AND dim = $2 AND key = $3 AND extra = $4)
-                           OR (SELECT count(*) FROM audience_counts WHERE day = $1 AND dim = $2) < $6
-                         THEN $4 ELSE '' END,
-                    $5
-             ON CONFLICT (day, dim, key, extra)
-             DO UPDATE SET n = audience_counts.n + EXCLUDED.n",
+        count_on(&self.pool, day, dim, key, extra, by).await
+    }
+
+    /// Records one counted page view on the UTC day `day`: the view row, the device, browser, campaign, entry and
+    /// search counters, and the visitor hash (one more unique visitor when the hash is new that day). Every write
+    /// goes through one pool connection, so a view takes one checkout however many counters it moves. The writes
+    /// are not one transaction: each upsert locks a counter row that every concurrent view also moves (today's
+    /// `desktop`, say), and holding those locks until the last write would queue the views behind each other.
+    ///
+    /// # Errors
+    /// [`AppError::Db`] on failure; the counters written before it stay.
+    pub async fn record_page_view(
+        &self,
+        day: NaiveDate,
+        view: &PageView<'_>,
+    ) -> Result<(), AppError> {
+        let mut conn = self
+            .pool
+            .acquire()
+            .await
+            .map_err(|e| AppError::db(format!("page view connection: {e}")))?;
+        view_on(&mut *conn, day, view.path, view.referrer).await?;
+        count_on(&mut *conn, day, dim::DEVICE, view.device, "", 1).await?;
+        count_on(&mut *conn, day, dim::BROWSER, view.browser, "", 1).await?;
+        for (d, v) in view.tags {
+            count_on(&mut *conn, day, d, v, "", 1).await?;
+        }
+        if view.entry {
+            count_on(&mut *conn, day, dim::ENTRY, view.path, "", 1).await?;
+        }
+        if let Some(term) = view.search {
+            count_on(&mut *conn, day, dim::SEARCH, term, "", 1).await?;
+        }
+        let new_visitor = sqlx::query(
+            "INSERT INTO audience_visitors (day, hash) VALUES ($1, $2)
+             ON CONFLICT DO NOTHING",
         )
         .bind(day)
-        .bind(dim)
-        .bind(key)
-        .bind(extra)
-        .bind(by)
-        .bind(MAX_KEYS_PER_DIM)
-        .bind(OTHER_KEY)
-        .execute(&self.pool)
+        .bind(view.hash)
+        .execute(&mut *conn)
         .await
-        .map_err(|e| AppError::db(format!("count {dim}: {e}")))?;
+        .map_err(|e| AppError::db(format!("note visitor: {e}")))?
+        .rows_affected()
+            == 1;
+        if new_visitor {
+            count_on(&mut *conn, day, dim::VISITOR, "", "", 1).await?;
+        }
         Ok(())
     }
 
@@ -653,8 +779,8 @@ impl AudienceRepo {
         Ok(done.rows_affected() == 1)
     }
 
-    /// Deletes every visitor hash of a UTC day before `today`, and day counters older than `keep_days`. Run at
-    /// startup and on a timer, so no identifier outlives its day on a quiet site either.
+    /// Deletes every visitor hash of a UTC day before `today`, and day counters and view rows older than
+    /// `keep_days`. Run at startup and on a timer, so no identifier outlives its day on a quiet site either.
     ///
     /// # Errors
     /// [`AppError::Db`] on failure.
@@ -670,6 +796,12 @@ impl AudienceRepo {
             .execute(&self.pool)
             .await
             .map_err(|e| AppError::db(format!("purge counts: {e}")))?;
+        sqlx::query("DELETE FROM page_views WHERE day < $1 - $2::INT")
+            .bind(today)
+            .bind(keep_days)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| AppError::db(format!("purge views: {e}")))?;
         Ok(())
     }
 
@@ -683,8 +815,8 @@ impl AudienceRepo {
                     COALESCE(v.views, 0)::BIGINT    AS views,
                     COALESCE(c.visitors, 0)::BIGINT AS visitors,
                     COALESCE(c.bots, 0)::BIGINT     AS bots
-             FROM (SELECT day FROM page_views WHERE day > CURRENT_DATE - $1::INT
-                   UNION SELECT day FROM audience_counts WHERE day > CURRENT_DATE - $1::INT) d
+             FROM (SELECT day FROM page_views WHERE day > (now() AT TIME ZONE 'utc')::date - $1::INT
+                   UNION SELECT day FROM audience_counts WHERE day > (now() AT TIME ZONE 'utc')::date - $1::INT) d
              LEFT JOIN (SELECT day, sum(views) AS views FROM page_views GROUP BY day) v ON v.day = d.day
              LEFT JOIN (SELECT day,
                                sum(n) FILTER (WHERE dim = 'visitor') AS visitors,
@@ -710,7 +842,7 @@ impl AudienceRepo {
     ) -> Result<Vec<(String, String, i64)>, AppError> {
         sqlx::query_as(
             "SELECT key, extra, sum(n)::BIGINT AS total FROM audience_counts
-             WHERE dim = $1 AND day > CURRENT_DATE - $2::INT AND key <> ''
+             WHERE dim = $1 AND day > (now() AT TIME ZONE 'utc')::date - $2::INT AND key <> ''
              GROUP BY key, extra ORDER BY total DESC, key LIMIT $3",
         )
         .bind(dim)
@@ -732,7 +864,7 @@ impl AudienceRepo {
     ) -> Result<Vec<(NaiveDate, i64)>, AppError> {
         sqlx::query_as(
             "SELECT day, sum(views)::BIGINT FROM page_views
-             WHERE path = $1 AND day > CURRENT_DATE - $2::INT
+             WHERE path = $1 AND day > (now() AT TIME ZONE 'utc')::date - $2::INT
              GROUP BY day ORDER BY day",
         )
         .bind(path)
@@ -753,9 +885,9 @@ impl AudienceRepo {
     ) -> Result<Vec<(String, i64, i64)>, AppError> {
         sqlx::query_as(
             "SELECT path,
-                    COALESCE(sum(views) FILTER (WHERE day > CURRENT_DATE - $1::INT), 0)::BIGINT AS recent,
-                    COALESCE(sum(views) FILTER (WHERE day <= CURRENT_DATE - $1::INT), 0)::BIGINT AS prior
-             FROM page_views WHERE day > CURRENT_DATE - 2 * $1::INT
+                    COALESCE(sum(views) FILTER (WHERE day > (now() AT TIME ZONE 'utc')::date - $1::INT), 0)::BIGINT AS recent,
+                    COALESCE(sum(views) FILTER (WHERE day <= (now() AT TIME ZONE 'utc')::date - $1::INT), 0)::BIGINT AS prior
+             FROM page_views WHERE day > (now() AT TIME ZONE 'utc')::date - 2 * $1::INT
              GROUP BY path ORDER BY recent DESC, path LIMIT $2",
         )
         .bind(days)

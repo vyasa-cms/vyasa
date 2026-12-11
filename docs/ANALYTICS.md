@@ -22,12 +22,20 @@ A `GET` that leaves with an HTML `200` on a public path (not `/admin`, `/api`, `
 
 ## Limits and retention
 
-- One (day, dimension) holds at most 500 distinct keys; the rest are counted under `(other)`.
+- Days are UTC days, for every counter and report, whatever the database's time zone.
+- One (day, dimension) holds at most 500 distinct keys; the rest are counted under `(other)`. The views counter holds
+  at most 500 referring hosts and 20,000 (path, referring host) rows a day; past either, a new one is counted under
+  `(other)`.
 - A request counts one value per `utm_*` dimension.
 - Conversions are keyed by a defined form's slug, `contact` or `newsletter`.
 - A search term, `utm_*` value or missing path that may name a person (it holds an `@`, or nine or more digits in a
-  row such as a phone or account number) is counted as `(redacted)`, not as typed.
-- Visitor hashes are deleted when their UTC day ends (at startup and every ten minutes); day counters are kept 400 days.
+  row such as a phone or account number) is counted as `(redacted)`, not as typed. The whole value is checked,
+  percent-decoded, before it is cut to length.
+- The referring host is stored as the request sent it (the host only, never the path or query of the referring page).
+- Visitor hashes are deleted when their UTC day ends (at startup and every ten minutes); day counters and the views
+  counter are kept 400 days, then deleted.
+- The writes of a view run after the response. At most 256 views wait to be written; past that a view is not
+  counted, so a burst of traffic cannot take the database connections pages are rendered with.
 
 ## What is never counted
 
@@ -39,9 +47,10 @@ A `GET` that leaves with an HTML `200` on a public path (not `/admin`, `/api`, `
 
 A visitor is `sha256(day secret, client address, user agent, host)`. The day secret is random, lives in the process's
 memory for one UTC day and is never written anywhere. The day's hashes are kept only to count each visitor once, and
-they are deleted once the day ends (a purge runs at startup and every ten minutes). No identifier outlives its day. A restart in the middle of
-a day starts a new secret, so a visitor can then count twice that day; never across days. The address is read only
-to make the hash (an IPv6 address by its /64) and is not stored.
+they are deleted once the day ends (a purge runs at startup and every ten minutes). No identifier outlives its day.
+A restart in the middle of a day starts a new secret, so a visitor can then count twice that day; never across days.
+Each server process has its own secret, so with several processes behind one site a visitor counts once per process
+they reach. The address is read only to make the hash (an IPv6 address by its /64) and is not stored.
 
 There are no raw request logs of visits: the counters are the only record, so there is nothing to expire.
 
@@ -49,7 +58,8 @@ There are no raw request logs of visits: the counters are the only record, so th
 
 `/go/<name>` redirects to the target in the `audience_links` table (managed on the Audience page, or
 `PUT /api/v1/analytics/links/{name}`) and counts the click. A name is 1 to 64 characters of `a-z`, `0-9`, `-`, `_`;
-a target is an absolute `http` or `https` URL. A link marked `conversion` also counts as a conversion.
+a target is an absolute `http` or `https` URL, stored in its encoded form (`https://example.com/café` becomes
+`https://example.com/caf%C3%A9`). A link marked `conversion` also counts as a conversion.
 
 ## Text for a privacy page
 
