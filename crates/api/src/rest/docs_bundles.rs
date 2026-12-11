@@ -267,9 +267,10 @@ pub struct ActivateReport {
     pub product: String,
     /// The channel, the bundle's version slug.
     pub slug: String,
-    /// False when the channel already served the bundle: nothing changed.
+    /// False when the channel already served the bundle. The served bundle did not change; the channel settings may
+    /// have (recorded as `docs.activate`).
     pub activated: bool,
-    /// Live pages the post-activation probe asked, the version root included (0 when nothing changed).
+    /// Live pages the post-activation probe asked, the version root included (0 when no probe ran).
     pub probed_pages: usize,
 }
 
@@ -303,8 +304,12 @@ fn audit_settings(
 
 /// `POST /api/v1/docs/bundles/{bundle_id}/activate` — serve a checked bundle on the channel of its version, creating
 /// the channel on first use; the bundle it served is kept as last-good, and the edge cache is purged (design section
-/// 5, step 4). The live channel is then probed (step 5): its root, up to 20 pages and one search; when the probe
-/// fails the channel is switched back to the bundle it served before and the answer is a conflict.
+/// 5, step 4). The live channel is then probed (step 5): its root, up to 20 pages and one search. When the probe
+/// fails the answer is a conflict, and the channel is switched back to the bundle it served before only where it can
+/// be: a first activation has no previous bundle and keeps serving the new one, and the switch back itself can fail
+/// (the previous bundle cannot be unpacked on this node, the channel is frozen, or another activation came first),
+/// which leaves the probed bundle live; the conflict's message says which. A probe during which the channels changed
+/// is not judged (also a conflict, nothing switched back).
 #[utoipa::path(post, path = "/api/v1/docs/bundles/{bundle_id}/activate", operation_id = "docs_bundle_activate", tag = "docs",
     params(("bundle_id" = String, Path, description = "The bundle id, 64 hex digits")),
     request_body(content = ActivateBody, description = "Optional channel settings"),

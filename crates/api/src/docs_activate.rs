@@ -126,9 +126,9 @@ pub enum AfterProbe {
         /// The bundle the channel serves now.
         to: String,
     },
-    /// The channel changed while it was probed (another activation or rollback, seen as a different pair of active
-    /// and previous bundle at the end than at the start): an answer may have come from another bundle, so the probe
-    /// is not judged and nothing is switched back.
+    /// The channels changed while it was probed (any activation or rollback moves their counter, even two that
+    /// restore the same pair), or the channel no longer served the bundle when the probe began: an answer may have
+    /// come from another bundle, so the probe is not judged and nothing is switched back.
     Superseded(Probe),
     /// The probe failed and the channel could not be switched back (`reason`): it has no previous bundle, it was
     /// frozen, or another activation came after this one.
@@ -158,7 +158,8 @@ where
 {
     let (product, slug) = (done.product.as_str(), done.slug.as_str());
     let channel = format!("{product}/{slug}");
-    // The activation being probed, as the channel's (active, previous) pair: every activation and rollback changes it.
+    // The activation being probed: the channels' counter (bumped by every write to any channel, so two switches that
+    // restore the same pair still move it) and the channel's (active, previous) pair.
     let start = channel_pair(docs, product, slug).await;
     let probed = docs_probe::probe(docs, product, slug, bundle_id, get).await;
     let end = channel_pair(docs, product, slug).await;
@@ -169,10 +170,10 @@ where
             ..Probe::default()
         },
     };
-    // Judged only when the channel served `bundle_id` from before the probe to after it: a pair that starts on
-    // another bundle means a later activation came before the first read (during the purge, say).
+    // Judged only when no channel was written during the probe and the channel served `bundle_id` throughout: a
+    // pair that starts on another bundle means a later activation came before the first read (during the purge, say).
     let unchanged = matches!((&start, &end),
-        (Ok(s), Ok(e)) if s == e && s.0.as_deref() == Some(bundle_id));
+        (Ok(s), Ok(e)) if s == e && s.1.0.as_deref() == Some(bundle_id));
     if !unchanged {
         tracing::warn!(channel = %channel, bundle_id = %bundle_id,
             "docs channel changed during the post-activation probe; not judged");
@@ -185,7 +186,7 @@ where
     // Back to the previous bundle of the activation probed, and only that one. An activation with no previous bundle
     // (a channel's first) has nothing to go back to: whatever previous bundle the channel has later came from another
     // switch, which this probe must not undo.
-    let Ok((_, Some(to))) = &start else {
+    let Ok((_, (_, Some(to)))) = &start else {
         tracing::error!(channel = %channel, bundle_id = %bundle_id, problems = ?probe.problems,
             "docs post-activation probe failed; the channel had no previous bundle and still serves the bundle");
         return AfterProbe::Kept {
@@ -239,17 +240,17 @@ pub async fn rollback(
     rollback_from(docs, storage, cdn, product, slug, None, None).await
 }
 
-/// The channel's (active, previous) bundles.
+/// The channels' counter and the channel's (active, previous) bundles, read in one snapshot.
 async fn channel_pair(
     docs: &DocsBundles,
     product: &str,
     slug: &str,
-) -> Result<(Option<String>, Option<String>), AppError> {
-    let (_, channels) = docs.repo.channels_at_version().await?;
+) -> Result<(i64, (Option<String>, Option<String>)), AppError> {
+    let (version, channels) = docs.repo.channels_at_version().await?;
     channels
         .into_iter()
         .find(|c| c.product == product && c.slug == slug)
-        .map(|c| (c.active_bundle, c.previous_bundle))
+        .map(|c| (version, (c.active_bundle, c.previous_bundle)))
         .ok_or_else(|| AppError::not_found("docs channel", format!("{product}/{slug}")))
 }
 
@@ -707,5 +708,47 @@ mod tests {
         );
         assert_eq!(c.previous_bundle.as_deref(), Some(b.as_str()));
         assert_eq!(metrics.docs_probe_failures(), 0, "not judged, not counted");
+    }
+
+    #[tokio::test]
+    async fn two_rollbacks_that_restore_the_pair_during_the_probe_are_seen() {
+        let site = site().await;
+        let cdn = Recorder::default();
+        let metrics = Metrics::new();
+        let a = checked(&site, "first").await;
+        let b = checked(&site, "second").await;
+        activate(&site.docs, &site.storage, &cdn, &b, &latest())
+            .await
+            .expect("b");
+        let done = activate(&site.docs, &site.storage, &cdn, &a, &Settings::default())
+            .await
+            .expect("a");
+        // (A, B) -> rollback (B, A) -> rollback (A, B) while A is probed: the same pair at both ends.
+        let repo = site.docs.repo.clone();
+        let (a2, b2) = (a.clone(), b.clone());
+        let moved = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let get = move |_ask: Ask| {
+            let (repo, a, b, moved) = (repo.clone(), a2.clone(), b2.clone(), Arc::clone(&moved));
+            async move {
+                if !moved.swap(true, Ordering::SeqCst) {
+                    repo.rollback_from("engine", "0-3", Some(&a), Some(&b))
+                        .await
+                        .expect("to b");
+                    repo.rollback_from("engine", "0-3", Some(&b), Some(&a))
+                        .await
+                        .expect("back to a");
+                }
+                (StatusCode::INTERNAL_SERVER_ERROR, Vec::new())
+            }
+        };
+        let after = probe_after(&site.docs, &site.storage, &cdn, &metrics, &done, &a, get).await;
+        assert!(matches!(after, AfterProbe::Superseded(_)), "{after:?}");
+        let c = channel(&site).await;
+        assert_eq!(
+            (c.active_bundle.as_deref(), c.previous_bundle.as_deref()),
+            (Some(a.as_str()), Some(b.as_str())),
+            "nothing switched back"
+        );
+        assert_eq!(metrics.docs_probe_failures(), 0);
     }
 }

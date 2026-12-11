@@ -92,6 +92,11 @@ public address; each redirect hop is checked again. The archive (at most 512 MiB
 `docs-bundles/<bundle_id>.tar.zst` and recorded in state `uploaded`; importing a bundle the site already holds changes
 nothing. With no prefix configured every import is refused.
 
+The `export` configures that `vyasa docs import` process only. The running server reads its own prefixes at start:
+set `VYASA_DOCS_RELEASE_PREFIXES` in the server's environment (the systemd unit or container env), or
+`docs_release_prefixes = ["https://github.com/<org>/<repo>/releases/download/"]` in its config file, and restart it.
+A server with no prefix answers the HTTP import below with `400`.
+
 The same import over HTTP, for a deploy step (staging, PR previews) that holds an API key:
 
 ```sh
@@ -260,9 +265,16 @@ undoes a later activation; a first activation has no bundle to go back to and ke
 alert. The switch back can also fail: the previous bundle is not cached on this node and its unpack fails or is
 already running, the channel was frozen meanwhile, or the database or disk errs. Then the failed bundle **stays
 active**, the route answers `409` saying "not switched back from <bundle>: <reason>", no `docs.rollback` is recorded,
-and the alert still fires: read the active bundle at `GET /api/v1/docs/status` and roll back by hand (below) once the
-cause is fixed. A probe during which the channel changed (another activation or rollback, or one that starts after a
-later activation already replaced the bundle) is not judged: `409`, nothing switched back, no alert. A settings-only
+and the alert still fires. A later activation can also land between the probe's last read and the switch back: the
+switch back is then refused (it never moves a bundle it did not probe), the failure is still counted, and the later
+bundle stays active. So before a manual rollback (below), read the active bundle at `GET /api/v1/docs/status` and
+roll back only if it is still the bundle that failed: when a later bundle is active, the failed one is its previous
+bundle, and a rollback would put the failed bundle back. A frozen channel refuses rollback and activation alike (`409`); it stays on the
+failed bundle until it is unfrozen (there is no API for that yet: the `frozen` column of `docs_channels`). After a
+failed first activation there is nothing to roll back to (`409`): activate another checked bundle for the channel,
+or fix the bundle and import and activate a new one. A probe during which any channel changed (the channels' counter
+moved: another activation or rollback, even two that restore the same pair, or a later activation that already
+replaced the bundle) is not judged: `409`, nothing switched back, no alert. A settings-only
 call (the channel already serves the bundle, its label, position or latest mark change) is recorded as
 `docs.activate` with the settings changed and purges the edge, without a probe. Other nodes are watched through
 `GET /api/v1/docs/status`. `vyasa docs activate` is the operator's forced path and runs no probe.

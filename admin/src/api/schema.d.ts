@@ -947,8 +947,12 @@ export interface paths {
         /**
          * `POST /api/v1/docs/bundles/{bundle_id}/activate` — serve a checked bundle on the channel of its version, creating
          *     the channel on first use; the bundle it served is kept as last-good, and the edge cache is purged (design section
-         *     5, step 4). The live channel is then probed (step 5): its root, up to 20 pages and one search; when the probe
-         *     fails the channel is switched back to the bundle it served before and the answer is a conflict.
+         *     5, step 4). The live channel is then probed (step 5): its root, up to 20 pages and one search. When the probe
+         *     fails the answer is a conflict, and the channel is switched back to the bundle it served before only where it can
+         *     be: a first activation has no previous bundle and keeps serving the new one, and the switch back itself can fail
+         *     (the previous bundle cannot be unpacked on this node, the channel is frozen, or another activation came first),
+         *     which leaves the probed bundle live; the conflict's message says which. A probe during which the channels changed
+         *     is not judged (also a conflict, nothing switched back).
          */
         post: operations["docs_bundle_activate"];
         delete?: never;
@@ -3988,11 +3992,14 @@ export interface components {
         };
         /** @description What an activation did. */
         ActivateReport: {
-            /** @description False when the channel already served the bundle: nothing changed. */
+            /**
+             * @description False when the channel already served the bundle. The served bundle did not change; the channel settings may
+             *     have (recorded as `docs.activate`).
+             */
             activated: boolean;
             /** @description The bundle id. */
             bundle_id: string;
-            /** @description Live pages the post-activation probe asked, the version root included (0 when nothing changed). */
+            /** @description Live pages the post-activation probe asked, the version root included (0 when no probe ran). */
             probed_pages: number;
             /** @description The product. */
             product: string;

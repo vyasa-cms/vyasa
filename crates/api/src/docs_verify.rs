@@ -144,8 +144,10 @@ pub(crate) fn search_probe(docs: &DocsBundles, bundle_id: &str) -> Result<(), Ap
 }
 
 /// The probe query, which the index must find: the first word of the corpus (documents in order; in each its title,
-/// headings, then body). A word is a run of alphanumeric characters, as the index's default tokenizer cuts them, at
-/// most 40 bytes long (the tokenizer drops longer ones), so a one-letter title (`R 1.0`) probes `r`.
+/// headings, then body). A word is a run of alphanumeric characters, as the index's default tokenizer cuts them,
+/// shorter than 40 bytes (the tokenizer's `RemoveLongFilter` drops a token of 40 bytes or more), so a one-letter
+/// title (`R 1.0`) probes `r`. Only ASCII letters are lowercased here: `AND`, `OR`, `NOT` and `IN` become plain words
+/// the query parser does not read as operators, and other letters are left for the analyzer to lowercase once.
 pub(crate) fn probe_word(docs: &DocsBundles, bundle_id: &str) -> Result<String, AppError> {
     let corpus = docs
         .cache
@@ -155,7 +157,7 @@ pub(crate) fn probe_word(docs: &DocsBundles, bundle_id: &str) -> Result<String, 
         .join("docs.jsonl");
     let text = std::fs::read_to_string(&corpus)
         .map_err(|e| internal(format!("{}: {e}", corpus.display())))?;
-    let indexed = |w: &&str| !w.is_empty() && w.len() <= 40;
+    let indexed = |w: &&str| !w.is_empty() && w.len() < 40;
     for line in text.lines().filter(|l| !l.trim().is_empty()) {
         let Ok(doc) = serde_json::from_str::<serde_json::Value>(line) else {
             continue;
@@ -166,7 +168,7 @@ pub(crate) fn probe_word(docs: &DocsBundles, bundle_id: &str) -> Result<String, 
             .chain(std::iter::once(&doc["body"]));
         for field in fields.filter_map(serde_json::Value::as_str) {
             if let Some(word) = field.split(|c: char| !c.is_alphanumeric()).find(indexed) {
-                return Ok(word.to_lowercase());
+                return Ok(word.to_ascii_lowercase());
             }
         }
     }
@@ -261,6 +263,35 @@ mod tests {
             .expect("verify");
         assert_eq!(outcome, Outcome::Verified);
         assert_eq!(probe_word(&site.docs, &id).expect("word"), "body");
+    }
+
+    #[tokio::test]
+    async fn a_40_byte_word_or_an_operator_word_is_not_a_failed_probe() {
+        let site = site().await;
+        let page = clean("<p>x</p>");
+        let long = "a".repeat(40);
+        let corpus = format!(
+            "{}\n",
+            serde_json::json!({"id": "_root", "url": "/docs/engine/0-3", "title": format!("{long} AND"),
+                "headings": [], "body": "searchable"})
+        );
+        let (id, archive) = packed(
+            &[
+                ("pages/_root.html", page.as_str()),
+                ("search/docs.jsonl", corpus.as_str()),
+            ],
+            "—",
+        );
+        uploaded(&site, &id, &archive).await;
+        let outcome = verify(&site.docs, &site.storage, &id)
+            .await
+            .expect("verify");
+        assert_eq!(outcome, Outcome::Verified);
+        assert_eq!(
+            probe_word(&site.docs, &id).expect("word"),
+            "and",
+            "the 40-byte token is skipped, the operator word is a plain lowercase term"
+        );
     }
 
     #[tokio::test]
