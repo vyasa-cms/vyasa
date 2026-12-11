@@ -69,6 +69,56 @@ pub trait Toolbox: Send {
         name: &str,
         input: &serde_json::Value,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, String>> + Send + 'a>>;
+
+    /// The surface's own check on its result, shared with the harness: when
+    /// a run finishes on a result the check refuses, the harness sends the
+    /// failure back for one more turn. `None` (the default): no such turn.
+    fn finish_check(&self) -> Option<FinishCheck> {
+        None
+    }
+}
+
+/// What a toolbox's own check says of the result so far, shared between the
+/// toolbox (which updates it as the run edits) and the harness (which reads
+/// it when the run finishes). Cloning shares it.
+#[derive(Debug, Clone, Default)]
+pub struct FinishCheck(std::sync::Arc<std::sync::Mutex<FinishState>>);
+
+/// The state of a [`FinishCheck`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FinishState {
+    /// Why the result fails the check, or `None` when it passes or there is
+    /// nothing to check (no edit, or a declared no-change answer).
+    pub failure: Option<String>,
+    /// Whether the harness sent the failure back for another turn.
+    pub retried: bool,
+}
+
+impl FinishCheck {
+    fn with<T>(&self, f: impl FnOnce(&mut FinishState) -> T) -> T {
+        // A panic while the lock was held leaves plain data behind: use it.
+        let mut state = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        f(&mut state)
+    }
+
+    /// Records what the check says now.
+    pub fn set(&self, failure: Option<String>) {
+        self.with(|s| s.failure = failure);
+    }
+
+    /// Records that the harness sent the failure back.
+    pub fn mark_retried(&self) {
+        self.with(|s| s.retried = true);
+    }
+
+    /// The state now.
+    #[must_use]
+    pub fn state(&self) -> FinishState {
+        self.with(|s| s.clone())
+    }
 }
 
 /// What one step recorded, for the UI and the audit trail.
