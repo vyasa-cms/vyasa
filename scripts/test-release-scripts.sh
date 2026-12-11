@@ -51,11 +51,99 @@ echo "release-notes: ok"
 
 # --- check-release-version.sh ---------------------------------------------
 cat > "$T/Cargo.toml" <<'TOML'
+[workspace]
+members = ["crates/*"]
+exclude = ["crates/nested"]
+
 [workspace.package]
 version = "0.1.0-rc.1"
 TOML
-CARGO_TOML="$T/Cargo.toml" "$ROOT/scripts/check-release-version.sh" 0.1.0-rc.1 >/dev/null || fail "matching version refused"
-if CARGO_TOML="$T/Cargo.toml" "$ROOT/scripts/check-release-version.sh" 0.1.0 >/dev/null 2>&1; then fail "mismatched version accepted"; fi
+# Members are the crates that inherit the workspace version; the excluded
+# nested workspace is not one.
+mkdir -p "$T/crates/core" "$T/crates/nested"
+printf '[package]\nname = "vyasa-core"\nversion.workspace = true\n' > "$T/crates/core/Cargo.toml"
+printf '[package]\nname = "vyasa-docs-build"\nversion.workspace = true\n' > "$T/crates/nested/Cargo.toml"
+printf '' > "$T/Cargo.lock"
+CARGO_TOML="$T/Cargo.toml" NESTED_LOCKS= "$ROOT/scripts/check-release-version.sh" 0.1.0-rc.1 >/dev/null || fail "matching version refused"
+if CARGO_TOML="$T/Cargo.toml" NESTED_LOCKS= "$ROOT/scripts/check-release-version.sh" 0.1.0 >/dev/null 2>&1; then fail "mismatched version accepted"; fi
+# A nested workspace's lockfile must record the root crates at the version.
+cat > "$T/Cargo.lock" <<'LOCK'
+[[package]]
+name = "vyasa-core"
+version = "0.1.0-rc.1"
+
+[[package]]
+name = "serde"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+LOCK
+mkdir -p "$T/nested"
+cat > "$T/nested/Cargo.lock" <<'LOCK'
+[[package]]
+name = "ctutils"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+
+[[package]]
+name = "vyasa-core"
+version = "0.1.0-rc.1"
+
+[[package]]
+name = "vyasa-docs-build"
+version = "0.0.1"
+LOCK
+CARGO_TOML="$T/Cargo.toml" NESTED_LOCKS=nested/Cargo.lock "$ROOT/scripts/check-release-version.sh" 0.1.0-rc.1 >/dev/null || fail "current nested lockfile refused"
+sed -i '/name = "vyasa-core"/{n;s/0.1.0-rc.1/0.0.9/}' "$T/nested/Cargo.lock"
+if CARGO_TOML="$T/Cargo.toml" NESTED_LOCKS=nested/Cargo.lock "$ROOT/scripts/check-release-version.sh" 0.1.0-rc.1 >/dev/null 2>&1; then fail "stale nested lockfile accepted"; fi
+# The root lockfile alone stale is refused, and so are both stale at once
+# (membership comes from Cargo.toml, not from the lockfiles).
+sed -i '/name = "vyasa-core"/{n;s/0.0.9/0.1.0-rc.1/}' "$T/nested/Cargo.lock"
+sed -i '/name = "vyasa-core"/{n;s/0.1.0-rc.1/0.0.9/}' "$T/Cargo.lock"
+if CARGO_TOML="$T/Cargo.toml" NESTED_LOCKS=nested/Cargo.lock "$ROOT/scripts/check-release-version.sh" 0.1.0-rc.1 >/dev/null 2>&1; then fail "stale root lockfile accepted"; fi
+sed -i '/name = "vyasa-core"/{n;s/0.1.0-rc.1/0.0.9/}' "$T/nested/Cargo.lock"
+if CARGO_TOML="$T/Cargo.toml" NESTED_LOCKS=nested/Cargo.lock "$ROOT/scripts/check-release-version.sh" 0.1.0-rc.1 >/dev/null 2>&1; then fail "both lockfiles stale accepted"; fi
+# TOML read as TOML: a comment inside the members array, an indented
+# `version.workspace` and a relative CARGO_TOML still find the stale member.
+cat > "$T/Cargo.toml" <<'TOML'
+[workspace]
+members = [
+    # Workspace crates
+    "crates/*",
+]
+exclude = ["crates/nested"]
+
+[workspace.package]
+version = "0.1.0-rc.1"
+TOML
+printf '[package]\nname = "vyasa-core"\n  version.workspace = true\n' > "$T/crates/core/Cargo.toml"
+if CARGO_TOML="$T/Cargo.toml" NESTED_LOCKS= "$ROOT/scripts/check-release-version.sh" 0.1.0-rc.1 >/dev/null 2>&1; then fail "commented members array or indented version.workspace skipped a member"; fi
+if (cd "$(dirname "$T")" && CARGO_TOML="$(basename "$T")/Cargo.toml" NESTED_LOCKS= "$ROOT/scripts/check-release-version.sh" 0.1.0-rc.1 >/dev/null 2>&1); then fail "relative CARGO_TOML skipped the members"; fi
+sed -i '/name = "vyasa-core"/{n;s/0.0.9/0.1.0-rc.1/}' "$T/Cargo.lock"
+(cd "$(dirname "$T")" && CARGO_TOML="$(basename "$T")/Cargo.toml" NESTED_LOCKS= "$ROOT/scripts/check-release-version.sh" 0.1.0-rc.1 >/dev/null) || fail "relative CARGO_TOML refused a current lockfile"
+# A member manifest that is not valid TOML fails the check instead of being skipped.
+printf '[package\n' > "$T/crates/core/Cargo.toml"
+if CARGO_TOML="$T/Cargo.toml" NESTED_LOCKS= "$ROOT/scripts/check-release-version.sh" 0.1.0-rc.1 >/dev/null 2>&1; then fail "unreadable member manifest accepted"; fi
+printf '[package]\nname = "vyasa-core"\nversion.workspace = true\n' > "$T/crates/core/Cargo.toml"
+# A checkout path with glob characters is literal: the member is still found.
+B="$T/release[224]"; mkdir -p "$B/crates/core"
+cp "$T/Cargo.toml" "$B/Cargo.toml"; cp "$T/crates/core/Cargo.toml" "$B/crates/core/"
+printf '[[package]]\nname = "vyasa-core"\nversion = "0.0.9"\n' > "$B/Cargo.lock"
+if CARGO_TOML="$B/Cargo.toml" NESTED_LOCKS= "$ROOT/scripts/check-release-version.sh" 0.1.0-rc.1 >/dev/null 2>&1; then fail "glob characters in the checkout path hid a member"; fi
+# A members directory that cannot be listed, or no member at all, fails the check.
+if [ "$(id -u)" != 0 ]; then
+    chmod 000 "$B/crates"
+    if CARGO_TOML="$B/Cargo.toml" NESTED_LOCKS= "$ROOT/scripts/check-release-version.sh" 0.1.0-rc.1 >/dev/null 2>&1; then chmod 755 "$B/crates"; fail "unreadable members directory accepted"; fi
+    chmod 755 "$B/crates"
+fi
+rm -r "$B/crates/core"
+if CARGO_TOML="$B/Cargo.toml" NESTED_LOCKS= "$ROOT/scripts/check-release-version.sh" 0.1.0-rc.1 >/dev/null 2>&1; then fail "a workspace with no member accepted"; fi
+# A nested lockfile behind a directory that cannot be searched fails the
+# check instead of being taken as absent.
+if [ "$(id -u)" != 0 ]; then
+    chmod 000 "$T/nested"
+    if CARGO_TOML="$T/Cargo.toml" NESTED_LOCKS=nested/Cargo.lock "$ROOT/scripts/check-release-version.sh" 0.1.0-rc.1 >/dev/null 2>&1; then chmod 755 "$T/nested"; fail "unreadable nested lockfile accepted"; fi
+    chmod 755 "$T/nested"
+fi
 echo "check-release-version: ok"
 
 # --- check-importer.sh ----------------------------------------------------
