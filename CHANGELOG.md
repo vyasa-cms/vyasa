@@ -23,6 +23,7 @@ follows [semantic versioning](https://semver.org) as described in
   entries and an admin link, never the answers. A `consent` field kind (required, stored with its time under
   `<key>_consent_at`, optional privacy link), `?held=true` on the submissions listing, and a forms docs page. Every
   form's email fields now refuse lists and angle brackets, newsletter sign-up included.
+- `POST /form` answers JSON to a request that sends `Accept: application/json`: `{ok, message, field_errors}` with 200, 422 for a wrong or missing answer (`field_errors` maps the input's `name` to its problem, so a script can show it beside the field), 413, 429 (the form rate limit, with `Retry-After`), 500 or 503 (newsletter not set up). A site theme's script can then send a form in place. Without that header the confirmation page is the no-JavaScript fallback, unchanged but for two texts: a defined form whose submission cannot be stored now says "Something went wrong on our side" instead of showing the database error, and a defined form's refusal of a wrong or missing answer no longer starts with `validation failed:` (the page reads "Topic is required — go back and try again.").
 
 ### Changed
 - Plugin runtime: `wasmtime` and `wasmtime-wasi` 50.0.4 -> 51.0.1 together (they share a major). No host code change; the plugin tests pass on it. `serde` 1.0.229, which was yanked, -> 1.0.230.
