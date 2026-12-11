@@ -10,6 +10,9 @@ follows [semantic versioning](https://semver.org) as described in
 ### Security
 - serde_json 1.0.157 (RUSTSEC-2026-0649, RUSTSEC-2026-0650, RUSTSEC-2026-0659) in the host, the docs plugin, the plugin SDK template and the examples.
 
+### Changed
+- Rate limiting: requests carrying `Authorization: Bearer vy_...` on `/api/v1/` (outside `/api/v1/plugin/`) and `/api/graphql` get a separate `api-key` bucket (600/min per address) so automation does not exhaust the 60/min `write` bucket; strict path rules (`auth`, `form`), non-API routes, `Access::Public` REST endpoints, and `/api/graphql` requests whose key does not resolve keep their ordinary per-address limits.
+
 ### Added
 - Forms can hold each entry until its sender confirms by email (double opt-in). A held entry stays out of the
   inbox, the CSV and the unread counts. The confirmation mail's links (`/form/confirm`, `/form/delete`) open a page

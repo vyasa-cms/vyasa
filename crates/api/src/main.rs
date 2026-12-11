@@ -1455,7 +1455,7 @@ async fn cmd_serve(config: &VyasaConfig) -> ExitCode {
 /// A function of its own so a test can build it: two routers claiming the
 /// same path panic when they are merged, and that must happen in the test
 /// suite rather than when the server starts.
-fn app_router(state: &AppState) -> axum::Router {
+pub(crate) fn app_router(state: &AppState) -> axum::Router {
     let swagger = utoipa_swagger_ui::SwaggerUi::new("/api/docs").url(
         "/api/openapi.json",
         <rest::docs::ApiDoc as utoipa::OpenApi>::openapi(),
