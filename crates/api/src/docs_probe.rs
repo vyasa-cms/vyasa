@@ -105,6 +105,7 @@ where
         tokio::task::spawn_blocking(move || {
             // The index is built here when this node has not built it yet, so the search below finds it ready.
             docs.search.ensure(&docs.cache, &id)?;
+            wait_while_building(&docs, &id, SEARCH_BUILD_WAIT)?;
             crate::docs_verify::probe_word(&docs, &id)
         })
         .await
@@ -150,6 +151,43 @@ where
     Ok(out)
 }
 
+/// How long the probe waits for a search index another request is building (a visitor's search can start the build
+/// on this node between the switch and the probe).
+const SEARCH_BUILD_WAIT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Blocks while another task builds the search index of `bundle_id`, up to `wait`.
+///
+/// # Errors
+/// Internal when the build is still running after `wait`, or ended without an index (a failed build is told apart
+/// from a ready one; the search probe then reports it).
+fn wait_while_building(
+    docs: &DocsBundles,
+    bundle_id: &str,
+    wait: std::time::Duration,
+) -> Result<(), AppError> {
+    use crate::public::docs_search::IndexState;
+    let deadline = std::time::Instant::now() + wait;
+    loop {
+        match docs.search.state(bundle_id) {
+            IndexState::Building if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            IndexState::Building => {
+                return Err(AppError::internal_msg(format!(
+                    "the search index of {bundle_id} was still being built after {} s",
+                    wait.as_secs()
+                )));
+            }
+            IndexState::Ready => return Ok(()),
+            IndexState::Failed | IndexState::Missing => {
+                return Err(AppError::internal_msg(format!(
+                    "the search index of {bundle_id} could not be built on this node"
+                )));
+            }
+        }
+    }
+}
+
 /// `/<path>`, or nothing for the root.
 fn at(path: &str) -> String {
     if path.is_empty() {
@@ -166,7 +204,8 @@ async fn routed(
     slug: &str,
     path: &str,
 ) -> Result<Option<String>, AppError> {
-    let map = docs.channels.current(&docs.repo).await?;
+    // Through reload, so a newer map also releases the indexes of the bundles it no longer holds.
+    let map = docs.reload().await?;
     let cache = Arc::clone(&docs.cache);
     let (product, slug, path) = (product.to_owned(), slug.to_owned(), path.to_owned());
     let decision = tokio::task::spawn_blocking(move || {

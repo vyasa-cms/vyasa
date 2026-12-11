@@ -40,7 +40,7 @@ pub use content_types::{
 };
 pub use docs_bundles::{
     Activation, ActivationGate, ChannelSettings, DocsBundleRow, DocsBundlesRepo, DocsChannelRow,
-    NewDocsBundle,
+    ImportLock, NewDocsBundle,
 };
 pub use managed::{ManagedInfoRow, ManagedRepo, ManagedRow};
 pub use media::{MediaFilter, MediaRepo, MediaStats, NewMedia};

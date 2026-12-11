@@ -103,7 +103,9 @@ pub enum ActivationGate {
     /// `vyasa docs activate`, which serves a bundle it has just unpacked and
     /// checked against the sanitizer on this node, without the HTTP check.
     /// An `uploaded` bundle never passed the sanitizer as far as the site
-    /// knows; the caller moves it to `verified` once it has.
+    /// knows: [`DocsBundlesRepo::activate`] refuses it, and
+    /// [`DocsBundlesRepo::record_and_activate`] moves it to `verified` in its
+    /// transaction (its caller checked the HTML).
     Force,
 }
 
@@ -179,6 +181,25 @@ impl DocsBundlesRepo {
             .await
             .map_err(|e| AppError::db(format!("docs bundle insert failed: {e}")))?;
         insert_bundle_in(&mut conn, b).await
+    }
+
+    /// Takes the import lock of `bundle_id`: a transaction holding a Postgres advisory lock on the id, so two
+    /// processes (two API nodes, an API node and the CLI) never both find the bundle missing and both write its
+    /// archive. The lock goes with the transaction: at [`ImportLock::insert`], or when the lock is dropped.
+    ///
+    /// # Errors
+    /// [`AppError::Db`] on failure.
+    pub async fn lock_import(&self, bundle_id: &str) -> Result<ImportLock, AppError> {
+        let map = |e: sqlx::Error| AppError::db(format!("docs bundle import lock failed: {e}"));
+        let mut tx = self.pool.begin().await.map_err(map)?;
+        sqlx::query(
+            "SELECT pg_advisory_xact_lock(hashtextextended('docs_bundle_import:' || $1, 0))",
+        )
+        .bind(bundle_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(map)?;
+        Ok(ImportLock { tx })
     }
 
     /// One bundle by id.
@@ -294,7 +315,9 @@ impl DocsBundlesRepo {
     /// written (no new channel, no moved latest mark, no counter bump).
     ///
     /// A frozen channel that does not already serve the bundle is refused
-    /// under its row lock, before its label or latest mark changes.
+    /// under its row lock, before its label or latest mark changes. Under
+    /// [`ActivationGate::Force`] an `uploaded` bundle is moved to `verified`
+    /// in the same transaction (the caller has checked its HTML).
     ///
     /// # Errors
     /// The errors of [`Self::activate`], and [`AppError::Db`] for a value
@@ -309,6 +332,18 @@ impl DocsBundlesRepo {
         let product = bundle.product;
         let mut tx = self.pool.begin().await.map_err(activation_error)?;
         insert_bundle_in(&mut tx, bundle).await?;
+        if gate == ActivationGate::Force {
+            // The caller checked this bundle's HTML against the sanitizer, which is what `verified` means. Promoted
+            // here so a refused switch (a frozen channel, a database error) leaves it `uploaded`.
+            sqlx::query(
+                "UPDATE docs_bundles SET state = 'verified'
+                 WHERE bundle_id = $1 AND state = 'uploaded'",
+            )
+            .bind(bundle.bundle_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(activation_error)?;
+        }
         let existing: Option<DocsChannelRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT {CHANNEL_COLUMNS} FROM docs_channels
              WHERE product = $1 AND slug = $2 FOR UPDATE"
@@ -370,22 +405,30 @@ impl DocsBundlesRepo {
     /// when the channel is frozen (it serves its bundle and nothing else);
     /// [`AppError::Db`] on failure.
     pub async fn rollback(&self, product: &str, slug: &str) -> Result<Option<String>, AppError> {
-        self.rollback_from(product, slug, None).await
+        Ok(self
+            .rollback_from(product, slug, None, None)
+            .await?
+            .map(|(now, _)| now))
     }
 
-    /// [`Self::rollback`], only while the channel still serves `from` when it
-    /// is given: the post-activation probe's switch back must not undo an
-    /// activation that came after the one it probed.
+    /// [`Self::rollback`], only while the channel still serves `from` and
+    /// would go back to `to` when they are given: the post-activation probe's
+    /// switch back must not undo an activation that came after the one it
+    /// probed, and a caller that unpacked `to` must not switch to another
+    /// bundle. Returns the bundles the channel serves and keeps as previous
+    /// after the swap, as committed (no read after the commit).
     ///
     /// # Errors
     /// As [`Self::rollback`], and [`AppError::Conflict`] when the channel
-    /// serves another bundle than `from` (nothing changes).
+    /// serves another bundle than `from`, or would go back to another bundle
+    /// than `to` (nothing changes).
     pub async fn rollback_from(
         &self,
         product: &str,
         slug: &str,
         from: Option<&str>,
-    ) -> Result<Option<String>, AppError> {
+        to: Option<&str>,
+    ) -> Result<Option<(String, Option<String>)>, AppError> {
         let map = |e: sqlx::Error| AppError::db(format!("docs rollback failed: {e}"));
         let mut tx = self.pool.begin().await.map_err(map)?;
         let row: Option<(Option<String>, Option<String>, bool)> = sqlx::query_as(
@@ -415,6 +458,13 @@ impl DocsBundlesRepo {
                 )));
             }
         }
+        if let Some(to) = to {
+            if previous.as_deref() != Some(to) {
+                return Err(AppError::conflict(format!(
+                    "docs channel {product}/{slug} no longer goes back to {to}"
+                )));
+            }
+        }
         let Some(previous) = previous else {
             return Ok(None);
         };
@@ -429,7 +479,7 @@ impl DocsBundlesRepo {
         .await
         .map_err(map)?;
         tx.commit().await.map_err(map)?;
-        Ok(Some(previous))
+        Ok(Some((previous, active)))
     }
 }
 
@@ -452,6 +502,40 @@ pub struct ChannelSettings<'a> {
 )]
 fn activation_error(e: sqlx::Error) -> AppError {
     AppError::db(format!("docs activation failed: {e}"))
+}
+
+/// The import lock of one bundle id ([`DocsBundlesRepo::lock_import`]).
+#[derive(Debug)]
+pub struct ImportLock {
+    tx: sqlx::Transaction<'static, sqlx::Postgres>,
+}
+
+impl ImportLock {
+    /// Whether `bundle_id` is recorded, read under the lock.
+    ///
+    /// # Errors
+    /// [`AppError::Db`] on failure.
+    pub async fn is_recorded(&mut self, bundle_id: &str) -> Result<bool, AppError> {
+        sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM docs_bundles WHERE bundle_id = $1)",
+        )
+        .bind(bundle_id)
+        .fetch_one(&mut *self.tx)
+        .await
+        .map_err(|e| AppError::db(format!("docs bundle lookup failed: {e}")))
+    }
+
+    /// Records `b` and releases the lock.
+    ///
+    /// # Errors
+    /// [`AppError::Db`] on failure (nothing is recorded).
+    pub async fn insert(mut self, b: &NewDocsBundle<'_>) -> Result<(), AppError> {
+        insert_bundle_in(&mut self.tx, b).await?;
+        self.tx
+            .commit()
+            .await
+            .map_err(|e| AppError::db(format!("docs bundle insert failed: {e}")))
+    }
 }
 
 async fn insert_bundle_in(

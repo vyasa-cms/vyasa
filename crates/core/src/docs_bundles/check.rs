@@ -62,6 +62,7 @@ pub fn crawl(cache: &Cache, bundle_id: &str) -> Result<Crawl, AppError> {
                 out.problem(format!("page /{path} does not open"));
                 continue;
             }
+            Err(e) if disk_fault(cache, bundle_id, path) => return Err(e),
             Err(e) => {
                 out.problem(format!("page /{path} does not open: {e}"));
                 continue;
@@ -199,6 +200,18 @@ pub fn summary(crawl: &Crawl) -> String {
         );
     }
     s
+}
+
+/// Whether a page that failed to open failed for a reason of the disk (permissions, an I/O error) rather than of the
+/// bundle (a file missing, not UTF-8, bad JSON): a disk fault propagates, so the check is retried, not recorded as
+/// failed.
+fn disk_fault(cache: &Cache, bundle_id: &str, path: &str) -> bool {
+    let stem = if path.is_empty() { "_root" } else { path };
+    let pages = cache.dir().join(bundle_id).join("pages");
+    ["html", "json"].iter().any(|ext| {
+        std::fs::File::open(pages.join(format!("{stem}.{ext}")))
+            .is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound)
+    })
 }
 
 #[cfg(test)]
@@ -349,5 +362,26 @@ mod tests {
         assert_eq!(percent_decode("%zz"), None);
         assert_eq!(percent_decode("%2"), None);
         assert_eq!(percent_decode("%ff"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_page_is_a_disk_fault_not_a_failed_check() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let files = good();
+        let (dir, cache, id) = cache_with(&refs(&files));
+        let meta = dir.path().join(&id).join("pages").join("guides.json");
+        std::fs::set_permissions(&meta, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+        if std::fs::File::open(&meta).is_ok() {
+            // Running as root: permissions do not apply, nothing to check.
+            return;
+        }
+        assert!(
+            crawl(&cache, &id).is_err(),
+            "a page the disk refuses propagates, so the check is retried"
+        );
+        std::fs::set_permissions(&meta, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+        let crawl = crawl(&cache, &id).expect("readable again");
+        assert!(crawl.problems.is_empty(), "{:?}", crawl.problems);
     }
 }

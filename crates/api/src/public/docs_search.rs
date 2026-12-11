@@ -58,7 +58,8 @@ pub enum IndexState {
     Building,
     /// Not built.
     Missing,
-    /// The build was refused or failed on this node; it is not retried until the node restarts.
+    /// The corpus was refused or is missing (a content error) on this node; it is not retried until the node restarts. A build
+    /// that failed for a disk or I/O reason is not remembered: it stays [`Self::Missing`].
     Failed,
 }
 
@@ -173,8 +174,13 @@ impl DocsSearch {
                 open.insert(bundle_id.to_owned(), Arc::new(index));
             }
         });
-        if result.is_err() {
-            lock(&self.failed).insert(bundle_id.to_owned());
+        // Only a bundle that is wrong (a corpus line that is not a document, a page count it does not match, no corpus
+        // at all) is remembered as failed; a disk or I/O failure stays missing, so the next ensure (a verify retry, a
+        // later request) builds again once the node has recovered.
+        if let Err(e) = &result {
+            if matches!(e, AppError::Validation { .. }) || !corpus.is_file() {
+                lock(&self.failed).insert(bundle_id.to_owned());
+            }
         }
         lock(&self.building).remove(bundle_id);
         result

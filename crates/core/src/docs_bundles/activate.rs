@@ -244,10 +244,8 @@ async fn activate(
         // Whatever put the files in the cache (warm, an operator, a verify that stopped between the unpack and its
         // HTML check), nothing is served that the sanitizer would change.
         super::verify::check_html(&cache.dir().join(req.bundle_id), sanitize)?;
-        // An import whose verify did not finish left it `uploaded`; its HTML has now passed, which is what
-        // `verified` means. Compare-and-set: any other state is left as it is for the repo to judge.
-        repo.set_state(req.bundle_id, "uploaded", "verified")
-            .await?;
+        // An import whose verify did not finish left it `uploaded`; its HTML has now passed, so the repo moves it to
+        // `verified` in the switch's own transaction (a refused switch leaves it `uploaded`).
     }
     let m = &index.manifest;
     let count = |n: u64, what: &str| {

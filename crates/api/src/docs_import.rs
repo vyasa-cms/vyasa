@@ -16,7 +16,7 @@ use crate::net_guard::{guarded_builder, read_capped, BodyError};
 use crate::state::AppState;
 
 /// How long a whole download may take.
-const TIMEOUT: Duration = Duration::from_secs(600);
+pub(crate) const TIMEOUT: Duration = Duration::from_secs(600);
 /// Redirect hops followed (a release asset redirects once, to its object store).
 const MAX_REDIRECTS: usize = 5;
 

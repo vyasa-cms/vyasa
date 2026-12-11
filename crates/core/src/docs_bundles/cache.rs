@@ -146,6 +146,20 @@ impl Cache {
         here
     }
 
+    /// Forgets that `bundle_id` was found unpacked (and its index) when its folder is gone from disk, so the next
+    /// [`Self::is_unpacked`] looks again. For the rare paths that must not trust the memo: a switch to a bundle,
+    /// where a folder removed by hand would otherwise be served as missing pages.
+    pub fn recheck(&self, bundle_id: &str) {
+        if self.dir.join(bundle_id).join("manifest.json").is_file() {
+            return;
+        }
+        self.unpacked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(bundle_id);
+        self.lock().remove(bundle_id);
+    }
+
     /// The index of an unpacked bundle, read on first use.
     ///
     /// # Errors

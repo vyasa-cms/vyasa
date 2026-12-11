@@ -10,6 +10,8 @@
 //! A bundle left `uploaded` is then verified in the background ([`crate::docs_verify`]). It takes the `publish_docs`
 //! capability, which only administrators hold by default and which an API key can carry for a deploy step. The route answers 404 while docs bundles are off (`VYASA_DOCS_BUNDLES`).
 
+use std::sync::Arc;
+
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::Json;
@@ -277,7 +279,7 @@ pub struct ActivateReport {
 /// fails the channel is switched back to the bundle it served before and the answer is a conflict.
 #[utoipa::path(post, path = "/api/v1/docs/bundles/{bundle_id}/activate", tag = "docs",
     params(("bundle_id" = String, Path, description = "The bundle id, 64 hex digits")),
-    request_body(content = ActivateBody, description = "Optional channel settings"),
+    request_body(content = Option<ActivateBody>, description = "Optional channel settings"),
     security(("session_cookie" = []), ("api_key" = [])),
     responses((status = 200, description = "The channel serves the bundle", body = ActivateReport),
               (status = 403, description = "Missing publish_docs", body = ApiErrorBody),
@@ -301,68 +303,77 @@ pub async fn activate(
         position: body.position,
         latest: body.latest,
     };
-    let done = crate::docs_activate::activate(
-        docs,
-        state.media_storage.as_ref(),
-        state.cdn.as_ref(),
-        &bundle_id,
-        &settings,
-    )
-    .await?;
-    let activated = done.activation == vyasa_db::repo::Activation::Activated;
-    let target = format!("docs:{}/{}", done.product, done.slug);
-    let mut probed_pages = 0;
-    if activated {
-        crate::audit::record(
-            &state,
-            principal.user(),
-            "docs.activate",
-            target.clone(),
-            serde_json::json!({ "bundle_id": bundle_id }),
-        );
-        let (product, slug) = (done.product.as_str(), done.slug.as_str());
-        let after = crate::docs_activate::probe_after(
+    // The switch commits inside this workflow, so the purge, the probe, the switch back and their audit records run in
+    // a task of their own: a request cancelled after the commit (client gone, outer timeout) cannot stop half-way and
+    // leave a probed-never bundle live. The handler only waits for the task.
+    let docs = Arc::clone(docs);
+    let task = tokio::spawn(async move {
+        let docs = &docs;
+        let done = crate::docs_activate::activate(
             docs,
             state.media_storage.as_ref(),
             state.cdn.as_ref(),
-            &state.metrics,
-            &done,
             &bundle_id,
-            |ask| crate::docs_probe::in_process(&state, product, slug, ask),
+            &settings,
         )
-        .await;
-        match after {
-            crate::docs_activate::AfterProbe::Passed(probe) => probed_pages = probe.pages,
-            crate::docs_activate::AfterProbe::RolledBack { probe, to } => {
-                crate::audit::record(
-                    &state,
-                    principal.user(),
-                    "docs.rollback",
-                    target,
-                    serde_json::json!({ "bundle_id": to, "from": bundle_id, "probe": probe.problems }),
-                );
-                return Err(AppError::conflict(format!(
-                    "the post-activation probe of {product}/{slug} failed ({}); the channel serves {to} again",
-                    probe.problems.join("; ")
-                ))
-                .into());
-            }
-            crate::docs_activate::AfterProbe::Kept { probe, reason } => {
-                return Err(AppError::conflict(format!(
-                    "the post-activation probe of {product}/{slug} failed ({}); the channel still serves {bundle_id}: {reason}",
-                    probe.problems.join("; ")
-                ))
-                .into());
+        .await?;
+        let activated = done.activation == vyasa_db::repo::Activation::Activated;
+        let target = format!("docs:{}/{}", done.product, done.slug);
+        let mut probed_pages = 0;
+        if activated {
+            crate::audit::record(
+                &state,
+                principal.user(),
+                "docs.activate",
+                target.clone(),
+                serde_json::json!({ "bundle_id": bundle_id }),
+            );
+            let (product, slug) = (done.product.as_str(), done.slug.as_str());
+            let after = crate::docs_activate::probe_after(
+                docs,
+                state.media_storage.as_ref(),
+                state.cdn.as_ref(),
+                &state.metrics,
+                &done,
+                &bundle_id,
+                |ask| crate::docs_probe::in_process(&state, product, slug, ask),
+            )
+            .await;
+            match after {
+                crate::docs_activate::AfterProbe::Passed(probe) => probed_pages = probe.pages,
+                crate::docs_activate::AfterProbe::RolledBack { probe, to } => {
+                    crate::audit::record(
+                        &state,
+                        principal.user(),
+                        "docs.rollback",
+                        target,
+                        serde_json::json!({ "bundle_id": to, "from": bundle_id, "probe": probe.problems }),
+                    );
+                    return Err(AppError::conflict(format!(
+                        "the post-activation probe of {product}/{slug} failed ({}); the channel serves {to} again",
+                        probe.problems.join("; ")
+                    ))
+                    .into());
+                }
+                crate::docs_activate::AfterProbe::Kept { probe, reason } => {
+                    return Err(AppError::conflict(format!(
+                        "the post-activation probe of {product}/{slug} failed ({}); the channel still serves {bundle_id}: {reason}",
+                        probe.problems.join("; ")
+                    ))
+                    .into());
+                }
             }
         }
-    }
-    Ok(Json(ActivateReport {
-        bundle_id,
-        product: done.product,
-        slug: done.slug,
-        activated,
-        probed_pages,
-    }))
+        Ok(Json(ActivateReport {
+            bundle_id,
+            product: done.product,
+            slug: done.slug,
+            activated,
+            probed_pages,
+        }))
+    });
+    task.await
+        .map_err(|e| AppError::internal_msg(format!("docs activation task failed: {e}")))?
 }
 
 /// What a rollback did.

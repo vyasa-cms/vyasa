@@ -67,17 +67,23 @@ async fn activation_keeps_last_good_and_rollback_swaps_back() {
 
     assert!(
         matches!(
-            repo.rollback_from("engine", "0-3", Some(&a)).await,
+            repo.rollback_from("engine", "0-3", Some(&a), None).await,
             Err(AppError::Conflict { .. })
         ),
         "a rollback from a bundle the channel no longer serves changes nothing"
     );
+    assert!(
+        matches!(
+            repo.rollback_from("engine", "0-3", None, Some(&b)).await,
+            Err(AppError::Conflict { .. })
+        ),
+        "a rollback to a bundle that is no longer previous changes nothing"
+    );
     assert_eq!(
-        repo.rollback_from("engine", "0-3", Some(&b))
+        repo.rollback_from("engine", "0-3", Some(&b), Some(&a))
             .await
-            .unwrap()
-            .as_deref(),
-        Some(a.as_str())
+            .unwrap(),
+        Some((a.clone(), Some(b.clone())))
     );
     let (version, rows) = repo.channels_at_version().await.unwrap();
     assert_eq!(rows[0].active_bundle.as_deref(), Some(a.as_str()));

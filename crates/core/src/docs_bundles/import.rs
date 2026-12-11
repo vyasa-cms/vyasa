@@ -13,7 +13,9 @@ use vyasa_common::AppError;
 use vyasa_db::repo::{DocsBundleRow, DocsBundlesRepo, NewDocsBundle};
 
 use super::manifest::Manifest;
-use super::unpack::{safe_segments, MAX_BYTES, MAX_FILES};
+use super::unpack::{
+    read_long_name, safe_segments, tar_error, Capped, Limits, MAX_BYTES, MAX_FILES,
+};
 use super::warm::storage_path;
 use crate::media::storage::StorageBackend;
 
@@ -75,30 +77,44 @@ pub fn parse_sha256(hex: &str) -> Result<String, AppError> {
 /// parse or does not match its folder.
 pub fn read_manifest(archive: impl Read) -> Result<Manifest, AppError> {
     let decoder = zstd::Decoder::new(archive).map_err(|e| refused(format!("zstd: {e}")))?;
-    let mut tar = tar::Archive::new(decoder);
-    let entries = tar.entries().map_err(|e| refused(format!("tar: {e}")))?;
+    // As the unpack reads: the decompressed stream is capped, and raw entries keep `tar` from reading a long-name or
+    // pax payload into memory without a cap before any check below runs.
+    let mut tar = tar::Archive::new(Capped::new(decoder, Limits::BUNDLE.stream()));
+    let entries = tar.entries().map_err(|e| tar_error(&e))?.raw(true);
     let mut total: u64 = 0;
-    for (n, entry) in entries.enumerate() {
-        if n >= MAX_FILES {
+    let mut files: usize = 0;
+    let mut long_name: Option<Vec<u8>> = None;
+    for entry in entries {
+        let mut entry = entry.map_err(|e| tar_error(&e))?;
+        let kind = entry.header().entry_type();
+        let size = entry.header().size().map_err(|e| tar_error(&e))?;
+        if kind.is_gnu_longname() {
+            if long_name.is_some() {
+                return Err(refused("two long names for one entry"));
+            }
+            long_name = Some(read_long_name(&mut entry, size)?);
+            continue;
+        }
+        if !kind.is_file() {
+            return Err(refused(format!("entry of type {kind:?}: only files")));
+        }
+        if files >= MAX_FILES {
             return Err(refused(format!("more than {MAX_FILES} files")));
         }
-        let entry = entry.map_err(|e| refused(format!("tar: {e}")))?;
-        let size = entry
-            .header()
-            .size()
-            .map_err(|e| refused(format!("tar: {e}")))?;
+        files += 1;
         total = total.saturating_add(size);
         if total > MAX_BYTES {
             return Err(refused(format!("more than {MAX_BYTES} bytes unpacked")));
         }
-        let raw = entry.path_bytes();
+        let raw = long_name
+            .take()
+            .unwrap_or_else(|| entry.path_bytes().into_owned());
         let name = std::str::from_utf8(&raw).map_err(|_| refused("a path that is not UTF-8"))?;
         let segs = safe_segments(name);
         let Some([product, slug, "manifest.json"]) = segs.as_deref() else {
             continue;
         };
         let (product, slug) = ((*product).to_owned(), (*slug).to_owned());
-        drop(raw);
         if size > MAX_MANIFEST_BYTES {
             return Err(refused(format!("manifest.json of {size} bytes")));
         }
@@ -167,7 +183,14 @@ pub async fn import(
         )));
     };
     let m = manifest?;
-    if let Some(bundle) = repo.bundle(&m.bundle_id).await? {
+    // Under the bundle's import lock until the row is written: a second importer of the same id waits, then finds
+    // the row and leaves the stored archive alone.
+    let mut lock = repo.lock_import(&m.bundle_id).await?;
+    if lock.is_recorded(&m.bundle_id).await? {
+        drop(lock);
+        let bundle = repo.bundle(&m.bundle_id).await?.ok_or_else(|| {
+            AppError::internal_msg("docs bundle import: the recorded row is gone")
+        })?;
         return Ok(Imported {
             bundle,
             version_slug: m.version_slug,
@@ -179,7 +202,7 @@ pub async fn import(
     };
     // Stored before it is recorded: a recorded bundle always has its archive.
     storage.put(&storage_path(&m.bundle_id), &archive).await?;
-    repo.insert_bundle(&NewDocsBundle {
+    lock.insert(&NewDocsBundle {
         bundle_id: &m.bundle_id,
         product: &m.product,
         version: &m.version,

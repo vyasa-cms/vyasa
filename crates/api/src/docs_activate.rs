@@ -229,19 +229,18 @@ async fn rollback_from(
         )));
     };
     unpacked_here(docs, storage, &previous).await?;
-    // The repo decides under the channel's row lock; the read above only chose what to unpack.
-    let Some(now) = docs.repo.rollback_from(product, slug, from).await? else {
+    // The repo decides under the channel's row lock, and switches only to the bundle unpacked above.
+    let Some((now, previous_bundle)) = docs
+        .repo
+        .rollback_from(product, slug, from, Some(&previous))
+        .await?
+    else {
         return Err(AppError::conflict(format!(
             "docs channel {product}/{slug} has no previous bundle to go back to"
         )));
     };
     tracing::warn!(channel = %format!("{product}/{slug}"), bundle_id = %now, "docs channel rolled back");
     cdn.purge_all().await;
-    let (_, channels) = docs.repo.channels_at_version().await?;
-    let previous_bundle = channels
-        .into_iter()
-        .find(|c| c.product == product && c.slug == slug)
-        .and_then(|c| c.previous_bundle);
     Ok(RolledBack {
         active_bundle: now,
         previous_bundle,
@@ -254,6 +253,7 @@ async fn unpacked_here(
     storage: &dyn StorageBackend,
     bundle_id: &str,
 ) -> Result<(), AppError> {
+    docs.cache.recheck(bundle_id);
     warm::ensure(bundle_id, storage, &docs.cache, &docs.unpacking).await?;
     if docs.cache.is_unpacked(bundle_id) {
         return Ok(());
@@ -375,6 +375,15 @@ mod tests {
             }
         );
         assert!(site.docs.cache.is_unpacked(&a));
+        assert!(
+            site.docs
+                .cache
+                .dir()
+                .join(&a)
+                .join("manifest.json")
+                .is_file(),
+            "the lost bundle is unpacked again on disk, not only remembered"
+        );
         assert_eq!(cdn.count(), 3);
         // The bundle rolled away from stays servable: the roll-forward.
         assert_eq!(state(&site, &b).await, "active");

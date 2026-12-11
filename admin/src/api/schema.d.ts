@@ -8390,9 +8390,9 @@ export interface operations {
             cookie?: never;
         };
         /** @description Optional channel settings */
-        requestBody: {
+        requestBody?: {
             content: {
-                "application/json": components["schemas"]["ActivateBody"];
+                "application/json": components["schemas"]["ActivateBody"] | null;
             };
         };
         responses: {

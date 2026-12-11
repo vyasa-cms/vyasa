@@ -45,7 +45,7 @@ impl Limits {
     };
 
     /// The most bytes the decompressed tar stream may hold.
-    fn stream(self) -> u64 {
+    pub(crate) fn stream(self) -> u64 {
         let files = u64::try_from(self.files).unwrap_or(u64::MAX);
         self.bytes
             .saturating_add(files.saturating_mul(FRAMING_PER_FILE))
@@ -54,9 +54,16 @@ impl Limits {
 }
 
 /// A reader that fails once more than `left` bytes were read through it, so nothing `tar` reads is unbounded.
-struct Capped<R> {
+pub(crate) struct Capped<R> {
     inner: R,
     left: u64,
+}
+
+impl<R> Capped<R> {
+    /// `inner`, failing past `left` bytes.
+    pub(crate) fn new(inner: R, left: u64) -> Self {
+        Self { inner, left }
+    }
 }
 
 impl<R: Read> Read for Capped<R> {
@@ -487,7 +494,7 @@ impl Taken {
     }
 }
 
-fn tar_error(e: &std::io::Error) -> AppError {
+pub(crate) fn tar_error(e: &std::io::Error) -> AppError {
     refused(format!("tar: {e}"))
 }
 
@@ -599,7 +606,7 @@ fn unpack_into(
 }
 
 /// The path of a GNU long-name entry: at most [`MAX_LONG_NAME`] bytes, read with a cap, its trailing NULs dropped.
-fn read_long_name(entry: &mut impl Read, declared: u64) -> Result<Vec<u8>, AppError> {
+pub(crate) fn read_long_name(entry: &mut impl Read, declared: u64) -> Result<Vec<u8>, AppError> {
     if declared > MAX_LONG_NAME {
         return Err(refused(format!("a long name of {declared} bytes")));
     }
