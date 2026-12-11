@@ -56,13 +56,15 @@ pub fn crawl(cache: &Cache, bundle_id: &str) -> Result<Crawl, AppError> {
     let mut paths: Vec<&str> = index.pages().collect();
     paths.sort_unstable();
     for path in paths {
+        // Read first, so a disk fault keeps its own error (and propagates: the check is retried, not recorded as
+        // failed); what `lookup` refuses after that is the bundle's content.
+        read_page_files(cache, bundle_id, path)?;
         let page = match cache.lookup(bundle_id, path) {
             Ok(Lookup::Page(page)) => page,
             Ok(_) => {
                 out.problem(format!("page /{path} does not open"));
                 continue;
             }
-            Err(e) if disk_fault(cache, bundle_id, path) => return Err(e),
             Err(e) => {
                 out.problem(format!("page /{path} does not open: {e}"));
                 continue;
@@ -202,16 +204,25 @@ pub fn summary(crawl: &Crawl) -> String {
     s
 }
 
-/// Whether a page that failed to open failed for a reason of the disk (permissions, an I/O error) rather than of the
-/// bundle (a file missing, not UTF-8, bad JSON): a disk fault propagates, so the check is retried, not recorded as
-/// failed.
-fn disk_fault(cache: &Cache, bundle_id: &str, path: &str) -> bool {
+/// Reads the page's `.html` and `.json` through, failing on any I/O error but a missing file (a missing file is the
+/// bundle's content, which the crawl reports). The error is the original one, with its path.
+fn read_page_files(cache: &Cache, bundle_id: &str, path: &str) -> Result<(), AppError> {
     let stem = if path.is_empty() { "_root" } else { path };
     let pages = cache.dir().join(bundle_id).join("pages");
-    ["html", "json"].iter().any(|ext| {
-        std::fs::File::open(pages.join(format!("{stem}.{ext}")))
-            .is_err_and(|e| e.kind() != std::io::ErrorKind::NotFound)
-    })
+    for ext in ["html", "json"] {
+        let file = pages.join(format!("{stem}.{ext}"));
+        match std::fs::read(&file) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(AppError::internal_msg(format!(
+                    "docs check: {}: {e}",
+                    file.display()
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -383,5 +394,17 @@ mod tests {
         std::fs::set_permissions(&meta, std::fs::Permissions::from_mode(0o644)).expect("chmod");
         let crawl = crawl(&cache, &id).expect("readable again");
         assert!(crawl.problems.is_empty(), "{:?}", crawl.problems);
+    }
+
+    #[test]
+    fn a_page_that_opens_but_cannot_be_read_propagates_its_error() {
+        let files = good();
+        let (dir, cache, id) = cache_with(&refs(&files));
+        // A folder in a page file's place: it opens, and the read fails (EISDIR), the read-time fault of a disk.
+        let meta = dir.path().join(&id).join("pages").join("guides.json");
+        std::fs::remove_file(&meta).expect("rm");
+        std::fs::create_dir(&meta).expect("mkdir");
+        let err = crawl(&cache, &id).expect_err("a read fault propagates");
+        assert!(err.to_string().contains("guides.json"), "{err}");
     }
 }

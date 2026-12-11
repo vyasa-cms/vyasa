@@ -121,6 +121,10 @@ pub enum AfterProbe {
         /// The bundle the channel serves now.
         to: String,
     },
+    /// The channel changed while it was probed (another activation or rollback, seen as a different pair of active
+    /// and previous bundle at the end than at the start): an answer may have come from another bundle, so the probe
+    /// is not judged and nothing is switched back.
+    Superseded(Probe),
     /// The probe failed and the channel could not be switched back (`reason`): it has no previous bundle, it was
     /// frozen, or another activation came after this one.
     Kept {
@@ -149,16 +153,42 @@ where
 {
     let (product, slug) = (done.product.as_str(), done.slug.as_str());
     let channel = format!("{product}/{slug}");
-    let probe = match docs_probe::probe(docs, product, slug, bundle_id, get).await {
-        Ok(probe) if probe.passed() => return AfterProbe::Passed(probe),
+    // The activation being probed, as the channel's (active, previous) pair: every activation and rollback changes it.
+    let start = channel_pair(docs, product, slug).await;
+    let probed = docs_probe::probe(docs, product, slug, bundle_id, get).await;
+    let end = channel_pair(docs, product, slug).await;
+    let probe = match probed {
         Ok(probe) => probe,
         Err(e) => Probe {
             problems: vec![format!("the probe could not run: {e}")],
             ..Probe::default()
         },
     };
+    let unchanged = matches!((&start, &end), (Ok(s), Ok(e)) if s == e);
+    if !unchanged {
+        tracing::warn!(channel = %channel, bundle_id = %bundle_id,
+            "docs channel changed during the post-activation probe; not judged");
+        return AfterProbe::Superseded(probe);
+    }
+    if probe.passed() {
+        return AfterProbe::Passed(probe);
+    }
     metrics.inc_docs_probe_failure();
-    let back = rollback_from(docs, storage, cdn, product, slug, Some(bundle_id)).await;
+    // Back to the previous bundle of the activation probed, and only that one.
+    let to = match &start {
+        Ok((Some(active), previous)) if active == bundle_id => previous.clone(),
+        _ => None,
+    };
+    let back = rollback_from(
+        docs,
+        storage,
+        cdn,
+        product,
+        slug,
+        Some(bundle_id),
+        to.as_deref(),
+    )
+    .await;
     match back {
         Ok(back) => {
             tracing::error!(channel = %channel, bundle_id = %bundle_id, to = %back.active_bundle,
@@ -201,10 +231,24 @@ pub async fn rollback(
     product: &str,
     slug: &str,
 ) -> Result<RolledBack, AppError> {
-    rollback_from(docs, storage, cdn, product, slug, None).await
+    rollback_from(docs, storage, cdn, product, slug, None, None).await
 }
 
-/// [`rollback`], only while the channel serves `from` when it is given.
+/// The channel's (active, previous) bundles.
+async fn channel_pair(
+    docs: &DocsBundles,
+    product: &str,
+    slug: &str,
+) -> Result<(Option<String>, Option<String>), AppError> {
+    let (_, channels) = docs.repo.channels_at_version().await?;
+    channels
+        .into_iter()
+        .find(|c| c.product == product && c.slug == slug)
+        .map(|c| (c.active_bundle, c.previous_bundle))
+        .ok_or_else(|| AppError::not_found("docs channel", format!("{product}/{slug}")))
+}
+
+/// [`rollback`], only while the channel serves `from` and goes back to `to` when they are given.
 async fn rollback_from(
     docs: &Arc<DocsBundles>,
     storage: &dyn StorageBackend,
@@ -212,6 +256,7 @@ async fn rollback_from(
     product: &str,
     slug: &str,
     from: Option<&str>,
+    to: Option<&str>,
 ) -> Result<RolledBack, AppError> {
     let (_, channels) = docs.repo.channels_at_version().await?;
     let channel = channels
@@ -222,6 +267,13 @@ async fn rollback_from(
         return Err(AppError::conflict(format!(
             "docs channel {product}/{slug} is frozen"
         )));
+    }
+    if let Some(to) = to {
+        if channel.previous_bundle.as_deref() != Some(to) {
+            return Err(AppError::conflict(format!(
+                "docs channel {product}/{slug} no longer goes back to {to}"
+            )));
+        }
     }
     let Some(previous) = channel.previous_bundle else {
         return Err(AppError::conflict(format!(
@@ -383,6 +435,13 @@ mod tests {
                 .join("manifest.json")
                 .is_file(),
             "the lost bundle is unpacked again on disk, not only remembered"
+        );
+        assert!(
+            matches!(
+                site.docs.cache.lookup(&a, "").expect("the root page reads"),
+                vyasa_core::docs_bundles::Lookup::Page(_)
+            ),
+            "the rolled-back bundle serves its pages"
         );
         assert_eq!(cdn.count(), 3);
         // The bundle rolled away from stays servable: the roll-forward.
@@ -580,5 +639,50 @@ mod tests {
             Some(b.as_str())
         );
         assert_eq!(metrics.docs_probe_failures(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_channel_that_changes_during_the_probe_is_not_judged() {
+        let site = site().await;
+        let cdn = Recorder::default();
+        let metrics = Metrics::new();
+        let a = checked(&site, "first").await;
+        let b = checked(&site, "second").await;
+        let old = checked(&site, "zero").await;
+        activate(&site.docs, &site.storage, &cdn, &old, &latest())
+            .await
+            .expect("zero");
+        let first = activate(&site.docs, &site.storage, &cdn, &a, &Settings::default())
+            .await
+            .expect("first");
+        // While `a` is probed, `b` goes live and is switched back to `a`: the channel serves `a` again at the end,
+        // but an answer may have come from `b`.
+        let repo = site.docs.repo.clone();
+        let (a2, b2) = (a.clone(), b.clone());
+        let moved = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let get = move |_ask: Ask| {
+            let (repo, a, b, moved) = (repo.clone(), a2.clone(), b2.clone(), Arc::clone(&moved));
+            async move {
+                if !moved.swap(true, Ordering::SeqCst) {
+                    repo.activate("engine", "0-3", &b, ActivationGate::Checked)
+                        .await
+                        .expect("b");
+                    repo.rollback_from("engine", "0-3", Some(&b), Some(&a))
+                        .await
+                        .expect("back to a");
+                }
+                (StatusCode::OK, br#"{"results":[{"url":"/"}]}"#.to_vec())
+            }
+        };
+        let after = probe_after(&site.docs, &site.storage, &cdn, &metrics, &first, &a, get).await;
+        assert!(matches!(after, AfterProbe::Superseded(_)), "{after:?}");
+        let c = channel(&site).await;
+        assert_eq!(
+            c.active_bundle.as_deref(),
+            Some(a.as_str()),
+            "nothing switched back"
+        );
+        assert_eq!(c.previous_bundle.as_deref(), Some(b.as_str()));
+        assert_eq!(metrics.docs_probe_failures(), 0, "not judged, not counted");
     }
 }

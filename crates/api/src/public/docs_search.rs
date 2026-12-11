@@ -178,7 +178,11 @@ impl DocsSearch {
         // at all) is remembered as failed; a disk or I/O failure stays missing, so the next ensure (a verify retry, a
         // later request) builds again once the node has recovered.
         if let Err(e) = &result {
-            if matches!(e, AppError::Validation { .. }) || !corpus.is_file() {
+            let no_corpus = matches!(
+                std::fs::metadata(&corpus),
+                Err(m) if m.kind() == std::io::ErrorKind::NotFound
+            );
+            if matches!(e, AppError::Validation { .. }) || no_corpus {
                 lock(&self.failed).insert(bundle_id.to_owned());
             }
         }

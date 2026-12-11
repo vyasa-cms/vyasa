@@ -432,7 +432,7 @@ use crate::rest::UserResponse;
         (name = "themes", description = "Installed themes and the theme studio"),
         (name = "docs", description = "Versioned docs bundles"),
     ),
-    modifiers(&SecurityAddon)
+    modifiers(&SecurityAddon, &OptionalBodies)
 )]
 pub struct ApiDoc;
 
@@ -461,6 +461,30 @@ impl utoipa::Modify for SecurityAddon {
                         .build(),
                 ),
             );
+        }
+    }
+}
+
+/// Request bodies a handler accepts or does without (`Option<Json<_>>`). `request_body(content = Option<T>)` would
+/// also advertise `null`, which the handler refuses, so the body keeps its plain schema and is marked not required
+/// here.
+pub struct OptionalBodies;
+
+/// The paths whose POST request body is optional.
+const OPTIONAL_BODIES: &[&str] = &["/api/v1/docs/bundles/{bundle_id}/activate"];
+
+impl utoipa::Modify for OptionalBodies {
+    fn modify(&self, openapi: &mut utoipa::openapi::OpenApi) {
+        for path in OPTIONAL_BODIES {
+            if let Some(utoipa::openapi::RefOr::T(body)) = openapi
+                .paths
+                .paths
+                .get_mut(*path)
+                .and_then(|item| item.post.as_mut())
+                .and_then(|op| op.request_body.as_mut())
+            {
+                body.required = Some(utoipa::openapi::Required::False);
+            }
         }
     }
 }

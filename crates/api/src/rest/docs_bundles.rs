@@ -279,7 +279,7 @@ pub struct ActivateReport {
 /// fails the channel is switched back to the bundle it served before and the answer is a conflict.
 #[utoipa::path(post, path = "/api/v1/docs/bundles/{bundle_id}/activate", tag = "docs",
     params(("bundle_id" = String, Path, description = "The bundle id, 64 hex digits")),
-    request_body(content = Option<ActivateBody>, description = "Optional channel settings"),
+    request_body(content = ActivateBody, description = "Optional channel settings"),
     security(("session_cookie" = []), ("api_key" = [])),
     responses((status = 200, description = "The channel serves the bundle", body = ActivateReport),
               (status = 403, description = "Missing publish_docs", body = ApiErrorBody),
@@ -355,9 +355,18 @@ pub async fn activate(
                     ))
                     .into());
                 }
+                crate::docs_activate::AfterProbe::Superseded(probe) => {
+                    return Err(AppError::conflict(format!(
+                        "docs channel {product}/{slug} changed while the post-activation probe of {bundle_id} ran \
+                         (another activation or rollback); the probe is not judged ({} problems seen) and nothing was \
+                         switched back: check the channel",
+                        probe.problems.len()
+                    ))
+                    .into());
+                }
                 crate::docs_activate::AfterProbe::Kept { probe, reason } => {
                     return Err(AppError::conflict(format!(
-                        "the post-activation probe of {product}/{slug} failed ({}); the channel still serves {bundle_id}: {reason}",
+                        "the post-activation probe of {product}/{slug} failed ({}); the channel was not switched back from {bundle_id}: {reason}",
                         probe.problems.join("; ")
                     ))
                     .into());
@@ -407,25 +416,32 @@ pub async fn rollback(
     let Some(docs) = &state.docs_bundles else {
         return Err(AppError::not_found("docs bundles", "(off: VYASA_DOCS_BUNDLES)").into());
     };
-    let done = crate::docs_activate::rollback(
-        docs,
-        state.media_storage.as_ref(),
-        state.cdn.as_ref(),
-        &product,
-        &slug,
-    )
-    .await?;
-    crate::audit::record(
-        &state,
-        principal.user(),
-        "docs.rollback",
-        format!("docs:{product}/{slug}"),
-        serde_json::json!({ "bundle_id": done.active_bundle, "from": done.previous_bundle }),
-    );
-    Ok(Json(RollbackReport {
-        product,
-        slug,
-        active_bundle: done.active_bundle,
-        previous_bundle: done.previous_bundle,
-    }))
+    // As for activation: the switch commits inside, so the edge purge and the audit record run in a task of their
+    // own that a cancelled request cannot stop half-way.
+    let docs = Arc::clone(docs);
+    let task = tokio::spawn(async move {
+        let done = crate::docs_activate::rollback(
+            &docs,
+            state.media_storage.as_ref(),
+            state.cdn.as_ref(),
+            &product,
+            &slug,
+        )
+        .await?;
+        crate::audit::record(
+            &state,
+            principal.user(),
+            "docs.rollback",
+            format!("docs:{product}/{slug}"),
+            serde_json::json!({ "bundle_id": done.active_bundle, "from": done.previous_bundle }),
+        );
+        Ok(Json(RollbackReport {
+            product,
+            slug,
+            active_bundle: done.active_bundle,
+            previous_bundle: done.previous_bundle,
+        }))
+    });
+    task.await
+        .map_err(|e| AppError::internal_msg(format!("docs rollback task failed: {e}")))?
 }

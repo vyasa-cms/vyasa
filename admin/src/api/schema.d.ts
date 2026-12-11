@@ -8392,7 +8392,7 @@ export interface operations {
         /** @description Optional channel settings */
         requestBody?: {
             content: {
-                "application/json": components["schemas"]["ActivateBody"] | null;
+                "application/json": components["schemas"]["ActivateBody"];
             };
         };
         responses: {
