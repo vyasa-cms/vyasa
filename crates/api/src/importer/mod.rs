@@ -45,6 +45,12 @@ pub struct ImportReport {
     pub warnings: Vec<String>,
     /// Entities skipped because already imported (idempotency).
     pub skipped: usize,
+    /// Categories and tags whose slug already existed here: posts get the
+    /// existing term instead of a new one.
+    pub terms_matched: usize,
+    /// Approved comments on a post that is not imported (a custom post
+    /// type or a trashed post); they are left out.
+    pub comments_without_post: usize,
 }
 
 impl ImportReport {
@@ -53,8 +59,16 @@ impl ImportReport {
     pub fn summary(&self) -> String {
         format!(
             "import complete: {} users, {} posts, {} terms, {} comments, \
-             {} media, {} skipped",
-            self.users, self.posts, self.terms, self.comments, self.media, self.skipped,
+             {} media, {} skipped, {} terms matched by slug, \
+             {} comments on posts that were not imported",
+            self.users,
+            self.posts,
+            self.terms,
+            self.comments,
+            self.media,
+            self.skipped,
+            self.terms_matched,
+            self.comments_without_post,
         )
     }
 }
@@ -77,11 +91,18 @@ pub fn meta_with(kind: &str, source_id: i64) -> serde_json::Value {
 /// # Errors
 /// Returns [`AppError::Db`] on repository failures; per-entity problems are
 /// collected into [`ImportReport::warnings`] instead of aborting.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one pass per entity kind, in dependency order"
+)]
 pub async fn run<S: wp::WpSource>(
     source: &S,
     dest: &sqlx::PgPool,
     opts: &ImportOptions,
 ) -> Result<ImportReport, AppError> {
+    if let Some(base) = &opts.media_url {
+        media::check_media_url(base)?;
+    }
     let mut report = ImportReport::default();
     let dest_pool = vyasa_db::repo::PostsRepo::new(dest.clone());
     let users_repo = vyasa_db::repo::UsersRepo::new(dest.clone());
@@ -115,10 +136,18 @@ pub async fn run<S: wp::WpSource>(
             report.users += 1;
             continue;
         }
-        // Random unusable password: hashes of random bytes; reset flow is
-        // external to this phase.
-        let hash = vyasa_core::user::password::hash_password(&crate::importer::random_password())
-            .unwrap_or_default();
+        // A random password nobody knows: the imported author signs in by
+        // resetting it. No account is created without a real hash.
+        let hash =
+            match vyasa_core::user::password::hash_password(&crate::importer::random_password()) {
+                Ok(h) => h,
+                Err(e) => {
+                    report
+                        .warnings
+                        .push(format!("user {}: password hash: {e}", wu.login));
+                    continue;
+                }
+            };
         match users_repo
             .insert(&vyasa_db::repo::NewUser {
                 id: vyasa_common::next_id_i64(),
@@ -148,14 +177,25 @@ pub async fn run<S: wp::WpSource>(
             report.skipped += 1;
             continue;
         }
-        if opts.dry_run {
-            report.terms += 1;
-            continue;
-        }
         let taxonomy = match wt.taxonomy.as_str() {
             "category" => vyasa_db::content_models::Taxonomy::Category,
             _ => vyasa_db::content_models::Taxonomy::Tag,
         };
+        // A term of the same taxonomy and slug made here before the import
+        // is the one posts get (slugs are unique per taxonomy).
+        match terms_repo.get_by_slug(taxonomy, &wt.slug).await {
+            Ok(row) => {
+                term_map.insert(wt.id, row.id);
+                report.terms_matched += 1;
+                continue;
+            }
+            Err(AppError::NotFound { .. }) => {}
+            Err(e) => return Err(e),
+        }
+        if opts.dry_run {
+            report.terms += 1;
+            continue;
+        }
         let meta = meta_with("term", wt.id);
         match terms_repo
             .insert(&vyasa_db::repo::NewTerm {
@@ -182,6 +222,8 @@ pub async fn run<S: wp::WpSource>(
     for wp in source.posts().await? {
         let key = import_meta_key("post", wp.id);
         if let Some(existing) = dest_pool.find_id_by_import_key(&key).await? {
+            // Terms are not re-applied to a post imported earlier: it may
+            // have been edited here since.
             post_map.insert(wp.id, existing);
             report.skipped += 1;
             continue;
@@ -195,6 +237,9 @@ pub async fn run<S: wp::WpSource>(
             }
         }
         if opts.dry_run {
+            // No row is written; the entry lets the comment pass count the
+            // comments the real run would import.
+            post_map.insert(wp.id, 0);
             report.posts += 1;
             continue;
         }
@@ -239,7 +284,9 @@ pub async fn run<S: wp::WpSource>(
                 author_id: author,
                 parent_id: None,
                 meta,
-                published_at: published.then_some(chrono::Utc::now()),
+                // WordPress's own publish date; the import time only when
+                // the copy has none.
+                published_at: published.then(|| wp.published_at.unwrap_or_else(chrono::Utc::now)),
                 scheduled_for: None,
                 password_hash: None,
                 position: 0,
@@ -250,27 +297,42 @@ pub async fn run<S: wp::WpSource>(
             Ok(row) => {
                 post_map.insert(wp.id, row.id);
                 report.posts += 1;
+                let term_ids: Vec<i64> = wp
+                    .term_ids
+                    .iter()
+                    .filter_map(|t| term_map.get(t).copied())
+                    .collect();
+                if !term_ids.is_empty() {
+                    if let Err(e) = terms_repo.set_post_terms(row.id, &term_ids).await {
+                        report
+                            .warnings
+                            .push(format!("post {} ({}): terms: {e}", wp.id, wp.slug));
+                    }
+                }
             }
             Err(e) => report.warnings.push(format!("post {}: {e}", wp.slug)),
         }
     }
 
-    // ---- comments ----
+    // ---- comments (ordered by id, so a parent comes before its replies) ----
+    let mut comment_map: HashMap<i64, i64> = HashMap::new();
     for wc in source.comments().await? {
         let key = import_meta_key("comment", wc.id);
-        if comments_repo.has_import_key(&key).await? {
+        if let Some(existing) = comments_repo.find_id_by_import_key(&key).await? {
+            // A reply imported on a later run still finds this parent.
+            comment_map.insert(wc.id, existing);
             report.skipped += 1;
             continue;
         }
+        let Some(post_id) = post_map.get(&wc.post_id) else {
+            report.comments_without_post += 1;
+            continue;
+        };
         if opts.dry_run {
             report.comments += 1;
             continue;
         }
-        let Some(post_id) = post_map.get(&wc.post_id) else {
-            continue;
-        };
-        let import_key = import_meta_key("comment", wc.id);
-        let parent = wc.parent_id.and_then(|p| post_map.get(&p).copied());
+        let parent = wc.parent_id.and_then(|p| comment_map.get(&p).copied());
         match comments_repo
             .insert_imported(
                 *post_id,
@@ -278,11 +340,15 @@ pub async fn run<S: wp::WpSource>(
                 &wc.author_name,
                 &wc.author_email,
                 &wc.content_html,
-                &import_key,
+                &key,
+                wc.created_at,
             )
             .await
         {
-            Ok(_) => report.comments += 1,
+            Ok(id) => {
+                comment_map.insert(wc.id, id);
+                report.comments += 1;
+            }
             Err(e) => report.warnings.push(format!("comment {}: {e}", wc.id)),
         }
     }
@@ -319,8 +385,11 @@ pub async fn run<S: wp::WpSource>(
         .await
         {
             match result {
-                Ok(_) => report.media += 1,
-                Err(e) => report.warnings.push(format!("media {name}: {e}")),
+                crate::importer::media::MediaOutcome::Stored(_) => report.media += 1,
+                crate::importer::media::MediaOutcome::AlreadyThere(_) => report.skipped += 1,
+                crate::importer::media::MediaOutcome::Failed(e) => {
+                    report.warnings.push(format!("media {name}: {e}"));
+                }
             }
         }
     }
@@ -339,14 +408,13 @@ async fn first_admin_id(pool: &sqlx::PgPool) -> Result<i64, AppError> {
     .ok_or_else(|| AppError::validation("destination has no admin user; create one first"))
 }
 
-/// Cryptographically-random ASCII password (unusable-by-design accounts).
+/// A random password (256 bits from the OS) for an imported account; it is
+/// never shown, so the account is usable only after a password reset.
 fn random_password() -> String {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.subsec_nanos())
-        .unwrap_or(0);
-    format!("!wp-import-{nanos}-disabled")
+    use rand::RngCore as _;
+    let mut bytes = [0u8; 32];
+    rand::rngs::OsRng.fill_bytes(&mut bytes);
+    hex::encode(bytes)
 }
 
 /// CLI entry: `vyasa import wp --database-url … [--media-url …] [--dry-run]`.
@@ -433,6 +501,7 @@ mod wp_import_tests {
                     author_id: 1,
                     meta: Vec::new(),
                     term_ids: Vec::new(),
+                    published_at: None,
                 },
                 WpPost {
                     id: 101,
@@ -445,6 +514,7 @@ mod wp_import_tests {
                     author_id: 1,
                     meta: Vec::new(),
                     term_ids: Vec::new(),
+                    published_at: None,
                 },
             ],
             terms: vec![
@@ -458,6 +528,7 @@ mod wp_import_tests {
                 author_name: "Bob".into(),
                 author_email: "bob@example.com".into(),
                 content_html: "<p>Nice site!</p>".into(),
+                created_at: None,
             }],
         }
     }
@@ -546,6 +617,107 @@ mod wp_import_tests {
             rerun.skipped, 6,
             "2 posts + 1 user + 2 terms + 1 comment skipped"
         );
+        pool.close().await;
+    }
+
+    /// A category whose slug already exists here is the one the posts get,
+    /// and a comment on a post that is not imported is counted, the same
+    /// way in the dry run and the real run.
+    #[tokio::test]
+    async fn an_existing_term_is_reused_and_orphan_comments_are_counted() {
+        let db = TestDb::new().await;
+        let pool = db.pool().clone();
+        seed_admin(&pool).await;
+        let terms = vyasa_db::repo::TermsRepo::new(pool.clone());
+        let existing = terms
+            .insert(&vyasa_db::repo::NewTerm {
+                id: vyasa_common::next_id_i64(),
+                taxonomy: vyasa_db::content_models::Taxonomy::Category,
+                name: "News here",
+                slug: "news",
+                parent_id: None,
+                meta: serde_json::json!({}),
+            })
+            .await
+            .expect("existing term");
+
+        let mut source = fixture();
+        source.posts[0].term_ids = vec![10];
+        source.comments.push(crate::importer::wp::WpComment {
+            id: 501,
+            post_id: 999,
+            parent_id: None,
+            author_name: "Eve".into(),
+            author_email: "eve@example.com".into(),
+            content_html: "<p>on a custom post type</p>".into(),
+            created_at: None,
+        });
+
+        let dry = run(&source, &pool, &opts(true)).await.expect("dry run");
+        let report = run(&source, &pool, &opts(false)).await.expect("import");
+        for r in [&dry, &report] {
+            assert_eq!(r.terms, 1, "only the tag is new");
+            assert_eq!(r.terms_matched, 1);
+            assert_eq!(r.comments, 1);
+            assert_eq!(r.comments_without_post, 1);
+        }
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+        let post_id: i64 = sqlx::query_scalar("SELECT id FROM posts WHERE slug = 'wp-hello'")
+            .fetch_one(&pool)
+            .await
+            .expect("post");
+        assert_eq!(
+            terms.list_for_post(post_id).await.expect("post terms"),
+            vec![existing.id]
+        );
+        pool.close().await;
+    }
+
+    /// Storing the same fetched file again (a second run of the import)
+    /// writes nothing and points at the first copy.
+    #[tokio::test]
+    async fn a_file_already_stored_is_not_stored_again() {
+        use crate::importer::media::{store, MediaOutcome};
+        let db = TestDb::new().await;
+        let pool = db.pool().clone();
+        seed_admin(&pool).await;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let service = vyasa_core::media::MediaService::new(
+            vyasa_db::repo::MediaRepo::new(pool.clone()),
+            std::sync::Arc::new(vyasa_core::media::storage::LocalFsBackend::new(
+                dir.path().to_path_buf(),
+            )),
+            pool.clone(),
+        );
+        let bytes = b"%PDF-1.4 imported attachment".to_vec();
+        let MediaOutcome::Stored(first) = store(&service, 83_001, "doc.pdf", bytes.clone()).await
+        else {
+            panic!("first store");
+        };
+        assert_eq!(
+            store(&service, 83_001, "doc.pdf", bytes).await,
+            MediaOutcome::AlreadyThere(first)
+        );
+        // An SVG is stored sanitised (no XML declaration, no comment), so
+        // its raw bytes never match the stored row; the check compares
+        // what would be stored.
+        let svg = b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!-- drawn in an editor -->\n\
+                    <svg xmlns=\"http://www.w3.org/2000/svg\" width=\"10\" height=\"10\">\
+                    <rect width=\"10\" height=\"10\" class=\"logo\"/></svg>"
+            .to_vec();
+        let MediaOutcome::Stored(logo) = store(&service, 83_001, "logo.svg", svg.clone()).await
+        else {
+            panic!("first svg store");
+        };
+        assert_eq!(
+            store(&service, 83_001, "logo.svg", svg).await,
+            MediaOutcome::AlreadyThere(logo)
+        );
+        let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM media")
+            .fetch_one(&pool)
+            .await
+            .expect("count");
+        assert_eq!(rows, 2);
         pool.close().await;
     }
 
@@ -646,5 +818,143 @@ mod wp_import_tests {
         assert!(meta.get("fields").is_none(), "{meta}");
         assert_eq!(meta["subtitle"], "kept");
         pool.close().await;
+    }
+
+    async fn seed_admin(pool: &sqlx::PgPool) {
+        vyasa_db::repo::UsersRepo::new(pool.clone())
+            .insert(&vyasa_db::repo::NewUser {
+                id: 83_001,
+                email: "admin-import@example.com",
+                username: "adminimport",
+                display_name: "AdminImport",
+                password_hash: None,
+                role: vyasa_db::models::Role::Admin,
+                bio: "",
+            })
+            .await
+            .unwrap();
+    }
+
+    /// The Postgres reader against a WordPress schema shaped as pgloader
+    /// loads it (lower-cased names, numeric ids, zero dates as NULL): the
+    /// whole import runs, keeps WordPress's dates and terms, threads a
+    /// reply under its parent comment, and reads attachment paths.
+    #[tokio::test]
+    async fn pg_source_imports_a_pgloader_copy_of_wordpress() {
+        use chrono::TimeZone as _;
+
+        let db = TestDb::new().await;
+        let pool = db.pool().clone();
+        seed_admin(&pool).await;
+        sqlx::raw_sql(include_str!("testdata/wp_pgloader.sql"))
+            .execute(&pool)
+            .await
+            .expect("load the WordPress fixture");
+        let source = crate::importer::pg_source::PgWpSource::connect(db.url())
+            .await
+            .expect("connect");
+
+        assert_eq!(
+            source.attachments().await.expect("attachments"),
+            vec![(20, "photo.jpg".to_owned(), "2024/05/photo.jpg".to_owned())]
+        );
+
+        let report = run(&source, &pool, &opts(false)).await.expect("import");
+        assert_eq!(report.users, 2, "{report:?}");
+        assert_eq!(
+            report.posts, 3,
+            "post, draft and page; no revision or attachment"
+        );
+        assert_eq!(report.terms, 3, "two categories and a tag; no menu");
+        assert_eq!(
+            report.comments, 2,
+            "spam, pending and pingback comments are left out"
+        );
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+
+        let (post_id, published_at): (i64, Option<chrono::DateTime<chrono::Utc>>) =
+            sqlx::query_as("SELECT id, published_at FROM posts WHERE slug = 'hello-world'")
+                .fetch_one(&pool)
+                .await
+                .expect("post");
+        assert_eq!(
+            published_at,
+            Some(chrono::Utc.with_ymd_and_hms(2024, 5, 4, 10, 30, 0).unwrap())
+        );
+        let draft_slug: String = sqlx::query_scalar(
+            "SELECT slug FROM posts WHERE title = 'A draft' AND status = 'draft'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("draft");
+        assert_eq!(draft_slug, "wp-12");
+
+        let mut slugs: Vec<String> = sqlx::query_scalar(
+            "SELECT t.slug FROM term_relationships pt JOIN terms t ON t.id = pt.term_id
+             WHERE pt.post_id = $1",
+        )
+        .bind(post_id)
+        .fetch_all(&pool)
+        .await
+        .expect("terms");
+        slugs.sort();
+        assert_eq!(slugs, vec!["news", "rust"]);
+
+        let reply: (Option<i64>, chrono::DateTime<chrono::Utc>) = sqlx::query_as(
+            "SELECT parent_id, created_at FROM comments WHERE content = 'Thanks, Bob.'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("reply");
+        let parent: i64 =
+            sqlx::query_scalar("SELECT id FROM comments WHERE content = 'Nice post.'")
+                .fetch_one(&pool)
+                .await
+                .expect("parent");
+        assert_eq!(reply.0, Some(parent));
+        assert_eq!(
+            reply.1,
+            chrono::Utc.with_ymd_and_hms(2024, 5, 6, 7, 0, 0).unwrap()
+        );
+
+        // A reply whose parent was imported by an earlier run still threads.
+        sqlx::query("DELETE FROM comments WHERE content = 'Thanks, Bob.'")
+            .execute(&pool)
+            .await
+            .expect("drop the reply");
+        let rerun = run(&source, &pool, &opts(false)).await.expect("rerun");
+        assert_eq!((rerun.posts, rerun.comments), (0, 1), "{rerun:?}");
+        let parent_again: Option<i64> =
+            sqlx::query_scalar("SELECT parent_id FROM comments WHERE content = 'Thanks, Bob.'")
+                .fetch_one(&pool)
+                .await
+                .expect("reply again");
+        assert_eq!(parent_again, Some(parent));
+        pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_media_url_that_is_not_https_is_refused_before_anything_is_written() {
+        let db = TestDb::new().await;
+        let pool = db.pool().clone();
+        seed_admin(&pool).await;
+        let mut o = opts(false);
+        o.media_url = Some("http://old.example.com/wp-content/uploads".into());
+        assert!(run(&fixture(), &pool, &o).await.is_err());
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM posts")
+            .fetch_one(&pool)
+            .await
+            .expect("count");
+        assert_eq!(count, 0);
+        pool.close().await;
+    }
+
+    #[test]
+    fn random_passwords_are_64_hex_characters_and_differ() {
+        let a = super::random_password();
+        let b = super::random_password();
+        assert_eq!(a.len(), 64);
+        assert!(a.chars().all(|c| c.is_ascii_hexdigit()), "{a}");
+        assert_ne!(a, b);
     }
 }

@@ -82,6 +82,17 @@ land on the current release line.
   Field values are autoescaped in themes and never rendered as raw HTML;
   references that no longer resolve for the public render nothing, and URL
   values are re-checked at render time.
+- **Docs bundle previews (docs bundles stage 2b)** — `/docs/_preview/{bundle_id}/…`
+  opens to a session or API key holding `publish_docs`, or to a preview
+  token for that one bundle. The token is minted by
+  `POST /api/v1/docs/bundles/{bundle_id}/preview-token` (`publish_docs`):
+  an HMAC-SHA256 over `docs-preview:<bundle_id>:<expiry>` keyed with the
+  site's private token secret, checked in constant time, good for one hour
+  and for no other bundle. A `?token=` is also set as an `HttpOnly`,
+  `SameSite=Lax` cookie (`Secure` over HTTPS) scoped to that bundle's
+  preview path; a bad `?token=` is refused even when another credential
+  would open the page. Every preview answer is `private, no-store` and
+  `noindex`, and only bundles whose HTML passed verify are shown.
 - **Tests** — a matrix sends every rule against every role at the real
   router (`EXCEPTIONS`/`PUBLIC_GATES` name the routes that legitimately
   differ); `docs/ROUTE-ACCESS.md`, generated from the route table, fails
@@ -93,7 +104,7 @@ land on the current release line.
   `subscriber` and their capabilities never change; every "is this an
   administrator" check (last-admin protection, suspension, setup) still
   means the built-in role.
-- **Custom roles** are a name plus a subset of the twelve capabilities,
+- **Custom roles** are a name plus a subset of the thirteen capabilities,
   assignable like any built-in role; `vyasa_core::user::effective_caps`
   resolves through the custom role when one is set, then applies the
   existing per-user `meta` overrides.
@@ -243,9 +254,21 @@ See "Registration limits" under Brute force, below, for the rate limits,
 Two independent mechanisms, because each covers the other's gap:
 
 - **Rate limiting** — in-process per-client sliding window. Buckets: `auth`
-  (10/60s, login and user creation), `write` (60/60s, any mutating method),
-  `global` (300/60s), plus the registration and reset buckets below.
-  Single-node; a multi-instance deployment needs a shared store.
+  (10/60s, login and user creation), `form` (5/60s, `POST /form`), `write`
+  (60/60s, any mutating method), `api-key` (600/60s, `/api/v1/` except
+  plugin routes and `/api/graphql` with `Authorization: Bearer vy_...`,
+  separate from browsers' `write`/`global` buckets), `global` (300/60s),
+  plus the registration and reset buckets below. The bucket is chosen from
+  the path and header prefix before verification; any route that does not
+  reject an unknown key (`Access::Public` REST endpoints, public pages and
+  forms, and `/api/graphql` when the key does not resolve) still charges
+  its ordinary per-address bucket, so a forged key cannot gain the
+  `api-key` allowance there. On guarded `/api/v1/` routes an unknown key
+  is rejected with 401 and still counted per address against `api-key`; key
+  guessing is not a concern at 600/60s because keys are 32 random bytes
+  (`vy_` + 64 hex chars) looked up by SHA-256 digest in one indexed query
+  (no slow hash). Single-node; a multi-instance deployment needs a shared
+  store.
 - **Lockout** — progressive delay per `(account, IP)`: three free attempts,
   then doubling from one second to a five-minute cap, forgotten after
   fifteen minutes, cleared on success. The delay is returned as a rejection

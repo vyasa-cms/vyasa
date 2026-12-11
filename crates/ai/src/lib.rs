@@ -12,10 +12,12 @@ pub mod catalog;
 pub mod circuit;
 pub mod failover;
 pub mod harness;
+pub mod ladder;
 pub mod openai;
 pub mod page_designer;
 pub mod provider;
 pub mod runner;
+pub mod site_check;
 pub mod theme_studio;
 pub mod usage;
 
@@ -50,4 +52,4 @@ pub fn default_cost_table() -> std::collections::HashMap<String, ModelCost> {
         ),
     ])
 }
-pub use usage::AiUsageSink;
+pub use usage::{billed_cost, cache_multipliers, AiUsageSink, Billed};

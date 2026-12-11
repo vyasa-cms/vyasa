@@ -40,11 +40,15 @@ pub enum Capability {
     ManageOptions,
     /// Access the admin area at all.
     ViewAdmin,
+    /// Import a versioned docs bundle from its release URL (docs bundles,
+    /// `POST /docs/bundles`): the token a deploy step holds. The design
+    /// calls it `docs:publish`; its wire name is `publish_docs`.
+    PublishDocs,
 }
 
 impl Capability {
     /// All capabilities (iteration/testing convenience).
-    pub const ALL: [Capability; 12] = [
+    pub const ALL: [Capability; 13] = [
         Capability::EditPosts,
         Capability::PublishPosts,
         Capability::EditOthers,
@@ -57,6 +61,7 @@ impl Capability {
         Capability::ManagePlugins,
         Capability::ManageOptions,
         Capability::ViewAdmin,
+        Capability::PublishDocs,
     ];
 }
 
@@ -85,6 +90,7 @@ pub fn role_caps(role: Role) -> &'static [Capability] {
             Capability::ManagePlugins,
             Capability::ManageOptions,
             Capability::ViewAdmin,
+            Capability::PublishDocs,
         ],
         Role::Editor => &[
             Capability::EditPosts,
@@ -198,6 +204,7 @@ pub fn parse_cap(name: &str) -> Option<Capability> {
         "manage_plugins" => Some(Capability::ManagePlugins),
         "manage_options" => Some(Capability::ManageOptions),
         "view_admin" => Some(Capability::ViewAdmin),
+        "publish_docs" => Some(Capability::PublishDocs),
         _ => None,
     }
 }
@@ -218,6 +225,7 @@ pub fn cap_name(cap: Capability) -> &'static str {
         Capability::ManagePlugins => "manage_plugins",
         Capability::ManageOptions => "manage_options",
         Capability::ViewAdmin => "view_admin",
+        Capability::PublishDocs => "publish_docs",
     }
 }
 
@@ -330,6 +338,7 @@ mod tests {
         }
         assert!(can(&editor, Capability::EditOthers));
         assert!(!can(&editor, Capability::ManageUsers));
+        assert!(!can(&editor, Capability::PublishDocs));
         assert!(can(&author, Capability::PublishPosts));
         assert!(!can(&author, Capability::EditOthers));
         assert!(can(&contributor, Capability::EditPosts));

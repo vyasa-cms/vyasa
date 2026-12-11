@@ -41,7 +41,7 @@ use vyasa_common::AppError;
 use vyasa_core::ai_models::{ProviderId, ResolvedModel};
 
 use super::SarathiToolbox;
-use crate::agent::{AgentOutcome, AgentSpec, AgentStep, Toolbox, MAX_STEPS_CEILING};
+use crate::agent::{AgentOutcome, AgentSpec, AgentStep, FinishCheck, Toolbox, MAX_STEPS_CEILING};
 use crate::provider::Attachment;
 use crate::usage::AiUsageSink;
 
@@ -84,6 +84,12 @@ pub struct SarathiModel {
     /// answers one JSON step at a time, with the tools described in the
     /// system prompt. Registry models use native tools.
     pub native_tools: bool,
+    /// Whether Sarathi's prompt cache is on (Anthropic only): a cache
+    /// breakpoint after the tools and system prompt, and automatic caching
+    /// of the conversation. On for Anthropic registry models since the
+    /// phase B measurement (PB1, 2026-11-30) passed; the OpenAI wire has no
+    /// cache markers.
+    pub prompt_cache: bool,
 }
 
 /// Never prints the key.
@@ -95,6 +101,7 @@ impl std::fmt::Debug for SarathiModel {
             .field("model", &self.model)
             .field("base_url", &self.base_url)
             .field("native_tools", &self.native_tools)
+            .field("prompt_cache", &self.prompt_cache)
             .finish_non_exhaustive()
     }
 }
@@ -103,14 +110,7 @@ impl SarathiModel {
     /// The run's model from a resolved registry row.
     #[must_use]
     pub fn from_resolved(m: &ResolvedModel) -> Self {
-        let wire = match m.provider {
-            ProviderId::Anthropic => Wire::Anthropic,
-            ProviderId::OpenAi
-            | ProviderId::OpenRouter
-            | ProviderId::Gemini
-            | ProviderId::Mistral
-            | ProviderId::Custom => Wire::OpenAi,
-        };
+        let wire = wire_of(m.provider);
         let max_tokens = m.row.settings["max_tokens"]
             .as_u64()
             .and_then(|n| u32::try_from(n).ok())
@@ -123,6 +123,7 @@ impl SarathiModel {
             api_key: m.api_key.clone(),
             max_tokens,
             native_tools: true,
+            prompt_cache: caches_prompt(wire),
         }
     }
 
@@ -156,6 +157,24 @@ impl SarathiModel {
         Chain::new(vec![Slot::new(self.provider, client, self.model.clone())])
             .map_err(|e| external(&e.to_string()))
     }
+}
+
+/// How Sarathi talks to a registry provider.
+const fn wire_of(provider: ProviderId) -> Wire {
+    match provider {
+        ProviderId::Anthropic => Wire::Anthropic,
+        ProviderId::OpenAi
+        | ProviderId::OpenRouter
+        | ProviderId::Gemini
+        | ProviderId::Mistral
+        | ProviderId::Custom => Wire::OpenAi,
+    }
+}
+
+/// Whether a registry model gets Sarathi's prompt cache: every Anthropic
+/// model (PB1 measured it on the strong and the cheap model alike).
+const fn caches_prompt(wire: Wire) -> bool {
+    matches!(wire, Wire::Anthropic)
 }
 
 /// Runs one agent on Sarathi against `model`.
@@ -208,8 +227,13 @@ pub async fn run_wrapped<W: WrapCaller>(
     let profile = model.profile();
     match model.wire {
         Wire::Anthropic => {
-            let caller = sarathi_core::anthropic::AnthropicCaller::new(chain, model.max_tokens)
+            let mut caller = sarathi_core::anthropic::AnthropicCaller::new(chain, model.max_tokens)
                 .map_err(|e| external(&e.detail))?;
+            if model.prompt_cache {
+                caller = caller
+                    .with_prompt_cache()
+                    .map_err(|e| external(&e.detail))?;
+            }
             let caller = wrap.wrap(caller);
             run_with(caller, profile, model.provider, sink, spec, toolbox, true).await
         }
@@ -238,6 +262,9 @@ pub async fn run_with<C: ModelCaller>(
     toolbox: &mut dyn Toolbox,
     images: bool,
 ) -> Result<AgentOutcome, AppError> {
+    // Taken before the run borrows the toolbox: the toolbox updates it as
+    // the run edits, and it is read when the run finishes.
+    let finish = toolbox.finish_check();
     let tools = ToolboxTools::new(
         SarathiToolbox::new(toolbox),
         // Every tool runs, as on Vyasa's loop: the run works a sandbox and
@@ -278,41 +305,45 @@ pub async fn run_with<C: ModelCaller>(
     // The answers' views by the seq of the assistant message they became;
     // their ranges point into the response bodies the log keeps.
     let mut views: HashMap<u64, ResponseView> = HashMap::new();
-    let end = driver
-        .run_turn(op, &mut |event| match event {
-            Event::ModelCall { model, .. } => model_name = model.into(),
-            Event::AssistantMessage { seq, view } => {
-                views.insert(seq.0, view);
-            }
-            Event::Usage { usage, .. } => {
-                let prompt = usage
-                    .input_tokens
-                    .saturating_add(usage.cache_creation_input_tokens)
-                    .saturating_add(usage.cache_read_input_tokens);
-                sink.log_success(
-                    provider,
-                    &model_name,
-                    spec.purpose,
-                    clamp_u32(prompt),
-                    clamp_u32(usage.output_tokens),
-                );
-                sink.log_cache(
-                    provider,
-                    &model_name,
-                    spec.purpose,
-                    clamp_u32(usage.cache_creation_input_tokens),
-                    clamp_u32(usage.cache_read_input_tokens),
-                );
-            }
-            Event::Error { kind, detail } => {
-                sink.log_failure(provider, &model_name, spec.purpose, &detail);
-                last_error = Some(format!("{}: {detail}", kind.as_str()));
-            }
-            _ => {}
-        })
+    let mut on_event = |event: Event| match event {
+        Event::ModelCall { model, .. } => model_name = model.into(),
+        Event::AssistantMessage { seq, view } => {
+            views.insert(seq.0, view);
+        }
+        Event::Usage { usage, .. } => {
+            let prompt = usage
+                .input_tokens
+                .saturating_add(usage.cache_creation_input_tokens)
+                .saturating_add(usage.cache_read_input_tokens);
+            sink.log_billed(
+                provider,
+                &model_name,
+                spec.purpose,
+                crate::usage::Billed {
+                    prompt: clamp_u32(prompt),
+                    completion: clamp_u32(usage.output_tokens),
+                    cache_written: clamp_u32(usage.cache_creation_input_tokens),
+                    cache_read: clamp_u32(usage.cache_read_input_tokens),
+                },
+                true,
+            );
+        }
+        Event::Error { kind, detail } => {
+            sink.log_failure(provider, &model_name, spec.purpose, &detail);
+            last_error = Some(format!("{}: {detail}", kind.as_str()));
+        }
+        _ => {}
+    };
+    let mut end = driver
+        .run_turn(op, &mut on_event)
         .await
         .map_err(|e| driver_error(&e))?;
-
+    if let Some(op) = retry_op(finish.as_ref(), end.outcome) {
+        end = driver
+            .run_turn(op, &mut on_event)
+            .await
+            .map_err(|e| driver_error(&e))?;
+    }
     // A refusal is an answer (its reply says so); an interrupt cannot
     // happen (no one holds the handle), so anything else is a failure.
     if !matches!(
@@ -341,6 +372,26 @@ pub async fn run_with<C: ModelCaller>(
         steps,
         ran_out,
     })
+}
+
+/// One more turn when the run finished on a result the surface's own check
+/// refuses: never after a stop on limits or a refusal, and only once (the
+/// check records it). The turn runs under the same per-turn step cap.
+fn retry_op(finish: Option<&FinishCheck>, outcome: Outcome) -> Option<Op> {
+    let f = finish.filter(|_| outcome == Outcome::Finished)?;
+    let state = f.state();
+    let failure = state.failure.filter(|_| !state.retried)?;
+    f.mark_retried();
+    Some(Op::UserMessage {
+        content: RawJson::string(&retry_message(&failure)),
+    })
+}
+
+/// The turn a run gets when it finished on a result its surface's own check
+/// refuses: the failure, and nothing of how it is judged beyond it.
+#[must_use]
+pub fn retry_message(failure: &str) -> String {
+    format!("The acceptance check fails: {failure}. Fix it, or say why it cannot be fixed.")
 }
 
 /// The reply of a run that stopped on its limits before a finish was
@@ -1042,6 +1093,23 @@ mod tests {
     }
 
     #[test]
+    fn anthropic_registry_rows_get_the_prompt_cache() {
+        for provider in ProviderId::ALL {
+            let wire = wire_of(provider);
+            assert_eq!(
+                wire == Wire::Anthropic,
+                provider == ProviderId::Anthropic,
+                "{provider:?}"
+            );
+            assert_eq!(
+                caches_prompt(wire),
+                provider == ProviderId::Anthropic,
+                "{provider:?}"
+            );
+        }
+    }
+
+    #[test]
     fn registry_rows_map_to_sarathi_targets() {
         let model = |wire, base: &str| SarathiModel {
             provider: "p",
@@ -1051,6 +1119,7 @@ mod tests {
             api_key: "k".to_owned(),
             max_tokens: 1,
             native_tools: true,
+            prompt_cache: false,
         };
         let base = |t: Target| match t {
             Target::Provider { kind, base_url, .. } => (kind.as_str(), base_url),

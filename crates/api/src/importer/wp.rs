@@ -41,16 +41,17 @@ pub struct WpPost {
     pub author_id: i64,
     /// Selected `_wp*` meta values (featured image etc.).
     pub meta: Vec<(String, serde_json::Value)>,
-    /// Source term ids attached to this post (populated by sources that
-    /// join `wp_term_relationships`; reserved for term-linking).
-    #[allow(dead_code)]
+    /// Source term ids attached to this post (`wp_term_relationships`).
     pub term_ids: Vec<i64>,
+    /// `post_date_gmt`; `None` for a post never published (WordPress
+    /// stores a zero date, which a pgloader copy holds as NULL).
+    pub published_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 /// One `wp_terms` row joined through `wp_term_taxonomy`.
 #[derive(Debug, Clone)]
 pub struct WpTerm {
-    /// Source term_id.
+    /// Source `term_taxonomy_id` (what `wp_term_relationships` links).
     pub id: i64,
     /// `taxonomy` (`category`, `post_tag`).
     pub taxonomy: String,
@@ -75,6 +76,8 @@ pub struct WpComment {
     pub author_email: String,
     /// Sanitized `comment_content` (WP stores rendered HTML).
     pub content_html: String,
+    /// `comment_date_gmt`; `None` means the import time.
+    pub created_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 /// Read-only view of a WordPress database.
@@ -93,8 +96,8 @@ pub trait WpSource {
         &self,
     ) -> impl std::future::Future<Output = Result<Vec<WpComment>, AppError>> + Send;
 
-    /// Media attachments: (source id, file name, path relative to uploads
-    /// base). Empty by default.
+    /// Media attachments: (source id, file name, path relative to the
+    /// uploads base, i.e. `_wp_attached_file`). Empty by default.
     fn attachments(
         &self,
     ) -> impl std::future::Future<Output = Result<Vec<(i64, String, String)>, AppError>> + Send

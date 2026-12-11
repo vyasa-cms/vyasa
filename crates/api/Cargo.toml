@@ -75,12 +75,14 @@ semver = "1.0.28"
 totp-rs = { version = "6", features = ["otpauth"] }
 feed-rs = "3.0.0"
 futures = { version = "0.3.34", features = ["executor"] }
-vyasa-core = { path = "../core" }
+vyasa-core = { path = "../core", features = ["test-util"] }
 vyasa-testkit = { path = "../testkit" }
 serde_json = "1"
 sha2 = "0.11"
 ureq = { version = "2", default-features = false, features = ["json", "tls"] }
 zip = { version = "9", default-features = false, features = ["deflate"] }
 tempfile = "3.27.0"
+tar = { version = "0.4", default-features = false }
+zstd = { version = "0.13", default-features = false }
 tower = { version = "0.5", features = ["util"] }
 
