@@ -26,6 +26,8 @@ follows [semantic versioning](https://semver.org) as described in
 - `POST /form` answers JSON to a request that sends `Accept: application/json`: `{ok, message, field_errors}` with 200, 422 for a wrong or missing answer (`field_errors` maps the input's `name` to its problem, so a script can show it beside the field), 413, 429 (the form rate limit, with `Retry-After`), 500 or 503 (newsletter not set up). A site theme's script can then send a form in place. Without that header the confirmation page is the no-JavaScript fallback, unchanged but for two texts: a defined form whose submission cannot be stored now says "Something went wrong on our side" instead of showing the database error, and a defined form's refusal of a wrong or missing answer no longer starts with `validation failed:` (the page reads "Topic is required — go back and try again.").
 
 ### Changed
+- Theme Studio on the Sarathi harness (`ai_harness = sarathi`) runs a model ladder by default: the cheapest registered text model priced below the default model runs first, and the default model runs from the unchanged draft only when that result fails the site's rules or changes nothing without saying the site already does it. An escalated request is billed for both runs. Settings > AI "Try a cheaper model first" (option `ai_ladder`) turns it off. A chain with one model, or no cheaper priced one, runs as before.
+- Sarathi runs on an Anthropic model use the prompt cache, and Theme Studio checks its own draft before it finishes.
 - Plugin runtime: `wasmtime` and `wasmtime-wasi` 50.0.4 -> 51.0.1 together (they share a major). No host code change; the plugin tests pass on it. `serde` 1.0.229, which was yanked, -> 1.0.230.
 
 ### Fixed
@@ -34,6 +36,7 @@ follows [semantic versioning](https://semver.org) as described in
 - Render cache: a post event now drops the cached home page, its later pages and home searches. The site stores each page under its key plus the request's origin and plugin epoch, so the exact-key purge of the home page matched nothing, and `/?page=2` and `/?s=` were keyed outside the theme's namespace; all three stayed until the TTL.
 - Themes: a packaged theme whose templates include or extend one another now passes the install check. Templates that include or extend themselves, directly or indirectly, or nest very deeply are refused with a message.
 - Themes: a theme that overrides `base.html` and keeps the built-in `components.js` script tag no longer needs a signature for that tag. Any other script still does.
+- AI usage rows (`ai_logs.cost_usd`, the usage page and the month cap) price Anthropic prompt-cache reads at a tenth of the input price and cache writes at 1.25 times it, instead of the full input price. Other providers' cached input stays at the full input price (their discounts differ by model). A structured reply the server could not use is recorded with what the provider billed for it on registry models too.
 
 ## [0.4.8] - 2026-12-04
 

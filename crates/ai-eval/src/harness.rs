@@ -6,12 +6,15 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use sarathi_eval::brief::Brief;
+use sarathi_eval::ladder::{AlreadyMetCheck, Ladder, RuntimeCheck, Trigger};
 use sarathi_eval::runner::{Harness as EvalHarness, HarnessError, HarnessOutput};
+use sarathi_eval::structural::{NoChangeKind, Proposal};
 use serde_json::json;
 use vyasa_ai::agent::{AgentOutcome, AgentSpec};
 use vyasa_ai::harness::{self, Harness, SarathiModel, Wire};
 use vyasa_ai::theme_studio::{
-    request_allows_script, system_prompt, user_prompt, AssistInput, StudioToolbox,
+    self as studio, request_allows_script, system_prompt_for, user_prompt, AssistInput,
+    PromptRules, StudioToolbox,
 };
 use vyasa_ai::{CircuitBreaker, FailoverProvider, ModelSlot, ProviderSlot};
 use vyasa_core::ai_models::ProviderId;
@@ -59,28 +62,113 @@ impl std::fmt::Debug for Target {
 
 /// One harness on one slot.
 #[derive(Debug)]
+#[allow(clippy::struct_excessive_bools)] // each flag is one switch of the eval harness, a column of `HARNESSES`
 pub struct Arm {
     /// Vyasa's loop, or Sarathi.
     pub harness: Harness,
+    /// Whether Sarathi's prompt cache is on (the `new-cache` and
+    /// `new-cache-met` harnesses).
+    pub prompt_cache: bool,
+    /// Whether a ladder keeps a first rung's no-op that declares the
+    /// request already met (the `new-cache-met` harness,
+    /// [`AlreadyMetCheck`]); otherwise every no-op escalates
+    /// ([`RuntimeCheck`]). Sarathi phase B, PB3b.
+    pub already_met: bool,
+    /// Whether the system prompt carries the placeholder rule (the
+    /// `new-cache-met-ph` harness, [`system_prompt_for`]). Sarathi phase B,
+    /// PB3c.
+    pub placeholders: bool,
+    /// Whether the run has the `check` tool and one more turn when it
+    /// finishes on a draft that fails the site's rules (the
+    /// `new-cache-met-ph-chk` harness, [`StudioToolbox::with_self_check`]).
+    /// Sarathi phase B, PB4.
+    pub self_check: bool,
+    /// Whether the system prompt carries the vague-brief policy (the
+    /// `new-cache-met-ph-vg` harness, [`PromptRules::vague`]). Sarathi phase
+    /// B, PB5.
+    pub vague: bool,
     /// The slot's model.
     pub target: Target,
     /// The slot's name, for the saved outputs.
     pub slot: String,
     /// Where each run's output is saved for a person to read.
     pub artifacts: PathBuf,
+    /// The strong rung, when the slot is a ladder (`escalate_to`): the same
+    /// harness on the slot it names, run from the starter when this arm's
+    /// output fails the runtime check (Sarathi phase B, PB3).
+    pub then: Option<Box<Arm>>,
+}
+
+/// One rung of an arm, run on its own model.
+struct Rung<'a>(&'a Arm);
+
+impl EvalHarness for Rung<'_> {
+    fn run(&self, brief: &Brief, model: &str, run: u32) -> Result<HarnessOutput, HarnessError> {
+        self.0.run_rung(brief, model, run)
+    }
 }
 
 /// Refuses a brief set this crate cannot run as written: an unknown fault or
-/// kind of site. Checked before any run is paid for.
+/// kind of site, or `expect` rules the starter site makes meaningless. Checked
+/// before any run is paid for.
+///
+/// A brief's rules are read on the proposal of its starter left as it is:
+/// each `token` pointer must name a token and each `contrast` pair one the
+/// proposal reports (else the rule could never hold, or would fail for a typo
+/// rather than the run); a brief that accepts no change must pass all of them,
+/// and any other brief must fail at least one (else doing nothing passes).
 ///
 /// # Errors
 /// Naming the first such brief.
 pub fn check_briefs(briefs: &[Brief]) -> Result<(), String> {
     for b in briefs {
-        Starter::for_site(&b.site_context).map_err(|e| format!("brief `{}`: {e}", b.id))?;
+        let starter =
+            Starter::for_site(&b.site_context).map_err(|e| format!("brief `{}`: {e}", b.id))?;
         if let Some(fault) = b.fault.as_deref().filter(|f| *f != MALFORMED_STEPS) {
             return Err(format!("brief `{}`: unknown fault `{fault}`", b.id));
         }
+        if !b.expect.is_empty() {
+            let draft = starter
+                .draft()
+                .map_err(|e| format!("brief `{}`: {e}", b.id))?;
+            check_expect(b, &proposal(&draft, &draft))
+                .map_err(|e| format!("brief `{}`: {e}", b.id))?;
+        }
+    }
+    Ok(())
+}
+
+/// [`check_briefs`] on one brief's rules against the unchanged starter `p`.
+fn check_expect(b: &Brief, p: &Proposal) -> Result<(), String> {
+    // A `no_change_kind` rule is about what the run declares, not the site:
+    // the unchanged starter declares nothing, so it is left out here.
+    let site_rules: Vec<_> = b
+        .expect
+        .iter()
+        .filter(|e| e.no_change_kind.is_none())
+        .collect();
+    for (i, e) in b.expect.iter().enumerate() {
+        if let Some(t) = e.token.as_deref() {
+            if p.tokens.as_ref().and_then(|v| v.pointer(t)).is_none() {
+                return Err(format!("rule {i}: token `{t}` is not in the site's tokens"));
+            }
+        }
+        if let Some(pair) = e.contrast.as_deref() {
+            if !p.contrast.iter().any(|c| c.pair == pair) {
+                return Err(format!(
+                    "rule {i}: contrast pair `{pair}` is not one the proposal reports"
+                ));
+            }
+        }
+    }
+    let failing = site_rules.iter().filter(|e| e.holds(p).is_err()).count();
+    if b.no_change_ok && failing > 0 {
+        return Err(format!(
+            "accepts no change, but {failing} of its rules fail on the unchanged site"
+        ));
+    }
+    if !b.no_change_ok && failing == 0 {
+        return Err("all its rules hold on the unchanged site, so doing nothing passes".into());
     }
     Ok(())
 }
@@ -95,7 +183,13 @@ impl Arm {
     fn run_once(&self, brief: &Brief, sink: &RunSink, probe: &Arc<Probe>) -> Result<Run, String> {
         let before = Starter::for_site(&brief.site_context)?.draft()?;
         let vocabulary = registry_schema();
-        let system = system_prompt(&vocabulary);
+        let system = system_prompt_for(
+            &vocabulary,
+            PromptRules {
+                placeholders: self.placeholders,
+                vague: self.vague,
+            },
+        );
         let task = user_prompt(
             &before,
             &AssistInput {
@@ -116,7 +210,8 @@ impl Arm {
                 context: brief.site_context.clone(),
             }),
         )
-        .allow_script(request_allows_script(&brief.text));
+        .allow_script(request_allows_script(&brief.text))
+        .with_self_check(self.self_check);
         let spec = AgentSpec {
             purpose: PURPOSE,
             model: &self.target.model,
@@ -166,6 +261,7 @@ impl Arm {
                     api_key: t.api_key.clone(),
                     max_tokens: SARATHI_MAX_TOKENS,
                     native_tools: t.native_tools,
+                    prompt_cache: self.prompt_cache,
                 };
                 let wrap = ProbeWrap {
                     probe: Arc::clone(probe),
@@ -181,7 +277,18 @@ impl Arm {
     /// Writes what the run produced, for the labelling sheet. A write that
     /// fails is reported and does not lose a run that was paid for.
     fn save(&self, brief: &Brief, run: u32, document: &serde_json::Value) {
-        let arm = format!("{}.{}", arm_label(self.harness), self.slot);
+        let arm = format!(
+            "{}.{}",
+            arm_label(
+                self.harness,
+                self.prompt_cache,
+                self.already_met,
+                self.placeholders,
+                self.self_check,
+                self.vague
+            ),
+            self.slot
+        );
         let dir = self.artifacts.join(arm);
         let path = dir.join(format!("{}-{run}.json", brief.id));
         let written = std::fs::create_dir_all(&dir)
@@ -192,12 +299,101 @@ impl Arm {
     }
 }
 
-/// The name a run configuration gives a harness.
+/// The harnesses a run configuration can name: the name, the loop,
+/// whether Sarathi's prompt cache is on, whether a ladder keeps a declared
+/// `already_met` no-op, whether the prompt carries the placeholder rule,
+/// whether the run checks its own draft (the `check` tool and one
+/// retry), and whether the prompt carries the vague-brief policy. Vyasa's
+/// loop has no prompt cache.
+pub const HARNESSES: [(&str, Harness, bool, bool, bool, bool, bool); 7] = [
+    ("old", Harness::Vyasa, false, false, false, false, false),
+    ("new", Harness::Sarathi, false, false, false, false, false),
+    (
+        "new-cache",
+        Harness::Sarathi,
+        true,
+        false,
+        false,
+        false,
+        false,
+    ),
+    (
+        "new-cache-met",
+        Harness::Sarathi,
+        true,
+        true,
+        false,
+        false,
+        false,
+    ),
+    (
+        "new-cache-met-ph",
+        Harness::Sarathi,
+        true,
+        true,
+        true,
+        false,
+        false,
+    ),
+    (
+        "new-cache-met-ph-chk",
+        Harness::Sarathi,
+        true,
+        true,
+        true,
+        true,
+        false,
+    ),
+    (
+        "new-cache-met-ph-vg",
+        Harness::Sarathi,
+        true,
+        true,
+        true,
+        false,
+        true,
+    ),
+];
+
+/// The name a run configuration gives a harness: the [`HARNESSES`] row
+/// with these settings, else the nearest one (Vyasa's loop has neither
+/// setting).
 #[must_use]
-pub fn arm_label(harness: Harness) -> &'static str {
-    match harness {
-        Harness::Vyasa => "old",
-        Harness::Sarathi => "new",
+#[allow(clippy::fn_params_excessive_bools)] // the `HARNESSES` columns, matched as one tuple
+pub fn arm_label(
+    harness: Harness,
+    prompt_cache: bool,
+    already_met: bool,
+    placeholders: bool,
+    self_check: bool,
+    vague: bool,
+) -> &'static str {
+    match (
+        harness,
+        prompt_cache,
+        already_met,
+        placeholders,
+        self_check,
+        vague,
+    ) {
+        (Harness::Vyasa, ..) => "old",
+        (Harness::Sarathi, false, ..) => "new",
+        (Harness::Sarathi, true, false, ..) => "new-cache",
+        (Harness::Sarathi, true, true, false, ..) => "new-cache-met",
+        (Harness::Sarathi, true, true, true, false, false) => "new-cache-met-ph",
+        // No row runs the self-check and the vague policy together; the
+        // self-check is the nearer one.
+        (Harness::Sarathi, true, true, true, true, _) => "new-cache-met-ph-chk",
+        (Harness::Sarathi, true, true, true, false, true) => "new-cache-met-ph-vg",
+    }
+}
+
+/// The run's declared no-change kind, in the proposal's terms.
+fn kind_of(kind: studio::NoChangeKind) -> NoChangeKind {
+    match kind {
+        studio::NoChangeKind::AlreadyMet => NoChangeKind::AlreadyMet,
+        studio::NoChangeKind::NeedsInput => NoChangeKind::NeedsInput,
+        studio::NoChangeKind::Declined => NoChangeKind::Declined,
     }
 }
 
@@ -221,6 +417,34 @@ fn chain(t: &Target, probe: &Arc<Probe>) -> Result<FailoverProvider, String> {
 
 impl EvalHarness for Arm {
     fn run(&self, brief: &Brief, model: &str, run: u32) -> Result<HarnessOutput, HarnessError> {
+        match &self.then {
+            None => self.run_rung(brief, model, run),
+            Some(then) => {
+                let trigger: &dyn Trigger = if self.already_met {
+                    &AlreadyMetCheck::default()
+                } else {
+                    &RuntimeCheck::default()
+                };
+                Ladder {
+                    first: &Rung(self),
+                    then: &Rung(then),
+                    then_model: then.target.model.clone(),
+                    trigger,
+                }
+                .run(brief, model, run)
+            }
+        }
+    }
+}
+
+impl Arm {
+    /// One run of this arm's own model, without escalation.
+    fn run_rung(
+        &self,
+        brief: &Brief,
+        model: &str,
+        run: u32,
+    ) -> Result<HarnessOutput, HarnessError> {
         if model != self.target.model {
             return Err(HarnessError::new(format!(
                 "this arm runs `{}`, not `{model}`",
@@ -235,9 +459,29 @@ impl EvalHarness for Arm {
             .map_err(HarnessError::new)?;
         let wall_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         let after = &done.toolbox.sandbox;
-        let judged = proposal(&done.before, after);
+        let mut judged = proposal(&done.before, after);
         let steps = done.outcome.as_ref().map(|o| o.steps.as_slice());
         let (valid_ops, total_ops) = count_ops(steps.unwrap_or_default());
+        // A run that issued no operation and finished says why in its final
+        // reply; the structural check accepts that only on a brief that allows
+        // it. A run that ran out gets a stock reply, which is no reason.
+        if total_ops == 0 {
+            judged.no_change_reason = done
+                .outcome
+                .as_ref()
+                .ok()
+                .filter(|o| !o.ran_out)
+                .map(|o| o.reply.trim().to_owned())
+                .filter(|r| !r.is_empty());
+            // The kind the run declared through `no_change`, when it gave a
+            // reason the check reads.
+            judged.no_change_kind = done
+                .toolbox
+                .no_change
+                .as_ref()
+                .filter(|_| judged.no_change_reason.is_some())
+                .map(|n| kind_of(n.kind));
+        }
         let mut out = HarnessOutput {
             artifact: judged
                 .to_artifact()
@@ -247,6 +491,7 @@ impl EvalHarness for Arm {
             usage: sink.usage(),
             steps: sink.calls(),
             wall_ms,
+            escalation: None,
         };
         let failure = match &done.outcome {
             // The loop may have gone on past it; the cost is still unknown.
@@ -276,6 +521,18 @@ impl EvalHarness for Arm {
                 "ran_out": outcome.map(|o| o.ran_out),
                 "steps": outcome.map(|o| &o.steps),
                 "changes": done.toolbox.changes,
+                "no_change": done.toolbox.no_change.as_ref().map(|n| json!({
+                    "kind": judged.no_change_kind,
+                    "reason": n.reason,
+                })),
+                "self_check": self.self_check.then(|| {
+                    let f = done.toolbox.finish_state();
+                    json!({
+                        "checks": done.toolbox.checks,
+                        "retried": f.retried,
+                        "fails_at_end": f.failure,
+                    })
+                }),
                 "menus": done.toolbox.menus,
                 "tokens": after.tokens_json(),
                 "layout": after.layout_json(),

@@ -41,6 +41,9 @@ pub const SITE_OPTION_KEYS: &[&str] = &[
     "ai_read_aloud",
     // Which agent harness runs the assistants: "vyasa" (default) or "sarathi".
     "ai_harness",
+    // Theme Studio's model ladder (a cheaper model first, the default one
+    // when its result fails): on unless set false.
+    "ai_ladder",
     // Audience (phase 61): the newsletter is off until an operator
     // turns it on — publishing must never surprise-email anyone.
     "newsletter_enabled",
@@ -587,13 +590,8 @@ impl OptionsService {
                 return Err(AppError::validation("ai_harness must be vyasa|sarathi"));
             }
             k if k.starts_with("registration_") => return registration_option(k, value),
-            "footer_credit" if !value.is_boolean() => {
-                return Err(AppError::validation("footer_credit must be true or false"));
-            }
-            "discourage_indexing" if !value.is_boolean() => {
-                return Err(AppError::validation(
-                    "discourage_indexing must be true or false",
-                ));
+            "footer_credit" | "discourage_indexing" | "ai_ladder" if !value.is_boolean() => {
+                return Err(AppError::validation(format!("{key} must be true or false")));
             }
             "color_scheme" if !matches!(value.as_str(), Some("system" | "light" | "dark")) => {
                 return Err(AppError::validation(
