@@ -21,6 +21,19 @@ pub struct Page {
     pub meta: serde_json::Value,
 }
 
+impl Page {
+    /// A page from the bytes of its two files (`pages/<path>.html` and `pages/<path>.json`).
+    ///
+    /// # Errors
+    /// What is wrong with the content, as text: a body that is not UTF-8 or metadata that is not JSON.
+    pub fn from_bytes(html: Vec<u8>, meta: &[u8]) -> Result<Self, String> {
+        let html = String::from_utf8(html).map_err(|e| format!("the body is not UTF-8: {e}"))?;
+        let meta =
+            serde_json::from_slice(meta).map_err(|e| format!("the metadata is not JSON: {e}"))?;
+        Ok(Self { html, meta })
+    }
+}
+
 /// What a path below a version root is.
 #[derive(Debug, Clone)]
 pub enum Lookup {
@@ -305,13 +318,14 @@ impl Cache {
             return Ok(Lookup::Missing);
         };
         let pages = self.dir.join(bundle_id).join("pages");
-        let html = pages.join(format!("{stem}.html"));
-        let meta = pages.join(format!("{stem}.json"));
-        let html = std::fs::read_to_string(&html).map_err(|e| io(&html, &e))?;
-        let bytes = std::fs::read(&meta).map_err(|e| io(&meta, &e))?;
-        let meta = serde_json::from_slice(&bytes)
-            .map_err(|e| AppError::internal_msg(format!("docs cache: {}: {e}", meta.display())))?;
-        Ok(Lookup::Page(Box::new(Page { html, meta })))
+        let html_file = pages.join(format!("{stem}.html"));
+        let meta_file = pages.join(format!("{stem}.json"));
+        let html = std::fs::read(&html_file).map_err(|e| io(&html_file, &e))?;
+        let meta = std::fs::read(&meta_file).map_err(|e| io(&meta_file, &e))?;
+        let page = Page::from_bytes(html, &meta).map_err(|e| {
+            AppError::internal_msg(format!("docs cache: {}: {e}", pages.join(stem).display()))
+        })?;
+        Ok(Lookup::Page(Box::new(page)))
     }
 }
 

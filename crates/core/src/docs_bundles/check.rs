@@ -12,7 +12,7 @@ use std::fmt::Write as _;
 
 use vyasa_common::AppError;
 
-use super::cache::{Cache, Index, Lookup};
+use super::cache::{Cache, Index, Page};
 use super::unpack::safe_segments;
 
 /// The most problems a check reports (the count is always whole).
@@ -56,17 +56,12 @@ pub fn crawl(cache: &Cache, bundle_id: &str) -> Result<Crawl, AppError> {
     let mut paths: Vec<&str> = index.pages().collect();
     paths.sort_unstable();
     for path in paths {
-        // Read first, so a disk fault keeps its own error (and propagates: the check is retried, not recorded as
-        // failed); what `lookup` refuses after that is the bundle's content.
-        read_page_files(cache, bundle_id, path)?;
-        let page = match cache.lookup(bundle_id, path) {
-            Ok(Lookup::Page(page)) => page,
-            Ok(_) => {
-                out.problem(format!("page /{path} does not open"));
-                continue;
-            }
-            Err(e) => {
-                out.problem(format!("page /{path} does not open: {e}"));
+        // One read per file: a disk fault keeps its own error and propagates (the check is retried, not recorded as
+        // failed); what is wrong with the bytes read is the bundle's content, a problem.
+        let page = match read_page(cache, bundle_id, path)? {
+            Ok(page) => page,
+            Err(reason) => {
+                out.problem(format!("page /{path} does not open: {reason}"));
                 continue;
             }
         };
@@ -204,16 +199,27 @@ pub fn summary(crawl: &Crawl) -> String {
     s
 }
 
-/// Reads the page's `.html` and `.json` through, failing on any I/O error but a missing file (a missing file is the
-/// bundle's content, which the crawl reports). The error is the original one, with its path.
-fn read_page_files(cache: &Cache, bundle_id: &str, path: &str) -> Result<(), AppError> {
-    let stem = if path.is_empty() { "_root" } else { path };
+/// Reads the page's `.html` and `.json` once and builds the page from those bytes (the crawl does not read them again
+/// through [`Cache::lookup`], so no second read can turn a disk fault into a problem). The outer error is an I/O
+/// error other than a missing file, the original one with its path; the inner one is what is wrong with the content:
+/// an unsafe path, a missing file, a body that is not UTF-8 or metadata that is not JSON.
+fn read_page(cache: &Cache, bundle_id: &str, path: &str) -> Result<Result<Page, String>, AppError> {
+    let stem = if path.is_empty() {
+        "_root"
+    } else if safe_segments(path).is_some() {
+        path
+    } else {
+        return Ok(Err("its path is not a safe file name".to_owned()));
+    };
     let pages = cache.dir().join(bundle_id).join("pages");
-    for ext in ["html", "json"] {
+    let mut bytes = [Vec::new(), Vec::new()];
+    for (ext, out) in ["html", "json"].into_iter().zip(&mut bytes) {
         let file = pages.join(format!("{stem}.{ext}"));
         match std::fs::read(&file) {
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Ok(b) => *out = b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Err(format!("pages/{stem}.{ext} is missing")));
+            }
             Err(e) => {
                 return Err(AppError::internal_msg(format!(
                     "docs check: {}: {e}",
@@ -222,7 +228,8 @@ fn read_page_files(cache: &Cache, bundle_id: &str, path: &str) -> Result<(), App
             }
         }
     }
-    Ok(())
+    let [html, meta] = bytes;
+    Ok(Page::from_bytes(html, &meta))
 }
 
 #[cfg(test)]
@@ -340,6 +347,33 @@ mod tests {
         assert_eq!(crawl.problem_count, 1);
         assert!(
             crawl.problems[0].starts_with("page /guides does not open"),
+            "{:?}",
+            crawl.problems
+        );
+    }
+
+    #[test]
+    fn bytes_that_do_not_parse_are_a_problem_not_an_error() {
+        let files = good();
+        let (d, cache, id) = cache_with(&refs(&files));
+        let pages = d.path().join(&id).join("pages");
+        std::fs::write(pages.join("guides.json"), b"{not json").expect("write");
+        std::fs::write(pages.join("a b.html"), [0xff_u8, 0xfe]).expect("write");
+        let crawl = crawl(&cache, &id).expect("content faults are problems");
+        assert_eq!(crawl.problem_count, 2, "{:?}", crawl.problems);
+        assert!(
+            crawl
+                .problems
+                .iter()
+                .any(|p| p.starts_with("page /guides does not open: the metadata is not JSON")),
+            "{:?}",
+            crawl.problems
+        );
+        assert!(
+            crawl
+                .problems
+                .iter()
+                .any(|p| p.starts_with("page /a b does not open: the body is not UTF-8")),
             "{:?}",
             crawl.problems
         );
