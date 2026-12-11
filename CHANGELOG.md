@@ -37,6 +37,9 @@ follows [semantic versioning](https://semver.org) as described in
 - Docs bundles, import: `vyasa docs import <url> --sha256 <hex>` fetches a `vyasa-docs-bundle/2` from a release URL below a `VYASA_DOCS_RELEASE_PREFIXES` prefix (`docs_release_prefixes`, `https://<host>/<path>/`, default none, so imports are refused), through the guarded client with every redirect checked and the body capped at 512 MiB; checks its sha256 and its manifest, stores it as `docs-bundles/<bundle_id>.tar.zst` in the media storage and records it as `uploaded`. A bundle already held is left as it is.
 - Docs bundles, import over HTTP: `POST /api/v1/docs/bundles` (`{url, sha256}`), the same import for a deploy step's API key, behind the new `publish_docs` capability (administrators only by default; never on the self-registration role); `201` new, `200` already held, `404` while `docs_bundles` is off.
 
+### Fixed
+- In-body `image` and `gallery` blocks now build `srcset` from the image's stored derivatives up to 1,280 px wide instead of emitting a fixed 320w/768w/1280w list, so narrow uploads and unresized formats do not advertise nonexistent `variant=medium` or `variant=large` candidates.
+
 ### Changed
 - Theme Studio on the Sarathi harness (`ai_harness = sarathi`) runs a model ladder by default: the cheapest registered text model priced below the default model runs first, and the default model runs from the unchanged draft only when that result fails the site's rules or changes nothing without saying the site already does it. An escalated request is billed for both runs. Settings > AI "Try a cheaper model first" (option `ai_ladder`) turns it off. A chain with one model, or no cheaper priced one, runs as before.
 - Sarathi runs on an Anthropic model use the prompt cache, and Theme Studio checks its own draft before it finishes.
