@@ -2,7 +2,7 @@
 //! limits): page paths are unique, none starts with `_` (reserved for Vyasa's own routes) and none is `index` (its
 //! sidebar scope file would be `nav/index.json`, the scope list), every link into this
 //! version resolves to one of its pages, a link to another product's docs names an allowed product, and the bundle
-//! stays inside its size limits.
+//! stays inside its size limits, and every page and sidebar's HTML is a fixed point of the site's HTML policy.
 
 use std::collections::BTreeSet;
 
@@ -34,6 +34,32 @@ pub fn paths<'a>(paths: impl IntoIterator<Item = &'a str>) -> Result<(), String>
         }
     }
     done(bad)
+}
+
+/// `html` (the file at `path` in the bundle) is a fixed point of the site's docs HTML policy
+/// ([`vyasa_themes::sanitize_docs_html`]), the one Vyasa's verify job reads every `pages`/`nav` HTML file back through:
+/// a file the policy would change is refused there. The builder writes its HTML through that policy, so this fails
+/// only if the policy is not idempotent on it.
+///
+/// # Errors
+/// The path and where the policy first changes the text.
+pub fn sanitized(path: &str, html: &str) -> Result<(), String> {
+    let clean = vyasa_themes::sanitize_docs_html(html);
+    if clean == html {
+        return Ok(());
+    }
+    let at = html
+        .char_indices()
+        .zip(clean.chars())
+        .find(|((_, a), b)| a != b)
+        .map_or_else(|| html.len().min(clean.len()), |((i, _), _)| i);
+    let from = html.floor_char_boundary(at.saturating_sub(30));
+    let quote = |s: &str| -> String { s.get(from..).unwrap_or("").chars().take(60).collect() };
+    Err(format!(
+        "{path}: not a fixed point of the site's HTML policy: at byte {at} it reads {:?}, the policy makes it {:?}",
+        quote(html),
+        quote(&clean)
+    ))
 }
 
 fn done(mut bad: Vec<String>) -> Result<(), String> {
@@ -127,8 +153,27 @@ pub fn search_count(docs: usize, pages: usize) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{paths, search_count, sizes, Links, MAX_FILES};
+    use super::{paths, sanitized, search_count, sizes, Links, MAX_FILES};
     use std::collections::BTreeSet;
+
+    #[test]
+    fn policy_html_with_heading_anchors_passes() {
+        let html = vyasa_themes::sanitize_docs_html(
+            r##"<h2 id="vy-h-1">"A"</h2><p><a href="#vy-h-1">up</a></p>"##,
+        );
+        assert!(html.contains("id=\"vy-h-1\""), "{html}");
+        assert_eq!(sanitized("pages/a.html", &html), Ok(()));
+    }
+
+    #[test]
+    fn html_the_policy_changes_fails_with_where() {
+        let err = sanitized("nav/x.html", r#"<p>a</p><div id="x">b</div>"#)
+            .err()
+            .unwrap_or_default();
+        assert!(err.starts_with("nav/x.html: not a fixed point"), "{err}");
+        assert!(err.contains("at byte 17"), "{err}");
+        assert!(err.contains("pl-x"), "{err}");
+    }
 
     #[test]
     fn duplicate_and_reserved_paths_fail() {

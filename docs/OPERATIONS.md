@@ -46,6 +46,7 @@ key holding that capability.
 | `vyasa_plugin_dispatch_failures_total` | counter | — |
 | `vyasa_webhook_deliveries_total` | counter | — |
 | `vyasa_emails_queued_total` | counter | — |
+| `vyasa_docs_probe_failures_total` | counter | — |
 
 The `route` label is the template of the route that matched
 (`/api/v1/posts/{id}`, `/category/{slug}`, `/{type}/{slug}`), never the

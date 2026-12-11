@@ -8,6 +8,7 @@
 pub mod cacheable;
 pub mod comment_form;
 pub mod docs_bundles;
+pub mod docs_preview;
 pub mod docs_search;
 mod errors;
 pub mod form_submit;
@@ -36,6 +37,13 @@ pub fn router(state: &AppState) -> Router<AppState> {
                 get(docs_bundles::version_root_slash),
             )
             .route("/docs/{product}/{slug}/{*path}", get(docs_bundles::page))
+            // A literal segment wins over `{product}`, so these never reach the channel routes.
+            .route("/docs/_preview/{bundle_id}", get(docs_preview::root))
+            .route("/docs/_preview/{bundle_id}/", get(docs_preview::root_slash))
+            .route(
+                "/docs/_preview/{bundle_id}/{*path}",
+                get(docs_preview::page),
+            )
     } else {
         router
     };

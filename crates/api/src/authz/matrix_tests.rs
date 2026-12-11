@@ -180,6 +180,15 @@ const BLIND_ROUTES: &[(&str, &str)] = &[
     ("/content-types/{slug}/fields/{key}", "DELETE"),
     ("/content-types/{slug}/fields/{key}", "PUT"),
     ("/content-types/{slug}/orphans/{key}/clean-up", "POST"),
+    // Docs bundles are off in the matrix (404); the handler has no check
+    // of its own beyond the route's `publish_docs` (read 2026-12-06; the
+    // preview-token handler 2026-12-07; the check handler 2026-12-07; the
+    // activate and rollback handlers 2026-12-07).
+    ("/docs/bundles", "POST"),
+    ("/docs/bundles/{bundle_id}/activate", "POST"),
+    ("/docs/bundles/{bundle_id}/check", "POST"),
+    ("/docs/bundles/{bundle_id}/preview-token", "POST"),
+    ("/docs/channels/{product}/{slug}/rollback", "POST"),
     ("/embeds/preview", "GET"),
     ("/forms", "POST"),
     ("/forms/submissions/read", "POST"),
@@ -449,9 +458,9 @@ async fn every_route_enforces_its_declared_access() {
             .await
             .expect("seed user");
     }
-    // A fresh database has no update channel and no registry configured,
-    // so the handlers that would fetch them stop at validation: nothing
-    // here leaves the process.
+    // The test config turns the update channel off and a fresh database
+    // has no registry configured, so the handlers that would fetch them
+    // stop at validation: nothing here leaves the process.
     let state = test_state(&db);
     let app = rest::router().with_state(state.clone());
     let rules = rest::rules();

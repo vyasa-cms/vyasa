@@ -585,6 +585,7 @@ mod tests {
             run_dir: dir.join(".run"),
             debug: true,
             package_trusted_keys: Vec::new(),
+            docs_release_prefixes: Vec::new(),
             plugin_quotas: Vec::new(),
             marketplace: vyasa_common::config::SourceConfig::default(),
             updates: vyasa_common::config::SourceConfig::default(),

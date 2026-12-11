@@ -5974,6 +5974,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.3",
  "sqlx",
+ "tar",
  "tempfile",
  "tokio",
  "tokio-stream",
@@ -5995,6 +5996,7 @@ dependencies = [
  "vyasa-testkit",
  "vyasa-themes",
  "zip",
+ "zstd 0.13.5",
 ]
 
 [[package]]

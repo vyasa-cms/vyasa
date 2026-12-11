@@ -24,8 +24,15 @@ mod cdn;
 mod client_ip;
 mod comment_notifier;
 mod content_queries;
+mod docs_activate;
+mod docs_check;
+mod docs_import;
+mod docs_probe;
 #[cfg(test)]
 mod docs_sync_tests;
+#[cfg(test)]
+mod docs_test_site;
+mod docs_verify;
 mod entry_fields;
 mod error;
 mod event_bridge;
@@ -369,6 +376,21 @@ enum DocsCommand {
         #[arg(long)]
         latest: bool,
     },
+    /// Switch a channel back to its previous bundle (last-good), unpacking it
+    /// on this node first, and purge the edge cache.
+    Rollback {
+        /// The channel, `<product>/<slug>`.
+        channel: String,
+    },
+    /// Fetch a bundle from its release URL (below a `VYASA_DOCS_RELEASE_PREFIXES`
+    /// prefix), check its sha256, store it and record it as `uploaded`.
+    Import {
+        /// The release asset URL of the `.tar.zst`.
+        url: String,
+        /// The archive's expected sha256 (64 hex digits).
+        #[arg(long)]
+        sha256: String,
+    },
 }
 
 /// `vyasa theme …`: no database, no configuration file.
@@ -676,14 +698,142 @@ async fn load_content_types(state: &AppState) {
 
 /// Rebuilds the search index from stored content.
 async fn cmd_docs(config: &VyasaConfig, command: DocsCommand) -> ExitCode {
-    let DocsCommand::Activate {
-        channel,
-        bundle_id,
-        archive,
-        label,
-        position,
-        latest,
-    } = command;
+    match command {
+        DocsCommand::Activate {
+            channel,
+            bundle_id,
+            archive,
+            label,
+            position,
+            latest,
+        } => {
+            cmd_docs_activate(
+                config,
+                &channel,
+                &bundle_id,
+                archive.as_deref(),
+                label.as_deref(),
+                position,
+                latest,
+            )
+            .await
+        }
+        DocsCommand::Rollback { channel } => cmd_docs_rollback(config, &channel).await,
+        DocsCommand::Import { url, sha256 } => cmd_docs_import(config, &url, &sha256).await,
+    }
+}
+
+/// `vyasa docs rollback <product>/<slug>`.
+async fn cmd_docs_rollback(config: &VyasaConfig, channel: &str) -> ExitCode {
+    let Some((product, slug)) = channel.split_once('/') else {
+        eprintln!("vyasa docs rollback: the channel is <product>/<slug>, got {channel:?}");
+        return ExitCode::FAILURE;
+    };
+    let pg_pool = match pool(config).await {
+        Ok(pg_pool) => pg_pool,
+        Err(err) => {
+            eprintln!("vyasa docs rollback: database unavailable: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let state = AppState::new(config.clone(), pg_pool);
+    let Some(docs) = state.docs_bundles.as_ref() else {
+        eprintln!("vyasa docs rollback: docs bundles are off (set docs_bundles = true)");
+        return ExitCode::FAILURE;
+    };
+    // The object storage chosen in the admin, where the previous bundle is kept.
+    media_storage::apply_saved(&state).await;
+    match docs_activate::rollback(
+        docs,
+        state.media_storage.as_ref(),
+        state.cdn.as_ref(),
+        product,
+        slug,
+    )
+    .await
+    {
+        Ok(done) => {
+            println!(
+                "vyasa docs rollback: {product}/{slug} serves {} (was {})",
+                done.active_bundle,
+                done.previous_bundle.as_deref().unwrap_or("-")
+            );
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("vyasa docs rollback: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// `vyasa docs import <url> --sha256 <hex>`, then the verify job when docs bundles are on.
+async fn cmd_docs_import(config: &VyasaConfig, url: &str, sha256: &str) -> ExitCode {
+    let pg_pool = match pool(config).await {
+        Ok(pg_pool) => pg_pool,
+        Err(err) => {
+            eprintln!("vyasa docs import: database unavailable: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let state = AppState::new(config.clone(), pg_pool);
+    // The object storage chosen in the admin, as the server uses it.
+    media_storage::apply_saved(&state).await;
+    match docs_import::import_url(&state, url, sha256).await {
+        Ok(imported) => {
+            let b = &imported.bundle;
+            let what = if imported.new {
+                "imported"
+            } else {
+                "already held"
+            };
+            println!(
+                "vyasa docs import: {what} {} ({}/{}, version {}, {} pages, state {})",
+                b.bundle_id, b.product, imported.version_slug, b.version, b.page_count, b.state
+            );
+            let Some(docs) = state
+                .docs_bundles
+                .as_ref()
+                .filter(|_| b.state == "uploaded")
+            else {
+                return ExitCode::SUCCESS;
+            };
+            match docs_verify::verify(docs, state.media_storage.as_ref(), &b.bundle_id).await {
+                Ok(docs_verify::Outcome::Verified) => {
+                    println!("vyasa docs import: verified {}", b.bundle_id);
+                    ExitCode::SUCCESS
+                }
+                Ok(docs_verify::Outcome::Refused(reason)) => {
+                    eprintln!("vyasa docs import: refused {}: {reason}", b.bundle_id);
+                    ExitCode::FAILURE
+                }
+                Ok(docs_verify::Outcome::Skipped(now)) => {
+                    println!("vyasa docs import: {} is {now}", b.bundle_id);
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("vyasa docs import: verify did not finish ({err}); the bundle stays uploaded");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Err(err) => {
+            eprintln!("vyasa docs import: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// `vyasa docs activate <product>/<slug> <bundle_id>`.
+async fn cmd_docs_activate(
+    config: &VyasaConfig,
+    channel: &str,
+    bundle_id: &str,
+    archive: Option<&std::path::Path>,
+    label: Option<&str>,
+    position: Option<i32>,
+    latest: bool,
+) -> ExitCode {
     let Some((product, slug)) = channel.split_once('/') else {
         eprintln!("vyasa docs activate: the channel is <product>/<slug>, got {channel:?}");
         return ExitCode::FAILURE;
@@ -708,19 +858,33 @@ async fn cmd_docs(config: &VyasaConfig, command: DocsCommand) -> ExitCode {
     let req = vyasa_core::docs_bundles::ActivateRequest {
         product,
         slug,
-        bundle_id: &bundle_id,
-        label: label.as_deref(),
+        bundle_id,
+        label,
         position,
         latest,
     };
-    let done = match &archive {
+    let sanitize = &vyasa_themes::sanitize_docs_html;
+    let done = match archive {
         Some(file) => {
-            vyasa_core::docs_bundles::activate_archive(&repo, &cache, storage, file, &req).await
+            vyasa_core::docs_bundles::activate_archive(&repo, &cache, storage, file, &req, sanitize)
+                .await
         }
-        None => vyasa_core::docs_bundles::activate_unpacked(&repo, &cache, storage, &req).await,
+        None => {
+            vyasa_core::docs_bundles::activate_unpacked(
+                &repo,
+                &cache,
+                storage,
+                &req,
+                vyasa_db::repo::ActivationGate::Force,
+                sanitize,
+            )
+            .await
+        }
     };
     match done {
-        Ok(vyasa_db::repo::Activation::Activated) => {
+        Ok(vyasa_db::repo::Activation::Activated { .. }) => {
+            // As the API's activation does: an edge copy would outlive the switch.
+            cdn::from_config(config).purge_all().await;
             println!("vyasa docs activate: {product}/{slug} serves {bundle_id}");
             ExitCode::SUCCESS
         }

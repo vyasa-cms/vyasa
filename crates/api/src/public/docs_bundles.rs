@@ -16,6 +16,7 @@ use axum::extract::{Path, Query, RawQuery, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use vyasa_core::docs_bundles::chrome::address;
+use vyasa_core::docs_bundles::preview;
 use vyasa_core::docs_bundles::{
     warm, Cache, ChannelMap, Channels, Chrome, Context, Lookup, Page, Resolve,
 };
@@ -534,11 +535,12 @@ async fn serve(
                 slug,
                 bundle_id,
                 path,
+                preview: false,
             };
             let map = RequestMap { map, held };
             Box::pin(page_response(&state, &docs, &map, at, *page, &req.headers)).await
         }
-        Ok(Ok(Decision::Asset(file))) => asset_response(file).await,
+        Ok(Ok(Decision::Asset(file))) => asset_response(file, PUBLIC_ASSET).await,
         Ok(Ok(Decision::Search { slug, bundle_id })) => {
             let at = Searched {
                 product: addr.product,
@@ -658,7 +660,7 @@ pub fn warm_on_boot(state: &AppState) {
 
 /// Starts unpacking `bundle_id` unless that is already running or failed recently; it waits for one of the
 /// [`warm::PARALLEL`] slots it shares with the boot warm-up.
-fn unpack_in_background(state: &AppState, docs: &Arc<DocsBundles>, bundle_id: String) {
+pub(super) fn unpack_in_background(state: &AppState, docs: &Arc<DocsBundles>, bundle_id: String) {
     // Running, refused, or failed within the backoff: nothing to start, and nothing to log on every request.
     if docs.unpacking.contains(&bundle_id) || docs.unpacking.waits_after_failure(&bundle_id) {
         return;
@@ -747,11 +749,18 @@ fn redirect(status: StatusCode, to: &str) -> Response {
 }
 
 /// Where a bundled page is served.
-struct Served {
-    product: String,
-    slug: String,
-    bundle_id: String,
-    path: String,
+pub(super) struct Served {
+    /// The product.
+    pub product: String,
+    /// The channel's slug (for a preview, the bundle's own version slug).
+    pub slug: String,
+    /// The bundle.
+    pub bundle_id: String,
+    /// The page's path below the version root.
+    pub path: String,
+    /// Served at `/docs/_preview/<bundle_id>/…` ([`super::docs_preview`]): never cached or indexed, and the bundle's
+    /// links to its channel address point at the preview.
+    pub preview: bool,
 }
 
 /// The render cache key of a bundled page: the theme version, the bundle, the page, the channel map's version (the
@@ -778,12 +787,13 @@ fn page_key(theme_version: &str, map: &ChannelMap, cache: &Cache, at: &Served) -
 
 /// A bundled page in the active theme's docs layout (`page-docs.html`, which a theme may override), through the
 /// render cache ([`page_key`]), with a strong ETag over the body and `304` on `If-None-Match`. A change to the
-/// site's options empties the render cache, as for every other page.
+/// site's options empties the render cache, as for every other page. A preview is rendered on each request and
+/// answered `private, no-store` and `noindex`.
 ///
 /// While the database does not answer (the map is the held one, or the theme read failed) the page is served with
 /// the theme of the last fresh request and without reading the database before the render cache: a page served
 /// once stays up. A page not in the cache then gets [`HELD_RENDER_TIMEOUT`] to render.
-async fn page_response(
+pub(super) async fn page_response(
     state: &AppState,
     docs: &Arc<DocsBundles>,
     map: &RequestMap,
@@ -797,17 +807,24 @@ async fn page_response(
     };
     let degraded = map.held || held_theme;
     let map = &map.map;
+    let preview = at.preview.then(|| preview::address(&at.bundle_id, ""));
     let key = Some(page_key(theme.version(), map, &docs.cache, &at));
     let origin = crate::feeds::origin_from_headers(headers);
+    let (chrome_product, chrome_slug) = (at.product.clone(), at.slug.clone());
     let render = Box::pin(async {
         let chrome = {
             let (cache, map) = (Arc::clone(&docs.cache), Arc::clone(map));
-            let url = address(&at.product, &at.slug, &at.path);
+            let url = if at.preview {
+                preview::address(&at.bundle_id, &at.path)
+            } else {
+                address(&at.product, &at.slug, &at.path)
+            };
             let Served {
                 product,
                 slug,
                 bundle_id,
                 path,
+                preview: _,
             } = at;
             tokio::task::spawn_blocking(move || {
                 chrome_of(&cache, &map, &product, &slug, &bundle_id, &path, &page)
@@ -817,10 +834,19 @@ async fn page_response(
             .map(|(chrome, html)| (chrome, html, url))
             .map_err(routes::internal)?
         };
-        let (chrome, body, url) = chrome;
+        let (mut chrome, mut body, url) = chrome;
+        if let Some(to) = &preview {
+            let (product, slug) = (&chrome_product, &chrome_slug);
+            let moved = |html: &str| preview::rebase(html, product, slug, to);
+            body = moved(&body);
+            chrome.sidebar = moved(&chrome.sidebar);
+            chrome.pager = moved(&chrome.pager);
+            chrome.breadcrumbs = moved(&chrome.breadcrumbs);
+            chrome.canonical_path = None;
+        }
         let site = page_meta::SiteContext::load(state, &origin).await;
         let mut head = page_meta::Head::page(&url, &chrome.title, &chrome.description);
-        head.indexable = !chrome.noindex;
+        head.indexable = !chrome.noindex && preview.is_none();
         head.canonical_path = chrome.canonical_path.clone();
         let ctx = PageContext {
             title: chrome.title.clone(),
@@ -841,6 +867,12 @@ async fn page_response(
         };
         routes::do_render(state, &theme, TemplateType::Page, &ctx, None).await
     });
+    if preview.is_some() {
+        return match render.await {
+            Ok(html) => private_response(StatusCode::OK, axum::response::Html(html)),
+            Err(response) => response,
+        };
+    }
     if !degraded {
         return routes::respond_cached(state, headers, key, render).await;
     }
@@ -850,6 +882,24 @@ async fn page_response(
         .await
         .unwrap_or_else(|_| crate::public::errors::internal_error())
 }
+
+/// `response` with `private, no-store` and `X-Robots-Tag: noindex`: a preview is for its reviewer only.
+pub(super) fn private_response(status: StatusCode, response: impl IntoResponse) -> Response {
+    let mut r = (status, response).into_response();
+    let h = r.headers_mut();
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static(PRIVATE));
+    h.insert(
+        header::HeaderName::from_static("x-robots-tag"),
+        HeaderValue::from_static("noindex"),
+    );
+    r
+}
+
+/// The cache header of a preview response.
+pub(super) const PRIVATE: &str = "private, no-store";
+
+/// The cache header of a public asset: content-addressed, so cached for a year.
+const PUBLIC_ASSET: &str = "public, max-age=31536000, immutable";
 
 /// The chrome of a bundled page and its body.
 fn chrome_of(
@@ -882,8 +932,9 @@ fn chrome_of(
     Ok((chrome, page.html.clone()))
 }
 
-/// An asset: content-addressed, so cached for a year. An SVG gets the media route's sandbox headers.
-async fn asset_response(file: PathBuf) -> Response {
+/// An asset with `cache_control` ([`PUBLIC_ASSET`], or [`PRIVATE`] for a preview). An SVG gets the media route's
+/// sandbox headers.
+pub(super) async fn asset_response(file: PathBuf, cache_control: &'static str) -> Response {
     let bytes = match tokio::fs::read(&file).await {
         Ok(b) => b,
         Err(e) => {
@@ -900,7 +951,7 @@ async fn asset_response(file: PathBuf) -> Response {
             (header::CONTENT_TYPE, HeaderValue::from_static(kind)),
             (
                 header::CACHE_CONTROL,
-                HeaderValue::from_static("public, max-age=31536000, immutable"),
+                HeaderValue::from_static(cache_control),
             ),
             (
                 header::X_CONTENT_TYPE_OPTIONS,

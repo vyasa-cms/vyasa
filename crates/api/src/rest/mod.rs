@@ -11,6 +11,7 @@ pub mod auth;
 pub mod comments;
 pub mod content_types;
 pub mod docs;
+pub mod docs_bundles;
 pub mod embed_preview;
 pub mod export;
 pub mod forms;
@@ -719,6 +720,32 @@ fn guarded() -> Guarded {
         .merge(theme_routes())
         .merge(media_routes())
         .merge(content_type_routes())
+        .merge(docs_routes())
+}
+
+/// Versioned docs bundles: the import, preview token, check, activation and
+/// rollback a deploy step calls with a `publish_docs` token. The import's own body limit is the default; the
+/// archive itself is fetched by the server from the release URL.
+fn docs_routes() -> Guarded {
+    Guarded::new()
+        .at("/docs/bundles", |r| {
+            r.post(Access::Cap(Capability::PublishDocs), docs_bundles::import)
+        })
+        .at("/docs/bundles/{bundle_id}/preview-token", |r| {
+            r.post(
+                Access::Cap(Capability::PublishDocs),
+                docs_bundles::preview_token,
+            )
+        })
+        .at("/docs/bundles/{bundle_id}/check", |r| {
+            r.post(Access::Cap(Capability::PublishDocs), docs_bundles::check)
+        })
+        .at("/docs/bundles/{bundle_id}/activate", |r| {
+            r.post(Access::Cap(Capability::PublishDocs), docs_bundles::activate)
+        })
+        .at("/docs/channels/{product}/{slug}/rollback", |r| {
+            r.post(Access::Cap(Capability::PublishDocs), docs_bundles::rollback)
+        })
 }
 
 /// Builds the `/api/v1` router.
