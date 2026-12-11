@@ -10,7 +10,9 @@
 use std::sync::Mutex;
 
 use vyasa_ai::agent::{run_agent, AgentSpec};
-use vyasa_ai::theme_studio::{system_prompt, user_prompt, AssistInput, StudioEyes, StudioToolbox};
+use vyasa_ai::theme_studio::{
+    system_prompt, user_prompt, AssistInput, NoChange, NoChangeKind, StudioEyes, StudioToolbox,
+};
 use vyasa_ai::{AiUsageSink, Completion, LlmProvider, PromptSpec, Usage};
 use vyasa_themes::DraftState;
 
@@ -208,6 +210,89 @@ async fn a_question_changes_nothing() {
 }
 
 #[tokio::test]
+async fn a_no_change_answer_declares_its_kind() {
+    let provider = Scripted::new(&[
+        r#"{"thought": "already so", "tool": "no_change", "input": {"kind": "already_met", "reason": "  The corners are already 12px.  "}}"#,
+        r#"{"thought": "answer", "tool": "done", "input": {}, "reply": "They are already round."}"#,
+    ]);
+    let state = blog();
+    let (out, tools) = run(&provider, &state, "make the corners rounder").await;
+
+    assert_eq!(
+        out.steps[0].observation,
+        "Recorded. Now answer the person directly."
+    );
+    assert_eq!(
+        tools.no_change,
+        Some(NoChange {
+            kind: NoChangeKind::AlreadyMet,
+            reason: "The corners are already 12px.".into(),
+        })
+    );
+    assert_eq!(tools.sandbox, state);
+    assert!(system_prompt(&vyasa_themes::registry_schema()).contains("`no_change`"));
+}
+
+#[tokio::test]
+async fn a_no_change_answer_needs_a_known_kind_and_a_reason() {
+    let provider = Scripted::new(&[
+        r#"{"thought": "a", "tool": "no_change", "input": {"kind": "maybe", "reason": "x"}}"#,
+        r#"{"thought": "b", "tool": "no_change", "input": {"kind": "declined", "reason": "  "}}"#,
+        r#"{"thought": "c", "tool": "no_change", "input": {"kind": "needs_input", "reason": "Which logo?", "extra": 1}}"#,
+        r#"{"thought": "d", "tool": "done", "input": {}, "reply": "Which logo?"}"#,
+    ]);
+    let state = blog();
+    let (out, tools) = run(&provider, &state, "use our logo").await;
+
+    assert!(
+        out.steps[0].observation.contains("already_met"),
+        "{}",
+        out.steps[0].observation
+    );
+    assert!(out.steps[1].observation.contains("needs a reason"));
+    assert!(out.steps[2].observation.contains("extra"));
+    assert_eq!(tools.no_change, None, "nothing refused is recorded");
+}
+
+#[tokio::test]
+async fn an_edit_makes_a_no_change_answer_stale_and_none_follows_one() {
+    let provider = Scripted::new(&[
+        r#"{"thought": "nothing to do", "tool": "no_change", "input": {"kind": "already_met", "reason": "Round already."}}"#,
+        r#"{"thought": "on second thought", "tool": "edit", "input": {"ops": [{"op": "patch_tokens", "patch": {"radius_px": 16}}]}}"#,
+        r#"{"thought": "again", "tool": "no_change", "input": {"kind": "already_met", "reason": "Round now."}}"#,
+        r#"{"thought": "done", "tool": "done", "input": {}, "reply": "Rounder."}"#,
+    ]);
+    let state = blog();
+    let (out, tools) = run(&provider, &state, "make the corners rounder").await;
+
+    assert!(
+        out.steps[1].observation.starts_with("Applied"),
+        "{}",
+        out.steps[1].observation
+    );
+    assert!(out.steps[2]
+        .observation
+        .contains("already changed the draft"));
+    assert_eq!(tools.no_change, None);
+}
+
+#[tokio::test]
+async fn a_staged_menu_refuses_a_later_no_change_answer() {
+    let provider = Scripted::new(&[
+        r#"{"thought": "stage nav", "tool": "edit_menu", "input": {"slug": "main", "items": [{"label": "Home", "url": "/"}]}}"#,
+        r#"{"thought": "nothing?", "tool": "no_change", "input": {"kind": "declined", "reason": "No."}}"#,
+        r#"{"thought": "done", "tool": "done", "input": {}, "reply": "Built the main menu."}"#,
+    ]);
+    let state = blog();
+    let (out, tools) = run(&provider, &state, "give the site a nav").await;
+
+    assert!(out.steps[1]
+        .observation
+        .contains("already changed the draft"));
+    assert_eq!(tools.no_change, None);
+}
+
+#[tokio::test]
 async fn css_and_unknown_ops_never_get_through() {
     // A model that keeps handing back CSS gets the same "no such op"
     // observation each time and ends at the step cap with the sandbox
@@ -364,4 +449,58 @@ async fn large_assets_can_be_read_without_truncating_the_source() {
         offset = next;
     }
     assert_eq!(restored, state.assets.css);
+}
+
+/// An edit whose light text sits on its background below AA.
+fn low_contrast_edit() -> serde_json::Value {
+    serde_json::json!({"ops": [{"op": "patch_tokens", "patch": {"colors": {"text": {"light": "#c8c4bc"}}}}]})
+}
+
+#[tokio::test]
+async fn the_check_tool_is_offered_only_with_the_self_check() {
+    use vyasa_ai::agent::Toolbox;
+    let state = blog();
+    let off = toolbox(&state);
+    assert!(off.tools().iter().all(|t| t.name != "check"));
+    assert!(off.finish_check().is_none());
+    let on = toolbox(&state).with_self_check(true);
+    assert!(on.tools().iter().any(|t| t.name == "check"));
+    assert!(on.finish_check().is_some());
+    // Without the self-check the name is no tool at all.
+    let mut off = toolbox(&state);
+    assert!(off
+        .call("check", &serde_json::json!({}))
+        .await
+        .unwrap_err()
+        .contains("no tool named"));
+}
+
+#[tokio::test]
+async fn the_check_tool_says_pass_or_the_first_broken_site_rule_and_nothing_else() {
+    use vyasa_ai::agent::Toolbox;
+    let state = blog();
+    let mut tools = toolbox(&state).with_self_check(true);
+    let empty = serde_json::json!({});
+    assert_eq!(tools.call("check", &empty).await.unwrap(), "pass");
+    // Nothing edited yet: nothing for the finish check to send back.
+    assert_eq!(tools.finish_state().failure, None);
+
+    let applied = tools.call("edit", &low_contrast_edit()).await.unwrap();
+    assert!(applied.starts_with("Applied"), "{applied}");
+    let fail = tools.call("check", &empty).await.unwrap();
+    assert!(
+        fail.starts_with("fail: contrast of light text on bg is "),
+        "{fail}"
+    );
+    assert_eq!(fail.lines().count(), 1, "{fail}");
+    assert_eq!(tools.checks, 2);
+    let failure = tools.finish_state().failure.expect("the edit is judged");
+    assert_eq!(format!("fail: {failure}"), fail);
+    assert!(!tools.finish_state().retried);
+
+    // An edit that restores the contrast clears it.
+    let fix = serde_json::json!({"ops": [{"op": "patch_tokens", "patch": {"colors": {"text": {"light": "#24251f"}}}}]});
+    tools.call("edit", &fix).await.unwrap();
+    assert_eq!(tools.call("check", &empty).await.unwrap(), "pass");
+    assert_eq!(tools.finish_state().failure, None);
 }

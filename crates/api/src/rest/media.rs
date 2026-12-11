@@ -506,9 +506,9 @@ pub async fn upload(
     let file_name = file_name.ok_or_else(|| AppError::validation("missing file field"))?;
     let bytes = bytes.ok_or_else(|| AppError::validation("missing file data"))?;
 
-    // The same bytes again are not a second file: the library's copy is
+    // The same file again is not a second file: the library's copy is
     // returned as it is (200, not 201) so the caller can say so.
-    if let Some(existing) = state.media.duplicate_of(&bytes).await? {
+    if let Some(existing) = state.media.duplicate_of_upload(&file_name, &bytes).await? {
         return Ok((StatusCode::OK, Json(MediaResponse::from(existing))));
     }
     if let Some(cap) = storage_cap_bytes(&state).await {

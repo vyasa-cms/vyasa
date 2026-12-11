@@ -199,32 +199,28 @@ async fn run_inner(
     let system = vyasa_ai::theme_studio::system_prompt(&vocabulary);
     let task = vyasa_ai::theme_studio::user_prompt(&current, &input);
     let registry = crate::plugin_sections::registry_with_plugins(state).await;
-    let mut toolbox = vyasa_ai::theme_studio::StudioToolbox::new(
-        &current,
-        registry,
-        live_menu_drafts(state).await?,
-        Some(crate::agent_eyes::LiveStudioEyes {
-            state: state.clone(),
-            base_theme_id: draft.base_theme_id,
-        }),
-    )
-    .allow_script(vyasa_ai::theme_studio::request_allows_script(&message));
+    let menus = live_menu_drafts(state).await?;
     let (harness, sarathi) = pick_harness(state, kind).await;
-    let outcome = vyasa_ai::harness::run(
+    let rung = Rung {
+        state,
+        current: &current,
+        registry: &registry,
+        menus: &menus,
+        base_theme_id: draft.base_theme_id,
+        message: &message,
         harness,
+        sink: &sink,
+        system: &system,
+        task: &task,
+        attachments: &attachments,
+    };
+    let (outcome, toolbox) = Box::pin(run_ladder(
+        &rung,
+        kind,
+        draft_id,
         &provider,
         sarathi.as_ref(),
-        &sink,
-        &vyasa_ai::agent::AgentSpec {
-            purpose: "theme-studio",
-            model: provider.primary_model(),
-            system: &system,
-            task: &task,
-            max_steps: 12,
-            attachments,
-        },
-        &mut toolbox,
-    )
+    ))
     .await?;
 
     // The result is offered, not written: the sandbox's end state waits
@@ -253,13 +249,99 @@ async fn run_inner(
     Ok(())
 }
 
+/// What every rung of a run shares: the draft it starts from and the
+/// request. Each rung gets a fresh sandbox.
+struct Rung<'a> {
+    state: &'a AppState,
+    current: &'a DraftState,
+    registry: &'a vyasa_themes::DynBlockRegistry,
+    menus: &'a [vyasa_core::menu::MenuDraft],
+    base_theme_id: Option<i64>,
+    message: &'a str,
+    harness: vyasa_ai::harness::Harness,
+    sink: &'a ai_registry::Sink,
+    system: &'a str,
+    task: &'a str,
+    attachments: &'a [Attachment],
+}
+
+type StudioBox = vyasa_ai::theme_studio::StudioToolbox<crate::agent_eyes::LiveStudioEyes>;
+
+impl Rung<'_> {
+    /// One run on `provider` (and `sarathi`, for a Sarathi run) from the
+    /// unchanged draft: the agent works a sandbox copy, edits, looks at the
+    /// rendered page and repairs what the look shows. Nothing persists until
+    /// a person accepts.
+    async fn run(
+        &self,
+        provider: &vyasa_ai::FailoverProvider,
+        sarathi: Option<&vyasa_ai::harness::SarathiModel>,
+    ) -> (Result<vyasa_ai::agent::AgentOutcome, AppError>, StudioBox) {
+        let mut toolbox = vyasa_ai::theme_studio::StudioToolbox::new(
+            self.current,
+            self.registry.clone(),
+            self.menus.to_vec(),
+            Some(crate::agent_eyes::LiveStudioEyes {
+                state: self.state.clone(),
+                base_theme_id: self.base_theme_id,
+            }),
+        )
+        .allow_script(vyasa_ai::theme_studio::request_allows_script(self.message));
+        let outcome = vyasa_ai::harness::run(
+            self.harness,
+            provider,
+            sarathi,
+            self.sink,
+            &vyasa_ai::agent::AgentSpec {
+                purpose: "theme-studio",
+                model: provider.primary_model(),
+                system: self.system,
+                task: self.task,
+                max_steps: 12,
+                attachments: self.attachments.to_vec(),
+            },
+            &mut toolbox,
+        )
+        .await;
+        (outcome, toolbox)
+    }
+}
+
+/// The ladder ([`vyasa_ai::ladder`]): a first run on the registry's
+/// cheaper model, and the run on the default model only when that one's
+/// result does not stand (or when there is no cheaper model).
+async fn run_ladder(
+    rung: &Rung<'_>,
+    kind: ModelKind,
+    draft_id: i64,
+    provider: &vyasa_ai::FailoverProvider,
+    sarathi: Option<&vyasa_ai::harness::SarathiModel>,
+) -> Result<(vyasa_ai::agent::AgentOutcome, StudioBox), AppError> {
+    if let Some((cheap, row)) = ai_registry::cheap_rung(rung.state, kind).await {
+        let cheap_sarathi = (rung.harness == vyasa_ai::harness::Harness::Sarathi)
+            .then(|| vyasa_ai::harness::SarathiModel::from_resolved(&row));
+        let (outcome, toolbox) = Box::pin(rung.run(&cheap, cheap_sarathi.as_ref())).await;
+        let edited = !toolbox.changes.is_empty() || !toolbox.changed_menus.is_empty();
+        if !vyasa_ai::ladder::escalates(
+            outcome.as_ref().ok(),
+            edited,
+            toolbox.site_check().is_err(),
+            toolbox.no_change.as_ref(),
+        ) {
+            return Ok((outcome?, toolbox));
+        }
+        if let Err(e) = &outcome {
+            tracing::warn!(draft_id, error = %e, "the cheap rung failed; the default model runs");
+        }
+    }
+    let (outcome, toolbox) = Box::pin(rung.run(provider, sarathi)).await;
+    Ok((outcome?, toolbox))
+}
+
 /// The sandbox's end state as a proposal, or `None` when the run changed
 /// nothing. Staged navigation rides along — only the menus the agent
 /// touched, applied through `MenuService` when the person accepts.
-fn build_proposal(
-    toolbox: &vyasa_ai::theme_studio::StudioToolbox<crate::agent_eyes::LiveStudioEyes>,
-    steps: &[vyasa_ai::agent::AgentStep],
-) -> Option<Value> {
+fn build_proposal(toolbox: &StudioBox, steps: &[vyasa_ai::agent::AgentStep]) -> Option<Value> {
     (!toolbox.changes.is_empty()).then(|| {
         let mut p = serde_json::json!({
             "tokens": toolbox.sandbox.tokens_json(),

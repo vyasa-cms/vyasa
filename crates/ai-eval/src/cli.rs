@@ -10,10 +10,9 @@ use sarathi_eval::measure::{CostTolerance, Judging};
 use sarathi_eval::pass::{Pass, PassKind, Summary};
 use sarathi_eval::runner::{Acceptance, Harness as EvalHarness, HarnessError, HarnessOutput};
 use sarathi_eval::structural::Structural;
-use vyasa_ai::harness::Harness;
 use vyasa_core::ai_models::ProviderId;
 
-use crate::harness::{arm_label, check_briefs, Arm, Target};
+use crate::harness::{check_briefs, Arm, Target, HARNESSES};
 
 /// How to call the program.
 pub const USAGE: &str = "\
@@ -22,14 +21,20 @@ usage: ai-eval <smoke | tune ROUND | measure> --config FILE --briefs FILE
   --root DIR                 the pass records and reports; every record there counts towards the caps
   --artifacts DIR            each run's proposal and steps, outside --root
   --slot NAME                tune: the slot (default strong)
-  --cost-tolerance T         measure, required: old-spread, or a fraction such as 0.05
+  --smoke-briefs ID,ID       smoke: the briefs to run (default plain-02,adv-03); for a set
+                             that does not hold those ids
+  --cost-tolerance T         measure, required: old-spread, a fraction such as 0.05, or none
+                             (no old/new kill line: a row judged from report.json)
   --deviations N             measure: deviations from the plan, recorded in the report
+  --compare OLD,NEW          measure: the two harnesses the kill line compares (default old,new;
+                             harnesses: old, new, new-cache, new-cache-met,
+                             new-cache-met-ph, new-cache-met-ph-chk, new-cache-met-ph-vg)
   --base-url PROVIDER=URL    anthropic, openai or gemini somewhere else
   --live                     call the providers. Without it nothing is called: the plan is printed
 Keys: VYASA_AI_ANTHROPIC_KEY, VYASA_AI_OPENAI_KEY, VYASA_AI_GEMINI_KEY, or the same name with _FILE
 holding the path of a file with the key.";
 
-/// The two briefs of the smoke run.
+/// The two briefs of the smoke run, unless `--smoke-briefs` names others.
 const SMOKE_BRIEFS: &[&str] = &["plain-02", "adv-03"];
 /// The slot the kill line is decided on, and the default tuning slot.
 const STRONG: &str = "strong";
@@ -37,8 +42,11 @@ const STRONG: &str = "strong";
 /// Which pass to make.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Command {
-    /// The small run that prices the measurement.
-    Smoke,
+    /// The small run that prices the measurement, on these briefs.
+    Smoke {
+        /// The brief ids.
+        briefs: Vec<String>,
+    },
     /// A tuning round.
     Tune {
         /// From 1.
@@ -48,6 +56,10 @@ pub enum Command {
     Measure {
         /// The cost side of the kill line.
         cost: Cost,
+        /// The baseline harness the kill line judges against.
+        old: &'static str,
+        /// The harness it judges.
+        new: &'static str,
     },
 }
 
@@ -58,6 +70,9 @@ pub enum Cost {
     OldSpread,
     /// A fixed fraction.
     Fraction(f64),
+    /// No old/new kill line: a measurement whose rule compares arms of one
+    /// harness (a ladder against the strong slot), applied to `report.json`.
+    Unjudged,
 }
 
 /// A parsed command line.
@@ -85,12 +100,48 @@ pub struct Options {
     pub base_urls: BTreeMap<String, String>,
 }
 
+/// The smoke run's briefs: the named ids, or [`SMOKE_BRIEFS`].
+fn smoke_briefs(text: Option<String>) -> Result<Vec<String>, String> {
+    let Some(text) = text else {
+        return Ok(SMOKE_BRIEFS.iter().map(|id| (*id).to_owned()).collect());
+    };
+    let ids: Vec<String> = text.split(',').map(|id| id.trim().to_owned()).collect();
+    if ids.iter().any(String::is_empty) {
+        return Err("--smoke-briefs takes ID,ID".into());
+    }
+    Ok(ids)
+}
+
+/// The two harnesses a measurement compares, `old,new` unless named.
+fn compare(text: Option<String>) -> Result<(&'static str, &'static str), String> {
+    let Some(text) = text else {
+        return Ok(("old", "new"));
+    };
+    let name = |n: &str| {
+        HARNESSES
+            .iter()
+            .map(|(name, ..)| *name)
+            .find(|name| *name == n)
+            .ok_or_else(|| format!("unknown harness `{n}` in --compare"))
+    };
+    let (old, new) = text.split_once(',').ok_or("--compare takes OLD,NEW")?;
+    let (old, new) = (name(old.trim())?, name(new.trim())?);
+    if old == new {
+        return Err(format!("--compare names `{old}` twice"));
+    }
+    Ok((old, new))
+}
+
 /// The measurement's cost tolerance: it has no default.
 fn cost_tolerance(text: Option<String>) -> Result<Cost, String> {
-    let text = text
-        .ok_or("measure needs --cost-tolerance (old-spread or a fraction), fixed before the run")?;
+    let text = text.ok_or(
+        "measure needs --cost-tolerance (old-spread, a fraction or none), fixed before the run",
+    )?;
     if text == "old-spread" {
         return Ok(Cost::OldSpread);
+    }
+    if text == "none" {
+        return Ok(Cost::Unjudged);
     }
     text.parse::<f64>()
         .ok()
@@ -160,8 +211,10 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
             "--date",
             "--artifacts",
             "--slot",
+            "--smoke-briefs",
             "--cost-tolerance",
             "--deviations",
+            "--compare",
             "--base-url",
         ];
         if !known.contains(&flag.as_str()) {
@@ -188,11 +241,15 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
     let date = need("--date")?;
     let artifacts = PathBuf::from(need("--artifacts")?);
     let command = match (name.as_str(), round) {
-        ("smoke", _) => Command::Smoke,
-        ("tune", Some(round)) => Command::Tune { round },
-        ("measure", _) => Command::Measure {
-            cost: cost_tolerance(take("--cost-tolerance"))?,
+        ("smoke", _) => Command::Smoke {
+            briefs: smoke_briefs(take("--smoke-briefs"))?,
         },
+        ("tune", Some(round)) => Command::Tune { round },
+        ("measure", _) => {
+            let cost = cost_tolerance(take("--cost-tolerance"))?;
+            let (old, new) = compare(take("--compare"))?;
+            Command::Measure { cost, old, new }
+        }
         (other, _) => return Err(format!("unknown command `{other}`")),
     };
     let slot = take("--slot");
@@ -234,7 +291,7 @@ impl Acceptance for Explained {
     }
 
     fn accepts(&self, brief: &Brief, out: &HarnessOutput) -> bool {
-        match self.0.check(out) {
+        match self.0.check(brief, out) {
             Ok(()) => true,
             Err(why) => {
                 eprintln!("refused: brief {}: {why}", brief.id);
@@ -317,15 +374,15 @@ fn build_arms(
     pass: &str,
     env: &dyn Fn(&str) -> Option<String>,
 ) -> Result<Vec<(String, Arm)>, String> {
-    let mut arms = Vec::new();
-    for slot in &summary.slots {
+    let target_of = |name: &str| -> Result<(Target, Option<String>), String> {
         let Some(SlotConfig {
             native_tools,
             model,
+            escalate_to,
             ..
-        }) = config.slot(&slot.slot)
+        }) = config.slot(name)
         else {
-            return Err(format!("slot `{}` is not configured", slot.slot));
+            return Err(format!("slot `{name}` is not configured"));
         };
         let provider = provider_of(model)?;
         let target = Target {
@@ -339,18 +396,50 @@ fn build_arms(
             api_key: key_of(provider, env)?,
             native_tools: *native_tools,
         };
+        Ok((target, escalate_to.clone()))
+    };
+    let mut arms = Vec::new();
+    for slot in &summary.slots {
+        let (target, escalate_to) = target_of(&slot.slot)?;
+        // A ladder slot's strong rung: the slot it names (the configuration
+        // refuses a chain), saved apart from the cheap rung.
+        let strong = escalate_to
+            .map(|to| target_of(&to).map(|(t, _)| (to, t)))
+            .transpose()?;
         for name in &config.harnesses {
-            let harness = [Harness::Vyasa, Harness::Sarathi]
-                .into_iter()
-                .find(|h| arm_label(*h) == name)
-                .ok_or_else(|| format!("unknown harness `{name}`: `old` or `new`"))?;
+            let (_, harness, prompt_cache, already_met, placeholders, self_check, vague) =
+                *HARNESSES.iter().find(|(n, ..)| n == name).ok_or_else(|| {
+                    format!(
+                        "unknown harness `{name}`: `old`, `new`, `new-cache`, `new-cache-met`, `new-cache-met-ph`, `new-cache-met-ph-chk` or `new-cache-met-ph-vg`"
+                    )
+                })?;
+            let then = strong.as_ref().map(|(to, t)| {
+                Box::new(Arm {
+                    harness,
+                    prompt_cache,
+                    already_met,
+                    placeholders,
+                    self_check,
+                    vague,
+                    target: t.clone(),
+                    slot: format!("{}-{to}", slot.slot),
+                    artifacts: options.artifacts.join(pass),
+                    then: None,
+                })
+            });
             arms.push((
                 name.clone(),
                 Arm {
                     harness,
+                    prompt_cache,
+                    already_met,
+                    placeholders,
+                    self_check,
+                    vague,
                     target: target.clone(),
                     slot: slot.slot.clone(),
                     artifacts: options.artifacts.join(pass),
+                    then,
                 },
             ));
         }
@@ -372,10 +461,14 @@ pub fn execute(
     let config = RunConfig::from_json(&read(&options.config)?).map_err(|e| e.to_string())?;
     let briefs = parse_brief_set(&read(&options.briefs)?).map_err(|e| e.to_string())?;
     check_briefs(&briefs)?;
+    let smoke: Vec<&str>;
     let (kind, pass_name) = match &options.command {
-        Command::Smoke => (
+        Command::Smoke { briefs } => (
             PassKind::Smoke {
-                briefs: SMOKE_BRIEFS,
+                briefs: {
+                    smoke = briefs.iter().map(String::as_str).collect();
+                    &smoke
+                },
             },
             "smoke".to_owned(),
         ),
@@ -386,17 +479,19 @@ pub fn execute(
             },
             format!("tune-{round}"),
         ),
-        Command::Measure { cost } => (
+        Command::Measure { cost, old, new } => (
             PassKind::Measure {
-                judging: Judging {
-                    old: arm_label(Harness::Vyasa),
-                    new: arm_label(Harness::Sarathi),
+                judging: match cost {
+                    Cost::Unjudged => None,
+                    Cost::OldSpread => Some(CostTolerance::OldSpread),
+                    Cost::Fraction(f) => Some(CostTolerance::Fraction(*f)),
+                }
+                .map(|cost| Judging {
+                    old,
+                    new,
                     strong_slot: STRONG,
-                    cost: match cost {
-                        Cost::OldSpread => CostTolerance::OldSpread,
-                        Cost::Fraction(f) => CostTolerance::Fraction(*f),
-                    },
-                },
+                    cost,
+                }),
             },
             "measure".to_owned(),
         ),
