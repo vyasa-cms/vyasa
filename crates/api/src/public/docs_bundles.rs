@@ -600,6 +600,8 @@ pub fn warm_on_boot(state: &AppState) {
         // The same for a killed search index build (`.build-*` in the search folder).
         let cache_dir = docs.cache.dir().to_path_buf();
         let search_dir = DocsSearch::root_of(&cache_dir);
+        // No unpack runs beside the sweep: it could remove a folder an unpack has just renamed into place.
+        let held = docs.unpacking.hold_all().await;
         let swept = tokio::task::spawn_blocking(move || {
             vyasa_core::docs_bundles::unpack::sweep_stale(&cache_dir, STALE_UNPACK)
                 + vyasa_core::docs_bundles::unpack::sweep_unproven(
@@ -614,6 +616,7 @@ pub fn warm_on_boot(state: &AppState) {
         })
         .await
         .unwrap_or(0);
+        drop(held);
         if swept > 0 {
             tracing::info!(
                 folders = swept,

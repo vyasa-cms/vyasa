@@ -87,6 +87,9 @@ the boot id (`<bundle_id>.boot`, beside the folder), and a background `syncfs` t
 the marker `<bundle_id>.unpacked`. Within one boot the page cache holds every byte; after a power loss or an OS crash
 (a new boot id) a folder with neither the marker nor this boot's record is not served, and the boot sweep removes it,
 so it is unpacked again from storage. Without a boot id (other systems) every file is synced before the rename.
+The sweep touches only what an unpack makes (folders named by a bundle id and their `.unpacked` / `.boot` files) and
+runs before any unpack starts, but `docs_cache_dir` is the docs cache's own folder: do not point it at a folder that
+holds anything else. `vyasa docs activate --archive` returns only once the unpacked folder is on disk and marked.
 
 Until the import job lands, a bundle is put live from its archive with
 

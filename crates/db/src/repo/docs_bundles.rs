@@ -1,4 +1,4 @@
-//! Docs bundles and the channels that serve them (migration `0057_docs_bundles`).
+//! Docs bundles and the channels that serve them (migration `0059_docs_bundles`).
 //!
 //! A bundle is one prebuilt `vyasa-docs-bundle/2` archive, named by its
 //! `bundle_id`. A channel is one served version of a product

@@ -167,7 +167,10 @@ fn unpack_at(
         }
     }
     // A marker left without its folder (a folder removed by hand) must not vouch for this one.
-    remove_if_present(&marker_path(cache, &id))?;
+    if let Err(e) = remove_if_present(&marker_path(cache, &id)) {
+        let _ = std::fs::remove_dir_all(&tmp);
+        return Err(e);
+    }
     if let Some(boot) = boot {
         let record = boot_record_path(cache, &id);
         if let Err(e) = std::fs::write(&record, boot) {
@@ -250,8 +253,20 @@ fn make_durable_in_background(cache: PathBuf, id: String) {
     }
 }
 
-/// Writes `cache/<id>` back to the disk, then its marker; the boot record is removed last.
-fn make_durable(cache: &Path, id: &str) -> Result<(), AppError> {
+/// Whether `id` is a bundle id (64 lower-case hex digits): the only names an unpack gives a folder in the cache.
+pub(crate) fn is_bundle_id(id: &str) -> bool {
+    id.len() == 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Writes `cache/<id>` back to the disk, then its marker; the boot record is removed last. [`unpack`] does this on
+/// a thread of its own; a process that exits right after an unpack (the activation command) calls it to wait.
+///
+/// # Errors
+/// An internal error when the folder cannot be synced or the marker written.
+pub fn make_durable(cache: &Path, id: &str) -> Result<(), AppError> {
     let dir = cache.join(id);
     sync_tree(&dir)?;
     mark_durable(cache, id)?;
@@ -284,8 +299,10 @@ fn sync_tree(dir: &Path) -> Result<(), AppError> {
 
 /// Removes every bundle folder in `cache` that [`is_proven`] does not vouch for under `boot` (unpacked in another
 /// boot and never marked: after a crash its files may be short), with its boot record, and the markers and boot
-/// records whose folder is gone. A folder unpacked in this boot and not marked yet is synced and marked now.
-/// Returns how many folders it removed; anything it cannot read or remove is skipped.
+/// records whose folder is gone. A folder unpacked in this boot and not marked yet is synced and marked now,
+/// before it returns. Only names an unpack makes are touched: a folder named by a bundle id ([`is_bundle_id`]) and
+/// `<id>.unpacked` / `<id>.boot` of one; anything else in the folder is left alone. Returns how many folders it
+/// removed; anything it cannot read or remove is skipped.
 #[must_use]
 pub fn sweep_unproven(cache: &Path, boot: Option<&str>) -> usize {
     let Ok(entries) = std::fs::read_dir(cache) else {
@@ -295,16 +312,15 @@ pub fn sweep_unproven(cache: &Path, boot: Option<&str>) -> usize {
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
-        if name.starts_with('.') {
-            continue;
-        }
         let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
         if is_dir {
-            if marker_path(cache, name).is_file() {
+            if !is_bundle_id(name) || marker_path(cache, name).is_file() {
                 continue;
             }
             if is_proven(cache, name, boot) {
-                make_durable_in_background(cache.to_path_buf(), name.to_owned());
+                if let Err(e) = make_durable(cache, name) {
+                    tracing::warn!(bundle = %name, error = %e, "docs bundle: the unpacked folder is not marked durable");
+                }
                 continue;
             }
             if std::fs::remove_dir_all(entry.path()).is_ok() {
@@ -315,7 +331,7 @@ pub fn sweep_unproven(cache: &Path, boot: Option<&str>) -> usize {
             .strip_suffix(".unpacked")
             .or_else(|| name.strip_suffix(".boot"))
         {
-            if !cache.join(id).is_dir() {
+            if is_bundle_id(id) && !cache.join(id).is_dir() {
                 let _ = std::fs::remove_file(entry.path());
             }
         }
@@ -933,51 +949,77 @@ mod tests {
         wait_for_marker(dir.path(), &id);
     }
 
+    /// A bundle-id folder name (64 hex digits) from a short label.
+    fn id_of(n: u8) -> String {
+        format!("{n:02x}").repeat(32)
+    }
+
     #[test]
     fn the_boot_sweep_removes_unproven_folders() {
         let dir = tempfile::tempdir().expect("tempdir");
         let cache = dir.path();
-        for name in [
-            "marked",
-            "other-boot",
-            "this-boot",
-            "no-record",
-            ".unpack-x",
-        ] {
+        let (marked, other_boot, this_boot, no_record, gone) =
+            (id_of(1), id_of(2), id_of(3), id_of(4), id_of(5));
+        for name in [&marked, &other_boot, &this_boot, &no_record] {
             std::fs::create_dir(cache.join(name)).expect("mkdir");
         }
-        std::fs::write(marker_path(cache, "marked"), b"").expect("marker");
-        std::fs::write(boot_record_path(cache, "other-boot"), "boot-a").expect("record");
-        std::fs::write(boot_record_path(cache, "this-boot"), "boot-b").expect("record");
-        std::fs::write(marker_path(cache, "gone"), b"").expect("orphan marker");
-        std::fs::write(boot_record_path(cache, "gone"), "boot-b").expect("orphan record");
+        std::fs::create_dir(cache.join(".unpack-x")).expect("mkdir");
+        std::fs::write(marker_path(cache, &marked), b"").expect("marker");
+        std::fs::write(boot_record_path(cache, &other_boot), "boot-a").expect("record");
+        std::fs::write(boot_record_path(cache, &this_boot), "boot-b").expect("record");
+        std::fs::write(marker_path(cache, &gone), b"").expect("orphan marker");
+        std::fs::write(boot_record_path(cache, &gone), "boot-b").expect("orphan record");
 
         assert_eq!(sweep_unproven(cache, Some("boot-b")), 2);
-        assert!(cache.join("marked").is_dir());
-        assert!(cache.join("this-boot").is_dir());
-        assert!(!cache.join("other-boot").exists());
-        assert!(!boot_record_path(cache, "other-boot").exists());
-        assert!(!cache.join("no-record").exists());
+        assert!(cache.join(&marked).is_dir());
+        assert!(cache.join(&this_boot).is_dir());
+        // Synced and marked before the sweep returns (Linux: one syncfs; elsewhere it needs a manifest).
+        #[cfg(target_os = "linux")]
+        {
+            assert!(marker_path(cache, &this_boot).is_file());
+            assert!(!boot_record_path(cache, &this_boot).exists());
+        }
+        assert!(!cache.join(&other_boot).exists());
+        assert!(!boot_record_path(cache, &other_boot).exists());
+        assert!(!cache.join(&no_record).exists());
         // Not a bundle folder: the stale-unpack sweep's.
         assert!(cache.join(".unpack-x").is_dir());
         // A marker or record whose folder is gone could vouch for a later folder of that id.
-        assert!(!marker_path(cache, "gone").exists());
-        assert!(!boot_record_path(cache, "gone").exists());
+        assert!(!marker_path(cache, &gone).exists());
+        assert!(!boot_record_path(cache, &gone).exists());
         assert_eq!(sweep_unproven(&cache.join("missing"), Some("boot-b")), 0);
+    }
+
+    #[test]
+    fn the_boot_sweep_leaves_what_an_unpack_did_not_make() {
+        for boot in [Some("boot-b"), None] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let cache = dir.path();
+            std::fs::create_dir(cache.join("media")).expect("mkdir");
+            std::fs::create_dir(cache.join(id_of(0xab).to_uppercase())).expect("mkdir");
+            std::fs::write(cache.join("notes.boot"), "boot-a").expect("file");
+            std::fs::write(cache.join("x.unpacked"), b"").expect("file");
+            assert_eq!(sweep_unproven(cache, boot), 0);
+            assert!(cache.join("media").is_dir());
+            assert!(cache.join(id_of(0xab).to_uppercase()).is_dir());
+            assert!(cache.join("notes.boot").is_file());
+            assert!(cache.join("x.unpacked").is_file());
+        }
     }
 
     #[test]
     fn without_a_boot_id_only_marked_folders_survive_the_sweep() {
         let dir = tempfile::tempdir().expect("tempdir");
         let cache = dir.path();
-        for name in ["marked", "recorded"] {
+        let (marked, recorded) = (id_of(1), id_of(2));
+        for name in [&marked, &recorded] {
             std::fs::create_dir(cache.join(name)).expect("mkdir");
         }
-        std::fs::write(marker_path(cache, "marked"), b"").expect("marker");
-        std::fs::write(boot_record_path(cache, "recorded"), "boot-b").expect("record");
+        std::fs::write(marker_path(cache, &marked), b"").expect("marker");
+        std::fs::write(boot_record_path(cache, &recorded), "boot-b").expect("record");
         assert_eq!(sweep_unproven(cache, None), 1);
-        assert!(cache.join("marked").is_dir());
-        assert!(!cache.join("recorded").exists());
+        assert!(cache.join(&marked).is_dir());
+        assert!(!cache.join(&recorded).exists());
     }
 
     #[test]

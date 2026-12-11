@@ -226,6 +226,10 @@ async fn an_archive_is_unpacked_stored_and_activated() {
     .unwrap();
     assert_eq!(done, Activation::Activated);
     assert!(site.cache.is_unpacked(&id));
+    // The command exits once the activation is recorded: the folder is on disk and marked before it returns.
+    let cache_dir = site.cache.dir();
+    assert!(cache_dir.join(format!("{id}.unpacked")).is_file());
+    assert!(!cache_dir.join(format!("{id}.boot")).exists());
     assert_eq!(site.storage.get(&storage_path(&id)).await.unwrap(), bytes);
 
     // Again with the same archive: the object already holds these bytes and is not rewritten (a rewrite truncates

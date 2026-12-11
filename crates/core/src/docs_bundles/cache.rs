@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use vyasa_common::AppError;
 
 use super::manifest::{read_listing, Header};
-use super::unpack::{boot_id, is_proven, read_manifest_file, safe_segments};
+use super::unpack::{boot_id, is_bundle_id, is_proven, read_manifest_file, safe_segments};
 
 /// A page read from a bundle.
 #[derive(Debug, Clone)]
@@ -92,14 +92,6 @@ pub struct Cache {
 
 fn io(what: &Path, e: &std::io::Error) -> AppError {
     AppError::internal_msg(format!("docs cache: {}: {e}", what.display()))
-}
-
-/// Whether `id` is a bundle id (64 lower-case hex digits), so it is safe as a folder name.
-fn is_bundle_id(id: &str) -> bool {
-    id.len() == 64
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 impl Cache {
@@ -355,6 +347,23 @@ mod tests {
         ("redirects.json", r#"{"setup":"guides/install"}"#),
         ("assets/ab12.png", "png"),
     ];
+
+    #[test]
+    fn a_folder_another_boot_left_unmarked_is_not_unpacked() {
+        // Unpacked elsewhere and moved in: a whole folder with no marker, the record of a boot that is not this one.
+        let (src, _c, id) = cache_with(FILES);
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::rename(src.path().join(&id), dir.path().join(&id)).expect("moves");
+        std::fs::write(dir.path().join(format!("{id}.boot")), "boot-a").expect("record");
+        let cache = Cache::new(dir.path());
+        assert!(
+            !cache.is_unpacked(&id),
+            "after a crash an unmarked folder is not served"
+        );
+        // The refusal is not remembered: once marked durable the folder is unpacked.
+        std::fs::write(dir.path().join(format!("{id}.unpacked")), "").expect("marker");
+        assert!(cache.is_unpacked(&id));
+    }
 
     #[test]
     fn finds_pages_and_redirects() {

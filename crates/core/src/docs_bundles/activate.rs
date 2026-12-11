@@ -17,7 +17,7 @@ use vyasa_common::AppError;
 use vyasa_db::repo::{Activation, ChannelSettings, DocsBundlesRepo, NewDocsBundle};
 
 use super::cache::{Cache, Index};
-use super::unpack::{check_archive, unpack, verify_unpacked, MAX_BYTES};
+use super::unpack::{check_archive, make_durable, unpack, verify_unpacked, MAX_BYTES};
 use super::warm::storage_path;
 use crate::media::storage::StorageBackend;
 
@@ -102,7 +102,10 @@ pub async fn activate_archive(
     let dir = cache.dir().to_path_buf();
     let id = req.bundle_id.to_owned();
     let bytes = tokio::task::spawn_blocking(move || {
-        unpack(bytes.as_slice(), &dir, Some(&id)).map(|_| bytes)
+        // This process may exit as soon as the activation is recorded (`vyasa docs activate`): the folder is
+        // made durable and marked before that, not left to the unpack's background thread.
+        unpack(bytes.as_slice(), &dir, Some(&id))?;
+        make_durable(&dir, &id).map(|()| bytes)
     })
     .await
     .map_err(|e| AppError::internal_msg(format!("docs bundle unpack task: {e}")))??;

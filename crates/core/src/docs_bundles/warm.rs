@@ -146,6 +146,18 @@ impl Unpacking {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// Takes every unpack slot, so no unpack of this node runs until the returned permit is dropped (the boot sweep
+    /// holds it: an unpack beside it could have its new folder removed).
+    ///
+    /// # Errors
+    /// An internal error when the gate is closed.
+    pub async fn hold_all(&self) -> Result<OwnedSemaphorePermit, AppError> {
+        Arc::clone(&self.gate)
+            .acquire_many_owned(u32::try_from(PARALLEL).unwrap_or(u32::MAX))
+            .await
+            .map_err(|e| AppError::internal_msg(format!("docs bundle unpack gate: {e}")))
+    }
+
     /// Whether `bundle_id` is being unpacked.
     #[must_use]
     pub fn contains(&self, bundle_id: &str) -> bool {

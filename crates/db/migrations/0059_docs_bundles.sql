@@ -1,4 +1,4 @@
--- 0057_docs_bundles: versioned docs served from prebuilt bundles (docs bundles stage 2a).
+-- 0059_docs_bundles: versioned docs served from prebuilt bundles (docs bundles stage 2a).
 --
 -- `docs_bundles` records each bundle the site holds (a `vyasa-docs-bundle/2` tar.zst, by its
 -- `bundle_id`, the sha256 of its manifest). `docs_channels` is one row per served version of a
