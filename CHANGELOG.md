@@ -56,6 +56,7 @@ follows [semantic versioning](https://semver.org) as described in
 - Changing a bundled file of the active theme (the studio's file routes) relinks every page with the file's new
   version and a new theme stylesheet URL; the stylesheet a page links is always served (a page rendered before the
   change, or kept by an edge cache, gets the current stylesheet under `public, max-age=60`).
+- Rate limiting: requests carrying `Authorization: Bearer vy_...` on `/api/v1/` (outside `/api/v1/plugin/`) and `/api/graphql` get a separate `api-key` bucket (600/min per address) so automation does not exhaust the 60/min `write` bucket; strict path rules (`auth`, `form`), non-API routes, `Access::Public` REST endpoints, and `/api/graphql` requests whose key does not resolve keep their ordinary per-address limits.
 
 ### Fixed
 - Docs: the sidebar tree of a hierarchical type reads navigation rows only, and requests that miss the tree cache together wait for one build. A 1,300-page docs site held about 60 MiB per build and rebuilt once per concurrent request after the cache expired; in a 300-URL crawl at concurrency 8 resident memory drops from 758 MiB to about 375 MiB. A tree built while it is invalidated is not cached, and the trees are dropped before any page is purged.
