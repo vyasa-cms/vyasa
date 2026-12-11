@@ -1,4 +1,4 @@
-//! Docs bundles and the channels that serve them (migration `0057_docs_bundles`).
+//! Docs bundles and the channels that serve them (migration `0059_docs_bundles`).
 //!
 //! A bundle is one prebuilt `vyasa-docs-bundle/2` archive, named by its
 //! `bundle_id`. A channel is one served version of a product
@@ -81,6 +81,15 @@ pub enum Activation {
     Activated,
     /// The channel already served it; nothing changed.
     Unchanged,
+    /// The channel already served it; these of its settings changed.
+    Updated {
+        /// Its switcher label.
+        label: bool,
+        /// Its switcher position.
+        position: bool,
+        /// It became the product's latest.
+        latest: bool,
+    },
 }
 
 /// Which bundle states [`DocsBundlesRepo::activate`] accepts.
@@ -164,23 +173,12 @@ impl DocsBundlesRepo {
     /// # Errors
     /// [`AppError::Db`] on failure (including a value the table's checks refuse).
     pub async fn insert_bundle(&self, b: &NewDocsBundle<'_>) -> Result<(), AppError> {
-        sqlx::query(
-            "INSERT INTO docs_bundles
-                 (bundle_id, product, version, source_commit, page_count, bytes, state)
-             VALUES ($1, $2, $3, $4, $5, $6, $7)
-             ON CONFLICT (bundle_id) DO NOTHING",
-        )
-        .bind(b.bundle_id)
-        .bind(b.product)
-        .bind(b.version)
-        .bind(b.source_commit)
-        .bind(b.page_count)
-        .bind(b.bytes)
-        .bind(b.state)
-        .execute(&self.pool)
-        .await
-        .map_err(|e| AppError::db(format!("docs bundle insert failed: {e}")))?;
-        Ok(())
+        let mut conn = self
+            .pool
+            .acquire()
+            .await
+            .map_err(|e| AppError::db(format!("docs bundle insert failed: {e}")))?;
+        insert_bundle_in(&mut conn, b).await
     }
 
     /// One bundle by id.
@@ -240,32 +238,7 @@ impl DocsBundlesRepo {
             .begin()
             .await
             .map_err(|e| AppError::db(format!("docs channel write failed: {e}")))?;
-        if latest {
-            sqlx::query(
-                "UPDATE docs_channels SET latest = FALSE
-                 WHERE product = $1 AND slug <> $2 AND latest",
-            )
-            .bind(product)
-            .bind(slug)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| AppError::db(format!("docs channel write failed: {e}")))?;
-        }
-        sqlx::query(
-            "INSERT INTO docs_channels (product, slug, label, position, latest)
-             VALUES ($1, $2, $3, $4, $5)
-             ON CONFLICT (product, slug) DO UPDATE
-                 SET label = EXCLUDED.label, position = EXCLUDED.position,
-                     latest = EXCLUDED.latest",
-        )
-        .bind(product)
-        .bind(slug)
-        .bind(label)
-        .bind(position)
-        .bind(latest)
-        .execute(&mut *tx)
-        .await
-        .map_err(|e| AppError::db(format!("docs channel write failed: {e}")))?;
+        upsert_channel_in(&mut tx, product, slug, label, position, latest).await?;
         tx.commit()
             .await
             .map_err(|e| AppError::db(format!("docs channel write failed: {e}")))
@@ -310,9 +283,33 @@ impl DocsBundlesRepo {
         bundle_id: &str,
         gate: ActivationGate,
     ) -> Result<Activation, AppError> {
-        let map = |e: sqlx::Error| AppError::db(format!("docs activation failed: {e}"));
-        let mut tx = self.pool.begin().await.map_err(map)?;
-        let channel: Option<DocsChannelRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        let mut tx = self.pool.begin().await.map_err(activation_error)?;
+        let done = activate_in(&mut tx, product, slug, bundle_id, gate).await?;
+        tx.commit().await.map_err(activation_error)?;
+        Ok(done)
+    }
+
+    /// Records `bundle`, creates or updates its channel and activates the
+    /// bundle on it, all in one transaction: when any step fails nothing is
+    /// written (no new channel, no moved latest mark, no counter bump).
+    ///
+    /// A frozen channel that does not already serve the bundle is refused
+    /// under its row lock, before its label or latest mark changes.
+    ///
+    /// # Errors
+    /// The errors of [`Self::activate`], and [`AppError::Db`] for a value
+    /// the tables refuse.
+    pub async fn record_and_activate(
+        &self,
+        bundle: &NewDocsBundle<'_>,
+        slug: &str,
+        settings: &ChannelSettings<'_>,
+        gate: ActivationGate,
+    ) -> Result<Activation, AppError> {
+        let product = bundle.product;
+        let mut tx = self.pool.begin().await.map_err(activation_error)?;
+        insert_bundle_in(&mut tx, bundle).await?;
+        let existing: Option<DocsChannelRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT {CHANNEL_COLUMNS} FROM docs_channels
              WHERE product = $1 AND slug = $2 FOR UPDATE"
         )))
@@ -320,64 +317,48 @@ impl DocsBundlesRepo {
         .bind(slug)
         .fetch_optional(&mut *tx)
         .await
-        .map_err(map)?;
-        let channel = channel
-            .ok_or_else(|| AppError::not_found("docs channel", format!("{product}/{slug}")))?;
-        let bundle: Option<(String, String)> = sqlx::query_as(
-            "SELECT product, state FROM docs_bundles WHERE bundle_id = $1 FOR UPDATE",
-        )
-        .bind(bundle_id)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(map)?;
-        let (bundle_product, state) =
-            bundle.ok_or_else(|| AppError::not_found("docs bundle", bundle_id))?;
-        if bundle_product != product {
-            return Err(AppError::validation(format!(
-                "bundle {bundle_id} is for product {bundle_product}, not {product}"
-            )));
+        .map_err(activation_error)?;
+        if let Some(c) = &existing {
+            if c.frozen && c.active_bundle.as_deref() != Some(bundle.bundle_id) {
+                return Err(AppError::conflict(format!(
+                    "docs channel {product}/{slug} is frozen"
+                )));
+            }
         }
-        if matches!(state.as_str(), "refused" | "failed") {
-            return Err(AppError::validation(format!(
-                "bundle {bundle_id} is {state} and cannot be served"
-            )));
+        let asked = settings.label.is_some() || settings.position.is_some() || settings.latest;
+        let upsert = match &existing {
+            None => Some((
+                settings.label.unwrap_or(settings.new_label),
+                settings.position.unwrap_or(0),
+                settings.latest,
+            )),
+            Some(c) if asked => Some((
+                settings.label.unwrap_or(&c.label),
+                settings.position.unwrap_or(c.position),
+                settings.latest || c.latest,
+            )),
+            Some(_) => None,
+        };
+        if let Some((label, position, latest)) = upsert {
+            upsert_channel_in(&mut tx, product, slug, label, position, latest).await?;
         }
-        if gate == ActivationGate::Force && state == "uploaded" {
-            return Err(AppError::validation(format!(
-                "bundle {bundle_id} is uploaded; its HTML has not passed the sanitizer"
-            )));
+        let done = activate_in(&mut tx, product, slug, bundle.bundle_id, gate).await?;
+        tx.commit().await.map_err(activation_error)?;
+        // Already served: say which settings changed, if any.
+        if let (Activation::Unchanged, Some(c), Some((label, position, latest))) =
+            (done, &existing, upsert)
+        {
+            let (label, position, latest) =
+                (label != c.label, position != c.position, latest != c.latest);
+            if label || position || latest {
+                return Ok(Activation::Updated {
+                    label,
+                    position,
+                    latest,
+                });
+            }
         }
-        if gate == ActivationGate::Checked && !matches!(state.as_str(), "checked" | "active") {
-            return Err(AppError::validation(format!(
-                "bundle {bundle_id} is {state}; it must pass the check before it is served"
-            )));
-        }
-        if channel.active_bundle.as_deref() == Some(bundle_id) {
-            return Ok(Activation::Unchanged);
-        }
-        if channel.frozen {
-            return Err(AppError::conflict(format!(
-                "docs channel {product}/{slug} is frozen"
-            )));
-        }
-        sqlx::query(
-            "UPDATE docs_channels
-                 SET previous_bundle = active_bundle, active_bundle = $3
-             WHERE product = $1 AND slug = $2",
-        )
-        .bind(product)
-        .bind(slug)
-        .bind(bundle_id)
-        .execute(&mut *tx)
-        .await
-        .map_err(map)?;
-        sqlx::query("UPDATE docs_bundles SET state = 'active' WHERE bundle_id = $1")
-            .bind(bundle_id)
-            .execute(&mut *tx)
-            .await
-            .map_err(map)?;
-        tx.commit().await.map_err(map)?;
-        Ok(Activation::Activated)
+        Ok(done)
     }
 
     /// Switches a channel back to its `previous_bundle`, swapping the two, and
@@ -450,4 +431,159 @@ impl DocsBundlesRepo {
         tx.commit().await.map_err(map)?;
         Ok(Some(previous))
     }
+}
+
+/// How [`DocsBundlesRepo::record_and_activate`] sets up the channel.
+#[derive(Debug, Clone, Copy)]
+pub struct ChannelSettings<'a> {
+    /// The switcher label; kept (or `new_label` for a new channel) when none.
+    pub label: Option<&'a str>,
+    /// The label of a new channel when `label` is none.
+    pub new_label: &'a str,
+    /// The switcher position; kept (or 0 for a new channel) when none.
+    pub position: Option<i32>,
+    /// Mark the channel as the product's latest; an existing mark is kept.
+    pub latest: bool,
+}
+
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "used as `map_err(activation_error)`"
+)]
+fn activation_error(e: sqlx::Error) -> AppError {
+    AppError::db(format!("docs activation failed: {e}"))
+}
+
+async fn insert_bundle_in(
+    conn: &mut sqlx::PgConnection,
+    b: &NewDocsBundle<'_>,
+) -> Result<(), AppError> {
+    sqlx::query(
+        "INSERT INTO docs_bundles
+             (bundle_id, product, version, source_commit, page_count, bytes, state)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)
+         ON CONFLICT (bundle_id) DO NOTHING",
+    )
+    .bind(b.bundle_id)
+    .bind(b.product)
+    .bind(b.version)
+    .bind(b.source_commit)
+    .bind(b.page_count)
+    .bind(b.bytes)
+    .bind(b.state)
+    .execute(&mut *conn)
+    .await
+    .map_err(|e| AppError::db(format!("docs bundle insert failed: {e}")))?;
+    Ok(())
+}
+
+async fn upsert_channel_in(
+    conn: &mut sqlx::PgConnection,
+    product: &str,
+    slug: &str,
+    label: &str,
+    position: i32,
+    latest: bool,
+) -> Result<(), AppError> {
+    let map = |e: sqlx::Error| AppError::db(format!("docs channel write failed: {e}"));
+    if latest {
+        sqlx::query(
+            "UPDATE docs_channels SET latest = FALSE
+             WHERE product = $1 AND slug <> $2 AND latest",
+        )
+        .bind(product)
+        .bind(slug)
+        .execute(&mut *conn)
+        .await
+        .map_err(map)?;
+    }
+    sqlx::query(
+        "INSERT INTO docs_channels (product, slug, label, position, latest)
+         VALUES ($1, $2, $3, $4, $5)
+         ON CONFLICT (product, slug) DO UPDATE
+             SET label = EXCLUDED.label, position = EXCLUDED.position,
+                 latest = EXCLUDED.latest",
+    )
+    .bind(product)
+    .bind(slug)
+    .bind(label)
+    .bind(position)
+    .bind(latest)
+    .execute(&mut *conn)
+    .await
+    .map_err(map)?;
+    Ok(())
+}
+
+async fn activate_in(
+    conn: &mut sqlx::PgConnection,
+    product: &str,
+    slug: &str,
+    bundle_id: &str,
+    gate: ActivationGate,
+) -> Result<Activation, AppError> {
+    let channel: Option<DocsChannelRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {CHANNEL_COLUMNS} FROM docs_channels
+         WHERE product = $1 AND slug = $2 FOR UPDATE"
+    )))
+    .bind(product)
+    .bind(slug)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(activation_error)?;
+    let channel =
+        channel.ok_or_else(|| AppError::not_found("docs channel", format!("{product}/{slug}")))?;
+    let bundle: Option<(String, String)> =
+        sqlx::query_as("SELECT product, state FROM docs_bundles WHERE bundle_id = $1 FOR UPDATE")
+            .bind(bundle_id)
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(activation_error)?;
+    let (bundle_product, state) =
+        bundle.ok_or_else(|| AppError::not_found("docs bundle", bundle_id))?;
+    if bundle_product != product {
+        return Err(AppError::validation(format!(
+            "bundle {bundle_id} is for product {bundle_product}, not {product}"
+        )));
+    }
+    if matches!(state.as_str(), "refused" | "failed") {
+        return Err(AppError::validation(format!(
+            "bundle {bundle_id} is {state} and cannot be served"
+        )));
+    }
+    if gate == ActivationGate::Force && state == "uploaded" {
+        return Err(AppError::validation(format!(
+            "bundle {bundle_id} is uploaded; its HTML has not passed the sanitizer"
+        )));
+    }
+    if gate == ActivationGate::Checked && !matches!(state.as_str(), "checked" | "active") {
+        return Err(AppError::validation(format!(
+            "bundle {bundle_id} is {state}; it must pass the check before it is served"
+        )));
+    }
+    if channel.active_bundle.as_deref() == Some(bundle_id) {
+        return Ok(Activation::Unchanged);
+    }
+    if channel.frozen {
+        return Err(AppError::conflict(format!(
+            "docs channel {product}/{slug} is frozen"
+        )));
+    }
+    sqlx::query(
+        "UPDATE docs_channels
+             SET previous_bundle = active_bundle, active_bundle = $3
+         WHERE product = $1 AND slug = $2",
+    )
+    .bind(product)
+    .bind(slug)
+    .bind(bundle_id)
+    .execute(&mut *conn)
+    .await
+    .map_err(activation_error)?;
+    sqlx::query("UPDATE docs_bundles SET state = 'active' WHERE bundle_id = $1")
+        .bind(bundle_id)
+        .execute(&mut *conn)
+        .await
+        .map_err(activation_error)?;
+    Ok(Activation::Activated)
 }

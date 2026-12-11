@@ -9,7 +9,7 @@
 mod product;
 pub mod queries;
 mod resolvers;
-pub use resolvers::card_html_for_test;
+pub use resolvers::{card_html_for_test, first_card_html_for_test};
 pub mod sections;
 
 pub use queries::{

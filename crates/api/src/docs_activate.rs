@@ -87,6 +87,7 @@ pub async fn activate(
     let activation = activate_unpacked(
         &docs.repo,
         &docs.cache,
+        storage,
         &req,
         ActivationGate::Checked,
         &vyasa_themes::sanitize_docs_html,

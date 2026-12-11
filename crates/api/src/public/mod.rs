@@ -30,6 +30,7 @@ pub fn router(state: &AppState) -> Router<AppState> {
     let router = if state.docs_bundles.is_some() {
         router
             .route("/docs/{product}", get(docs_bundles::product_root))
+            .route("/docs/{product}/", get(docs_bundles::product_root_slash))
             .route("/docs/{product}/{slug}", get(docs_bundles::version_root))
             .route(
                 "/docs/{product}/{slug}/",
@@ -71,6 +72,14 @@ pub fn router(state: &AppState) -> Router<AppState> {
         .route("/search", get(routes::search))
         .route("/comment", post(comment_form::submit))
         .route("/form", post(form_submit::submit))
+        .route(
+            "/form/confirm",
+            get(form_submit::form_confirm_page).post(form_submit::form_confirm),
+        )
+        .route(
+            "/form/delete",
+            get(form_submit::form_delete_page).post(form_submit::form_delete),
+        )
         .route("/newsletter/confirm", get(form_submit::confirm))
         .route("/newsletter/unsubscribe", get(form_submit::unsubscribe))
         .route("/preview/{post_id}", get(routes::preview))

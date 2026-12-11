@@ -59,6 +59,7 @@ mod official;
 mod patterns;
 mod permalinks;
 mod plugin_blocks;
+mod plugin_css;
 mod plugin_fetch;
 mod plugin_hooks;
 mod plugin_sections;
@@ -309,10 +310,12 @@ enum ImportCommand {
     },
     /// WordPress database import.
     Wp {
-        /// Source WP database URL (postgres://… schema via pgloader).
+        /// A read-only Postgres copy of the WordPress database (loaded with
+        /// pgloader, table prefix `wp_`): postgres://… Not the MySQL server.
         #[arg(long)]
         database_url: String,
-        /// Base URL of the source uploads directory.
+        /// https base URL of the source uploads directory
+        /// (`https://old.example.com/wp-content/uploads`).
         #[arg(long)]
         media_url: Option<String>,
         /// Parse and report without writing.
@@ -358,6 +361,11 @@ enum DocsCommand {
         channel: String,
         /// The bundle id (64 hex digits; the folder name in the docs cache).
         bundle_id: String,
+        /// The bundle's archive (`<id>.tar.zst`): unpacked with every check and stored in the media storage,
+        /// where every node's warm-up fetches it. Without it the bundle must already be unpacked here (each file
+        /// is checked again) and its archive already in storage.
+        #[arg(long)]
+        archive: Option<std::path::PathBuf>,
         /// The switcher label (a new channel takes the bundle's own).
         #[arg(long)]
         label: Option<String>,
@@ -694,6 +702,7 @@ async fn cmd_docs(config: &VyasaConfig, command: DocsCommand) -> ExitCode {
         DocsCommand::Activate {
             channel,
             bundle_id,
+            archive,
             label,
             position,
             latest,
@@ -702,6 +711,7 @@ async fn cmd_docs(config: &VyasaConfig, command: DocsCommand) -> ExitCode {
                 config,
                 &channel,
                 &bundle_id,
+                archive.as_deref(),
                 label.as_deref(),
                 position,
                 latest,
@@ -819,6 +829,7 @@ async fn cmd_docs_activate(
     config: &VyasaConfig,
     channel: &str,
     bundle_id: &str,
+    archive: Option<&std::path::Path>,
     label: Option<&str>,
     position: Option<i32>,
     latest: bool,
@@ -838,8 +849,12 @@ async fn cmd_docs_activate(
             return ExitCode::FAILURE;
         }
     };
-    let repo = vyasa_db::repo::DocsBundlesRepo::new(pg_pool);
-    let cache = vyasa_core::docs_bundles::Cache::new(dir);
+    let repo = vyasa_db::repo::DocsBundlesRepo::new(pg_pool.clone());
+    let cache = std::sync::Arc::new(vyasa_core::docs_bundles::Cache::new(dir));
+    // The storage the server uses, saved admin settings included, so the archive lands where the nodes look.
+    let state = AppState::new(config.clone(), pg_pool);
+    media_storage::apply_saved(&state).await;
+    let storage = state.media_storage.as_ref();
     let req = vyasa_core::docs_bundles::ActivateRequest {
         product,
         slug,
@@ -848,15 +863,25 @@ async fn cmd_docs_activate(
         position,
         latest,
     };
-    match vyasa_core::docs_bundles::activate_unpacked(
-        &repo,
-        &cache,
-        &req,
-        vyasa_db::repo::ActivationGate::Force,
-        &vyasa_themes::sanitize_docs_html,
-    )
-    .await
-    {
+    let sanitize = &vyasa_themes::sanitize_docs_html;
+    let done = match archive {
+        Some(file) => {
+            vyasa_core::docs_bundles::activate_archive(&repo, &cache, storage, file, &req, sanitize)
+                .await
+        }
+        None => {
+            vyasa_core::docs_bundles::activate_unpacked(
+                &repo,
+                &cache,
+                storage,
+                &req,
+                vyasa_db::repo::ActivationGate::Force,
+                sanitize,
+            )
+            .await
+        }
+    };
+    match done {
         Ok(vyasa_db::repo::Activation::Activated) => {
             // As the API's activation does: an edge copy would outlive the switch.
             cdn::from_config(config).purge_all().await;
@@ -864,7 +889,28 @@ async fn cmd_docs_activate(
             ExitCode::SUCCESS
         }
         Ok(vyasa_db::repo::Activation::Unchanged) => {
-            println!("vyasa docs activate: {product}/{slug} already serves {bundle_id}");
+            println!(
+                "vyasa docs activate: {product}/{slug} already serves {bundle_id}; nothing changed"
+            );
+            ExitCode::SUCCESS
+        }
+        Ok(vyasa_db::repo::Activation::Updated {
+            label,
+            position,
+            latest,
+        }) => {
+            let changed: Vec<&str> = [
+                (label, "label"),
+                (position, "position"),
+                (latest, "latest mark"),
+            ]
+            .into_iter()
+            .filter_map(|(c, name)| c.then_some(name))
+            .collect();
+            println!(
+                "vyasa docs activate: {product}/{slug} already serves {bundle_id}; changed its {}",
+                changed.join(", ")
+            );
             ExitCode::SUCCESS
         }
         Err(err) => {
@@ -1872,7 +1918,7 @@ async fn cmd_import(config: &VyasaConfig, command: ImportCommand) -> ExitCode {
                     ExitCode::SUCCESS
                 } else {
                     eprintln!(
-                        "{} posts need manual review (see warnings above)",
+                        "{} warnings: check those items by hand (listed above)",
                         report.warnings.len()
                     );
                     ExitCode::SUCCESS
@@ -1887,7 +1933,10 @@ async fn cmd_import(config: &VyasaConfig, command: ImportCommand) -> ExitCode {
 }
 
 #[cfg(not(feature = "importer"))]
-#[allow(clippy::unused_async)] // signature parity with the feature-gated version
+#[expect(
+    clippy::unused_async,
+    reason = "signature parity with the feature-gated version"
+)]
 async fn cmd_import(_config: &VyasaConfig, _command: ImportCommand) -> ExitCode {
     eprintln!("vyasa: built without the `importer` feature");
     ExitCode::FAILURE

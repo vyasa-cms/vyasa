@@ -32,10 +32,17 @@ pub struct ThemeBundle {
     /// bytes does not bust a visitor's cache, and the URL changes the
     /// moment they do.
     asset_head: String,
+    /// The bodies `asset_head` links, hashed from the same snapshot of the
+    /// theme's files, so the route answers exactly what a page names.
+    served_assets: Vec<crate::theme_assets::ServedAsset>,
     /// The shared stylesheet and its content-addressed URL. `None` when the
     /// theme overrides a template that prints `base_css` itself: such a
     /// template has no `<link>` for the file, so the rules stay inline.
     shared_css: Option<(String, String)>,
+    /// The bundled files with the version their URLs carry on a page, so
+    /// fonts and pictures can be cached for good (`asset_urls`). Empty for
+    /// a preview bundle: its files live under a versioned path already.
+    theme_files: Vec<vyasa_themes::ThemeFileVersion>,
     /// The theme's social card layout with its files loaded: `None` when
     /// the theme declares none, `Some(Err)` with the reason when the
     /// declared one cannot be used (cards stay off, pages still render).
@@ -70,6 +77,7 @@ fn bundle_from_docs(
     templates: Option<&serde_json::Value>,
     assets: Option<&serde_json::Value>,
     version: String,
+    theme_files: Vec<vyasa_themes::ThemeFileVersion>,
 ) -> Result<ThemeBundle, String> {
     let tokens: TokenSet =
         serde_json::from_value(tokens.clone()).map_err(|e| format!("tokens: {e}"))?;
@@ -88,18 +96,26 @@ fn bundle_from_docs(
     let overrides_base_css = pairs.iter().any(|(_, src)| src.contains("base_css"));
     let shared_css = (!overrides_base_css).then(|| {
         use sha2::{Digest, Sha256};
-        let css = vyasa_themes::shared_css(&tokens);
+        // Font faces from the tokens name bundled files by path.
+        let css = vyasa_themes::version_theme_urls(
+            &vyasa_themes::shared_css(&tokens),
+            &theme_files,
+            false,
+        );
         let hash = hex::encode(&Sha256::digest(css.as_bytes())[..8]);
         (css, format!("/theme-assets/shared.css?v={hash}"))
     });
+    let served_assets = crate::theme_assets::served_assets(assets, &theme_files);
     Ok(ThemeBundle {
         shared_css,
         layout: serde_json::from_value(layout.clone()).map_err(|e| format!("layout: {e}"))?,
         tokens,
-        asset_head: crate::theme_assets::head_tags(assets),
+        asset_head: crate::theme_assets::head_tags(&served_assets),
+        served_assets,
         version,
         engine,
         card: None,
+        theme_files,
     })
 }
 
@@ -116,24 +132,54 @@ fn bundle_from_docs(
 /// activation flips the flag. So `(name, version)` identifies a bundle
 /// completely, and a request only has to ask the database for those two
 /// columns to know whether the bundle it has is the one to serve.
+///
+/// A bundled file of the active theme can change without a new version
+/// (the studio's file routes), and the bundle carries those files'
+/// versions; such a change calls [`BundleCache::clear`]. A bundle built
+/// from files read before a clear is not kept: `put` only stores it when
+/// no clear happened since its build began.
 #[derive(Clone, Default)]
-pub struct BundleCache(std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<ThemeBundle>>>>);
+pub struct BundleCache(std::sync::Arc<std::sync::Mutex<BundleSlot>>);
+
+#[derive(Default)]
+struct BundleSlot {
+    bundle: Option<std::sync::Arc<ThemeBundle>>,
+    generation: u64,
+}
 
 impl BundleCache {
-    fn get(&self, version: &str) -> Option<std::sync::Arc<ThemeBundle>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, BundleSlot> {
         self.0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn get(&self, version: &str) -> Option<std::sync::Arc<ThemeBundle>> {
+        self.lock()
+            .bundle
             .as_ref()
             .filter(|b| b.version == version)
             .cloned()
     }
 
-    fn put(&self, bundle: std::sync::Arc<ThemeBundle>) {
-        *self
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(bundle);
+    /// The generation a build starting now hands back to [`Self::put`].
+    fn generation(&self) -> u64 {
+        self.lock().generation
+    }
+
+    fn put(&self, generation: u64, bundle: std::sync::Arc<ThemeBundle>) {
+        let mut slot = self.lock();
+        if slot.generation == generation {
+            slot.bundle = Some(bundle);
+        }
+    }
+
+    /// Drops the cached bundle, and any bundle being built from what was
+    /// read before this call.
+    pub fn clear(&self) {
+        let mut slot = self.lock();
+        slot.bundle = None;
+        slot.generation = slot.generation.wrapping_add(1);
     }
 }
 
@@ -159,17 +205,22 @@ async fn active_bundle(state: &AppState) -> Result<Option<std::sync::Arc<ThemeBu
     }
     // Two requests arriving on a fresh theme may both build; both results
     // are identical and the second simply replaces the first.
+    let generation = state.theme_bundle.generation();
     let active = match state.themes.get_active().await {
         Ok(Some(a)) => a,
         Ok(None) => return Ok(None),
         Err(e) => return Err(internal(e)),
     };
+    let theme_files = crate::theme_assets::file_versions(state, active.id)
+        .await
+        .map_err(internal)?;
     let mut bundle = bundle_from_docs(
         &active.tokens,
         &active.layout,
         active.templates.as_ref(),
         active.assets.as_ref(),
         crate::render_cache::theme_namespace(&active.name, active.version),
+        theme_files,
     )
     .map_err(internal)?;
     // A theme that bundles a web app manifest has it linked from every
@@ -192,7 +243,7 @@ async fn active_bundle(state: &AppState) -> Result<Option<std::sync::Arc<ThemeBu
     }
     bundle.card = load_card(state, &active).await.map_err(internal)?;
     let bundle = std::sync::Arc::new(bundle);
-    state.theme_bundle.put(bundle.clone());
+    state.theme_bundle.put(generation, bundle.clone());
     Ok(Some(bundle))
 }
 
@@ -266,10 +317,14 @@ pub(crate) async fn missing(state: &AppState) -> R {
 async fn site_meta(state: &AppState, bundle: &ThemeBundle) -> SiteMeta {
     let asset_head = bundle.asset_head.as_str();
     let base_css_href = bundle.shared_css.as_ref().map(|(_, href)| href.clone());
+    let theme_files = bundle.theme_files.clone();
+    let custom_css = custom_css_link(state).await;
     match state.options_service.site_identity().await {
         Ok(identity) => SiteMeta {
             asset_head: asset_head.to_owned(),
             base_css_href,
+            theme_files,
+            custom_css,
             name: if identity.title.is_empty() {
                 "Vyasa".to_owned()
             } else {
@@ -286,8 +341,41 @@ async fn site_meta(state: &AppState, bundle: &ThemeBundle) -> SiteMeta {
         Err(_) => SiteMeta {
             asset_head: asset_head.to_owned(),
             base_css_href,
+            theme_files,
+            custom_css,
             ..SiteMeta::default()
         },
+    }
+}
+
+/// The version `/custom.css?v=` carries: a hash of what the route serves
+/// for the stored stylesheet, `None` when the site has none. Hashing the
+/// served bytes, not the stored ones, gives a new URL when a release
+/// changes how the rules are namespaced or sanitized, so no browser or CDN
+/// keeps the old output for a year.
+fn custom_css_version(css: &str) -> Option<String> {
+    (!css.trim().is_empty()).then(|| served_css_version(&vyasa_themes::namespace_custom_css(css)))
+}
+
+/// The hash of the custom stylesheet's served bytes.
+fn served_css_version(served: &str) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(&Sha256::digest(served.as_bytes())[..8])
+}
+
+/// How pages link the custom stylesheet. An empty one is not linked at
+/// all: the request was render-blocking on every page for a file that
+/// holds a comment. A stored one is linked by its hash, so the browser
+/// keeps it until it changes; saving it purges every cached page, so no
+/// page keeps linking an old hash. A failed read keeps the plain link,
+/// which still loads whatever the route serves.
+async fn custom_css_link(state: &AppState) -> vyasa_themes::CustomCssLink {
+    match state.options_service.custom_css().await {
+        Ok(css) => custom_css_version(&css).map_or(
+            vyasa_themes::CustomCssLink::Omit,
+            vyasa_themes::CustomCssLink::Versioned,
+        ),
+        Err(_) => vyasa_themes::CustomCssLink::Plain,
     }
 }
 
@@ -496,6 +584,7 @@ fn card_image(m: &MediaRow) -> vyasa_themes::CardImage {
         .and_then(serde_json::Value::as_u64)
         .and_then(|w| u32::try_from(w).ok())
         .filter(|w| *w > 0);
+    let srcset = card_srcset(m);
     let (url, width, height) = match medium {
         Some(mw) => {
             // The rendition keeps the original's aspect ratio.
@@ -510,13 +599,72 @@ fn card_image(m: &MediaRow) -> vyasa_themes::CardImage {
         }
         None => (format!("/api/v1/media/{}/raw", m.id), width, height),
     };
+    let sizes = if srcset.is_empty() {
+        String::new()
+    } else {
+        vyasa_themes::CARD_IMAGE_SIZES.to_owned()
+    };
     vyasa_themes::CardImage {
         url,
         width,
         height,
         alt: m.alt.clone().unwrap_or_default(),
         blurhash: m.blurhash.clone(),
+        srcset,
+        sizes,
     }
+}
+
+/// The widest picture a card's `srcset` offers: the medium rendition.
+///
+/// A card is at most 366 CSS pixels wide ([`vyasa_themes::CARD_IMAGE_SIZES`]),
+/// so 768 px covers a desktop card at twice its density. A phone shows a
+/// card at full width and, at a density of 2 or 3, would pick a 1,280 px
+/// rendition if one were offered: heavier than the single 768 px `src`
+/// every card sent before. Capping keeps a card picture at most what it
+/// was, and lets a small or low-density screen take the 320 px one.
+const CARD_MAX_WIDTH: u32 = 768;
+
+/// A card picture's `srcset`: the renditions the upload really has, no
+/// wider than [`CARD_MAX_WIDTH`], smallest first, then the original when
+/// it is wider than all of them and still no wider than the cap. Built from
+/// the stored derivatives, never from the fixed size names, so each `w`
+/// is the width the URL serves (an upload narrower than a size, an SVG or
+/// GIF, or a rendition still being made has none of that name). Empty
+/// with fewer than two candidates: there is nothing to choose.
+pub(crate) fn card_srcset(m: &MediaRow) -> String {
+    let original_width = m
+        .width
+        .and_then(|w| u32::try_from(w).ok())
+        .filter(|w| *w > 0);
+    let mut candidates: Vec<(u32, String)> = vyasa_core::media::derivatives::SIZES
+        .iter()
+        .filter_map(|(name, _)| {
+            let w = m
+                .derivatives
+                .get(*name)?
+                .get("width")?
+                .as_u64()
+                .and_then(|w| u32::try_from(w).ok())
+                .filter(|w| *w > 0 && *w <= CARD_MAX_WIDTH)?;
+            Some((w, format!("/api/v1/media/{}/raw?variant={name}", m.id)))
+        })
+        .collect();
+    candidates.sort_by_key(|(w, _)| *w);
+    candidates.dedup_by_key(|(w, _)| *w);
+    if let Some(w) = original_width.filter(|w| *w <= CARD_MAX_WIDTH) {
+        if candidates.last().is_none_or(|(widest, _)| w > *widest) {
+            candidates.push((w, format!("/api/v1/media/{}/raw", m.id)));
+        }
+    }
+    if candidates.len() < 2 {
+        return String::new();
+    }
+    candidates
+        .iter()
+        .map(|(w, url)| format!("{url} {w}w"))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// The `entry` object a single template reads: id, title, type and the
@@ -642,6 +790,18 @@ pub(super) async fn respond_cached(
     key: Option<String>,
     render: impl std::future::Future<Output = Result<String, R>>,
 ) -> R {
+    Box::pin(respond_cached_with_edge(state, headers, key, None, render)).await
+}
+
+/// [`respond_cached`] with the edge lifetime given (`Some`), or read from the site's options (`None`). A docs
+/// page served while the database is down gives `Some(0)`, so a render cache hit reads nothing from it.
+pub(super) async fn respond_cached_with_edge(
+    state: &AppState,
+    headers: &HeaderMap,
+    key: Option<String>,
+    edge_seconds: Option<u64>,
+    render: impl std::future::Future<Output = Result<String, R>>,
+) -> R {
     // The canonical URL falls back to the request's own origin when the
     // site has not been told its address, so a page genuinely differs by
     // host. Keying on it means a forged `Host` gets its own entry instead
@@ -664,13 +824,15 @@ pub(super) async fn respond_cached(
             crate::feeds::origin_from_headers(headers)
         )
     });
-    let cache_control = cache_control_for(
-        state
+    let edge_seconds = match edge_seconds {
+        Some(s) => s,
+        None => state
             .options_service
             .edge_cache_seconds()
             .await
             .unwrap_or(0),
-    );
+    };
+    let cache_control = cache_control_for(edge_seconds);
     let Some(cache_svc) = &state.render_cache else {
         return match render.await {
             // Still ETagged: a site running without the render cache
@@ -746,10 +908,10 @@ pub async fn home(
     let page_no = q.page.unwrap_or(1).max(1);
     let search_term = q.search.clone().filter(|s| !s.is_empty());
     let key = if search_term.is_some() || page_no > 1 {
-        format!(
-            "{}:home:{page_no}:{}",
-            bundle.version,
-            search_term.as_deref().unwrap_or("")
+        keys::home_page(
+            &bundle.version,
+            page_no,
+            search_term.as_deref().unwrap_or(""),
         )
     } else {
         keys::home(&bundle.version)
@@ -868,7 +1030,14 @@ async fn render_raw(
     .await
     .map_err(|e| e.to_string())?;
 
-    Ok(filter_page_html(state, html).await)
+    Ok(finish_page(state, html).await)
+}
+
+/// The last steps of every themed page: plugins' page filters, then only
+/// the plugin stylesheets the page uses (after the filters, which may add
+/// a plugin's markup).
+async fn finish_page(state: &AppState, html: String) -> String {
+    crate::plugin_css::scope(state, filter_page_html(state, html).await).await
 }
 
 /// `page-html` filter stage (phase 33): chained through registered
@@ -1185,7 +1354,7 @@ pub(super) async fn render_single(
     if protected {
         respond_private(render).await
     } else {
-        respond_cached(state_ref, &headers, key, render).await
+        Box::pin(respond_cached(state_ref, &headers, key, render)).await
     }
 }
 
@@ -1334,7 +1503,7 @@ async fn render_entry(
     })
     .await
     .map_err(internal)?;
-    Ok(filter_page_html(state, html).await)
+    Ok(finish_page(state, html).await)
 }
 
 /// The markdown mirror of a published entry, when `slug` asks for one
@@ -1649,7 +1818,7 @@ async fn custom_archive(
     // purged a custom-type archive.
     let key = keys::archive(&bundle.version, "type", &decl.slug, page_no);
     let plural = decl.plural.clone();
-    let base = format!("/{}", decl.slug);
+    let base = decl.archive_path();
     let origin = crate::feeds::origin_from_headers(headers);
     respond_cached(state, headers, Some(key), async move {
         let site = page_meta::SiteContext::load(state, &origin).await;
@@ -2463,7 +2632,9 @@ pub async fn shared_css_route(
     let Some((css, href)) = &bundle.shared_css else {
         return not_found();
     };
-    let current = q.get("v").is_some_and(|v| href.ends_with(v.as_str()));
+    let current = q
+        .get("v")
+        .is_some_and(|v| href.strip_prefix("/theme-assets/shared.css?v=") == Some(v.as_str()));
     let cache = if current {
         "public, max-age=31536000, immutable"
     } else {
@@ -2483,18 +2654,35 @@ pub async fn shared_css_route(
 /// `GET /custom.css` — sanitized author CSS, namespaced under `#vy-site`.
 ///
 /// Always returns 200 so browsers don't log noisy 404s for the `<link>`.
-pub async fn custom_css_route(State(state): State<AppState>) -> R {
+///
+/// Pages link it as `/custom.css?v=<hash of the served CSS>`: that URL is
+/// cached for good. Any other `v` (a page cached before an edit), or none,
+/// gets the current rules for a minute, as before.
+pub async fn custom_css_route(
+    State(state): State<AppState>,
+    axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>,
+) -> R {
     let css = state.options_service.custom_css().await.unwrap_or_default();
     let body = if css.is_empty() {
         String::from("/* Vyasa custom CSS — configure via Settings → Appearance */\n")
     } else {
         vyasa_themes::namespace_custom_css(&css)
     };
+    // The version pages link (`custom_css_version`) is the hash of this
+    // body; whitespace alone is never linked.
+    let current = !css.trim().is_empty()
+        && q.get("v")
+            .is_some_and(|v| served_css_version(&body) == v.as_str());
+    let cache = if current {
+        IMMUTABLE_CACHE
+    } else {
+        "public, max-age=60"
+    };
     (
         StatusCode::OK,
         [
             (header::CONTENT_TYPE, "text/css; charset=utf-8"),
-            (header::CACHE_CONTROL, "public, max-age=60"),
+            (header::CACHE_CONTROL, cache),
         ],
         body,
     )
@@ -2519,9 +2707,17 @@ pub async fn render_candidate(
 ) -> Result<String, String> {
     // The preview links the draft's own assets, so an author sees the
     // stylesheet they are editing rather than the live theme's.
-    let mut bundle = bundle_from_docs(tokens, layout, templates, assets, "preview".to_owned())?;
+    let mut bundle = bundle_from_docs(
+        tokens,
+        layout,
+        templates,
+        assets,
+        "preview".to_owned(),
+        Vec::new(),
+    )?;
     // The draft's rules, not the live theme's file.
     bundle.shared_css = None;
+    bundle.served_assets = Vec::new();
     bundle.asset_head = crate::theme_assets::preview_head(state, assets, base_theme_id)?;
     let html = render_path(state, &bundle, path).await?;
     Ok(crate::theme_assets::preview_urls(&html, base_theme_id))
@@ -2825,10 +3021,17 @@ pub fn preview_response(html: String) -> R {
     resp
 }
 
+/// A response whose URL names its exact bytes: kept for a year, never
+/// revalidated.
+const IMMUTABLE_CACHE: &str = "public, max-age=31536000, immutable";
+
 /// `GET /theme-assets/images/…` and `/theme-assets/fonts/…` — a file the
-/// active theme bundles. The URL names a path, not a version, so a theme
-/// switch must show through: a minute of cache, then a cheap ETag
-/// revalidation. SVG is a document: it gets a policy that runs no script.
+/// active theme bundles. A plain URL names a path, not a version, so a
+/// theme switch must show through: a minute of cache, then a cheap ETag
+/// revalidation. Pages link the file as `?v=<hash prefix>`
+/// (`vyasa_themes::asset_urls`); when that names the bytes served, the
+/// response is [`IMMUTABLE_CACHE`]. SVG is a document: it gets a policy
+/// that runs no script.
 const THEME_FILE_CACHE: &str = "public, max-age=60, must-revalidate";
 
 async fn theme_file(
@@ -2836,6 +3039,7 @@ async fn theme_file(
     path: &str,
     req_headers: &HeaderMap,
     version: Option<i64>,
+    query: Option<&str>,
 ) -> R {
     let row = if let Some(id) = version {
         if !vyasa_themes::package::valid_bundled_path(path) {
@@ -2850,6 +3054,11 @@ async fn theme_file(
     };
     let file_cache = if version.is_some() {
         "private, no-store"
+    } else if query
+        .and_then(|q| q.strip_prefix("v="))
+        .is_some_and(|v| crate::theme_assets::names_file(v, &row.sha256))
+    {
+        IMMUTABLE_CACHE
     } else {
         THEME_FILE_CACHE
     };
@@ -2892,6 +3101,55 @@ async fn theme_file(
     (StatusCode::OK, headers, row.bytes).into_response()
 }
 
+/// The scripts bundled into the binary, `components.js` and
+/// `theme-toggle.js`, with the cache policy their `?v=` query earns.
+fn bundled_script(file: &str, raw_query: Option<&str>) -> Option<R> {
+    if file == "components.js" {
+        // Pages link it as `?v=<hash of the script>` (added on the finished
+        // page), so that URL never changes meaning; a bare URL, or a hash
+        // from an older build, stays revalidated.
+        let current = raw_query.and_then(|q| q.strip_prefix("v="))
+            == Some(vyasa_themes::asset_urls::components_js_version());
+        let cache = if current {
+            IMMUTABLE_CACHE
+        } else {
+            "public, max-age=0, must-revalidate"
+        };
+        return Some(
+            (
+                [
+                    (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+                    (header::CACHE_CONTROL, cache),
+                ],
+                vyasa_themes::sections::COMPONENTS_JS,
+            )
+                .into_response(),
+        );
+    }
+    if file == "theme-toggle.js" {
+        // Linked as `?v=<hash of the script>`, so that URL never changes
+        // meaning; a bare URL, or another build's hash, stays revalidated.
+        let current = raw_query.and_then(|q| q.strip_prefix("v="))
+            == Some(vyasa_themes::asset_urls::theme_toggle_js_version());
+        let cache = if current {
+            IMMUTABLE_CACHE
+        } else {
+            "public, max-age=0, must-revalidate"
+        };
+        return Some(
+            (
+                [
+                    (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+                    (header::CACHE_CONTROL, cache),
+                ],
+                vyasa_themes::sections::THEME_TOGGLE_JS,
+            )
+                .into_response(),
+        );
+    }
+    None
+}
+
 /// `GET /theme-assets/{file}` — the active theme's own CSS or JS.
 ///
 /// The file name carries a content hash, so the URL changes whenever the
@@ -2903,32 +3161,8 @@ pub async fn theme_asset(
     req_headers: HeaderMap,
     crate::middleware::MaybePrincipal(principal): crate::middleware::MaybePrincipal,
 ) -> R {
-    if file == "components.js" {
-        return (
-            [
-                (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
-                (header::CACHE_CONTROL, "public, max-age=0, must-revalidate"),
-            ],
-            vyasa_themes::sections::COMPONENTS_JS,
-        )
-            .into_response();
-    }
-    if file == "theme-toggle.js" {
-        // Linked as `?v=<hash of the script>`, so a versioned URL never
-        // changes meaning; a bare URL stays revalidated.
-        let cache = if raw_query.as_deref().is_some_and(|q| q.starts_with("v=")) {
-            "public, max-age=31536000, immutable"
-        } else {
-            "public, max-age=0, must-revalidate"
-        };
-        return (
-            [
-                (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
-                (header::CACHE_CONTROL, cache),
-            ],
-            vyasa_themes::sections::THEME_TOGGLE_JS,
-        )
-            .into_response();
+    if let Some(script) = bundled_script(&file, raw_query.as_deref()) {
+        return script;
     }
     if let Some(name) = file.strip_prefix("preview/") {
         let allowed = principal
@@ -2975,13 +3209,13 @@ pub async fn theme_asset(
             )
                 .into_response();
         }
-        return theme_file(&state, path, &req_headers, Some(id)).await;
+        return theme_file(&state, path, &req_headers, Some(id), None).await;
     }
     // A path with a directory is a bundled picture or font
     // (`images/hero.jpg`); the flat form is the content-addressed
     // stylesheet or script.
     if file.contains('/') {
-        return theme_file(&state, &file, &req_headers, None).await;
+        return theme_file(&state, &file, &req_headers, None, raw_query.as_deref()).await;
     }
     let Some((hash, ext)) = file.rsplit_once('.') else {
         return StatusCode::NOT_FOUND.into_response();
@@ -2989,14 +3223,31 @@ pub async fn theme_asset(
     if hash.is_empty() || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let Some(asset) = crate::theme_assets::lookup(&state, hash, ext).await else {
-        return StatusCode::NOT_FOUND.into_response();
+    // From the bundle the page was rendered with: the hash and the body
+    // come from the same snapshot of the theme's files.
+    let bundle = match active_bundle(&state).await {
+        Ok(Some(b)) => b,
+        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
+        Err(r) => return r,
     };
+    // The exact hash is immutable. Another hash of the same kind is a page
+    // rendered before a theme file changed (a render in flight during the
+    // purge, or an edge copy of the HTML): it gets today's body under the
+    // short policy, as an old `?v=` of custom.css does, never a 404.
+    let (served, cache_control) = match crate::theme_assets::find(&bundle.served_assets, hash, ext)
+    {
+        Some(s) => (s, "public, max-age=31536000, immutable"),
+        None => match crate::theme_assets::find_kind(&bundle.served_assets, ext) {
+            Some(s) => (s, "public, max-age=60"),
+            None => return StatusCode::NOT_FOUND.into_response(),
+        },
+    };
+    let asset = served.asset.clone();
     (
         StatusCode::OK,
         [
             (header::CONTENT_TYPE, asset.content_type),
-            (header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
+            (header::CACHE_CONTROL, cache_control),
             (
                 axum::http::HeaderName::from_static("x-content-type-options"),
                 "nosniff",
@@ -3005,6 +3256,54 @@ pub async fn theme_asset(
         asset.body,
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod bundle_cache_tests {
+    use super::{bundle_from_docs, BundleCache};
+
+    fn bundle(version: &str) -> std::sync::Arc<super::ThemeBundle> {
+        let tokens = serde_json::to_value(vyasa_themes::TokenSet::default()).unwrap();
+        let layout = serde_json::to_value(vyasa_themes::Layout::default()).unwrap();
+        std::sync::Arc::new(
+            bundle_from_docs(&tokens, &layout, None, None, version.to_owned(), Vec::new()).unwrap(),
+        )
+    }
+
+    #[test]
+    fn a_bundle_built_before_a_clear_is_not_kept() {
+        let c = BundleCache::default();
+        let g = c.generation();
+        c.clear();
+        c.put(g, bundle("t-v1"));
+        assert!(
+            c.get("t-v1").is_none(),
+            "built from files read before the clear"
+        );
+        let g = c.generation();
+        c.put(g, bundle("t-v1"));
+        assert!(c.get("t-v1").is_some());
+        assert!(c.get("t-v2").is_none());
+    }
+}
+
+#[cfg(test)]
+mod custom_css_version_tests {
+    use super::{custom_css_version, served_css_version};
+
+    #[test]
+    fn the_version_follows_the_served_bytes() {
+        let css = "body { color: teal; }";
+        let served = vyasa_themes::namespace_custom_css(css);
+        assert_ne!(served, css, "the route serves namespaced rules");
+        assert_eq!(custom_css_version(css), Some(served_css_version(&served)));
+        assert_ne!(
+            custom_css_version(css),
+            Some(served_css_version(css)),
+            "not the stored bytes"
+        );
+        assert_eq!(custom_css_version(" \n"), None);
+    }
 }
 
 #[cfg(test)]
@@ -3075,6 +3374,80 @@ mod card_image_tests {
         assert_eq!((img.width, img.height), (Some(768), Some(403)));
         assert_eq!(img.alt, "A card");
         assert_eq!(img.blurhash.as_deref(), Some("LEHV6n"));
+    }
+
+    #[test]
+    fn the_srcset_offers_each_rendition_up_to_the_card_cap() {
+        let img = card_image(&media(
+            Some(1600),
+            Some(840),
+            serde_json::json!({
+                "large": {"path": "1/1/large_card.png", "width": 1280},
+                "medium": {"path": "1/1/medium_card.png", "width": 768},
+                "thumb": {"path": "1/1/thumb_card.png", "width": 320},
+            }),
+        ));
+        // Neither the 1,280 px rendition nor the original: a phone at
+        // density 3 would take them over today's 768.
+        assert_eq!(
+            img.srcset,
+            "/api/v1/media/42/raw?variant=thumb 320w, \
+             /api/v1/media/42/raw?variant=medium 768w"
+        );
+        assert_eq!(img.sizes, vyasa_themes::CARD_IMAGE_SIZES);
+    }
+
+    #[test]
+    fn an_original_narrower_than_the_cap_is_offered_at_its_own_width() {
+        let img = card_image(&media(
+            Some(600),
+            Some(400),
+            serde_json::json!({"thumb": {"path": "1/1/thumb_card.png", "width": 320}}),
+        ));
+        assert_eq!(
+            img.srcset,
+            "/api/v1/media/42/raw?variant=thumb 320w, /api/v1/media/42/raw 600w"
+        );
+    }
+
+    #[test]
+    fn only_renditions_the_upload_has_are_named() {
+        // Only `medium` made so far (or an upload with only that one):
+        // no `thumb` or `large` URL that would serve the original under a
+        // wrong `w`.
+        let m = media(
+            Some(1200),
+            Some(630),
+            serde_json::json!({"medium": {"path": "1/1/medium_card.png", "width": 768}}),
+        );
+        assert_eq!(super::card_srcset(&m), "");
+        let m = media(
+            Some(700),
+            Some(400),
+            serde_json::json!({"medium": {"path": "1/1/medium_card.png", "width": 500}}),
+        );
+        assert_eq!(
+            super::card_srcset(&m),
+            "/api/v1/media/42/raw?variant=medium 500w, /api/v1/media/42/raw 700w"
+        );
+        // An SVG has no renditions and no stored size.
+        assert_eq!(
+            super::card_srcset(&media(None, None, serde_json::json!({}))),
+            ""
+        );
+    }
+
+    #[test]
+    fn one_candidate_is_no_srcset() {
+        let img = card_image(&media(Some(300), Some(200), serde_json::json!({})));
+        assert_eq!((img.srcset.as_str(), img.sizes.as_str()), ("", ""));
+        // An original no wider than its rendition is not offered twice.
+        let img = card_image(&media(
+            Some(768),
+            Some(400),
+            serde_json::json!({"medium": {"width": 768}}),
+        ));
+        assert_eq!(img.srcset, "");
     }
 
     #[test]

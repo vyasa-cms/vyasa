@@ -150,7 +150,9 @@ mod tests {
             "0-3",
             &[
                 ("pages/_root.html", page.as_str()),
+                ("pages/_root.json", r#"{"title":"Root"}"#),
                 ("pages/guides/b.html", page.as_str()),
+                ("pages/guides/b.json", r#"{"title":"B"}"#),
                 ("nav/guides.html", nav.as_str()),
                 ("search/docs.jsonl", "{}\n"),
             ],
@@ -174,7 +176,19 @@ mod tests {
             // Only the renderer's heading anchors keep their id; any other would shadow a theme's element.
             ("pages/c.html", r#"<h2 id="main">x</h2>"#),
         ] {
-            let (id, bytes) = bundle("0-3", &[("pages/_root.html", "<p>r</p>"), (path, html)]);
+            let meta = path
+                .strip_suffix(".html")
+                .filter(|_| path.starts_with("pages/"))
+                .map(|p| format!("{p}.json"));
+            let mut files = vec![
+                ("pages/_root.html", "<p>r</p>"),
+                ("pages/_root.json", r#"{"title":"R"}"#),
+                (path, html),
+            ];
+            if let Some(meta) = &meta {
+                files.push((meta.as_str(), r#"{"title":"P"}"#));
+            }
+            let (id, bytes) = bundle("0-3", &files);
             let err = check_archive(&bytes, cache.path(), &id, &sanitize).expect_err(path);
             let msg = err.to_string();
             assert!(msg.contains("docs bundle refused"), "{msg}");

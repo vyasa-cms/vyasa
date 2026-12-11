@@ -1,4 +1,4 @@
-//! `vyasa-docs-build`: builds a versioned docs bundle (`vyasa-docs-bundle/1`) from a docs folder at a git ref of a local
+//! `vyasa-docs-build`: builds a versioned docs bundle ([`FORMAT`]) from a docs folder at a git ref of a local
 //! checkout. It never talks to GitHub or to a site.
 //!
 //! The pages are made by the importer itself: [`sync::run`] runs against an [`Env`] that answers its GitHub requests
@@ -6,13 +6,15 @@
 //! kinds are rewritten to core ones, so a site can serve the pages without the plugin.
 //!
 //! ```text
-//! cargo run --release -p vyasa-docs-build -- --product engine --title 'Acme Engine' --repo DIR --folder docs --ref v0.3.0 \
+//! cargo run --release --manifest-path crates/docs-build/Cargo.toml -- --product engine --title 'Acme Engine' --repo DIR --folder docs --ref v0.3.0 \
 //!     --version 0.3 --repo-url https://github.com/OWNER/NAME --latest 0.3 --latest-label '0.3 (latest)' --out OUT \
 //!     [--link-products platform,sarathi]
 //! ```
 //!
-//! Writes `OUT/PRODUCT/VERSION/{manifest.json,nav.json,pages/**.{json,html,md}}` and `OUT/PRODUCT/versions.json`. The same
-//! source gives the same bytes: keys are sorted and nothing depends on the time or the machine.
+//! Writes the version folder `OUT/PRODUCT/VERSION_SLUG/` (manifest, pages, nav, search corpus, assets, redirects; the
+//! layout is in `docs/DOCS-BUNDLES.md`), packs it into `OUT/PRODUCT-VERSION_SLUG.tar.zst` and rewrites
+//! `OUT/PRODUCT/versions.json`. The same source gives the same bytes: keys are sorted and nothing depends on the time or
+//! the machine.
 
 pub mod assets;
 pub mod checks;
@@ -511,7 +513,7 @@ pub fn build(o: &Options) -> Result<usize, String> {
 
     let dir = fresh_dir(o.out.join(&o.product).join(&version_slug))?;
     let nodes = meta_nodes(o, &pages, &base);
-    let order = meta::reading_order(&nodes);
+    let index = meta::Index::new(&nodes);
     let mut listed = Vec::new();
     let mut docs = Vec::new();
     let mut moved = Vec::new();
@@ -544,8 +546,8 @@ pub fn build(o: &Options) -> Result<usize, String> {
             "path": p.path, "url": url(&base, &p.path), "parent": p.parent, "slug": p.entry.slug,
             "title": title, "excerpt": p.entry.excerpt, "order": p.entry.position, "hidden": p.hide,
             "noindex": noindex, "content": { "schema_version": 1, "blocks": flat },
-            "toc": rendered.toc, "breadcrumbs": meta::breadcrumbs(&nodes, &p.path),
-            "pager": meta::pager(&order, &p.path), "edit_url": edit_url, "source": source,
+            "toc": rendered.toc, "breadcrumbs": index.breadcrumbs(&p.path),
+            "pager": index.pager(&p.path), "edit_url": edit_url, "source": source,
             "last_updated": fields.get("last_updated"),
         }))?;
         let file = format!("pages/{stem}.json");
@@ -572,7 +574,7 @@ pub fn build(o: &Options) -> Result<usize, String> {
         write_bytes(&dir.join(format!("assets/{name}")), bytes)?;
     }
     write_search_and_redirects(&dir, &base, &page_paths, docs, moved)?;
-    write_nav(o, &dir, &base, &nodes)?;
+    write_nav(o, &dir, &base, &index)?;
     finish(
         o,
         &Built {
@@ -636,15 +638,15 @@ fn write_search_and_redirects(
 }
 
 /// Writes `nav.json`, one `nav/<scope>.{json,html}` per scope and `nav/index.json`.
-fn write_nav(o: &Options, dir: &Path, base: &str, nodes: &[meta::Node]) -> Result<(), String> {
-    let nodes_tree = nav::tree(nodes, "");
+fn write_nav(o: &Options, dir: &Path, base: &str, index: &meta::Index<'_>) -> Result<(), String> {
+    let nodes_tree = nav::tree(index, "");
     write(
         &dir.join("nav.json"),
         &bytes_of(
             json!({ "url": base, "title": format!("{} {}", o.title, o.version), "children": nodes_tree }),
         )?,
     )?;
-    let (scopes, index) = nav::scopes(nodes);
+    let (scopes, scope_list) = nav::scopes(index);
     for scope in scopes {
         write(
             &dir.join(format!("nav/{}.json", scope.path)),
@@ -655,7 +657,7 @@ fn write_nav(o: &Options, dir: &Path, base: &str, nodes: &[meta::Node]) -> Resul
         checks::sanitized(&file, &html)?;
         write(&dir.join(&file), &html)?;
     }
-    write(&dir.join("nav/index.json"), &bytes_of(index)?)?;
+    write(&dir.join("nav/index.json"), &bytes_of(scope_list)?)?;
     Ok(())
 }
 
@@ -683,11 +685,6 @@ fn finish(o: &Options, b: &Built<'_>) -> Result<(), String> {
     checks::sizes(files.len() + 1, bytes, nav_links)?;
     let mut warnings = b.warnings.clone();
     warnings.sort();
-    let label = if o.version == o.latest {
-        &o.latest_label
-    } else {
-        &o.version
-    };
     let listed: Vec<Value> = files
         .iter()
         .map(|f| json!({ "path": f.path, "sha256": pack::sha256(&f.bytes), "size": f.bytes.len() }))
@@ -696,7 +693,9 @@ fn finish(o: &Options, b: &Built<'_>) -> Result<(), String> {
     // Pages stay in the importer's order: every parent before its children.
     let mut manifest = json!({
         "format": FORMAT, "bundle_id": "", "product": o.product, "title": o.title, "version": o.version,
-        "version_slug": b.version_slug, "label": label, "url": b.base,
+        // The label is the plain version: a bundle is a function of its ref and never knows it is the latest
+        // (`versions.json` and the site's channel table carry the switcher label).
+        "version_slug": b.version_slug, "label": o.version, "url": b.base,
         "source": { "repo": o.repo_url, "folder": o.folder, "ref": o.git_ref, "commit": b.commit },
         // The renderer is vyasa-themes of the same Vyasa commit as the builder.
         "tool": tool, "renderer": tool, "page_count": b.listed.len(), "total_bytes": bytes,
@@ -793,8 +792,81 @@ pub fn options(args: &[String]) -> Result<Options, String> {
             })
             .unwrap_or_default(),
     };
-    match given.keys().next() {
-        Some(extra) => Err(format!("unknown argument --{extra}")),
-        None => Ok(o),
+    if let Some(extra) = given.keys().next() {
+        return Err(format!("unknown argument --{extra}"));
+    }
+    // Product and version name a folder under --out that the build deletes first, and latest must be a
+    // version name: no empty name, no `..`, no separator.
+    for (name, value) in [
+        ("product", &o.product),
+        ("version", &o.version),
+        ("latest", &o.latest),
+    ] {
+        if !is_name(value) {
+            return Err(format!("--{name} {value:?}: use [a-z0-9][a-z0-9.-]*"));
+        }
+    }
+    Ok(o)
+}
+
+/// `[a-z0-9][a-z0-9.-]*` and no `..`.
+fn is_name(v: &str) -> bool {
+    v.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
+        && v.chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '.' || c == '-')
+        && !v.contains("..")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(product: &str, version: &str) -> Vec<String> {
+        [
+            "--product",
+            product,
+            "--title",
+            "T",
+            "--repo",
+            "r",
+            "--repo-url",
+            "u",
+            "--folder",
+            "docs",
+            "--ref",
+            "v1",
+            "--version",
+            version,
+            "--latest",
+            "1.2",
+            "--latest-label",
+            "1.2 (latest)",
+            "--out",
+            "o",
+        ]
+        .map(str::to_owned)
+        .to_vec()
+    }
+
+    #[test]
+    fn product_and_version_must_be_plain_names() {
+        assert!(options(&args("engine", "1.2")).is_ok());
+        assert!(options(&args("engine", "next")).is_ok());
+        for (product, version) in [
+            ("engine", ""),
+            ("engine", ".."),
+            ("engine", "1/2"),
+            ("..", "1.2"),
+            ("", "1.2"),
+            ("Engine", "1.2"),
+            ("engine", "-1"),
+            ("engine", "1..2"),
+        ] {
+            let err = options(&args(product, version)).err().unwrap_or_default();
+            assert!(
+                err.contains("[a-z0-9][a-z0-9.-]*"),
+                "{product:?} {version:?}: {err}"
+            );
+        }
     }
 }

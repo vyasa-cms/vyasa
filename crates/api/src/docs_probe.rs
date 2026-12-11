@@ -14,7 +14,7 @@
 use std::future::Future;
 use std::sync::Arc;
 
-use axum::extract::{Path, Query, State};
+use axum::extract::{Path, Query, RawQuery, State};
 use axum::http::{HeaderMap, StatusCode};
 use vyasa_common::AppError;
 
@@ -211,7 +211,8 @@ pub async fn in_process(
             docs_bundles::version_root(
                 state,
                 Path((product.to_owned(), slug.to_owned())),
-                Query(EntryParams::default()),
+                RawQuery(None),
+                Ok(Query(EntryParams::default())),
                 headers,
             )
             .await
@@ -220,7 +221,8 @@ pub async fn in_process(
             docs_bundles::page(
                 state,
                 Path((product.to_owned(), slug.to_owned(), path)),
-                Query(EntryParams::default()),
+                RawQuery(None),
+                Ok(Query(EntryParams::default())),
                 Ok(Query(SearchParams::default())),
                 headers,
             )
@@ -235,7 +237,8 @@ pub async fn in_process(
             docs_bundles::page(
                 state,
                 Path((product.to_owned(), slug.to_owned(), "_search".to_owned())),
-                Query(EntryParams::default()),
+                RawQuery(None),
+                Ok(Query(EntryParams::default())),
                 Ok(Query(params)),
                 headers,
             )

@@ -47,7 +47,7 @@ base64 = "0.23"
 rand = "0.8"
 toml = "1"
 totp-rs = { version = "6", features = ["gen_secret", "otpauth"] }
-qrcode = { version = "0.14", default-features = false, features = ["svg"] }
+qrcode = { version = "0.15", default-features = false, features = ["svg"] }
 fs2 = "0.4"
 hex = "0.4"
 async-trait = "0.1"
@@ -75,7 +75,7 @@ semver = "1.0.28"
 totp-rs = { version = "6", features = ["otpauth"] }
 feed-rs = "3.0.0"
 futures = { version = "0.3.34", features = ["executor"] }
-vyasa-core = { path = "../core" }
+vyasa-core = { path = "../core", features = ["test-util"] }
 vyasa-testkit = { path = "../testkit" }
 serde_json = "1"
 sha2 = "0.11"

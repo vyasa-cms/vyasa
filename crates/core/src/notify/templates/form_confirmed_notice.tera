@@ -1,0 +1,4 @@
+{{ site }}: a "{{ form }}" entry was confirmed
+Someone confirmed their entry on the "{{ form }}" form on {{ site }}.{% if count is defined %} The form now has {{ count }} confirmed {% if count == 1 %}entry{% else %}entries{% endif %}.{% endif %}
+
+Read them here: {{ admin_url }}

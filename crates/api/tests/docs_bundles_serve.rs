@@ -6,11 +6,14 @@
 mod common;
 
 use std::path::Path;
+use std::sync::Arc;
 
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
-use vyasa_core::docs_bundles::manifest::bundle_id_of;
+use vyasa_core::docs_bundles::test_bundle;
+use vyasa_core::docs_bundles::unpack::unpack;
+use vyasa_core::docs_bundles::warm::storage_path;
 use vyasa_core::docs_bundles::{activate_unpacked, ActivateRequest, Cache};
+use vyasa_core::media::{LocalFsBackend, StorageBackend};
 use vyasa_db::models::Role;
 use vyasa_db::repo::DocsBundlesRepo;
 use vyasa_testkit::{TestDb, TestServer};
@@ -22,37 +25,38 @@ fn http(r: Result<ureq::Response, ureq::Error>) -> ureq::Response {
     }
 }
 
-/// Writes an unpacked bundle of `engine/<slug>` holding `files` into `dir`, as the unpack leaves it.
-fn unpacked(dir: &Path, slug: &str, files: &[(&str, &str)]) -> String {
-    let listed: Vec<Value> = files
-        .iter()
-        .map(|(p, t)| json!({"path": p, "size": t.len(), "sha256": hex::encode(Sha256::digest(t.as_bytes()))}))
-        .collect();
-    let pages: Vec<Value> = files
-        .iter()
-        .filter_map(|(p, _)| p.strip_prefix("pages/")?.strip_suffix(".html"))
-        .map(|p| json!({"path": if p == "_root" { "" } else { p }, "title": p}))
-        .collect();
-    let total: usize = files.iter().map(|(_, t)| t.len()).sum();
-    let mut m = json!({
-        "format": vyasa_core::docs_bundles::manifest::FORMAT, "bundle_id": "", "product": "engine",
-        "version": slug.replace('-', "."), "version_slug": slug, "label": slug.replace('-', "."),
-        "source": {"repo": "r", "ref": "v", "commit": "c"}, "page_count": pages.len(), "total_bytes": total,
-        "pages": pages, "files": listed,
-    });
-    let id = bundle_id_of(&m).expect("id");
-    m["bundle_id"] = json!(id);
-    let root = dir.join(&id);
-    for (p, t) in files {
-        let file = root.join(p);
-        std::fs::create_dir_all(file.parent().expect("parent")).expect("mkdir");
-        std::fs::write(file, t).expect("write");
+/// A site's docs folders: the cache the server reads and the media storage it fetches archives from.
+struct Dirs {
+    cache: tempfile::TempDir,
+    media: tempfile::TempDir,
+}
+
+impl Dirs {
+    fn new() -> Self {
+        Self {
+            cache: tempfile::tempdir().expect("tempdir"),
+            media: tempfile::tempdir().expect("tempdir"),
+        }
     }
-    std::fs::write(
-        root.join("manifest.json"),
-        serde_json::to_vec(&m).expect("json"),
-    )
-    .expect("manifest");
+
+    fn cache(&self) -> Arc<Cache> {
+        Arc::new(Cache::new(self.cache.path()))
+    }
+
+    fn storage(&self) -> LocalFsBackend {
+        LocalFsBackend::new(self.media.path())
+    }
+}
+
+/// Packs a bundle of `engine/<slug>` holding `files`, unpacks it into `cache` and stores its archive in `dirs`' media
+/// storage; returns its id.
+async fn stored(dirs: &Dirs, cache: &Path, slug: &str, files: &[(&str, &str)]) -> String {
+    let (id, bytes) = test_bundle::bundle(slug, files);
+    unpack(bytes.as_slice(), cache, Some(&id)).expect("unpacks");
+    dirs.storage()
+        .put(&storage_path(&id), &bytes)
+        .await
+        .expect("put");
     id
 }
 
@@ -103,31 +107,35 @@ fn files(slug: &str, with_install: bool) -> Vec<(String, String)> {
     out
 }
 
-fn bundle(dir: &Path, slug: &str, with_install: bool) -> String {
+async fn bundle(dirs: &Dirs, slug: &str, with_install: bool) -> String {
     let owned = files(slug, with_install);
     let borrowed: Vec<(&str, &str)> = owned
         .iter()
         .map(|(p, t)| (p.as_str(), t.as_str()))
         .collect();
-    unpacked(dir, slug, &borrowed)
+    stored(dirs, dirs.cache.path(), slug, &borrowed).await
 }
 
-async fn activate(
+/// Activates `id` on `engine/<slug>` from `cache` (where it is unpacked), labelled with the dotted version.
+async fn activate_from(
     repo: &DocsBundlesRepo,
-    cache: &Cache,
+    dirs: &Dirs,
+    cache: &Arc<Cache>,
     slug: &str,
     id: &str,
     position: i32,
     latest: bool,
 ) {
+    let label = slug.replace('-', ".");
     activate_unpacked(
         repo,
         cache,
+        &dirs.storage(),
         &ActivateRequest {
             product: "engine",
             slug,
             bundle_id: id,
-            label: None,
+            label: Some(&label),
             position: Some(position),
             latest,
         },
@@ -138,13 +146,40 @@ async fn activate(
     .expect("activates");
 }
 
-/// Runs `vyasa docs activate engine/<slug> <id>` against `db` and the docs cache `dir`; success and stderr.
-fn cli_activate(db: &TestDb, dir: &Path, slug: &str, id: &str) -> (bool, String) {
+async fn activate(
+    repo: &DocsBundlesRepo,
+    dirs: &Dirs,
+    slug: &str,
+    id: &str,
+    position: i32,
+    latest: bool,
+) {
+    activate_from(repo, dirs, &dirs.cache(), slug, id, position, latest).await;
+}
+
+/// A server on `db` with docs bundles on, reading `dirs`.
+fn docs_server(db: &TestDb, dirs: &Dirs) -> TestServer {
+    TestServer::builder(common::BIN, db)
+        .env("VYASA_DOCS_BUNDLES", "true")
+        .env(
+            "VYASA_DOCS_CACHE_DIR",
+            dirs.cache.path().display().to_string(),
+        )
+        .env("VYASA_MEDIA_DIR", dirs.media.path().display().to_string())
+        .start()
+}
+
+/// Runs `vyasa docs activate engine/<slug> <id>` against `db` and `dirs`; success and stderr.
+fn cli_activate(db: &TestDb, dirs: &Dirs, slug: &str, id: &str) -> (bool, String) {
     let out = std::process::Command::new(common::BIN)
         .args(["docs", "activate", &format!("engine/{slug}"), id])
         .env("VYASA_DATABASE_URL", db.url())
         .env("VYASA_DOCS_BUNDLES", "true")
-        .env("VYASA_DOCS_CACHE_DIR", dir.display().to_string())
+        .env(
+            "VYASA_DOCS_CACHE_DIR",
+            dirs.cache.path().display().to_string(),
+        )
+        .env("VYASA_MEDIA_DIR", dirs.media.path().display().to_string())
         .output()
         .expect("run the binary");
     (
@@ -157,21 +192,25 @@ fn cli_activate(db: &TestDb, dir: &Path, slug: &str, id: &str) -> (bool, String)
 async fn the_cli_activation_refuses_html_the_sanitizer_would_change() {
     let db = TestDb::new().await;
     let repo = DocsBundlesRepo::new(db.pool().clone());
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dirs = Dirs::new();
 
     // CI built it with an event handler in a page; an operator unpacked it by hand.
-    let bad = unpacked(
-        dir.path(),
+    let bad = stored(
+        &dirs,
+        dirs.cache.path(),
         "0-8",
         &[
             ("pages/_root.html", "<p>root</p>"),
+            ("pages/_root.json", r#"{"title":"Root"}"#),
             (
                 "pages/x.html",
                 "<p><img src=\"x\" onerror=\"alert(1)\"></p>",
             ),
+            ("pages/x.json", r#"{"title":"X"}"#),
         ],
-    );
-    let (ok, err) = cli_activate(&db, dir.path(), "0-8", &bad);
+    )
+    .await;
+    let (ok, err) = cli_activate(&db, &dirs, "0-8", &bad);
     assert!(!ok, "an unsanitary bundle must not be served");
     assert!(err.contains("pages/x.html"), "{err}");
     assert!(
@@ -183,13 +222,22 @@ async fn the_cli_activation_refuses_html_the_sanitizer_would_change() {
 
     // An import whose verify stopped after the unpack left it `uploaded`: the CLI checks it before serving it too.
     record(&repo, &bad, "0-8", "uploaded").await;
-    assert!(!cli_activate(&db, dir.path(), "0-8", &bad).0);
+    assert!(!cli_activate(&db, &dirs, "0-8", &bad).0);
     assert_eq!(repo.bundle(&bad).await.unwrap().unwrap().state, "uploaded");
 
     // A clean `uploaded` bundle passes the sanitizer here, becomes `verified`, then serves.
-    let good = unpacked(dir.path(), "0-9", &[("pages/_root.html", "<p>root</p>")]);
+    let good = stored(
+        &dirs,
+        dirs.cache.path(),
+        "0-9",
+        &[
+            ("pages/_root.html", "<p>root</p>"),
+            ("pages/_root.json", r#"{"title":"Root"}"#),
+        ],
+    )
+    .await;
     record(&repo, &good, "0-9", "uploaded").await;
-    let (ok, err) = cli_activate(&db, dir.path(), "0-9", &good);
+    let (ok, err) = cli_activate(&db, &dirs, "0-9", &good);
     assert!(ok, "{err}");
     assert_eq!(repo.bundle(&good).await.unwrap().unwrap().state, "active");
 }
@@ -198,20 +246,16 @@ async fn the_cli_activation_refuses_html_the_sanitizer_would_change() {
 async fn a_bundled_page_is_themed_versioned_and_revalidated() {
     let db = TestDb::new().await;
     let seeded = common::seed_user(db.pool(), Role::Admin).await;
-    let dir = tempfile::tempdir().expect("tempdir");
-    let cache = Cache::new(dir.path());
+    let dirs = Dirs::new();
     let repo = DocsBundlesRepo::new(db.pool().clone());
-    let latest = bundle(dir.path(), "0-4", true);
-    let older = bundle(dir.path(), "0-3", true);
-    let oldest = bundle(dir.path(), "0-2", false);
-    activate(&repo, &cache, "0-4", &latest, 0, true).await;
-    activate(&repo, &cache, "0-3", &older, 1, false).await;
-    activate(&repo, &cache, "0-2", &oldest, 2, false).await;
+    let latest = bundle(&dirs, "0-4", true).await;
+    let older = bundle(&dirs, "0-3", true).await;
+    let oldest = bundle(&dirs, "0-2", false).await;
+    activate(&repo, &dirs, "0-4", &latest, 0, true).await;
+    activate(&repo, &dirs, "0-3", &older, 1, false).await;
+    activate(&repo, &dirs, "0-2", &oldest, 2, false).await;
 
-    let server = TestServer::builder(common::BIN, &db)
-        .env("VYASA_DOCS_BUNDLES", "true")
-        .env("VYASA_DOCS_CACHE_DIR", dir.path().display().to_string())
-        .start();
+    let server = docs_server(&db, &dirs);
     let base = server.base();
     let cookie = common::login_cookie(base, &seeded.email, &seeded.password);
     common::install_and_activate_theme(base, &cookie);
@@ -265,7 +309,7 @@ async fn a_bundled_page_is_themed_versioned_and_revalidated() {
 }
 
 /// `files` of `engine/<slug>` with the search corpus the builder writes: one document per page.
-fn searchable(dir: &Path, slug: &str) -> String {
+async fn searchable(dirs: &Dirs, slug: &str) -> String {
     let base = format!("/docs/engine/{slug}");
     let corpus = [
         json!({"id": "", "url": base, "title": "Engine", "headings": [], "body": "root"}),
@@ -282,7 +326,7 @@ fn searchable(dir: &Path, slug: &str) -> String {
         .iter()
         .map(|(p, t)| (p.as_str(), t.as_str()))
         .collect();
-    unpacked(dir, slug, &borrowed)
+    stored(dirs, dirs.cache.path(), slug, &borrowed).await
 }
 
 fn status(base: &str) -> Value {
@@ -294,21 +338,17 @@ fn status(base: &str) -> Value {
 #[tokio::test]
 async fn a_version_is_searched_alone_or_with_the_others_and_the_status_says_so() {
     let db = TestDb::new().await;
-    let dir = tempfile::tempdir().expect("tempdir");
-    let cache = Cache::new(dir.path());
+    let dirs = Dirs::new();
     let repo = DocsBundlesRepo::new(db.pool().clone());
-    let latest = searchable(dir.path(), "0-4");
-    let older = searchable(dir.path(), "0-3");
+    let latest = searchable(&dirs, "0-4").await;
+    let older = searchable(&dirs, "0-3").await;
     // No corpus: its index is refused (no document for any of its pages).
-    let broken = bundle(dir.path(), "0-2", true);
-    activate(&repo, &cache, "0-4", &latest, 0, true).await;
-    activate(&repo, &cache, "0-3", &older, 1, false).await;
-    activate(&repo, &cache, "0-2", &broken, 2, false).await;
+    let broken = bundle(&dirs, "0-2", true).await;
+    activate(&repo, &dirs, "0-4", &latest, 0, true).await;
+    activate(&repo, &dirs, "0-3", &older, 1, false).await;
+    activate(&repo, &dirs, "0-2", &broken, 2, false).await;
 
-    let server = TestServer::builder(common::BIN, &db)
-        .env("VYASA_DOCS_BUNDLES", "true")
-        .env("VYASA_DOCS_CACHE_DIR", dir.path().display().to_string())
-        .start();
+    let server = docs_server(&db, &dirs);
     let base = server.base();
 
     // The boot builds the indexes in the background.
@@ -405,9 +445,19 @@ async fn a_version_is_searched_alone_or_with_the_others_and_the_status_says_so()
     );
     assert_eq!(res.status(), 400);
 
+    // A failed index is not "being built": no `Retry-After` for a search box to loop on.
     let res = http(ureq::get(&format!("{base}/docs/engine/0-2/_search?q=install")).call());
     assert_eq!(res.status(), 503);
-    assert_eq!(res.header("retry-after"), Some("10"));
+    assert_eq!(res.header("retry-after"), None);
+    assert!(res.into_string().expect("body").contains("not available"));
+    // A value the site's entry route refuses does not break a bundle's search.
+    let res = http(
+        ureq::get(&format!(
+            "{base}/docs/engine/0-4/_search?q=install&page=x&format=json"
+        ))
+        .call(),
+    );
+    assert_eq!(res.status(), 200);
 
     // Not a bundle address: the site answers, and `_search` of a product without channels is not taken.
     let res = http(ureq::get(&format!("{base}/docs/other/0-1/_search?q=x")).call());
@@ -420,6 +470,232 @@ async fn the_status_of_a_site_without_docs_bundles() {
     let server = TestServer::builder(common::BIN, &db).start();
     let report = status(server.base());
     assert_eq!(report, json!({"enabled": false, "channels": []}));
+}
+
+/// Status, content type, location and body of `GET base+path` (no redirect following).
+fn answer(base: &str, path: &str) -> (u16, Option<String>, Option<String>, String) {
+    let agent = ureq::AgentBuilder::new().redirects(0).build();
+    let r = http(agent.get(&format!("{base}{path}")).call());
+    let kind = r.header("content-type").map(str::to_owned);
+    let location = r.header("location").map(str::to_owned);
+    // Pages name the server's own origin (canonical, og:url): the same page on two servers differs only there.
+    let code = r.status();
+    let body = r.into_string().expect("body").replace(base, "ORIGIN");
+    (code, kind, location, body)
+}
+
+/// A `docs`-typed entry tree on the site: `engine` > `0-3` > `install`.
+fn docs_entries(base: &str, cookie: &str) {
+    let call = |path: &str, body: Value| {
+        let r = http(
+            ureq::post(&format!("{base}{path}"))
+                .set("cookie", cookie)
+                .send_json(body),
+        );
+        let status = r.status();
+        let v: Value = r.into_json().expect("json");
+        assert_eq!(status, 201, "{path}: {v}");
+        v
+    };
+    call(
+        "/api/v1/content-types",
+        json!({"slug": "docs", "singular": "Doc", "plural": "Docs", "hierarchical": true}),
+    );
+    let doc = |t: &str| json!({"schema_version": 1, "blocks": [{"kind": "paragraph", "attrs": {"text": t}}]});
+    let mut parent: Option<Value> = None;
+    for (slug, title) in [
+        ("engine", "Engine site page"),
+        ("0-3", "Engine 0.3 site page"),
+        ("install", "Install site page"),
+    ] {
+        let mut body = json!({"type": "docs", "title": title, "slug": slug, "status": "published", "content": doc(title)});
+        if let Some(p) = &parent {
+            body["parent_id"] = p.clone();
+        }
+        parent = Some(call("/api/v1/posts", body)["id"].clone());
+    }
+}
+
+/// The addresses the docs routes take, an existing site entry and a missing one among them.
+const SITE_PATHS: &[&str] = &[
+    "/docs/engine",
+    "/docs/engine/",
+    "/docs/engine/0-3",
+    "/docs/engine/0-3/",
+    "/docs/engine/0-3/install",
+    "/docs/engine/0-3/install?page=2",
+    // A query the entry route refuses: the hand-off gives the answer the site's route gives it.
+    "/docs/engine/0-3/install?page=x",
+    "/docs/engine/0-3/nope",
+    "/docs/engine/0-3/guides/install",
+];
+
+/// Every [`SITE_PATHS`] answer of `on` equals the one of `off`.
+fn same_answers(off: &str, on: &str, when: &str) {
+    for path in SITE_PATHS {
+        let want = answer(off, path);
+        let got = answer(on, path);
+        assert_eq!(
+            got, want,
+            "{path} ({when}): the flag must not change the site's answer"
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_flag_hands_off_until_a_bundle_is_here_then_serves_and_redirects() {
+    let db = TestDb::new().await;
+    let seeded = common::seed_user(db.pool(), Role::Admin).await;
+    let repo = DocsBundlesRepo::new(db.pool().clone());
+    let dirs = Dirs::new();
+    let off = TestServer::builder(common::BIN, &db)
+        .env("VYASA_MEDIA_DIR", dirs.media.path().display().to_string())
+        .start();
+    let cookie = common::login_cookie(off.base(), &seeded.email, &seeded.password);
+    common::install_and_activate_theme(off.base(), &cookie);
+    docs_entries(off.base(), &cookie);
+    // Started after the type exists: a server reads the content types at boot.
+    let on = docs_server(&db, &dirs);
+    assert_eq!(
+        answer(off.base(), "/docs/engine/0-3/install").0,
+        200,
+        "the site entry exists"
+    );
+    assert_eq!(answer(off.base(), "/docs/engine/0-3/nope").0, 404);
+
+    // (a) No channel.
+    same_answers(off.base(), on.base(), "no channel");
+
+    // (b) An inactive channel.
+    repo.upsert_channel("engine", "0-3", "0.3", 0, true)
+        .await
+        .unwrap();
+    same_answers(off.base(), on.base(), "an inactive channel");
+
+    // (c) Active, but its bundle is only in storage: activated from another node's cache.
+    let elsewhere = tempfile::tempdir().expect("tempdir");
+    let owned = files("0-3", true);
+    let mut borrowed: Vec<(&str, &str)> = owned
+        .iter()
+        .map(|(p, t)| (p.as_str(), t.as_str()))
+        .collect();
+    borrowed.push(("assets/ab12.png", "png bytes"));
+    let id = stored(&dirs, elsewhere.path(), "0-3", &borrowed).await;
+    let elsewhere_cache = Arc::new(Cache::new(elsewhere.path()));
+    activate_from(&repo, &dirs, &elsewhere_cache, "0-3", &id, 0, true).await;
+    let first = answer(on.base(), "/docs/engine/0-3/install");
+    assert_eq!(
+        first,
+        answer(off.base(), "/docs/engine/0-3/install"),
+        "a cold bundle: the site answers"
+    );
+    let mut unpacked = false;
+    for _ in 0..300 {
+        let report = status(on.base());
+        unpacked = report["channels"][0]["unpacked"] == true;
+        if unpacked {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(
+        unpacked,
+        "the first request unpacked the bundle from storage"
+    );
+    let (code, _, _, html) = answer(on.base(), "/docs/engine/0-3/guides/install");
+    assert_eq!(code, 200);
+    assert!(
+        html.contains("<p>install body</p>"),
+        "the bundle's page: {html}"
+    );
+
+    // (d) Redirects keep the query; an asset has its type and is immutable.
+    let (code, _, location, _) = answer(on.base(), "/docs/engine?x=1");
+    assert_eq!(
+        (code, location.as_deref()),
+        (302, Some("/docs/engine/0-3?x=1"))
+    );
+    let (code, _, location, _) = answer(on.base(), "/docs/engine/");
+    assert_eq!((code, location.as_deref()), (302, Some("/docs/engine/0-3")));
+    let (code, _, location, _) = answer(on.base(), "/docs/engine/0-3/");
+    assert_eq!((code, location.as_deref()), (301, Some("/docs/engine/0-3")));
+    let (code, _, location, _) = answer(on.base(), "/docs/engine/0-3/guides/install/?a=b");
+    assert_eq!(
+        (code, location.as_deref()),
+        (301, Some("/docs/engine/0-3/guides/install?a=b"))
+    );
+    let (code, _, location, _) = answer(on.base(), "/docs/engine/0-3/a%3Fb/");
+    assert_eq!(
+        (code, location.as_deref()),
+        (301, Some("/docs/engine/0-3/a%3Fb"))
+    );
+    let agent = ureq::AgentBuilder::new().redirects(0).build();
+    let asset = http(
+        agent
+            .get(&format!("{}/docs/engine/0-3/_assets/ab12.png", on.base()))
+            .call(),
+    );
+    assert_eq!(asset.status(), 200);
+    assert_eq!(asset.header("content-type"), Some("image/png"));
+    assert_eq!(
+        asset.header("cache-control"),
+        Some("public, max-age=31536000, immutable")
+    );
+}
+
+/// Closes `db` to new connections and ends every session on it, so the server's pool can neither use a connection
+/// nor open one; the test's own pool is closed too.
+async fn cut_off(db: &TestDb) {
+    use sqlx::Connection as _;
+    // From the admin database: Postgres refuses to close the database a session is on.
+    let admin_url = std::env::var("VYASA_TEST_DATABASE_URL").expect("admin url");
+    let mut admin = sqlx::PgConnection::connect(&admin_url)
+        .await
+        .expect("admin connection");
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        r#"ALTER DATABASE "{}" WITH ALLOW_CONNECTIONS false"#,
+        db.name()
+    )))
+    .execute(&mut admin)
+    .await
+    .expect("no new connections");
+    sqlx::query("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = $1")
+        .bind(db.name())
+        .execute(&mut admin)
+        .await
+        .expect("sessions ended");
+    db.pool().close().await;
+}
+
+#[tokio::test]
+async fn a_page_served_once_stays_up_while_the_database_is_down() {
+    let db = TestDb::new().await;
+    let seeded = common::seed_user(db.pool(), Role::Admin).await;
+    let dirs = Dirs::new();
+    let repo = DocsBundlesRepo::new(db.pool().clone());
+    let id = bundle(&dirs, "0-3", true).await;
+    activate(&repo, &dirs, "0-3", &id, 0, true).await;
+    let server = docs_server(&db, &dirs);
+    let base = server.base();
+    let cookie = common::login_cookie(base, &seeded.email, &seeded.password);
+    common::install_and_activate_theme(base, &cookie);
+    let url = format!("{base}/docs/engine/0-3/guides/install");
+    let first = http(ureq::get(&url).call());
+    assert_eq!(first.status(), 200);
+    let etag = first.header("etag").expect("etag").to_owned();
+
+    cut_off(&db).await;
+    for _ in 0..3 {
+        let started = std::time::Instant::now();
+        let res = http(ureq::get(&url).call());
+        let took = started.elapsed();
+        assert_eq!(res.status(), 200, "served from the held map and theme");
+        assert_eq!(res.header("etag"), Some(etag.as_str()), "the cached page");
+        assert!(
+            took < std::time::Duration::from_secs(1),
+            "within a second: {took:?}"
+        );
+    }
 }
 
 /// Records `id` (an `engine/<slug>` bundle) in `state`, as the import and verify leave it.
@@ -451,22 +727,18 @@ async fn a_verified_bundle_is_previewed_by_a_publisher_or_its_token_only() {
     let db = TestDb::new().await;
     let admin = common::seed_user(db.pool(), Role::Admin).await;
     let editor = common::seed_user(db.pool(), Role::Editor).await;
-    let dir = tempfile::tempdir().expect("tempdir");
-    let cache = Cache::new(dir.path());
+    let dirs = Dirs::new();
     let repo = DocsBundlesRepo::new(db.pool().clone());
-    let live = bundle(dir.path(), "0-4", true);
-    activate(&repo, &cache, "0-4", &live, 0, true).await;
-    let next = bundle(dir.path(), "0-5", true);
+    let live = bundle(&dirs, "0-4", true).await;
+    activate(&repo, &dirs, "0-4", &live, 0, true).await;
+    let next = bundle(&dirs, "0-5", true).await;
     record(&repo, &next, "0-5", "verified").await;
-    let unchecked = bundle(dir.path(), "0-6", true);
+    let unchecked = bundle(&dirs, "0-6", true).await;
     record(&repo, &unchecked, "0-6", "uploaded").await;
     let elsewhere = "ab".repeat(32);
     record(&repo, &elsewhere, "0-7", "verified").await;
 
-    let server = TestServer::builder(common::BIN, &db)
-        .env("VYASA_DOCS_BUNDLES", "true")
-        .env("VYASA_DOCS_CACHE_DIR", dir.path().display().to_string())
-        .start();
+    let server = docs_server(&db, &dirs);
     let base = server.base();
     let admin_cookie = common::login_cookie(base, &admin.email, &admin.password);
     let editor_cookie = common::login_cookie(base, &editor.email, &editor.password);
@@ -647,13 +919,15 @@ fn activate_route(base: &str, cookie: &str, id: &str) -> (u16, Value) {
 }
 
 #[tokio::test]
-async fn an_activation_is_probed_live_and_a_failed_probe_switches_back() {
+async fn an_activation_is_probed_live_and_a_folder_changed_on_disk_is_refused_before_the_switch() {
     let db = TestDb::new().await;
     let seeded = common::seed_user(db.pool(), Role::Admin).await;
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dirs = Dirs::new();
     let repo = DocsBundlesRepo::new(db.pool().clone());
-    let good = searchable(dir.path(), "0-3");
-    // The same version with one page changed, then lost from this node's disk after its check.
+    let good = searchable(&dirs, "0-3").await;
+    // The same version with one page changed, then lost from this node's disk after its check. (A probe that fails
+    // after the switch, and the switch back, are tested in `docs_activate`: a bundle that passes the file check
+    // renders here.)
     let broken = {
         let mut owned = files("0-3", true);
         owned[2].1 = "<p>guides, second build</p>".to_owned();
@@ -672,17 +946,15 @@ async fn an_activation_is_probed_live_and_a_failed_probe_switches_back() {
             .iter()
             .map(|(p, t)| (p.as_str(), t.as_str()))
             .collect();
-        unpacked(dir.path(), "0-3", &borrowed)
+        stored(&dirs, dirs.cache.path(), "0-3", &borrowed).await
     };
     assert_ne!(good, broken);
-    std::fs::remove_file(dir.path().join(&broken).join("pages/guides.html")).expect("lose a page");
+    std::fs::remove_file(dirs.cache.path().join(&broken).join("pages/guides.html"))
+        .expect("lose a page");
     checked(&repo, &good).await;
     checked(&repo, &broken).await;
 
-    let server = TestServer::builder(common::BIN, &db)
-        .env("VYASA_DOCS_BUNDLES", "true")
-        .env("VYASA_DOCS_CACHE_DIR", dir.path().display().to_string())
-        .start();
+    let server = docs_server(&db, &dirs);
     let base = server.base();
     let cookie = common::login_cookie(base, &seeded.email, &seeded.password);
     common::install_and_activate_theme(base, &cookie);
@@ -692,19 +964,16 @@ async fn an_activation_is_probed_live_and_a_failed_probe_switches_back() {
     assert_eq!(body["activated"], true);
     assert_eq!(body["probed_pages"], 3, "the root and both pages: {body}");
 
+    // The folder no longer matches its manifest: refused by the file check, the channel never switched.
     let (code, body) = activate_route(base, &cookie, &broken);
     assert_eq!(code, 409, "{body}");
     let message = body["message"].as_str().expect("message");
-    assert!(message.contains("/docs/engine/0-3/guides"), "{message}");
-    assert!(
-        message.contains(&format!("serves {good} again")),
-        "{message}"
-    );
+    assert!(message.contains("in the manifest"), "{message}");
     let channel = status(base)["channels"][0].clone();
     assert_eq!(
         channel["bundle_id"],
         good.as_str(),
-        "switched back: {channel}"
+        "still the first bundle: {channel}"
     );
     let res = http(ureq::get(&format!("{base}/docs/engine/0-3/guides")).call());
     assert_eq!(res.status(), 200);

@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use vyasa_common::AppError;
 
 use super::manifest::{read_listing, Header};
-use super::unpack::safe_segments;
+use super::unpack::{boot_id, is_bundle_id, is_proven, read_manifest_file, safe_segments};
 
 /// A page read from a bundle.
 #[derive(Debug, Clone)]
@@ -96,19 +96,13 @@ impl Index {
 pub struct Cache {
     dir: PathBuf,
     indexes: Mutex<HashMap<String, Arc<Index>>>,
+    /// The bundles found unpacked: a folder that is there stays for the life of the process (only the boot sweep
+    /// removes one, and never one [`is_proven`] vouches for), so the hot path does not `stat` it again.
+    unpacked: Mutex<HashSet<String>>,
 }
 
 fn io(what: &Path, e: &std::io::Error) -> AppError {
     AppError::internal_msg(format!("docs cache: {}: {e}", what.display()))
-}
-
-/// Whether `id` is a bundle id (64 lower-case hex digits), so it is safe as a folder name.
-#[must_use]
-pub fn is_bundle_id(id: &str) -> bool {
-    id.len() == 64
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 impl Cache {
@@ -118,6 +112,7 @@ impl Cache {
         Self {
             dir: dir.into(),
             indexes: Mutex::new(HashMap::new()),
+            unpacked: Mutex::new(HashSet::new()),
         }
     }
 
@@ -127,10 +122,28 @@ impl Cache {
         &self.dir
     }
 
-    /// Whether `bundle_id` is unpacked here. The folder appears by one rename, so it is whole when it exists.
+    /// Whether `bundle_id` is unpacked here. The folder appears by one rename, so it is whole when it exists, and
+    /// it must be durable or renamed in this boot ([`is_proven`]): after a crash an unmarked folder is not served.
     #[must_use]
     pub fn is_unpacked(&self, bundle_id: &str) -> bool {
-        is_bundle_id(bundle_id) && self.dir.join(bundle_id).join("manifest.json").is_file()
+        let known = |s: &Mutex<HashSet<String>>| {
+            s.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .contains(bundle_id)
+        };
+        if known(&self.unpacked) {
+            return true;
+        }
+        let here = is_bundle_id(bundle_id)
+            && self.dir.join(bundle_id).join("manifest.json").is_file()
+            && is_proven(&self.dir, bundle_id, boot_id());
+        if here {
+            self.unpacked
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(bundle_id.to_owned());
+        }
+        here
     }
 
     /// The index of an unpacked bundle, read on first use.
@@ -148,9 +161,7 @@ impl Cache {
             });
         }
         let root = self.dir.join(bundle_id);
-        let path = root.join("manifest.json");
-        let (manifest, page_paths, file_paths) =
-            read_listing(&std::fs::read(&path).map_err(|e| io(&path, &e))?)?;
+        let (manifest, page_paths, file_paths) = read_listing(&read_manifest_file(&root)?)?;
         let path = root.join("redirects.json");
         let redirects = match std::fs::read(&path) {
             Ok(b) => serde_json::from_slice(&b).map_err(|e| {
@@ -192,6 +203,13 @@ impl Cache {
     /// Forgets the indexes of bundles not in `keep` (after a channel change).
     pub fn retain(&self, keep: &HashSet<&str>) {
         self.lock().retain(|id, _| keep.contains(id.as_str()));
+    }
+
+    /// Whether the page index of `bundle_id` is held.
+    #[cfg(any(test, feature = "test-util"))]
+    #[must_use]
+    pub fn holds_index(&self, bundle_id: &str) -> bool {
+        self.lock().contains_key(bundle_id)
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Arc<Index>>> {
@@ -237,6 +255,9 @@ impl Cache {
         }
         let mut html = String::from("<nav class=\"vy-docs-nav\"><ul>");
         for s in &index.scopes {
+            if super::chrome::site_path(&s.url).is_none() {
+                continue;
+            }
             let _ = write!(
                 html,
                 "<li><a href=\"{}\" data-p=\"{}\">{}</a></li>",
@@ -304,7 +325,9 @@ mod tests {
             ("nav/guides.html", "<nav>guides</nav>"),
             (
                 "nav/index.json",
-                r#"{"scopes":[{"scope":"guides","title":"G & co","url":"/docs/e/0-3/guides"}]}"#,
+                r#"{"scopes":[{"scope":"guides","title":"G & co","url":"/docs/e/0-3/guides"},
+                    {"scope":"js","title":"J","url":"javascript:alert(1)"},
+                    {"scope":"host","title":"H","url":"//evil.example/"}]}"#,
             ),
         ]);
         assert_eq!(
@@ -317,7 +340,8 @@ mod tests {
         );
         assert_eq!(
             cache.sidebar(&id, "").expect("sidebar"),
-            "<nav class=\"vy-docs-nav\"><ul><li><a href=\"/docs/e/0-3/guides\" data-p=\"guides\">G &amp; co</a></li></ul></nav>"
+            "<nav class=\"vy-docs-nav\"><ul><li><a href=\"/docs/e/0-3/guides\" data-p=\"guides\">G &amp; co</a></li></ul></nav>",
+            "the scopes whose url is not a path on this site are left out"
         );
         let (_d, bare, id) = cache_with(FILES);
         assert_eq!(
@@ -334,6 +358,23 @@ mod tests {
         ("redirects.json", r#"{"setup":"guides/install"}"#),
         ("assets/ab12.png", "png"),
     ];
+
+    #[test]
+    fn a_folder_another_boot_left_unmarked_is_not_unpacked() {
+        // Unpacked elsewhere and moved in: a whole folder with no marker, the record of a boot that is not this one.
+        let (src, _c, id) = cache_with(FILES);
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::rename(src.path().join(&id), dir.path().join(&id)).expect("moves");
+        std::fs::write(dir.path().join(format!("{id}.boot")), "boot-a").expect("record");
+        let cache = Cache::new(dir.path());
+        assert!(
+            !cache.is_unpacked(&id),
+            "after a crash an unmarked folder is not served"
+        );
+        // The refusal is not remembered: once marked durable the folder is unpacked.
+        std::fs::write(dir.path().join(format!("{id}.unpacked")), "").expect("marker");
+        assert!(cache.is_unpacked(&id));
+    }
 
     #[test]
     fn finds_pages_and_redirects() {

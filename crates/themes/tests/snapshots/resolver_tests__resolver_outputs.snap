@@ -3,7 +3,7 @@ source: crates/themes/tests/resolver_tests.rs
 expression: text
 ---
 <!-- latest-posts -->
-<div class="vy-latest-posts"><article class="vy-post-card"><a class="vy-post-card__link" href="/hello-welcome">Hello &amp; welcome</a><span class="vy-post-card__meta">Ada · Aug 23, 2026</span><img class="vy-post-card__thumb" src="https://cdn.example.com/t.jpg" alt="" loading="lazy" data-blurhash="LEHV6nWB2yk8pyo0adR*.7kCMdnj"><p class="vy-post-card__excerpt">First &quot;post&quot;</p></article><article class="vy-post-card"><a class="vy-post-card__link" href="/second">Second</a><span class="vy-post-card__meta">Ada · Aug 22, 2026</span></article></div>
+<div class="vy-latest-posts"><article class="vy-post-card"><a class="vy-post-card__link" href="/hello-welcome">Hello &amp; welcome</a><span class="vy-post-card__meta">Ada · Aug 23, 2026</span><img class="vy-post-card__thumb" src="https://cdn.example.com/t.jpg" alt="" loading="eager" fetchpriority="high" decoding="async" data-blurhash="LEHV6nWB2yk8pyo0adR*.7kCMdnj"><p class="vy-post-card__excerpt">First &quot;post&quot;</p></article><article class="vy-post-card"><a class="vy-post-card__link" href="/second">Second</a><span class="vy-post-card__meta">Ada · Aug 22, 2026</span></article></div>
 <!-- categories-list -->
 <ul class="vy-categories"><li style="--vy-weight:3.00"><a href="/category/rust">Rust</a> <span class="vy-term-count">(4)</span></li><li style="--vy-weight:1.50"><a href="/category/ops">Ops</a> <span class="vy-term-count">(1)</span></li></ul>
 <!-- tag-cloud -->

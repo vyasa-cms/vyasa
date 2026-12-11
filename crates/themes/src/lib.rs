@@ -2,6 +2,7 @@
 //! block layout composition, sandboxed Tera rendering, and .vytheme packages.
 //! Themes are data (tokens + layout + optional templates), never executable code.
 
+pub mod asset_urls;
 pub mod base_css;
 pub mod binding;
 pub mod cache;
@@ -21,6 +22,7 @@ pub mod studio;
 pub mod tokens;
 
 pub use crate::cache::keys;
+pub use asset_urls::{version_theme_urls, CustomCssLink, ThemeFileVersion};
 pub use base_css::base_css;
 pub use binding::{
     Binding, FieldOrder, DEFAULT_BOUND_ENTRIES, MAX_BOUND_ENTRIES, MAX_BOUND_FILTERS,
@@ -29,12 +31,12 @@ pub use cache::{etag_for, CacheMetrics, CacheService, CachedPage, ConditionalGet
 pub use css::{font_stack, scopes_css, scopes_to_css, tokens_to_css};
 pub use custom_css::namespace_custom_css;
 pub use digest::page_digest;
-pub use dynblocks::card_html_for_test;
 pub use dynblocks::queries::{EntryContextData, PageNodeData, TocEntryData, TreeNodeData};
 pub use dynblocks::{
     builtin_registry, BlockPayload, CommentNodeData, ContentQueries, DynBlockRegistry,
     DynamicBlock, EntrySort, MonthArchiveData, PostCardData, ResolveContext, TermLinkData,
 };
+pub use dynblocks::{card_html_for_test, first_card_html_for_test};
 pub use engine::{Engine, EngineError};
 pub use layout::{
     canonical_layout_json, merge_layouts, page_sections, validate_layout, validate_sections,
@@ -42,7 +44,7 @@ pub use layout::{
 };
 pub use render::{
     render_page, shared_css, CardImage, PageContext, PostCard, RenderRequest, SiteMeta, TermCount,
-    TermLink,
+    TermLink, CARD_IMAGE_SIZES,
 };
 pub use renderer::blocks::RESOLVED_ATTR as PLUGIN_BLOCK_RESOLVED_ATTR;
 pub use renderer::embed::{resolve_embed as resolve_embed_url, EmbedOutcome};

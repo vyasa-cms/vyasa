@@ -22,8 +22,8 @@ use vyasa_core::user::Capability;
 use vyasa_db::repo::docs_bundles::DocsChannelRow;
 
 use super::docs_bundles::{
-    asset_response, page_response, private_response, unpack_in_background, DocsBundles, Served,
-    PRIVATE,
+    asset_response, page_response, private_response, unpack_in_background, DocsBundles, RequestMap,
+    Served, PRIVATE,
 };
 use super::routes;
 use crate::middleware::MaybePrincipal;
@@ -263,12 +263,16 @@ async fn answer(
     match lookup {
         Lookup::Page(page) => {
             let m = &index.manifest;
-            let map = Arc::new(one_channel(
-                &m.product,
-                &m.version_slug,
-                &m.label,
-                bundle_id,
-            ));
+            // Built here, not read: never the held map.
+            let map = RequestMap {
+                map: Arc::new(one_channel(
+                    &m.product,
+                    &m.version_slug,
+                    &m.label,
+                    bundle_id,
+                )),
+                held: false,
+            };
             let at = Served {
                 product: m.product.clone(),
                 slug: m.version_slug.clone(),

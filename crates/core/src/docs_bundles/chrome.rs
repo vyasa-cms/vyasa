@@ -68,13 +68,41 @@ pub fn escape(s: &str) -> String {
         .replace('\'', "&#39;")
 }
 
-/// `/docs/{product}/{slug}` or `/docs/{product}/{slug}/{path}`.
+/// `url` when it is a path on this site: it starts with one `/` (not `//` or `/\`, which browsers take for another
+/// host) and holds no control character. A bundle's link targets (pager, breadcrumbs, scope list, search results)
+/// pass this before they reach an `href`, so a bundle cannot put a `javascript:` or off-site link on a page.
+#[must_use]
+pub fn site_path(url: &str) -> Option<&str> {
+    let rest = url.strip_prefix('/')?;
+    let ok = !rest.starts_with(['/', '\\']) && !url.chars().any(char::is_control);
+    ok.then_some(url)
+}
+
+/// `/docs/{product}/{slug}` or `/docs/{product}/{slug}/{path}`, percent-encoded: the parts come decoded from the
+/// request (or from the bundle), so a `?`, `#`, `%`, space or control character in them is encoded again, and the
+/// address is always a valid `Location` header and names the same path.
 #[must_use]
 pub fn address(product: &str, slug: &str, path: &str) -> String {
-    if path.is_empty() {
-        format!("/docs/{product}/{slug}")
-    } else {
-        format!("/docs/{product}/{slug}/{path}")
+    let mut out = String::from("/docs/");
+    encode_path(&mut out, product);
+    out.push('/');
+    encode_path(&mut out, slug);
+    if !path.is_empty() {
+        out.push('/');
+        encode_path(&mut out, path);
+    }
+    out
+}
+
+/// Appends `part` with every byte but the path characters of RFC 3986 (unreserved, sub-delims, `:`, `@`, `/`)
+/// percent-encoded.
+fn encode_path(out: &mut String, part: &str) {
+    for b in part.bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=:@/".contains(&b) {
+            out.push(char::from(b));
+        } else {
+            let _ = write!(out, "%{b:02X}");
+        }
     }
 }
 
@@ -226,14 +254,13 @@ fn toc(toc: &Value) -> String {
 
 fn pager(pager: &Value) -> String {
     let link = |n: &Value, rel: &str, word: &str| {
-        n.is_object().then(|| {
-            format!(
-                "<a class=\"docs-pager__link docs-pager__{rel}\" rel=\"{rel}\" href=\"{}\">\
-                 <span class=\"docs-pager__hint\">{word}</span><span class=\"docs-pager__title\">{}</span></a>",
-                escape(text(&n["url"])),
-                escape(text(&n["title"]))
-            )
-        })
+        let url = site_path(text(&n["url"]))?;
+        Some(format!(
+            "<a class=\"docs-pager__link docs-pager__{rel}\" rel=\"{rel}\" href=\"{}\">\
+             <span class=\"docs-pager__hint\">{word}</span><span class=\"docs-pager__title\">{}</span></a>",
+            escape(url),
+            escape(text(&n["title"]))
+        ))
     };
     let prev = link(&pager["prev"], "prev", "Previous");
     let next = link(&pager["next"], "next", "Next");
@@ -250,10 +277,14 @@ fn pager(pager: &Value) -> String {
 fn breadcrumbs(crumbs: &Value, title: &str) -> String {
     let mut out = String::from("<nav class=\"docs-crumbs\" aria-label=\"Breadcrumb\"><ol>");
     for c in crumbs.as_array().map_or(&[][..], Vec::as_slice) {
+        // A crumb whose target is not a path on this site is left out.
+        let Some(url) = site_path(text(&c["url"])) else {
+            continue;
+        };
         let _ = write!(
             out,
             "<li><a href=\"{}\">{}</a></li>",
-            escape(text(&c["url"])),
+            escape(url),
             escape(text(&c["title"]))
         );
     }
@@ -407,5 +438,67 @@ mod tests {
         assert!(pager(&json!({"prev": null, "next": null})).is_empty());
         assert!(edit(&json!("javascript:alert(1)")).is_empty());
         assert!(edit(&Value::Null).is_empty());
+    }
+
+    #[test]
+    fn site_paths_are_one_slash_paths() {
+        assert_eq!(site_path("/docs/e/0-3/a"), Some("/docs/e/0-3/a"));
+        assert_eq!(site_path("/"), Some("/"));
+        for bad in [
+            "",
+            "javascript:alert(1)",
+            "//host/x",
+            "/\\host/x",
+            "https://host/x",
+            "/a\nb",
+            "docs/x",
+        ] {
+            assert_eq!(site_path(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn pager_and_crumbs_leave_out_links_off_the_site() {
+        let html = pager(&json!({
+            "prev": {"url": "javascript:alert(1)", "title": "P"},
+            "next": {"url": "//evil.example/n", "title": "N"},
+        }));
+        assert_eq!(html, "", "{html}");
+        let html = pager(&json!({
+            "prev": {"url": "javascript:alert(1)", "title": "P"},
+            "next": {"url": "/docs/e/0-3/n", "title": "N"},
+        }));
+        assert!(
+            !html.contains("javascript") && html.contains("href=\"/docs/e/0-3/n\""),
+            "{html}"
+        );
+        let html = breadcrumbs(
+            &json!([
+                {"url": "javascript:alert(1)", "title": "J"},
+                {"url": "//evil.example/", "title": "H"},
+                {"url": "/docs/e/0-3", "title": "Root"},
+            ]),
+            "Page",
+        );
+        assert!(
+            !html.contains("javascript") && !html.contains("evil"),
+            "{html}"
+        );
+        assert!(
+            html.contains("<li><a href=\"/docs/e/0-3\">Root</a></li>"),
+            "{html}"
+        );
+    }
+
+    #[test]
+    fn an_address_is_percent_encoded() {
+        assert_eq!(
+            address("e", "0-3", "guides/install"),
+            "/docs/e/0-3/guides/install"
+        );
+        assert_eq!(address("e", "0-3", ""), "/docs/e/0-3");
+        assert_eq!(address("e", "0-3", "a?b"), "/docs/e/0-3/a%3Fb");
+        assert_eq!(address("e", "0-3", "a b#c%d"), "/docs/e/0-3/a%20b%23c%25d");
+        assert_eq!(address("e", "0-3", "x\u{1}é"), "/docs/e/0-3/x%01%C3%A9");
     }
 }

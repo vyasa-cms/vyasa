@@ -36,6 +36,11 @@ pub struct SiteMeta {
     /// The site's default colour scheme: `system` (follow the visitor's OS),
     /// `light` or `dark`. A visitor's own toggle still wins.
     pub color_scheme: String,
+    /// The active theme's bundled files with the version their URLs get on
+    /// a finished page. Empty (previews, standalone pages): URLs stay plain.
+    pub theme_files: Vec<crate::asset_urls::ThemeFileVersion>,
+    /// Whether the page links `/custom.css`, and how.
+    pub custom_css: crate::asset_urls::CustomCssLink,
 }
 
 impl Default for SiteMeta {
@@ -49,6 +54,8 @@ impl Default for SiteMeta {
             base_css_href: None,
             footer_credit: true,
             color_scheme: "system".to_owned(),
+            theme_files: Vec::new(),
+            custom_css: crate::asset_urls::CustomCssLink::Plain,
         }
     }
 }
@@ -163,7 +170,18 @@ pub struct CardImage {
     pub alt: String,
     /// Blurhash placeholder, when the upload computed one.
     pub blurhash: Option<String>,
+    /// Every stored rendition as `url <width>w`, comma-separated, for an
+    /// `<img srcset>`; empty when there is no choice to offer.
+    pub srcset: String,
+    /// A `sizes` value to pair with `srcset`: [`CARD_IMAGE_SIZES`]. A
+    /// theme whose cards are another width writes its own.
+    pub sizes: String,
 }
+
+/// The `sizes` a card image gets: full width on a phone, 366 CSS pixels
+/// (a three-column card grid) from 640 px up. With it a browser picks the
+/// 320 or 768 px rendition for a card instead of always the 768.
+pub const CARD_IMAGE_SIZES: &str = "(max-width: 640px) 100vw, 366px";
 
 /// One list item rendered by index/archive templates.
 #[derive(Debug, Clone, Default)]
@@ -220,6 +238,7 @@ fn card_json(p: &PostCard) -> serde_json::Value {
         "image": p.image.as_ref().map(|i| serde_json::json!({
             "url": i.url, "width": i.width, "height": i.height,
             "alt": i.alt, "blurhash": i.blurhash,
+            "srcset": i.srcset, "sizes": i.sizes,
         })),
         "sticky": p.sticky,
         "terms": p.terms.iter().map(|t| serde_json::json!({
@@ -527,10 +546,12 @@ pub async fn render_page(req: RenderRequest<'_>) -> Result<String, EngineError> 
     } else {
         html
     };
-    Ok(add_theme_toggle(add_default_scheme(
-        html,
-        &site.color_scheme,
-    )))
+    let html = add_theme_toggle(add_default_scheme(html, &site.color_scheme));
+    // Cacheable URLs for what the page loads from this origin; see
+    // `asset_urls` for why on the finished page.
+    let html = crate::asset_urls::version_theme_urls(&html, &site.theme_files, false);
+    let html = crate::asset_urls::apply_custom_css_link(html, &site.custom_css);
+    Ok(crate::asset_urls::version_components_js(html))
 }
 
 /// The "Made with Vyasa" line.
@@ -560,18 +581,10 @@ fn add_footer_credit(mut html: String) -> String {
 /// still reaches visitors.
 #[must_use]
 pub fn theme_toggle_tag() -> String {
-    use std::sync::OnceLock;
-    static VERSION: OnceLock<u64> = OnceLock::new();
-    // FNV-1a: fixed by definition, so the URL (and the page snapshots) do
-    // not move with the Rust toolchain.
-    let version = VERSION.get_or_init(|| {
-        crate::sections::THEME_TOGGLE_JS
-            .bytes()
-            .fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
-                (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
-            })
-    });
-    format!("<script src=\"/theme-assets/theme-toggle.js?v={version:x}\"></script>")
+    format!(
+        "<script src=\"/theme-assets/theme-toggle.js?v={}\"></script>",
+        crate::asset_urls::theme_toggle_js_version()
+    )
 }
 
 /// Links the toggle script at the end of `<head>`. It is blocking on

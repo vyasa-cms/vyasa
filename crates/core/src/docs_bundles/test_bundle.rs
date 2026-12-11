@@ -1,4 +1,9 @@
-//! Test bundles: a manifest with its id and a `tar.zst` packed the builder's way.
+//! Test bundles: a manifest with its id and a `tar.zst` packed the builder's way (feature `test-util`).
+#![allow(
+    clippy::expect_used,
+    missing_docs,
+    reason = "test support: a broken test bundle is a test bug"
+)]
 
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -6,7 +11,8 @@ use sha2::{Digest, Sha256};
 use super::manifest::{bundle_id_of, sorted, FORMAT};
 
 /// The manifest `v` with its `bundle_id` filled in, in the builder's bytes.
-pub(crate) fn with_id(mut v: Value) -> Vec<u8> {
+#[must_use]
+pub fn with_id(mut v: Value) -> Vec<u8> {
     let id = bundle_id_of(&v).expect("object");
     v["bundle_id"] = json!(id);
     (serde_json::to_string_pretty(&sorted(v)).expect("json") + "\n").into_bytes()
@@ -14,7 +20,8 @@ pub(crate) fn with_id(mut v: Value) -> Vec<u8> {
 
 /// A bundle of `engine/<slug>` with `files` (path below the version folder, text) and one page per
 /// `pages/<p>.html`. Returns the `bundle_id` and the archive bytes.
-pub(crate) fn bundle(slug: &str, files: &[(&str, &str)]) -> (String, Vec<u8>) {
+#[must_use]
+pub fn bundle(slug: &str, files: &[(&str, &str)]) -> (String, Vec<u8>) {
     let manifest = manifest_for(slug, files);
     let id = serde_json::from_slice::<Value>(&manifest).expect("json")["bundle_id"]
         .as_str()
@@ -30,7 +37,8 @@ pub(crate) fn bundle(slug: &str, files: &[(&str, &str)]) -> (String, Vec<u8>) {
 }
 
 /// The manifest bytes for `files` of `engine/<slug>`.
-pub(crate) fn manifest_for(slug: &str, files: &[(&str, &str)]) -> Vec<u8> {
+#[must_use]
+pub fn manifest_for(slug: &str, files: &[(&str, &str)]) -> Vec<u8> {
     let listed: Vec<Value> = files
         .iter()
         .map(|(p, t)| json!({"path": p, "size": t.len(), "sha256": hex::encode(Sha256::digest(t.as_bytes()))}))
@@ -49,7 +57,8 @@ pub(crate) fn manifest_for(slug: &str, files: &[(&str, &str)]) -> Vec<u8> {
 }
 
 /// `entries` (archive path, bytes) as a tar compressed with zstd, in the order given.
-pub(crate) fn pack(entries: &[(String, Vec<u8>)]) -> Vec<u8> {
+#[must_use]
+pub fn pack(entries: &[(String, Vec<u8>)]) -> Vec<u8> {
     let mut tar = tar::Builder::new(Vec::new());
     for (path, bytes) in entries {
         let mut h = tar::Header::new_gnu();

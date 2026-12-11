@@ -405,6 +405,13 @@ const SECTIONS: Section[] = [
           { value: "sarathi", label: "Sarathi" },
         ],
       },
+      {
+        key: "ai_ladder",
+        label: "Try a cheaper model first",
+        hint: "Theme Studio on Sarathi: runs the cheapest registered text model priced below the default first, and the default model only when that result fails the site's rules or changes nothing. A request that escalates is billed for both runs. Needs input prices on the Models page; on by default.",
+        kind: "toggle",
+        defaultOn: true,
+      },
     ],
   },
   {

@@ -51,6 +51,9 @@ fn countable_path(path: &str) -> bool {
         || path == "/docs/_preview"
         || path.starts_with("/docs/_preview/")
         || path.starts_with("/metrics")
+        // Form posts and the confirm/delete pages behind a mailed link.
+        || path == "/form"
+        || path.starts_with("/form/")
         || path == "/favicon.ico")
 }
 
@@ -145,6 +148,9 @@ mod tests {
         assert!(!countable_path("/docs/_preview/42/latest/sql/select.html"));
         assert!(countable_path("/docs/latest/sql/select.html"));
         assert!(countable_path("/docs/_previews"));
+        assert!(!countable_path("/form"));
+        assert!(!countable_path("/form/confirm"));
+        assert!(countable_path("/forms-guide"));
     }
 
     #[test]

@@ -32,6 +32,13 @@ pub(crate) fn packed(files: &[(&str, &str)], title: &str) -> (String, Vec<u8>) {
         .map(|(p, t)| ((*p).to_owned(), (*t).to_owned()))
         .collect();
     all.push(("search/docs.jsonl".to_owned(), corpus));
+    // Every page has its `.json` beside it, as the builder writes it (an unpack refuses a page without one).
+    for p in &pages {
+        let meta = format!("pages/{p}.json");
+        if !all.iter().any(|(path, _)| *path == meta) {
+            all.push((meta, json!({"title": p}).to_string()));
+        }
+    }
     let listed: Vec<Value> = all
         .iter()
         .map(|(p, t)| json!({"path": p, "size": t.len(), "sha256": hex::encode(Sha256::digest(t.as_bytes()))}))
