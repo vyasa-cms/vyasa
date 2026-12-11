@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Tests for scripts/package-release.sh, release-notes.sh and check-release-version.sh.
+# Tests for scripts/package-release.sh, release-notes.sh, check-release-version.sh and check-importer.sh.
 set -euo pipefail
 ROOT="$(git rev-parse --show-toplevel)"
 T="$(mktemp -d)"
@@ -87,3 +87,35 @@ CARGO_TOML="$T/Cargo.toml" NESTED_LOCKS=nested/Cargo.lock "$ROOT/scripts/check-r
 sed -i '/name = "vyasa-core"/{n;s/0.1.0-rc.1/0.0.9/}' "$T/nested/Cargo.lock"
 if CARGO_TOML="$T/Cargo.toml" NESTED_LOCKS=nested/Cargo.lock "$ROOT/scripts/check-release-version.sh" 0.1.0-rc.1 >/dev/null 2>&1; then fail "stale nested lockfile accepted"; fi
 echo "check-release-version: ok"
+
+# --- check-importer.sh ----------------------------------------------------
+# Fake binaries: one with the importer (help lists --database-url, the dry
+# run fails on the connection), one built without it.
+cat > "$T/vyasa-with" <<'SH'
+#!/bin/sh
+case "$*" in
+  *--help*) echo "Usage: vyasa import wp [OPTIONS] --database-url <DATABASE_URL>" ;;
+  *) echo "vyasa import wp: database error: wp source connect: connection refused" >&2; exit 1 ;;
+esac
+SH
+cat > "$T/vyasa-without" <<'SH'
+#!/bin/sh
+case "$*" in
+  *--help*) echo "Usage: vyasa import wp [OPTIONS] --database-url <DATABASE_URL>" ;;
+  *) echo 'vyasa: built without the `importer` feature' >&2; exit 1 ;;
+esac
+SH
+# Fails before the command runs (as a bad configuration does): no proof
+# that the importer is there.
+cat > "$T/vyasa-config-error" <<'SH'
+#!/bin/sh
+case "$*" in
+  *--help*) echo "Usage: vyasa import wp [OPTIONS] --database-url <DATABASE_URL>" ;;
+  *) echo "vyasa: configuration error: VYASA_SECRET_KEY is not set" >&2; exit 1 ;;
+esac
+SH
+chmod +x "$T/vyasa-with" "$T/vyasa-without" "$T/vyasa-config-error"
+"$ROOT/scripts/check-importer.sh" "$T/vyasa-with" >/dev/null || fail "build with the importer refused"
+if "$ROOT/scripts/check-importer.sh" "$T/vyasa-without" >/dev/null 2>&1; then fail "build without the importer accepted"; fi
+if "$ROOT/scripts/check-importer.sh" "$T/vyasa-config-error" >/dev/null 2>&1; then fail "a configuration error accepted"; fi
+echo "check-importer: ok"

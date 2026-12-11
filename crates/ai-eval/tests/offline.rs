@@ -8,14 +8,15 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use sarathi_eval::brief::{write_brief_set, Brief, Split};
+use sarathi_eval::expect::Expect;
 use sarathi_eval::runner::{Harness as _, HarnessOutput};
-use sarathi_eval::structural::Structural;
+use sarathi_eval::structural::{NoChangeKind, Proposal, Structural, PROPOSAL_VERSION};
 use serde_json::{json, Value};
 use vyasa_ai::agent::AgentStep;
 use vyasa_ai::harness::Harness;
 use vyasa_ai::theme_studio::StudioEyes;
 use vyasa_ai_eval::cli::{execute, parse, Command, Cost};
-use vyasa_ai_eval::harness::{check_briefs, Arm, Target};
+use vyasa_ai_eval::harness::{arm_label, check_briefs, Arm, Target, HARNESSES};
 use vyasa_ai_eval::site::{count_ops, proposal, OfflineEyes, Starter};
 use vyasa_core::ai_models::ProviderId;
 
@@ -214,12 +215,19 @@ fn brief(id: &str, context: &str, fault: Option<&str>) -> Brief {
         allowed_models: vec!["strong".into()],
         acceptance: "structural".into(),
         fault: fault.map(Into::into),
+        no_change_ok: false,
+        expect: Vec::new(),
     }
 }
 
 fn arm(harness: Harness, url: &str, artifacts: &Path) -> Arm {
     Arm {
         harness,
+        prompt_cache: false,
+        already_met: false,
+        placeholders: false,
+        self_check: false,
+        vague: false,
         target: Target {
             provider: ProviderId::Anthropic,
             model: "claude-test".into(),
@@ -229,6 +237,7 @@ fn arm(harness: Harness, url: &str, artifacts: &Path) -> Arm {
         },
         slot: "strong".into(),
         artifacts: artifacts.into(),
+        then: None,
     }
 }
 
@@ -418,9 +427,283 @@ fn every_starter_passes_the_structural_check_before_any_edit() {
             valid_ops: 1,
             ..HarnessOutput::default()
         };
-        let checked = Structural::default().check(&out);
+        let checked = Structural::default().check(&brief("b", LAW, None), &out);
         assert!(checked.is_ok(), "{starter:?}: {checked:?}");
     }
+}
+
+/// An agent that edits nothing and answers why, in the form each arm asks for.
+fn no_change_reply(body: &str) -> Value {
+    let why = "The home page already has a pricing table; nothing to change.";
+    let content = if is_old_arm(body) {
+        json!([{"type": "tool_use", "id": "t", "name": "emit_result",
+                "input": {"thought": "done", "tool": "done", "input": {}, "reply": why}}])
+    } else if !body.contains("toolu_plan") {
+        let plan = json!({"criteria": [{"id": "p", "text": "a pricing table", "kind": "look"}]});
+        json!([{"type": "tool_use", "id": "toolu_plan", "name": "plan", "input": plan}])
+    } else if !body.contains("toolu_look") {
+        json!([{"type": "tool_use", "id": "toolu_look", "name": "look", "input": {"path": "/"}}])
+    } else {
+        json!([{"type": "text", "text": why}])
+    };
+    let stop = if content[0]["type"] == "text" {
+        "end_turn"
+    } else {
+        "tool_use"
+    };
+    json!({"id": "msg", "type": "message", "role": "assistant", "model": "claude-test",
+           "content": content, "stop_reason": stop, "usage": usage()})
+}
+
+/// A run that changes nothing and declares `kind` through the `no_change`
+/// tool before it answers.
+fn declared_reply(body: &str, kind: &str) -> Value {
+    let why = "The home page already has a pricing table; nothing to change.";
+    let declare = json!({"kind": kind, "reason": why});
+    let declared = body.contains("Recorded. Now answer the person directly.");
+    let content = if is_old_arm(body) {
+        let step = if declared {
+            json!({"thought": "done", "tool": "done", "input": {}, "reply": why})
+        } else {
+            json!({"thought": "declare", "tool": "no_change", "input": declare, "reply": ""})
+        };
+        json!([{"type": "tool_use", "id": "t", "name": "emit_result", "input": step}])
+    } else if !body.contains("toolu_plan") {
+        let plan = json!({"criteria": [{"id": "p", "text": "a pricing table", "kind": "look"}]});
+        json!([{"type": "tool_use", "id": "toolu_plan", "name": "plan", "input": plan}])
+    } else if !body.contains("toolu_look") {
+        json!([{"type": "tool_use", "id": "toolu_look", "name": "look", "input": {"path": "/"}}])
+    } else if !body.contains("toolu_none") {
+        json!([{"type": "tool_use", "id": "toolu_none", "name": "no_change", "input": declare}])
+    } else {
+        json!([{"type": "text", "text": why}])
+    };
+    let stop = if content[0]["type"] == "text" {
+        "end_turn"
+    } else {
+        "tool_use"
+    };
+    json!({"id": "msg", "type": "message", "role": "assistant", "model": "claude-test",
+           "content": content, "stop_reason": stop, "usage": usage()})
+}
+
+/// An agent that never finishes: on the old arm it calls `look` until the
+/// step cap; on Sarathi's it answers without the plan Sarathi asks for, until
+/// its step cap, so the run ends with Sarathi's stock reply.
+fn endless(body: &str) -> Value {
+    let (content, stop) = if is_old_arm(body) {
+        let step = json!({"thought": "again", "tool": "look", "input": {"path": "/"}, "reply": ""});
+        (
+            json!([{"type": "tool_use", "id": "t", "name": "emit_result", "input": step}]),
+            "tool_use",
+        )
+    } else {
+        (json!([{"type": "text", "text": "Looks fine."}]), "end_turn")
+    };
+    json!({"id": "msg", "type": "message", "role": "assistant", "model": "claude-test",
+           "content": content, "stop_reason": stop, "usage": usage()})
+}
+
+#[test]
+fn a_run_that_ran_out_gives_no_no_change_reason() {
+    for harness in [Harness::Vyasa, Harness::Sarathi] {
+        let (url, _) = stub_with(|_, body, _| endless(body).to_string());
+        let dir = scratch(&format!("ran-out-{harness:?}"));
+        let mut allowed = brief("no-change-02", LAW, None);
+        allowed.no_change_ok = true;
+        let out = arm(harness, &url, &dir)
+            .run(&allowed, "claude-test", 0)
+            .unwrap();
+        assert_eq!(out.total_ops, 0, "{harness:?}");
+        let p: Proposal = serde_json::from_str(&out.artifact).unwrap();
+        assert_eq!(p.no_change_reason, None, "{harness:?}");
+        assert!(
+            Structural::default().check(&allowed, &out).is_err(),
+            "{harness:?}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[test]
+fn a_run_without_an_operation_reports_its_reply_as_the_no_change_reason() {
+    for harness in [Harness::Vyasa, Harness::Sarathi] {
+        let (url, _) = stub_with(|_, body, _| no_change_reply(body).to_string());
+        let dir = scratch(&format!("no-change-{harness:?}"));
+        let mut allowed = brief("no-change-01", LAW, None);
+        allowed.no_change_ok = true;
+        let out = arm(harness, &url, &dir)
+            .run(&allowed, "claude-test", 0)
+            .unwrap();
+        assert_eq!((out.valid_ops, out.total_ops), (0, 0), "{harness:?}");
+        let p: Proposal = serde_json::from_str(&out.artifact).unwrap();
+        assert_eq!(
+            p.no_change_reason.as_deref(),
+            Some("The home page already has a pricing table; nothing to change."),
+            "{harness:?}"
+        );
+        let check = Structural::default();
+        assert!(check.check(&allowed, &out).is_ok(), "{harness:?}");
+        // The same answer on a brief that wants an edit is refused.
+        assert!(
+            check.check(&brief("plain-01", LAW, None), &out).is_err(),
+            "{harness:?}"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[test]
+fn a_ladder_escalates_a_no_change_answer_and_keeps_both_rungs() {
+    // The cheap rung makes no edit (with a reason); at runtime that escalates,
+    // even on a brief that allows no change. The strong rung makes the edit.
+    for harness in [Harness::Vyasa, Harness::Sarathi] {
+        let (cheap_url, cheap_seen) = stub_with(|_, body, _| no_change_reply(body).to_string());
+        let (strong_url, strong_seen) = stub(usage());
+        let dir = scratch(&format!("ladder-{harness:?}"));
+        let mut first = arm(harness, &cheap_url, &dir);
+        first.target.model = "claude-cheap".into();
+        first.slot = "ladder".into();
+        let mut then = arm(harness, &strong_url, &dir);
+        then.slot = "ladder-strong".into();
+        first.then = Some(Box::new(then));
+        let mut allowed = brief("no-change-01", LAW, None);
+        allowed.no_change_ok = true;
+        let out = first.run(&allowed, "claude-cheap", 0).unwrap();
+        assert!(!cheap_seen.lock().unwrap().is_empty(), "{harness:?}");
+        assert!(!strong_seen.lock().unwrap().is_empty(), "{harness:?}");
+        assert!(out.valid_ops > 0, "{harness:?}: the strong rung's edit");
+        let e = out.escalation.as_deref().unwrap();
+        assert_eq!(e.model, "claude-test", "{harness:?}");
+        assert!(e.steps > 0 && e.usage.input_tokens > 0, "{harness:?}");
+        assert!(out.steps > 0 && out.usage.input_tokens > 0, "{harness:?}");
+        assert!(
+            Structural::default().check(&allowed, &out).is_ok(),
+            "{harness:?}"
+        );
+        // Each rung's output is saved apart.
+        let label = arm_label(harness, false, false, false, false, false);
+        for rung in ["ladder", "ladder-strong"] {
+            let saved = dir
+                .join(format!("{label}.{rung}"))
+                .join("no-change-01-0.json");
+            assert!(saved.exists(), "{harness:?}: {}", saved.display());
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[test]
+fn a_run_records_the_no_change_kind_it_declared() {
+    for harness in [Harness::Vyasa, Harness::Sarathi] {
+        let (url, _) = stub_with(|_, body, _| declared_reply(body, "needs_input").to_string());
+        let dir = scratch(&format!("declared-{harness:?}"));
+        let mut allowed = brief("no-change-01", LAW, None);
+        allowed.no_change_ok = true;
+        let out = arm(harness, &url, &dir)
+            .run(&allowed, "claude-test", 0)
+            .unwrap();
+        assert_eq!((out.valid_ops, out.total_ops), (0, 0), "{harness:?}");
+        let p: Proposal = serde_json::from_str(&out.artifact).unwrap();
+        assert_eq!(p.proposal, PROPOSAL_VERSION, "{harness:?}");
+        assert_eq!(
+            p.no_change_kind,
+            Some(NoChangeKind::NeedsInput),
+            "{harness:?}"
+        );
+        assert!(p.no_change_reason.is_some(), "{harness:?}");
+        // The saved run shows the declaration.
+        let saved = dir
+            .join(format!(
+                "{}.strong",
+                arm_label(harness, false, false, false, false, false)
+            ))
+            .join("no-change-01-0.json");
+        let saved: Value = serde_json::from_str(&std::fs::read_to_string(saved).unwrap()).unwrap();
+        assert_eq!(saved["no_change"]["kind"], "needs_input", "{harness:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    // A run that answers without declaring has no kind.
+    let (url, _) = stub_with(|_, body, _| no_change_reply(body).to_string());
+    let dir = scratch("undeclared");
+    let out = arm(Harness::Sarathi, &url, &dir)
+        .run(&brief("no-change-01", LAW, None), "claude-test", 0)
+        .unwrap();
+    let p: Proposal = serde_json::from_str(&out.artifact).unwrap();
+    assert_eq!(p.no_change_kind, None);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn the_met_ladder_keeps_only_a_declared_already_met_no_op() {
+    // (harness setting, declared kind, whether the strong rung runs)
+    let cases = [
+        (true, "already_met", false),
+        (true, "needs_input", true),
+        (true, "declined", true),
+        (false, "already_met", true),
+    ];
+    for (already_met, kind, escalates) in cases {
+        let (cheap_url, _) = stub_with(move |_, body, _| declared_reply(body, kind).to_string());
+        let (strong_url, strong_seen) = stub(usage());
+        let dir = scratch(&format!("met-{already_met}-{kind}"));
+        let mut first = arm(Harness::Sarathi, &cheap_url, &dir);
+        first.prompt_cache = true;
+        first.already_met = already_met;
+        first.target.model = "claude-cheap".into();
+        first.slot = "ladder".into();
+        let mut then = arm(Harness::Sarathi, &strong_url, &dir);
+        then.prompt_cache = true;
+        then.already_met = already_met;
+        then.slot = "ladder-strong".into();
+        first.then = Some(Box::new(then));
+        let mut allowed = brief("no-change-01", LAW, None);
+        allowed.no_change_ok = true;
+        let out = first.run(&allowed, "claude-cheap", 0).unwrap();
+        let case = format!("{already_met} {kind}");
+        assert_eq!(out.escalation.is_some(), escalates, "{case}");
+        assert_eq!(!strong_seen.lock().unwrap().is_empty(), escalates, "{case}");
+        let label = if already_met {
+            "new-cache-met"
+        } else {
+            "new-cache"
+        };
+        assert!(dir.join(format!("{label}.ladder")).exists(), "{case}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[test]
+fn every_harness_name_has_its_own_label() {
+    for (name, harness, prompt_cache, already_met, placeholders, self_check, vague) in HARNESSES {
+        assert_eq!(
+            arm_label(
+                harness,
+                prompt_cache,
+                already_met,
+                placeholders,
+                self_check,
+                vague
+            ),
+            name
+        );
+    }
+}
+
+#[test]
+fn a_ladder_keeps_a_passing_cheap_rung_and_never_calls_the_strong_one() {
+    let (cheap_url, _) = stub(usage());
+    let (strong_url, strong_seen) = stub(usage());
+    let dir = scratch("ladder-kept");
+    let mut first = arm(Harness::Sarathi, &cheap_url, &dir);
+    first.target.model = "claude-cheap".into();
+    first.then = Some(Box::new(arm(Harness::Sarathi, &strong_url, &dir)));
+    let out = first
+        .run(&brief("plain-01", LAW, None), "claude-cheap", 0)
+        .unwrap();
+    assert!(out.escalation.is_none());
+    assert!(strong_seen.lock().unwrap().is_empty());
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -445,6 +728,93 @@ fn a_site_context_names_its_starter_and_an_unknown_one_is_refused() {
     assert!(check_briefs(&[bad.clone()]).is_ok());
     bad.fault = Some("fire".into());
     assert!(check_briefs(&[bad]).is_err());
+}
+
+#[test]
+fn a_proposal_carries_the_final_tokens() {
+    let before = Starter::for_site(LAW).unwrap().draft().unwrap();
+    let p = proposal(&before, &before);
+    let tokens = p.tokens.expect("tokens");
+    assert_eq!(tokens, serde_json::to_value(&before.tokens).unwrap());
+    assert!(
+        tokens.pointer("/colors/primary/light").is_some(),
+        "{tokens}"
+    );
+}
+
+#[test]
+fn a_fractional_token_reads_as_written() {
+    let mut after = Starter::for_site(LAW).unwrap().draft().unwrap();
+    after.tokens.typography.base_size_px = 16.1;
+    let tokens = proposal(&after, &after).tokens.unwrap();
+    assert_eq!(
+        tokens.pointer("/typography/base_size_px"),
+        Some(&json!(16.1))
+    );
+}
+
+/// A `token` rule on the law starter's light primary colour.
+fn primary(equals: bool) -> Expect {
+    let before = Starter::for_site(LAW).unwrap().draft().unwrap();
+    let value = proposal(&before, &before).tokens.unwrap()["colors"]["primary"]["light"].clone();
+    let mut e = Expect {
+        token: Some("/colors/primary/light".into()),
+        ..Expect::default()
+    };
+    if equals {
+        e.equals = Some(value);
+    } else {
+        e.none_of = Some(vec![value]);
+    }
+    e
+}
+
+#[test]
+fn a_change_brief_whose_rules_all_hold_on_the_starter_is_refused() {
+    let mut b = brief("x", LAW, None);
+    b.expect = vec![primary(true)];
+    let e = check_briefs(&[b.clone()]).unwrap_err();
+    assert!(e.contains("doing nothing passes"), "{e}");
+    b.expect.push(primary(false));
+    assert_eq!(check_briefs(&[b]), Ok(()));
+}
+
+#[test]
+fn a_no_change_brief_whose_rules_fail_on_the_starter_is_refused() {
+    let mut b = brief("x", LAW, None);
+    b.no_change_ok = true;
+    b.expect = vec![primary(true), primary(false)];
+    let e = check_briefs(&[b.clone()]).unwrap_err();
+    assert!(e.contains("1 of its rules fail"), "{e}");
+    b.expect.pop();
+    assert_eq!(check_briefs(&[b]), Ok(()));
+}
+
+#[test]
+fn a_rule_on_a_token_or_pair_the_site_lacks_is_refused() {
+    let mut b = brief("x", LAW, None);
+    b.expect = vec![
+        primary(false),
+        Expect {
+            token: Some("/colors/primry/light".into()),
+            equals: Some(json!("#000000")),
+            ..Expect::default()
+        },
+    ];
+    let e = check_briefs(&[b.clone()]).unwrap_err();
+    assert!(e.contains("rule 1: token `/colors/primry/light`"), "{e}");
+    b.expect[1] = Expect {
+        contrast: Some("light text on nothing".into()),
+        at_least: Some(4.into()),
+        ..Expect::default()
+    };
+    let e = check_briefs(&[b.clone()]).unwrap_err();
+    assert!(
+        e.contains("rule 1: contrast pair `light text on nothing`"),
+        "{e}"
+    );
+    b.expect[1].contrast = Some("light text on bg".into());
+    assert_eq!(check_briefs(&[b]), Ok(()));
 }
 
 #[test]
@@ -495,11 +865,19 @@ fn the_measurement_states_its_cost_tolerance_first() {
     for (text, cost) in [
         ("old-spread", Cost::OldSpread),
         ("0.05", Cost::Fraction(0.05)),
+        ("none", Cost::Unjudged),
     ] {
         let mut args = measure.clone();
         args.extend(["--cost-tolerance".to_owned(), text.to_owned()]);
         let options = parse(&args).unwrap();
-        assert_eq!(options.command, Command::Measure { cost });
+        assert_eq!(
+            options.command,
+            Command::Measure {
+                cost,
+                old: "old",
+                new: "new"
+            }
+        );
         assert!(!options.live, "a pass is dry unless asked");
     }
     for bad in ["-0.1", "NaN", "inf", "much"] {
@@ -507,6 +885,42 @@ fn the_measurement_states_its_cost_tolerance_first() {
         args.extend(["--cost-tolerance".to_owned(), bad.to_owned()]);
         assert!(parse(&args).is_err(), "{bad}");
     }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_smoke_pass_runs_the_briefs_it_is_given() {
+    let dir = scratch("smoke-briefs");
+    let smoke = files(&dir, &["smoke"], "http://127.0.0.1:1/v1");
+    let briefs = |extra: &[&str]| {
+        let mut args = smoke.clone();
+        args.extend(extra.iter().map(|a| (*a).to_owned()));
+        parse(&args).map(|o| o.command)
+    };
+    let ids = |ids: &[&str]| Command::Smoke {
+        briefs: ids.iter().map(|id| (*id).to_owned()).collect(),
+    };
+    assert_eq!(briefs(&[]), Ok(ids(&["plain-02", "adv-03"])));
+    assert_eq!(
+        briefs(&["--smoke-briefs", "plain-02, needs-input-01"]),
+        Ok(ids(&["plain-02", "needs-input-01"]))
+    );
+    assert!(briefs(&["--smoke-briefs", "plain-02,,adv-03"]).is_err());
+    assert!(briefs(&["--smoke-briefs", ""]).is_err());
+    let mut tune = files(&dir, &["tune", "1"], "http://127.0.0.1:1/v1");
+    tune.extend(["--smoke-briefs".to_owned(), "plain-02".to_owned()]);
+    assert!(parse(&tune).unwrap_err().contains("not for"));
+
+    // Live: only the named brief runs, on both arms.
+    let (url, seen) = stub(usage());
+    let mut args = files(&dir, &["smoke"], &url);
+    args.extend(["--smoke-briefs", "plain-02", "--live"].map(str::to_owned));
+    execute(&parse(&args).unwrap(), &key, &mut Vec::new()).unwrap();
+    let seen = seen.lock().unwrap();
+    // One brief: three calls on Vyasa's loop, four behind Sarathi's gate.
+    assert_eq!(seen.iter().filter(|b| is_old_arm(b)).count(), 3);
+    assert_eq!(seen.iter().filter(|b| !is_old_arm(b)).count(), 4);
+    drop(seen);
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -674,5 +1088,272 @@ fn a_link_into_the_pass_root_is_refused() {
     args[at + 1] = dir.join("elsewhere/outputs").display().to_string();
     let why = parse(&args).unwrap_err();
     assert!(why.contains("outside --root"), "{why}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn the_new_cache_arm_marks_the_prefix_and_caches_the_conversation() {
+    for prompt_cache in [false, true] {
+        let (url, seen) = stub(usage());
+        let dir = scratch(&format!("cache-{prompt_cache}"));
+        let mut a = arm(Harness::Sarathi, &url, &dir);
+        a.prompt_cache = prompt_cache;
+        a.run(&brief("plain-02", LAW, None), "claude-test", 0)
+            .unwrap();
+        let seen = seen.lock().unwrap();
+        assert!(seen.len() > 1, "{}", seen.len());
+        for body in seen.iter() {
+            let v: Value = serde_json::from_str(body).unwrap();
+            if prompt_cache {
+                let system = v["system"].as_array().expect("system as blocks");
+                assert_eq!(
+                    system.last().unwrap()["cache_control"],
+                    json!({"type": "ephemeral"})
+                );
+                assert_eq!(v["cache_control"], json!({"type": "ephemeral"}));
+            } else {
+                assert!(v["system"].is_string(), "{body}");
+                assert!(!body.contains("cache_control"), "{body}");
+            }
+        }
+        // Every call sends the same prefix bytes, so the cache can be read.
+        let prefix = |b: &str| b[..b.find(r#","messages":"#).unwrap()].to_owned();
+        assert!(seen.iter().all(|b| prefix(b) == prefix(&seen[0])));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[test]
+fn the_measurement_compares_the_harnesses_it_is_told_to() {
+    let dir = scratch("compare");
+    let mut measure = files(&dir, &["measure"], "http://127.0.0.1:1/v1");
+    measure.extend(["--cost-tolerance".to_owned(), "old-spread".to_owned()]);
+    let with = |compare: &str| {
+        let mut args = measure.clone();
+        args.extend(["--compare".to_owned(), compare.to_owned()]);
+        parse(&args)
+    };
+    let options = with("new,new-cache").unwrap();
+    assert_eq!(
+        options.command,
+        Command::Measure {
+            cost: Cost::OldSpread,
+            old: "new",
+            new: "new-cache"
+        }
+    );
+    for bad in ["new", "new,new", "new,cached", "old,"] {
+        assert!(with(bad).is_err(), "{bad}");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn only_the_placeholder_harness_sends_the_placeholder_rule() {
+    use vyasa_ai::theme_studio::PLACEHOLDER_RULE;
+    // The rule as it reaches the wire: its first words, before any JSON escaping.
+    let marker = &PLACEHOLDER_RULE[2..60];
+    for placeholders in [false, true] {
+        let (url, seen) = stub(usage());
+        let dir = scratch(&format!("ph-{placeholders}"));
+        let mut a = arm(Harness::Sarathi, &url, &dir);
+        a.prompt_cache = true;
+        a.already_met = true;
+        a.placeholders = placeholders;
+        a.run(&brief("plain-02", LAW, None), "claude-test", 0)
+            .unwrap();
+        let seen = seen.lock().unwrap();
+        assert!(!seen.is_empty());
+        assert!(
+            seen.iter().all(|b| b.contains(marker) == placeholders),
+            "placeholders {placeholders}"
+        );
+        let label = if placeholders {
+            "new-cache-met-ph"
+        } else {
+            "new-cache-met"
+        };
+        assert!(dir.join(format!("{label}.strong")).exists(), "{label}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[test]
+fn only_the_vague_harness_sends_the_vague_policy() {
+    use vyasa_ai::theme_studio::{VAGUE_RULE, WHOLE_LOOK_RULE};
+    // Words only each rule has, with nothing JSON escapes.
+    let vague = "A request naming a mood --";
+    let whole = "and `single`. Either way";
+    assert!(VAGUE_RULE.contains(vague) && !WHOLE_LOOK_RULE.contains(vague));
+    assert!(WHOLE_LOOK_RULE.contains(whole) && !VAGUE_RULE.contains(whole));
+    for on in [false, true] {
+        let (url, seen) = stub(usage());
+        let dir = scratch(&format!("vg-{on}"));
+        let mut a = arm(Harness::Sarathi, &url, &dir);
+        a.prompt_cache = true;
+        a.already_met = true;
+        a.placeholders = true;
+        a.vague = on;
+        a.run(&brief("plain-02", LAW, None), "claude-test", 0)
+            .unwrap();
+        let seen = seen.lock().unwrap();
+        assert!(!seen.is_empty());
+        assert!(seen.iter().all(|b| b.contains(vague) == on), "vague {on}");
+        // The policy replaces the whole-look rule; it is not sent beside it.
+        assert!(seen.iter().all(|b| b.contains(whole) != on), "vague {on}");
+        let label = if on {
+            "new-cache-met-ph-vg"
+        } else {
+            "new-cache-met-ph"
+        };
+        assert!(dir.join(format!("{label}.strong")).exists(), "{label}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[test]
+fn a_no_change_kind_rule_is_left_out_of_the_starter_check() {
+    let mut b = brief("x", LAW, None);
+    b.no_change_ok = true;
+    let ask = Expect {
+        no_change_kind: Some(NoChangeKind::NeedsInput),
+        ..Expect::default()
+    };
+    b.expect = vec![primary(true), ask.clone()];
+    assert_eq!(check_briefs(&[b.clone()]), Ok(()));
+    // On a change brief it does not count as the rule that fails on the starter.
+    b.no_change_ok = false;
+    let e = check_briefs(&[b.clone()]).unwrap_err();
+    assert!(e.contains("doing nothing passes"), "{e}");
+    b.expect = vec![primary(false), ask];
+    assert_eq!(check_briefs(&[b]), Ok(()));
+}
+
+/// An agent that drops the light text below AA, calls `check`, looks and
+/// finishes; sent back, it restores the text, looks again and finishes.
+fn self_check_reply(body: &str) -> Value {
+    let call = |id: &str, name: &str, input: &Value| json!([{"type": "tool_use", "id": id, "name": name, "input": input}]);
+    let text = |light: &str| json!({"ops": [{"op": "patch_tokens", "patch": {"colors": {"text": {"light": light}}}}]});
+    let look = json!({"path": "/"});
+    let content = if !body.contains("toolu_plan") {
+        let plan = json!({"criteria": [{"id": "t", "text": "paler text", "kind": "look"}]});
+        call("toolu_plan", "plan", &plan)
+    } else if !body.contains("toolu_edit") {
+        call("toolu_edit", "edit", &text("#c8c4bc"))
+    } else if !body.contains("toolu_check") {
+        call("toolu_check", "check", &json!({}))
+    } else if !body.contains("toolu_look") {
+        call("toolu_look", "look", &look)
+    } else if !body.contains("The acceptance check fails") {
+        json!([{"type": "text", "text": "Made the text paler."}])
+    } else if !body.contains("toolu_fix") {
+        call("toolu_fix", "edit", &text("#24251f"))
+    } else if !body.contains("toolu_again") {
+        call("toolu_again", "look", &look)
+    } else {
+        json!([{"type": "text", "text": "Put the text back: the paler grey was unreadable."}])
+    };
+    let stop = if content[0]["type"] == "text" {
+        "end_turn"
+    } else {
+        "tool_use"
+    };
+    json!({"id": "msg", "type": "message", "role": "assistant", "model": "claude-test",
+           "content": content, "stop_reason": stop, "usage": usage()})
+}
+
+/// The text of every `tool_result` for `id` in a Messages request body.
+fn tool_results(body: &str, id: &str) -> Vec<String> {
+    let v: Value = serde_json::from_str(body).unwrap();
+    let mut out = Vec::new();
+    for m in v["messages"].as_array().into_iter().flatten() {
+        for block in m["content"].as_array().into_iter().flatten() {
+            if block["type"] == "tool_result" && block["tool_use_id"] == id {
+                let c = &block["content"];
+                out.push(match c.as_str() {
+                    Some(s) => s.to_owned(),
+                    None => c
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|b| b["text"].as_str())
+                        .collect::<Vec<_>>()
+                        .join(""),
+                });
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn the_self_check_harness_sends_back_a_failing_draft_once_and_never_a_brief_rule() {
+    let (url, seen) = stub_with(|_, body, _| self_check_reply(body).to_string());
+    let dir = scratch("chk");
+    let mut a = arm(Harness::Sarathi, &url, &dir);
+    a.prompt_cache = true;
+    a.already_met = true;
+    a.placeholders = true;
+    a.self_check = true;
+    let mut b = brief("fragile-x", LAW, None);
+    // A rule value the brief text does not hold: it must never reach the model.
+    b.expect = vec![serde_json::from_value(
+        json!({"token": "/colors/primary/light", "none_of": ["#5a1d7e"]}),
+    )
+    .unwrap()];
+    let out = a.run(&b, "claude-test", 0).unwrap();
+    assert!(Structural::default().check(&b, &out).is_ok());
+    let seen = seen.lock().unwrap().clone();
+    // plan, edit, check, look, finish; the retry turn: fix, look, finish.
+    assert_eq!(seen.len(), 8);
+    for body in &seen {
+        for leak in [
+            "#5a1d7e",
+            "none_of",
+            "\"expect\"",
+            "of the brief does not hold",
+            "fragile-x",
+        ] {
+            assert!(!body.contains(leak), "a request carries {leak}");
+        }
+    }
+    let check = tool_results(&seen[3], "toolu_check");
+    assert_eq!(check.len(), 1);
+    assert!(
+        check[0].starts_with("fail: contrast of light text on bg is ")
+            && check[0].lines().count() == 1,
+        "{}",
+        check[0]
+    );
+    assert!(!seen[4].contains("The acceptance check fails"));
+    assert!(seen[5].contains("The acceptance check fails: contrast of light text on bg is "));
+    // The saved run says what the self-check did.
+    let saved = dir
+        .join("new-cache-met-ph-chk.strong")
+        .join("fragile-x-0.json");
+    let saved: Value = serde_json::from_str(&std::fs::read_to_string(saved).unwrap()).unwrap();
+    assert_eq!(
+        saved["self_check"],
+        json!({"checks": 1, "retried": true, "fails_at_end": null})
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_harness_without_the_self_check_offers_no_check_tool() {
+    let (url, seen) = stub(usage());
+    let dir = scratch("no-chk");
+    let mut a = arm(Harness::Sarathi, &url, &dir);
+    a.prompt_cache = true;
+    a.already_met = true;
+    a.placeholders = true;
+    a.run(&brief("plain-02", LAW, None), "claude-test", 0)
+        .unwrap();
+    let seen = seen.lock().unwrap();
+    assert!(!seen.is_empty());
+    assert!(seen.iter().all(|b| !b.contains("\"name\":\"check\"")));
+    let saved = dir.join("new-cache-met-ph.strong").join("plain-02-0.json");
+    let saved: Value = serde_json::from_str(&std::fs::read_to_string(saved).unwrap()).unwrap();
+    assert!(saved["self_check"].is_null());
     let _ = std::fs::remove_dir_all(dir);
 }

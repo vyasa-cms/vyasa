@@ -462,3 +462,130 @@ async fn theme_studio_on_vyasa_writes_usage_rows() {
     assert_eq!(bodies.lock().unwrap().len(), 2);
     usage_rows(db.pool(), 2).await;
 }
+
+/// The model ladder, Theme Studio's default: with a cheaper model in the
+/// registry, it runs first; its result stands when it passes the site's
+/// rules, and the default model runs from the unchanged draft when it
+/// changed nothing without saying the request is met. `ai_ladder = false`
+/// runs the default model alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn theme_studio_runs_the_cheaper_model_first_and_the_default_when_it_does_not_stand() {
+    const STRONG: &str = "claude-strong-test";
+    const CHEAP: &str = "claude-cheap-test";
+    let (url, script, bodies) = stub().await;
+    let db = TestDb::new().await;
+    seed(db.pool()).await;
+    let server = TestServer::builder(common::BIN, &db)
+        .env("VYASA_SECRET_KEY", "test-secret-for-sealing-keys")
+        .start();
+    let base = server.base();
+    let admin = login(base, "sarathi-admin@example.com");
+    let saved = send(
+        "PUT",
+        base,
+        &admin,
+        "/api/v1/ai/providers/anthropic",
+        json!({"api_key": "sk-ant-test-0000", "base_url": format!("{url}/v1")}),
+    );
+    assert_eq!(saved.status(), 200);
+    // The default model first, then a cheaper one.
+    for (model, cost) in [(STRONG, 3.0), (CHEAP, 0.8)] {
+        let r = send(
+            "POST",
+            base,
+            &admin,
+            "/api/v1/ai/models",
+            json!({"provider": "anthropic", "kind": "text", "model": model,
+                   "input_cost_per_mtok": cost, "output_cost_per_mtok": cost * 5.0}),
+        );
+        assert!(r.status() < 300, "{}", r.into_string().unwrap());
+    }
+    let harness = send(
+        "PUT",
+        base,
+        &admin,
+        "/api/v1/options/ai_harness",
+        json!("sarathi"),
+    );
+    assert!(harness.status() < 300);
+    let draft = json_body(send(
+        "POST",
+        base,
+        &admin,
+        "/api/v1/themes/drafts",
+        json!({}),
+    ))["id"]
+        .as_i64()
+        .unwrap();
+    let models = |calls: &[Value]| -> Vec<String> {
+        calls
+            .iter()
+            .map(|c| c["model"].as_str().unwrap_or_default().to_owned())
+            .collect()
+    };
+    let red = || {
+        vec![
+            answer(None, &[plan_call("p1"), edit_call("e1")]),
+            answer(None, &[look_call("l1")]),
+            answer(Some("The primary colour is red now."), &[]),
+        ]
+    };
+
+    // 1. The cheap rung's edit passes the site's rules: it stands, and the
+    //    default model is never called.
+    load(&script, red());
+    let (status, reply) = ask(base, &admin, draft, "make the primary colour red");
+    let calls: Vec<Value> = bodies.lock().unwrap().drain(..).collect();
+    assert_eq!(status, "ready", "{reply}");
+    assert!(reply["proposal"].is_object(), "{reply}");
+    assert_eq!(models(&calls), [CHEAP, CHEAP, CHEAP]);
+    usage_rows(db.pool(), 3).await;
+
+    // 2. The cheap rung changes nothing and declines (any kind but
+    //    `already_met`): the default model runs from the unchanged draft, and
+    //    its edit is offered.
+    let decline = (
+        "n1",
+        "no_change",
+        json!({"kind": "declined", "reason": "Red would clash with the logo."}),
+    );
+    let mut answers = vec![
+        answer(None, &[plan_call("p0"), decline, look_call("l0")]),
+        answer(Some("I left the colour as it is."), &[]),
+    ];
+    answers.extend(red());
+    load(&script, answers);
+    let (status, reply) = ask(base, &admin, draft, "make the primary colour red, please");
+    let calls: Vec<Value> = bodies.lock().unwrap().drain(..).collect();
+    assert_eq!(status, "ready", "{reply}");
+    assert_eq!(reply["text"], "The primary colour is red now.", "{reply}");
+    assert!(reply["proposal"].is_object(), "{reply}");
+    assert_eq!(models(&calls), [CHEAP, CHEAP, STRONG, STRONG, STRONG]);
+    // Both rungs are usage rows.
+    usage_rows(db.pool(), 8).await;
+
+    // 3. The option off: the default model alone.
+    let off = send(
+        "PUT",
+        base,
+        &admin,
+        "/api/v1/options/ai_ladder",
+        json!(false),
+    );
+    assert!(off.status() < 300, "{}", off.into_string().unwrap());
+    load(&script, red());
+    let (status, reply) = ask(base, &admin, draft, "make the primary colour red again");
+    let calls: Vec<Value> = bodies.lock().unwrap().drain(..).collect();
+    assert_eq!(status, "ready", "{reply}");
+    assert_eq!(models(&calls), [STRONG, STRONG, STRONG]);
+    usage_rows(db.pool(), 11).await;
+    // Anything but a boolean is refused.
+    let bad = send(
+        "PUT",
+        base,
+        &admin,
+        "/api/v1/options/ai_ladder",
+        json!("off"),
+    );
+    assert_eq!(bad.status(), 400, "{}", bad.into_string().unwrap());
+}

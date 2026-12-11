@@ -77,7 +77,8 @@ jobs:
         run: cargo fmt --all --check
 
       - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        # `importer` is in every release (Dockerfile, release.yml), so it is linted and tested too.
+        run: cargo clippy --workspace --all-targets --features vyasa-api/importer -- -D warnings
 
       # The database-gated tests are the ones that exercise repositories and
       # migrations. Without this variable they fail.
@@ -85,7 +86,21 @@ jobs:
         env:
           VYASA_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/vyasa_test
           VYASA_TEST_PGBOUNCER_URL: postgres://postgres:postgres@localhost:6432/vyasa_test
-        run: cargo test --workspace
+        run: cargo test --workspace --features vyasa-api/importer
+
+  # Docs bundles at the design's size target (docs-bundles spec section 8): a 30,000-page bundle imported, every
+  # page served, the version search queried, against time and memory bounds. Release build, so it runs alone and
+  # is ignored in the debug test run above.
+  docs-bundles-scale:
+    name: Docs bundles scale (30,000 pages)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.99
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: docs-bundles-scale
+      - run: cargo test --release --locked -p vyasa-search --test docs_bundles_scale -- --ignored --nocapture
 
   # The declared rust-version (Cargo.toml) must stay true: the workspace builds
   # on it, not only on the pinned toolchain. Lints are gated above on the pin;
@@ -333,3 +348,5 @@ jobs:
       # PORT and DATABASE_URL, media in object storage, index rebuilt
       # after a restart.
       - run: scripts/smoke-readonly.sh vyasa:ci
+      # The released image carries the WordPress importer.
+      - run: scripts/check-importer.sh docker run --rm --network none vyasa:ci

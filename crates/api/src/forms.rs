@@ -334,18 +334,42 @@ fn resolve_list<'a>(
     })
 }
 
+/// Why [`accept`] refused a submission.
+#[derive(Debug)]
+pub enum Refusal {
+    /// An answer is missing or wrong: the field's input name and the
+    /// problem, without a final period ("Email is required").
+    Field {
+        /// The field's `key`, the input's `name` in the form block.
+        key: String,
+        /// What is wrong with it.
+        message: String,
+    },
+    /// Storing the submission failed: the visitor's answers were fine.
+    Store(AppError),
+}
+
+impl Refusal {
+    fn field(f: &Field, message: String) -> Self {
+        Self::Field {
+            key: f.key.clone(),
+            message,
+        }
+    }
+}
+
 /// What the public endpoint does with a defined form's answers: checks
 /// required fields, stores them, mails the notification. Returns the
-/// success message, or the validation problem.
+/// success message, or why it refused.
 ///
 /// # Errors
-/// [`AppError::Validation`] with the first problem.
+/// [`Refusal::Field`] with the first problem, or [`Refusal::Store`].
 pub async fn accept(
     state: &AppState,
     form: &FormRow,
     values: &[(String, String)],
     path: &str,
-) -> Result<String, AppError> {
+) -> Result<String, Refusal> {
     let fields: Vec<Field> = serde_json::from_value(form.fields.clone()).unwrap_or_default();
     let get = |key: &str| {
         values
@@ -363,19 +387,19 @@ pub async fn accept(
             .take(if f.kind == "textarea" { 4000 } else { 300 })
             .collect();
         if f.required && value.is_empty() {
-            return Err(AppError::validation(format!("{} is required", f.label)));
+            return Err(Refusal::field(f, format!("{} is required", f.label)));
         }
         if f.kind == "email" && !value.is_empty() && !crate::public::form_submit::email_ok(&value) {
-            return Err(AppError::validation(format!(
-                "{} must be an email address",
-                f.label
-            )));
+            return Err(Refusal::field(
+                f,
+                format!("{} must be an email address", f.label),
+            ));
         }
         if f.kind == "select" && !value.is_empty() && !f.options.iter().any(|o| o == &value) {
-            return Err(AppError::validation(format!(
-                "{} must be one of the offered choices",
-                f.label
-            )));
+            return Err(Refusal::field(
+                f,
+                format!("{} must be one of the offered choices", f.label),
+            ));
         }
         if f.kind == "consent" {
             // Given or the entry is refused (required); stored with when it was given.
@@ -403,22 +427,27 @@ pub async fn accept(
     if form.confirm {
         // The address the confirmation goes to is a required email field, so
         // an optional one left empty cannot skip the confirmation.
-        let to = fields
-            .iter()
-            .find(|f| f.kind == "email" && f.required)
-            .map(|f| get(&f.key))
-            .unwrap_or_default();
+        let Some(to_field) = fields.iter().find(|f| f.kind == "email" && f.required) else {
+            return Err(Refusal::Store(AppError::validation(
+                "a form that asks for confirmation needs a required email field",
+            )));
+        };
+        let to = get(&to_field.key);
         if !crate::public::form_submit::email_ok(&to) {
-            return Err(AppError::validation(
-                "that email address doesn't look right",
+            return Err(Refusal::field(
+                to_field,
+                String::from("That email address doesn't look right"),
             ));
         }
-        return hold_entry(state, form, &to, &name, &message, path, &data).await;
+        return hold_entry(state, form, &to, &name, &message, path, &data)
+            .await
+            .map_err(Refusal::Store);
     }
     state
         .audience
         .add_submission_with(&form.slug, &name, &email, &message, path, &data)
-        .await?;
+        .await
+        .map_err(Refusal::Store)?;
     notify_owner(state, form, &lines, path, true).await;
     Ok(form.success_message.clone())
 }

@@ -289,7 +289,7 @@ fn edits_are_validated_and_recorded(base: &str, admin: &str, author: &str) -> (i
         .map(|b| b["kind"].as_str().unwrap())
         .collect();
     assert!(kinds.contains(&"latest-posts") && kinds.contains(&"related-posts"));
-    assert_eq!(vocab["template_files"].as_array().unwrap().len(), 7);
+    assert_eq!(vocab["template_files"].as_array().unwrap().len(), 8);
     assert!(vocab["token_schema"]["properties"]["colors"].is_object());
 
     // Authors cannot touch themes at all.

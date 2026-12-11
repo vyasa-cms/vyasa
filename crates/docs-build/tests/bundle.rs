@@ -245,7 +245,9 @@ fn format_2_files(out: &Path, dir: &Path) {
     );
     let html = std::fs::read_to_string(dir.join("nav/guides.html")).unwrap();
     assert!(
-        html.contains("<a href=\"/docs/engine/1-2/guides/install\">Install</a>"),
+        html.contains(
+            "<a href=\"/docs/engine/1-2/guides/install\" data-p=\"guides/install\">Install</a>"
+        ),
         "{html}"
     );
     assert!(!html.contains("secret"), "{html}");
