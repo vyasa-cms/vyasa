@@ -76,8 +76,8 @@ fn files(slug: &str, with_install: bool) -> Vec<(String, String)> {
         (
             "nav/guides.html".to_owned(),
             format!(
-                "<nav class=\"vy-docs-nav\"><ul><li><a href=\"{base}/guides\" data-p=\"guides\">Guides</a><ul>\
-                 <li><a href=\"{base}/guides/install\" data-p=\"guides/install\">Install</a></li></ul></li></ul></nav>"
+                "<nav class=\"vy-docs-nav\"><ul><li><a href=\"{base}/guides\" rel=\"noopener noreferrer\" data-p=\"guides\">Guides</a><ul>\
+                 <li><a href=\"{base}/guides/install\" rel=\"noopener noreferrer\" data-p=\"guides/install\">Install</a></li></ul></li></ul></nav>"
             ),
         ),
         (
@@ -139,6 +139,8 @@ async fn activate_from(
             position: Some(position),
             latest,
         },
+        vyasa_db::repo::ActivationGate::Force,
+        &vyasa_themes::sanitize_docs_html,
     )
     .await
     .expect("activates");
@@ -165,6 +167,79 @@ fn docs_server(db: &TestDb, dirs: &Dirs) -> TestServer {
         )
         .env("VYASA_MEDIA_DIR", dirs.media.path().display().to_string())
         .start()
+}
+
+/// Runs `vyasa docs activate engine/<slug> <id>` against `db` and `dirs`; success and stderr.
+fn cli_activate(db: &TestDb, dirs: &Dirs, slug: &str, id: &str) -> (bool, String) {
+    let out = std::process::Command::new(common::BIN)
+        .args(["docs", "activate", &format!("engine/{slug}"), id])
+        .env("VYASA_DATABASE_URL", db.url())
+        .env("VYASA_DOCS_BUNDLES", "true")
+        .env(
+            "VYASA_DOCS_CACHE_DIR",
+            dirs.cache.path().display().to_string(),
+        )
+        .env("VYASA_MEDIA_DIR", dirs.media.path().display().to_string())
+        .output()
+        .expect("run the binary");
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+#[tokio::test]
+async fn the_cli_activation_refuses_html_the_sanitizer_would_change() {
+    let db = TestDb::new().await;
+    let repo = DocsBundlesRepo::new(db.pool().clone());
+    let dirs = Dirs::new();
+
+    // CI built it with an event handler in a page; an operator unpacked it by hand.
+    let bad = stored(
+        &dirs,
+        dirs.cache.path(),
+        "0-8",
+        &[
+            ("pages/_root.html", "<p>root</p>"),
+            ("pages/_root.json", r#"{"title":"Root"}"#),
+            (
+                "pages/x.html",
+                "<p><img src=\"x\" onerror=\"alert(1)\"></p>",
+            ),
+            ("pages/x.json", r#"{"title":"X"}"#),
+        ],
+    )
+    .await;
+    let (ok, err) = cli_activate(&db, &dirs, "0-8", &bad);
+    assert!(!ok, "an unsanitary bundle must not be served");
+    assert!(err.contains("pages/x.html"), "{err}");
+    assert!(
+        repo.bundle(&bad).await.unwrap().is_none(),
+        "nothing recorded"
+    );
+    let (_, channels) = repo.channels_at_version().await.unwrap();
+    assert!(channels.is_empty(), "no channel created for it");
+
+    // An import whose verify stopped after the unpack left it `uploaded`: the CLI checks it before serving it too.
+    record(&repo, &bad, "0-8", "uploaded").await;
+    assert!(!cli_activate(&db, &dirs, "0-8", &bad).0);
+    assert_eq!(repo.bundle(&bad).await.unwrap().unwrap().state, "uploaded");
+
+    // A clean `uploaded` bundle passes the sanitizer here, becomes `verified`, then serves.
+    let good = stored(
+        &dirs,
+        dirs.cache.path(),
+        "0-9",
+        &[
+            ("pages/_root.html", "<p>root</p>"),
+            ("pages/_root.json", r#"{"title":"Root"}"#),
+        ],
+    )
+    .await;
+    record(&repo, &good, "0-9", "uploaded").await;
+    let (ok, err) = cli_activate(&db, &dirs, "0-9", &good);
+    assert!(ok, "{err}");
+    assert_eq!(repo.bundle(&good).await.unwrap().unwrap().state, "active");
 }
 
 #[tokio::test]
@@ -621,4 +696,301 @@ async fn a_page_served_once_stays_up_while_the_database_is_down() {
             "within a second: {took:?}"
         );
     }
+}
+
+/// Records `id` (an `engine/<slug>` bundle) in `state`, as the import and verify leave it.
+async fn record(repo: &DocsBundlesRepo, id: &str, slug: &str, state: &str) {
+    repo.insert_bundle(&vyasa_db::repo::docs_bundles::NewDocsBundle {
+        bundle_id: id,
+        product: "engine",
+        version: &slug.replace('-', "."),
+        source_commit: "c",
+        page_count: 3,
+        bytes: 1,
+        state,
+    })
+    .await
+    .expect("recorded");
+}
+
+fn mint(base: &str, cookie: &str, id: &str) -> (u16, Value) {
+    let res = http(
+        ureq::post(&format!("{base}/api/v1/docs/bundles/{id}/preview-token"))
+            .set("cookie", cookie)
+            .call(),
+    );
+    (res.status(), res.into_json().unwrap_or(Value::Null))
+}
+
+#[tokio::test]
+async fn a_verified_bundle_is_previewed_by_a_publisher_or_its_token_only() {
+    let db = TestDb::new().await;
+    let admin = common::seed_user(db.pool(), Role::Admin).await;
+    let editor = common::seed_user(db.pool(), Role::Editor).await;
+    let dirs = Dirs::new();
+    let repo = DocsBundlesRepo::new(db.pool().clone());
+    let live = bundle(&dirs, "0-4", true).await;
+    activate(&repo, &dirs, "0-4", &live, 0, true).await;
+    let owned = files("0-5", true);
+    let mut borrowed: Vec<(&str, &str)> = owned
+        .iter()
+        .map(|(p, t)| (p.as_str(), t.as_str()))
+        .collect();
+    borrowed.push(("assets/ab12.png", "png bytes"));
+    let next = stored(&dirs, dirs.cache.path(), "0-5", &borrowed).await;
+    record(&repo, &next, "0-5", "verified").await;
+    let unchecked = bundle(&dirs, "0-6", true).await;
+    record(&repo, &unchecked, "0-6", "uploaded").await;
+    let elsewhere = "ab".repeat(32);
+    record(&repo, &elsewhere, "0-7", "verified").await;
+
+    let server = docs_server(&db, &dirs);
+    let base = server.base();
+    let admin_cookie = common::login_cookie(base, &admin.email, &admin.password);
+    let editor_cookie = common::login_cookie(base, &editor.email, &editor.password);
+    common::install_and_activate_theme(base, &admin_cookie);
+    let page = format!("{base}/docs/_preview/{next}/guides/install");
+    let no_redirects = ureq::AgentBuilder::new().redirects(0).build();
+
+    // No credential, an editor's session: closed, before anything is looked up.
+    let res = http(ureq::get(&page).call());
+    assert_eq!(res.status(), 403);
+    assert_eq!(res.header("cache-control"), Some("private, no-store"));
+    assert_eq!(
+        http(ureq::get(&page).set("cookie", &editor_cookie).call()).status(),
+        403
+    );
+
+    // A publisher's session: the page in the docs layout, links moved below the preview, never cached or indexed.
+    let res = http(ureq::get(&page).set("cookie", &admin_cookie).call());
+    assert_eq!(res.status(), 200);
+    assert_eq!(res.header("cache-control"), Some("private, no-store"));
+    assert_eq!(res.header("x-robots-tag"), Some("noindex"));
+    let html = res.into_string().expect("body");
+    assert!(html.contains("<p>install body</p>"), "{html}");
+    let root = format!("/docs/_preview/{next}");
+    assert!(html.contains(&format!(
+        "href=\"{root}/guides/install\" rel=\"noopener noreferrer\" data-p=\"guides/install\" class=\"is-current\""
+    )));
+    assert!(
+        html.contains(&format!("href=\"{root}/guides\"")),
+        "pager and crumbs"
+    );
+    assert!(
+        !html.contains("/docs/engine/0-5"),
+        "no link to the channel address"
+    );
+    assert!(!html.contains("docs-banner") && !html.contains("docs-versions"));
+    assert!(
+        !html.contains("/docs/engine/0-4"),
+        "no canonical or switcher link to the live version"
+    );
+    assert!(html.contains("noindex"), "the robots meta");
+    // An asset of the preview: private and noindex as well.
+    let res = http(
+        ureq::get(&format!("{base}/docs/_preview/{next}/_assets/ab12.png"))
+            .set("cookie", &admin_cookie)
+            .call(),
+    );
+    assert_eq!(res.status(), 200);
+    assert_eq!(res.header("cache-control"), Some("private, no-store"));
+    assert_eq!(res.header("x-robots-tag"), Some("noindex"));
+
+    // `/` forms move to the canonical preview address; `_search` is not served here.
+    let res = http(
+        no_redirects
+            .get(&format!("{base}{root}/"))
+            .set("cookie", &admin_cookie)
+            .call(),
+    );
+    assert_eq!(res.status(), 302);
+    assert_eq!(res.header("location"), Some(root.as_str()));
+    let res = http(
+        no_redirects
+            .get(&format!("{page}/"))
+            .set("cookie", &admin_cookie)
+            .call(),
+    );
+    assert_eq!(
+        res.header("location"),
+        Some(format!("{root}/guides/install").as_str())
+    );
+    let res = http(
+        ureq::get(&format!("{base}{root}/_search?q=x"))
+            .set("cookie", &admin_cookie)
+            .call(),
+    );
+    assert_eq!(res.status(), 404);
+
+    // Not on a channel, so the public address is not the bundle's.
+    let public = http(ureq::get(&format!("{base}/docs/engine/0-5/guides/install")).call());
+    assert!(!public.into_string().expect("body").contains("install body"));
+
+    // A token: minted by a publisher only, for a bundle whose HTML passed verify.
+    assert_eq!(mint(base, &editor_cookie, &next).0, 403);
+    assert_eq!(
+        mint(base, &admin_cookie, &unchecked).0,
+        404,
+        "uploaded: not verified yet"
+    );
+    assert_eq!(mint(base, &admin_cookie, "not-an-id").0, 404);
+    let (status, body) = mint(base, &admin_cookie, &next);
+    assert_eq!(status, 200, "{body}");
+    let token = body["token"].as_str().expect("token").to_owned();
+    assert_eq!(body["url"], json!(format!("{root}?token={token}")));
+    // The minted bearer credential is audited (only the one that was minted: the refusals above wrote nothing).
+    let target = format!("docs-bundle:{next}");
+    let mut audited: Vec<(String, Value)> = Vec::new();
+    for _ in 0..50 {
+        audited = sqlx::query_as(
+            "SELECT target, detail FROM audit_log WHERE action = 'docs.preview_token'",
+        )
+        .fetch_all(db.pool())
+        .await
+        .expect("audit");
+        if !audited.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_eq!(audited.len(), 1, "{audited:?}");
+    assert_eq!(audited[0].0, target);
+    assert_eq!(audited[0].1["expires_at"], body["expires_at"]);
+
+    // `?token=` opens the bundle and sets the cookie for its preview path; the cookie alone then opens it.
+    let res = http(ureq::get(&format!("{page}?token={token}")).call());
+    assert_eq!(res.status(), 200);
+    let set = res.header("set-cookie").expect("set-cookie").to_owned();
+    assert!(
+        set.starts_with(&format!(
+            "vy_docs_preview={token}; Path={root}; HttpOnly; SameSite=Lax"
+        )),
+        "{set}"
+    );
+    let cookie = format!("vy_docs_preview={token}");
+    assert_eq!(
+        http(ureq::get(&page).set("cookie", &cookie).call()).status(),
+        200
+    );
+    // Not another bundle's preview, by query or by cookie; a bad token is refused even to a publisher.
+    let other = format!("{base}/docs/_preview/{live}");
+    assert_eq!(
+        http(ureq::get(&format!("{other}?token={token}")).call()).status(),
+        403
+    );
+    assert_eq!(
+        http(ureq::get(&other).set("cookie", &cookie).call()).status(),
+        403
+    );
+    assert_eq!(
+        http(
+            ureq::get(&format!("{other}?token=x.y"))
+                .set("cookie", &admin_cookie)
+                .call()
+        )
+        .status(),
+        403
+    );
+
+    // An uploaded bundle is never shown; a verified one not on this node is unpacked first.
+    let res = http(
+        ureq::get(&format!("{base}/docs/_preview/{unchecked}"))
+            .set("cookie", &admin_cookie)
+            .call(),
+    );
+    assert_eq!(res.status(), 404);
+    let res = http(
+        ureq::get(&format!("{base}/docs/_preview/{elsewhere}"))
+            .set("cookie", &admin_cookie)
+            .call(),
+    );
+    assert_eq!(res.status(), 503);
+    assert_eq!(res.header("retry-after"), Some("10"));
+}
+
+/// Records an unpacked bundle of `engine/0-3` as having passed the check.
+async fn checked(repo: &DocsBundlesRepo, id: &str) {
+    repo.insert_bundle(&vyasa_db::repo::NewDocsBundle {
+        bundle_id: id,
+        product: "engine",
+        version: "0.3",
+        source_commit: "c",
+        page_count: 3,
+        bytes: 1,
+        state: "checked",
+    })
+    .await
+    .expect("record");
+}
+
+/// `POST /api/v1/docs/bundles/{id}/activate` as `cookie`: the status and the JSON body.
+fn activate_route(base: &str, cookie: &str, id: &str) -> (u16, Value) {
+    let res = http(
+        ureq::post(&format!("{base}/api/v1/docs/bundles/{id}/activate"))
+            .set("cookie", cookie)
+            .send_json(json!({"latest": true})),
+    );
+    (res.status(), res.into_json().expect("json"))
+}
+
+#[tokio::test]
+async fn an_activation_is_probed_live_and_a_folder_changed_on_disk_is_refused_before_the_switch() {
+    let db = TestDb::new().await;
+    let seeded = common::seed_user(db.pool(), Role::Admin).await;
+    let dirs = Dirs::new();
+    let repo = DocsBundlesRepo::new(db.pool().clone());
+    let good = searchable(&dirs, "0-3").await;
+    // The same version with one page changed, then lost from this node's disk after its check. (A probe that fails
+    // after the switch, and the switch back, are tested in `docs_activate`: a bundle that passes the file check
+    // renders here.)
+    let broken = {
+        let mut owned = files("0-3", true);
+        owned[2].1 = "<p>guides, second build</p>".to_owned();
+        owned.push((
+            "search/docs.jsonl".to_owned(),
+            [
+                json!({"id": "", "url": "/docs/engine/0-3", "title": "Engine", "headings": [], "body": "root"}),
+                json!({"id": "guides", "url": "/docs/engine/0-3/guides", "title": "Guides", "headings": [], "body": "guides"}),
+                json!({"id": "guides/install", "url": "/docs/engine/0-3/guides/install", "title": "Install", "headings": [], "body": "install"}),
+            ]
+            .iter()
+            .map(|d| d.to_string() + "\n")
+            .collect(),
+        ));
+        let borrowed: Vec<(&str, &str)> = owned
+            .iter()
+            .map(|(p, t)| (p.as_str(), t.as_str()))
+            .collect();
+        stored(&dirs, dirs.cache.path(), "0-3", &borrowed).await
+    };
+    assert_ne!(good, broken);
+    std::fs::remove_file(dirs.cache.path().join(&broken).join("pages/guides.html"))
+        .expect("lose a page");
+    checked(&repo, &good).await;
+    checked(&repo, &broken).await;
+
+    let server = docs_server(&db, &dirs);
+    let base = server.base();
+    let cookie = common::login_cookie(base, &seeded.email, &seeded.password);
+    common::install_and_activate_theme(base, &cookie);
+
+    let (code, body) = activate_route(base, &cookie, &good);
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(body["activated"], true);
+    assert_eq!(body["probed_pages"], 3, "the root and both pages: {body}");
+
+    // The folder no longer matches its manifest: refused by the file check, the channel never switched.
+    let (code, body) = activate_route(base, &cookie, &broken);
+    assert_eq!(code, 409, "{body}");
+    let message = body["message"].as_str().expect("message");
+    assert!(message.contains("in the manifest"), "{message}");
+    let channel = status(base)["channels"][0].clone();
+    assert_eq!(
+        channel["bundle_id"],
+        good.as_str(),
+        "still the first bundle: {channel}"
+    );
+    let res = http(ureq::get(&format!("{base}/docs/engine/0-3/guides")).call());
+    assert_eq!(res.status(), 200);
+    assert!(res.into_string().expect("body").contains("<p>guides</p>"));
 }

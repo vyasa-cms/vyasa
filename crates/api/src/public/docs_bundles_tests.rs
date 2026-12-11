@@ -368,6 +368,57 @@ async fn a_map_change_forgets_the_bundles_no_channel_holds() {
     assert!(!docs.search.is_open(&old), "not held: not put back");
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn a_search_build_the_disk_refuses_is_retried_and_a_missing_corpus_is_remembered() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use crate::public::docs_search::IndexState;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let corpus = [("", "Engine 0.3"), ("guides/install", "Install")]
+        .iter()
+        .map(|(p, t)| {
+            json!({"id": p, "url": format!("/docs/engine/0-3/{p}"), "title": t, "headings": [], "body": t})
+                .to_string()
+                + "\n"
+        })
+        .collect::<String>();
+    let mut files = FILES.to_vec();
+    files.push(("search/docs.jsonl", corpus.as_str()));
+    let id = unpacked(dir.path(), "0-3", &files);
+    files.retain(|(p, _)| *p != "search/docs.jsonl");
+    files.push(("pages/extra.html", "<p>x</p>"));
+    files.push(("pages/extra.json", r#"{"title":"X"}"#));
+    let bare = unpacked(dir.path(), "0-3", &files);
+    let docs = offline(dir.path());
+
+    let search = dir.path().join(&id).join("search");
+    std::fs::set_permissions(&search, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+    if std::fs::metadata(search.join("docs.jsonl")).is_ok() {
+        // Running as root: permissions do not apply, nothing to check.
+        std::fs::set_permissions(&search, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        return;
+    }
+    assert!(docs.search.ensure(&docs.cache, &id).is_err());
+    assert_eq!(
+        docs.search.state(&id),
+        IndexState::Missing,
+        "a disk fault is not remembered as a failed bundle"
+    );
+    std::fs::set_permissions(&search, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    docs.search
+        .ensure(&docs.cache, &id)
+        .expect("built once the disk recovers");
+    assert_eq!(docs.search.state(&id), IndexState::Ready);
+
+    assert!(docs.search.ensure(&docs.cache, &bare).is_err());
+    assert_eq!(
+        docs.search.state(&bare),
+        IndexState::Failed,
+        "a bundle without a corpus is remembered as failed"
+    );
+}
+
 #[tokio::test]
 async fn a_database_that_never_answers_gives_the_held_map_after_the_timeout_then_none_is_read() {
     // Accepts connections and never answers, so a read waits for the pool's (long) acquire timeout.
@@ -415,6 +466,7 @@ fn a_page_drawn_while_a_channel_is_cold_has_its_own_cache_entry() {
         slug: "0-3".into(),
         bundle_id: here.clone(),
         path: "guides/install".into(),
+        preview: false,
     };
     let before = page_key("7", &map, &cache, &at);
     // The same while nothing changes: the second request is a render cache hit.
@@ -499,6 +551,8 @@ async fn a_reload_after_a_map_change_drops_the_indexes_no_channel_holds() {
                     position: None,
                     latest: true,
                 },
+                vyasa_db::repo::ActivationGate::Force,
+                &vyasa_themes::sanitize_docs_html,
             )
             .await
             .expect("activates");

@@ -3536,8 +3536,9 @@ mod search_excerpt_tests {
             "",
         );
         let escaped_code_text = row(3, None, "Literal <code>&lt;b&gt;tag&lt;/b&gt;</code>");
+        let literal_angles = row(4, None, "Checks a < b, 1<2, and trailing <");
 
-        let posts: Vec<serde_json::Value> = [derived, explicit, escaped_code_text]
+        let posts: Vec<serde_json::Value> = [derived, explicit, escaped_code_text, literal_angles]
             .into_iter()
             .map(|r| {
                 serde_json::json!({
@@ -3579,6 +3580,10 @@ mod search_excerpt_tests {
         );
         assert!(html.contains("Run x and `y` &amp; alert(2)."), "{html}");
         assert!(html.contains("Literal &lt;b&gt;tag&lt;/b&gt;"), "{html}");
+        assert!(
+            html.contains("Checks a &lt; b, 1&lt;2, and trailing &lt;"),
+            "{html}"
+        );
         assert!(
             !html.contains("&lt;code&gt;"),
             "escaped <code> in HTML: {html}"

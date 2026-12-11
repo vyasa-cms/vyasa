@@ -13,7 +13,7 @@ mod plugin_html;
 pub use blocks::{
     render_block, render_blocks, timed_boundary_within, toc_from_blocks, RenderError,
 };
-pub use plugin_html::{fill_child_slots, sanitize_plugin_html};
+pub use plugin_html::{fill_child_slots, sanitize_docs_html, sanitize_plugin_html};
 
 /// Plain-text projection of a JSON value (strings kept, others blanked);
 /// used for TOC labels.
@@ -64,34 +64,76 @@ pub fn first_image(blocks: &[vyasa_core::block::Block]) -> Option<String> {
     None
 }
 
-/// Strips inline HTML tags and decodes standard entities into plain text.
-fn strip_inline_html(html: &str) -> String {
+/// Strips inline HTML tags while keeping non-tag `<` characters intact,
+/// converts `<br>` tags to spaces, decodes standard entities (`&amp;` last),
+/// and collapses runs of whitespace to single spaces.
+#[must_use]
+pub fn strip_inline_html(html: &str) -> String {
     let mut out = String::with_capacity(html.len());
-    let mut rest = html;
-    while let Some(lt) = rest.find('<') {
-        out.push_str(&rest[..lt]);
-        let after_lt = &rest[lt + 1..];
-        let Some(gt) = after_lt.find('>') else {
+    let mut i = 0;
+    let bytes = html.as_bytes();
+    while let Some(rel) = html[i..].find('<') {
+        let lt = i + rel;
+        out.push_str(&html[i..lt]);
+        if html[lt..].starts_with("<!--") {
+            if let Some(end) = html[lt + 4..].find("-->") {
+                i = lt + 4 + end + 3;
+                continue;
+            }
+        }
+        let Some((end, name)) = scan_html_tag(bytes, lt) else {
             out.push('<');
-            rest = after_lt;
-            return {
-                out.push_str(rest);
-                decode_inline_entities(&out)
-            };
+            i = lt + 1;
+            continue;
         };
-        let tag = &after_lt[..gt];
-        let name = tag
-            .trim_start_matches('/')
-            .split(|c: char| c.is_whitespace() || c == '/')
-            .next()
-            .unwrap_or("");
         if name.eq_ignore_ascii_case("br") {
             out.push(' ');
         }
-        rest = &after_lt[gt + 1..];
+        i = end;
     }
-    out.push_str(rest);
+    out.push_str(&html[i..]);
     decode_inline_entities(&out)
+}
+
+/// Scans an HTML tag, declaration (`<!`), or processing instruction (`<?`)
+/// starting at `bytes[lt] == b'<'`, respecting single- and double-quoted
+/// attribute values. Returns `(index_after_gt, tag_name)`.
+fn scan_html_tag(bytes: &[u8], lt: usize) -> Option<(usize, &str)> {
+    let mut pos = lt + 1;
+    let first = *bytes.get(pos)?;
+    let name = if matches!(first, b'!' | b'?') {
+        pos += 1;
+        ""
+    } else {
+        if first == b'/' {
+            pos += 1;
+        }
+        let name_start = pos;
+        if !bytes.get(pos).is_some_and(u8::is_ascii_alphabetic) {
+            return None;
+        }
+        while bytes
+            .get(pos)
+            .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b':')
+        {
+            pos += 1;
+        }
+        std::str::from_utf8(&bytes[name_start..pos]).ok()?
+    };
+    let mut quote: Option<u8> = None;
+    while let Some(&b) = bytes.get(pos) {
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+        } else if b == b'"' || b == b'\'' {
+            quote = Some(b);
+        } else if b == b'>' {
+            return Some((pos + 1, name));
+        }
+        pos += 1;
+    }
+    None
 }
 
 fn decode_inline_entities(text: &str) -> String {
@@ -243,5 +285,25 @@ mod tests {
             blocks_to_text(&blocks),
             "One agent (setu-agent.service) & more on `nodes`. Run x let v: Vec<i32> = vec![];"
         );
+    }
+
+    #[test]
+    fn strip_inline_html_preserves_literal_angle_brackets_and_quoted_attrs() {
+        use super::strip_inline_html;
+
+        assert_eq!(strip_inline_html("a < b"), "a < b");
+        assert_eq!(strip_inline_html("1<2"), "1<2");
+        assert_eq!(strip_inline_html("trailing <"), "trailing <");
+        assert_eq!(
+            strip_inline_html("Use x < 5 and y > 2"),
+            "Use x < 5 and y > 2"
+        );
+        assert_eq!(
+            strip_inline_html(r#"<a href="/docs" title="a > b">link</a>"#),
+            "link"
+        );
+        assert_eq!(strip_inline_html("a<b"), "a<b");
+        assert_eq!(strip_inline_html("a<!-- c -->b"), "ab");
+        assert_eq!(strip_inline_html("<!DOCTYPE html>hi<?pi?>"), "hi");
     }
 }

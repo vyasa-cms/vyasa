@@ -100,7 +100,7 @@ export interface CapabilityInfo {
 }
 
 /**
- * The twelve capabilities the server knows (`Capability::ALL` in
+ * The thirteen capabilities the server knows (`Capability::ALL` in
  * `crates/core/src/user/rbac.rs`), each with a short label and a
  * jargon-free description for the role editor's checklist. Order here is
  * the order the checklist renders in, matching the server's own order
@@ -230,9 +230,15 @@ export const CAPABILITIES: Record<string, CapabilityInfo> = {
     also: ["whether AI features are available, and a post's related list"],
     areas: ["ai", "posts"],
   },
+  publish_docs: {
+    label: "Publish documentation",
+    description: "Administrator-level. Import a new version of a product's documentation from its release.",
+    administratorLevel: "they can replace the documentation every visitor reads, from any release on the configured release host",
+    areas: ["docs"],
+  },
 };
 
-/** The twelve capability names, in the order the checklist renders. */
+/** The thirteen capability names, in the order the checklist renders. */
 export const CAPABILITY_ORDER: string[] = Object.keys(CAPABILITIES);
 
 /** A short label for a capability, falling back to its raw name. */

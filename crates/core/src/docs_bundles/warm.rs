@@ -95,7 +95,17 @@ enum Start<'a> {
     Failed(AppError),
 }
 
+/// A claim on one bundle id and one unpack slot, for work that unpacks a bundle outside [`ensure`] (the verify job's
+/// archive check). While it is held no other claim or [`ensure`] unpacks that bundle, and it counts against
+/// [`PARALLEL`]; dropping it releases both.
+#[derive(Debug)]
+pub struct Claim<'a> {
+    _running: Running<'a>,
+    _permit: OwnedSemaphorePermit,
+}
+
 /// The claim on one bundle id; dropping it marks the bundle as no longer being unpacked.
+#[derive(Debug)]
 struct Running<'a> {
     unpacking: &'a Unpacking,
     id: String,
@@ -156,6 +166,29 @@ impl Unpacking {
             .acquire_many_owned(u32::try_from(PARALLEL).unwrap_or(u32::MAX))
             .await
             .map_err(|e| AppError::internal_msg(format!("docs bundle unpack gate: {e}")))
+    }
+
+    /// Claims `bundle_id` and waits for an unpack slot ([`Claim`]); `None` when the bundle is being unpacked or claimed
+    /// now. A remembered unpack failure does not stop a claim: the claimant reads the archive itself.
+    ///
+    /// # Errors
+    /// An internal error when the gate is closed.
+    pub async fn claim(&self, bundle_id: &str) -> Result<Option<Claim<'_>>, AppError> {
+        if !self.lock().running.insert(bundle_id.to_owned()) {
+            return Ok(None);
+        }
+        let running = Running {
+            unpacking: self,
+            id: bundle_id.to_owned(),
+        };
+        let permit = Arc::clone(&self.gate)
+            .acquire_owned()
+            .await
+            .map_err(|e| AppError::internal_msg(format!("docs bundle unpack gate: {e}")))?;
+        Ok(Some(Claim {
+            _running: running,
+            _permit: permit,
+        }))
     }
 
     /// Whether `bundle_id` is being unpacked.

@@ -423,7 +423,7 @@ async fn a_default_role_with_an_administrative_capability_is_refused_at_save() {
             "{bad}: {refused:?}"
         );
     }
-    // A custom role holding any one of the seven.
+    // A custom role holding any one of the eight.
     for (slug, cap) in [
         ("users", "manage_users"),
         ("options", "manage_options"),
@@ -432,6 +432,7 @@ async fn a_default_role_with_an_administrative_capability_is_refused_at_save() {
         ("others", "edit_others"),
         ("moderators", "moderate_comments"),
         ("taxonomists", "manage_categories"),
+        ("docs-publishers", "publish_docs"),
     ] {
         role(&ctx, slug, &["view_admin", cap]).await;
         let refused = ctx

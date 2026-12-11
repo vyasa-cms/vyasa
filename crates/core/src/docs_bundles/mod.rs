@@ -8,9 +8,14 @@
 pub mod activate;
 pub mod cache;
 pub mod channels;
+pub mod check;
 pub mod chrome;
+pub mod html;
+pub mod import;
 pub mod manifest;
+pub mod preview;
 pub mod unpack;
+pub mod verify;
 pub mod warm;
 
 #[cfg(any(test, feature = "test-util"))]
@@ -21,4 +26,6 @@ pub use activate::{activate_archive, activate_unpacked, check_unpacked, Activate
 pub use cache::{Cache, Lookup, Page, Scope};
 pub use channels::{Channel, ChannelMap, Channels, Resolve};
 pub use chrome::{chrome, Chrome, Context};
+pub use import::{import, Imported};
 pub use manifest::{Header, Manifest};
+pub use unpack::is_bundle_id;

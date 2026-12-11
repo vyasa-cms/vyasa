@@ -932,4 +932,18 @@ mod tests {
             "one stale build, one fresh"
         );
     }
+
+    #[test]
+    fn clean_excerpt_preserves_literal_angle_brackets_and_strips_tags() {
+        use super::clean_excerpt;
+
+        assert_eq!(clean_excerpt(Some("latency < 5 ms")), "latency < 5 ms");
+        assert_eq!(clean_excerpt(Some("a < b, 1<2, <")), "a < b, 1<2, <");
+        assert_eq!(
+            clean_excerpt(Some(
+                "Use <code>x</code> and <a href=\"/docs\" title=\"a > b\">link</a>"
+            )),
+            "Use x and link"
+        );
+    }
 }
