@@ -101,7 +101,11 @@ jobs:
           key: ${{ matrix.target }}
       - name: Build
         if: ${{ !matrix.public_only || !github.event.repository.private }}
-        run: cargo build --release --locked --bin vyasa
+        # `importer`: `vyasa import wp` (WordPress import) ships in every release.
+        run: cargo build --release --locked --bin vyasa --features vyasa-api/importer
+      - name: Importer is in the binary
+        if: ${{ !matrix.public_only || !github.event.repository.private }}
+        run: scripts/check-importer.sh target/release/vyasa
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         if: ${{ !matrix.public_only || !github.event.repository.private }}
         with:

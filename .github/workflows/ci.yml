@@ -77,7 +77,8 @@ jobs:
         run: cargo fmt --all --check
 
       - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        # `importer` is in every release (Dockerfile, release.yml), so it is linted and tested too.
+        run: cargo clippy --workspace --all-targets --features vyasa-api/importer -- -D warnings
 
       # The database-gated tests are the ones that exercise repositories and
       # migrations. Without this variable they fail.
@@ -85,7 +86,7 @@ jobs:
         env:
           VYASA_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/vyasa_test
           VYASA_TEST_PGBOUNCER_URL: postgres://postgres:postgres@localhost:6432/vyasa_test
-        run: cargo test --workspace
+        run: cargo test --workspace --features vyasa-api/importer
 
   # The declared rust-version (Cargo.toml) must stay true: the workspace builds
   # on it, not only on the pinned toolchain. Lints are gated above on the pin;
@@ -333,3 +334,5 @@ jobs:
       # PORT and DATABASE_URL, media in object storage, index rebuilt
       # after a restart.
       - run: scripts/smoke-readonly.sh vyasa:ci
+      # The released image carries the WordPress importer.
+      - run: scripts/check-importer.sh docker run --rm --network none vyasa:ci
