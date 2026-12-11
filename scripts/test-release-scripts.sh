@@ -123,6 +123,20 @@ sed -i '/name = "vyasa-core"/{n;s/0.0.9/0.1.0-rc.1/}' "$T/Cargo.lock"
 # A member manifest that is not valid TOML fails the check instead of being skipped.
 printf '[package\n' > "$T/crates/core/Cargo.toml"
 if CARGO_TOML="$T/Cargo.toml" NESTED_LOCKS= "$ROOT/scripts/check-release-version.sh" 0.1.0-rc.1 >/dev/null 2>&1; then fail "unreadable member manifest accepted"; fi
+printf '[package]\nname = "vyasa-core"\nversion.workspace = true\n' > "$T/crates/core/Cargo.toml"
+# A checkout path with glob characters is literal: the member is still found.
+B="$T/release[224]"; mkdir -p "$B/crates/core"
+cp "$T/Cargo.toml" "$B/Cargo.toml"; cp "$T/crates/core/Cargo.toml" "$B/crates/core/"
+printf '[[package]]\nname = "vyasa-core"\nversion = "0.0.9"\n' > "$B/Cargo.lock"
+if CARGO_TOML="$B/Cargo.toml" NESTED_LOCKS= "$ROOT/scripts/check-release-version.sh" 0.1.0-rc.1 >/dev/null 2>&1; then fail "glob characters in the checkout path hid a member"; fi
+# A members directory that cannot be listed, or no member at all, fails the check.
+if [ "$(id -u)" != 0 ]; then
+    chmod 000 "$B/crates"
+    if CARGO_TOML="$B/Cargo.toml" NESTED_LOCKS= "$ROOT/scripts/check-release-version.sh" 0.1.0-rc.1 >/dev/null 2>&1; then chmod 755 "$B/crates"; fail "unreadable members directory accepted"; fi
+    chmod 755 "$B/crates"
+fi
+rm -r "$B/crates/core"
+if CARGO_TOML="$B/Cargo.toml" NESTED_LOCKS= "$ROOT/scripts/check-release-version.sh" 0.1.0-rc.1 >/dev/null 2>&1; then fail "a workspace with no member accepted"; fi
 echo "check-release-version: ok"
 
 # --- check-importer.sh ----------------------------------------------------

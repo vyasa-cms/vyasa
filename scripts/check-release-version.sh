@@ -19,7 +19,7 @@ set -euo pipefail
 file="${CARGO_TOML:-$(cd "$(dirname "$0")/.." && pwd)/Cargo.toml}"
 file="$(cd "$(dirname "$file")" && pwd)/$(basename "$file")"
 exec python3 -I - "$1" "$file" "${NESTED_LOCKS-crates/docs-build/Cargo.lock}" <<'PY'
-import glob, os, sys, tomllib
+import glob, itertools, os, sys, tomllib
 
 want, manifest, nested = sys.argv[1], sys.argv[2], sys.argv[3].split()
 root = os.path.dirname(manifest)
@@ -36,18 +36,39 @@ version = top.get("workspace", {}).get("package", {}).get("version")
 if version != want:
     sys.exit(f"tag version {want} does not match the workspace version {version} in {manifest}")
 
+def magic(part):
+    return any(c in part for c in "*?[")
+
 ws = top.get("workspace", {})
 excluded = {os.path.normpath(os.path.join(root, p)) for p in ws.get("exclude", [])}
 members = set()
 for pattern in ws.get("members", []):
-    for d in sorted(glob.glob(os.path.join(root, pattern))):
+    # The checkout path is literal (glob.escape); only the pattern expands.
+    # glob swallows errors, so the pattern's fixed leading directory is listed
+    # first: a directory it cannot read fails the check.
+    parts = pattern.split("/")
+    fixed = os.path.join(root, *itertools.takewhile(lambda p: not magic(p), parts))
+    if any(magic(p) for p in parts):
+        try:
+            os.listdir(fixed)
+        except OSError as e:
+            sys.exit(f"cannot list {fixed} for members pattern {pattern!r}: {e}")
+    for d in sorted(glob.glob(os.path.join(glob.escape(root), pattern))):
         d = os.path.normpath(d)
-        cargo = os.path.join(d, "Cargo.toml")
-        if d in excluded or not os.path.isfile(cargo):
+        if d in excluded:
             continue
+        cargo = os.path.join(d, "Cargo.toml")
+        try:
+            os.stat(cargo)
+        except FileNotFoundError:
+            continue
+        except OSError as e:
+            sys.exit(f"cannot read {cargo}: {e}")
         package = load(cargo).get("package", {})
         if package.get("version") == {"workspace": True}:
             members.add(package["name"])
+if ws.get("members") and not members:
+    sys.exit(f"no workspace crate inherits the workspace version under {manifest}'s members")
 
 status = 0
 for lock in ["Cargo.lock", *nested]:
