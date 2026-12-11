@@ -313,6 +313,7 @@ pub async fn put_file(
             },
         )
         .await?;
+    after_file_change(&state, &row);
     crate::audit::record(
         &state,
         principal.user(),
@@ -356,6 +357,7 @@ pub async fn delete_file(
             format!("{} v{} {path}", row.name, row.version),
         )));
     }
+    after_file_change(&state, &row);
     crate::audit::record(
         &state,
         principal.user(),
@@ -415,6 +417,17 @@ pub async fn tokens(
         "tokens": row.tokens,
         "layout": row.layout,
     })))
+}
+
+/// A bundled file of the active theme changed: its version is in the
+/// links of the cached theme bundle (the stylesheet's own URL among them)
+/// and of every cached page, so both are rebuilt. Another version's files
+/// are only reached through the studio's versioned preview paths.
+fn after_file_change(state: &AppState, row: &ThemeRow) {
+    if row.is_active {
+        state.theme_bundle.clear();
+        purge_theme_cache(state);
+    }
 }
 
 fn purge_theme_cache(state: &AppState) {

@@ -178,34 +178,73 @@ pub fn names_file(v: &str, sha256: &str) -> bool {
     v.len() == FILE_VERSION_LEN && sha256.get(..FILE_VERSION_LEN) == Some(v)
 }
 
-/// The `<head>` tags for a theme's assets document.
+/// One of a theme's own assets as it is served: the stylesheet or the
+/// script, under the content hash of its served bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServedAsset {
+    /// The first 16 hex digits of the SHA-256 of `asset.body`.
+    pub hash: String,
+    /// `css` or `js`.
+    pub ext: &'static str,
+    /// The bytes and their type.
+    pub asset: Asset,
+}
+
+/// What is served for a theme's assets document, stylesheet first.
+///
+/// Computed once per bundle and kept with it, so the URL a page links and
+/// the body the route answers always come from the same snapshot of the
+/// theme's files: a file changed later cannot make a linked stylesheet
+/// disappear (the bundle is rebuilt, and pages relinked, instead).
+#[must_use]
+pub fn served_assets(
+    assets: Option<&serde_json::Value>,
+    files: &[vyasa_themes::ThemeFileVersion],
+) -> Vec<ServedAsset> {
+    let Some(assets) = assets else {
+        return Vec::new();
+    };
+    [
+        ("css", "text/css; charset=utf-8"),
+        ("js", "text/javascript; charset=utf-8"),
+    ]
+    .into_iter()
+    .filter_map(|(ext, content_type)| {
+        let body = served_body(assets, ext, files)?;
+        Some(ServedAsset {
+            hash: hex::encode(&Sha256::digest(body.as_bytes())[..8]),
+            ext,
+            asset: Asset { body, content_type },
+        })
+    })
+    .collect()
+}
+
+/// The `<head>` tags for a theme's served assets.
 ///
 /// Returns the empty string when the theme ships neither, so a theme that
 /// uses only tokens costs nothing. The stylesheet's URL hashes what is
 /// served for it, which carries the versions of the files it names, so a
 /// changed font gives the stylesheet a new URL too.
 #[must_use]
-pub fn head_tags(
-    assets: Option<&serde_json::Value>,
-    files: &[vyasa_themes::ThemeFileVersion],
-) -> String {
+pub fn head_tags(served: &[ServedAsset]) -> String {
     use std::fmt::Write as _;
 
-    let Some(assets) = assets else {
-        return String::new();
-    };
     let mut out = String::new();
-    if let Some(hash) = hash_of(assets, "css", files) {
-        let _ = write!(
-            out,
-            "\n<link rel=\"stylesheet\" href=\"/theme-assets/{hash}.css\">"
-        );
-    }
-    if let Some(hash) = hash_of(assets, "js", files) {
-        let _ = write!(
-            out,
-            "\n<script src=\"/theme-assets/{hash}.js\" defer></script>"
-        );
+    for a in served {
+        let _ = if a.ext == "css" {
+            write!(
+                out,
+                "\n<link rel=\"stylesheet\" href=\"/theme-assets/{}.css\">",
+                a.hash
+            )
+        } else {
+            write!(
+                out,
+                "\n<script src=\"/theme-assets/{}.js\" defer></script>",
+                a.hash
+            )
+        };
     }
     out
 }
@@ -229,75 +268,52 @@ fn served_body(
     })
 }
 
-/// The content hash of what is served for one half, when it holds anything.
-fn hash_of(
-    assets: &serde_json::Value,
-    key: &str,
-    files: &[vyasa_themes::ThemeFileVersion],
-) -> Option<String> {
-    served_body(assets, key, files).map(|body| hex::encode(&Sha256::digest(body.as_bytes())[..8]))
-}
-
-/// Looks up a theme asset by the hash in its URL.
-///
-/// Reads the active theme rather than keeping a registry: a theme change
-/// is rare, the row is already cached by the render path, and a stale
-/// registry would serve the previous theme's stylesheet.
-pub async fn lookup(state: &AppState, hash: &str, ext: &str) -> Option<Asset> {
-    let active = state.themes.get_active().await.ok()??;
-    let assets = active.assets?;
-    let key = match ext {
-        "css" => "css",
-        "js" => "js",
-        _ => return None,
-    };
-    let files = if key == "css" {
-        file_versions(state, active.id).await.ok()?
-    } else {
-        Vec::new()
-    };
-    let body = served_body(&assets, key, &files)?;
-    if hex::encode(&Sha256::digest(body.as_bytes())[..8]) != hash {
-        return None;
-    }
-    Some(Asset {
-        body,
-        content_type: if key == "css" {
-            "text/css; charset=utf-8"
-        } else {
-            "text/javascript; charset=utf-8"
-        },
-    })
+/// The served asset a `/theme-assets/<hash>.<ext>` URL names, from the
+/// bundle's snapshot.
+#[must_use]
+pub fn find<'a>(served: &'a [ServedAsset], hash: &str, ext: &str) -> Option<&'a ServedAsset> {
+    served.iter().find(|a| a.hash == hash && a.ext == ext)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{hash_of, head_tags, names_file};
-    use serde_json::json;
+    use super::{find, head_tags, names_file, served_assets};
+    use serde_json::{json, Value};
     use vyasa_themes::ThemeFileVersion;
+
+    fn head(assets: Option<&Value>, files: &[ThemeFileVersion]) -> String {
+        head_tags(&served_assets(assets, files))
+    }
+
+    fn hash_of(assets: &Value, ext: &str, files: &[ThemeFileVersion]) -> Option<String> {
+        served_assets(Some(assets), files)
+            .into_iter()
+            .find(|a| a.ext == ext)
+            .map(|a| a.hash)
+    }
 
     #[test]
     fn a_theme_with_no_assets_costs_nothing() {
-        assert_eq!(head_tags(None, &[]), "");
-        assert_eq!(head_tags(Some(&json!({})), &[]), "");
+        assert_eq!(head(None, &[]), "");
+        assert_eq!(head(Some(&json!({})), &[]), "");
         // Whitespace is not a stylesheet.
-        assert_eq!(head_tags(Some(&json!({"css": "  \n"})), &[]), "");
+        assert_eq!(head(Some(&json!({"css": "  \n"})), &[]), "");
     }
 
     #[test]
     fn tags_are_content_addressed_and_styles_precede_scripts() {
-        let head = head_tags(Some(&json!({"css": "body{}", "js": "console.log(1)"})), &[]);
-        let css_at = head.find("stylesheet").expect("a stylesheet");
-        let js_at = head.find("<script").expect("a script");
-        assert!(css_at < js_at, "{head}");
-        assert!(head.contains("defer"), "{head}");
+        let tags = head(Some(&json!({"css": "body{}", "js": "console.log(1)"})), &[]);
+        let css_at = tags.find("stylesheet").expect("a stylesheet");
+        let js_at = tags.find("<script").expect("a script");
+        assert!(css_at < js_at, "{tags}");
+        assert!(tags.contains("defer"), "{tags}");
 
         // The same bytes give the same URL, so republishing an unchanged
         // stylesheet does not bust a visitor's year-long cache entry.
-        let again = head_tags(Some(&json!({"css": "body{}", "js": "console.log(1)"})), &[]);
-        assert_eq!(head, again);
-        let changed = head_tags(Some(&json!({"css": "body{color:red}"})), &[]);
-        assert_ne!(head, changed);
+        let again = head(Some(&json!({"css": "body{}", "js": "console.log(1)"})), &[]);
+        assert_eq!(tags, again);
+        let changed = head(Some(&json!({"css": "body{color:red}"})), &[]);
+        assert_ne!(tags, changed);
     }
 
     #[test]
@@ -315,10 +331,36 @@ mod tests {
             path: "fonts/a.woff2".into(),
             version: version.into(),
         };
-        let one = head_tags(Some(&assets), &[font("1111111111111111")]);
-        let two = head_tags(Some(&assets), &[font("2222222222222222")]);
+        let one = head(Some(&assets), &[font("1111111111111111")]);
+        let two = head(Some(&assets), &[font("2222222222222222")]);
         assert_ne!(one, two, "a changed font gives the stylesheet a new URL");
-        assert_eq!(one, head_tags(Some(&assets), &[font("1111111111111111")]));
+        assert_eq!(one, head(Some(&assets), &[font("1111111111111111")]));
+    }
+
+    #[test]
+    fn the_linked_url_finds_the_body_it_was_hashed_from() {
+        let assets = json!({"css": "body{background:url(images/a.jpg)}", "js": "b()"});
+        let files = [ThemeFileVersion {
+            path: "images/a.jpg".into(),
+            version: "1111111111111111".into(),
+        }];
+        let served = served_assets(Some(&assets), &files);
+        let tags = head_tags(&served);
+        for a in &served {
+            assert!(
+                tags.contains(&format!("/theme-assets/{}.{}", a.hash, a.ext)),
+                "{tags}"
+            );
+            assert_eq!(find(&served, &a.hash, a.ext), Some(a));
+        }
+        let css = find(&served, &served[0].hash, "css").expect("the stylesheet");
+        assert!(
+            css.asset.body.contains("images/a.jpg?v=1111111111111111"),
+            "{}",
+            css.asset.body
+        );
+        assert!(find(&served, &served[0].hash, "js").is_none());
+        assert!(find(&served, "0000000000000000", "css").is_none());
     }
 
     #[test]

@@ -386,6 +386,7 @@ impl ApiContentQueries {
                     .map(str::to_owned),
                 thumb_width: None,
                 thumb_height: None,
+                thumb_srcset: String::new(),
                 thumb_focal: p
                     .meta
                     .get("featured_focal")
@@ -401,9 +402,9 @@ impl ApiContentQueries {
         Ok(cards)
     }
 
-    /// The size of each card picture the media library serves, in one
-    /// query for the list, so a card reserves its space before the picture
-    /// arrives. A picture from elsewhere, or a lookup that fails, leaves
+    /// The size and `srcset` of each card picture the media library
+    /// serves, in one query for the list, so a card reserves its space
+    /// before the picture arrives and offers only renditions that exist. A picture from elsewhere, or a lookup that fails, leaves
     /// the size unknown and the card as it was.
     async fn fill_thumb_sizes(&self, cards: &mut [PostCardData]) {
         let wanted: Vec<(usize, i64, Option<String>)> = cards
@@ -431,6 +432,7 @@ impl ApiContentQueries {
         for (i, id, variant) in wanted {
             if let (Some(m), Some(card)) = (by_id.get(&id), cards.get_mut(i)) {
                 (card.thumb_width, card.thumb_height) = picture_size(m, variant.as_deref());
+                card.thumb_srcset = crate::public::routes::card_srcset(m);
             }
         }
     }
@@ -752,6 +754,7 @@ impl ContentQueries for ApiContentQueries {
                             blurhash: None,
                             thumb_width: None,
                             thumb_height: None,
+                            thumb_srcset: String::new(),
                             date: p.published_at.map_or_else(String::new, |d| {
                                 d.with_timezone(&zone).format(&date_format).to_string()
                             }),

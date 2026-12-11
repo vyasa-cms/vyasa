@@ -581,18 +581,10 @@ fn add_footer_credit(mut html: String) -> String {
 /// still reaches visitors.
 #[must_use]
 pub fn theme_toggle_tag() -> String {
-    use std::sync::OnceLock;
-    static VERSION: OnceLock<u64> = OnceLock::new();
-    // FNV-1a: fixed by definition, so the URL (and the page snapshots) do
-    // not move with the Rust toolchain.
-    let version = VERSION.get_or_init(|| {
-        crate::sections::THEME_TOGGLE_JS
-            .bytes()
-            .fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
-                (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
-            })
-    });
-    format!("<script src=\"/theme-assets/theme-toggle.js?v={version:x}\"></script>")
+    format!(
+        "<script src=\"/theme-assets/theme-toggle.js?v={}\"></script>",
+        crate::asset_urls::theme_toggle_js_version()
+    )
 }
 
 /// Links the toggle script at the end of `<head>`. It is blocking on

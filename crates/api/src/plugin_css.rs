@@ -53,6 +53,14 @@ pub async fn scope(state: &AppState, html: String) -> String {
     // Every plugin is registered on the page, content and comment filters,
     // so the registration says nothing; a filter that has changed what it
     // was given has written markup without a mark.
+    //
+    // This set only knows what this process has seen. A comment body a
+    // `comment-body` filter rewrote in an earlier process is stored with
+    // that markup, and after a restart a page showing it drops the plugin's
+    // stylesheet until the filter changes something again. The comment
+    // sanitizer keeps only p/br/strong/em/code/a, so nothing a stylesheet
+    // would style survives today; a filter whose output is stored must not
+    // rely on this set to keep its CSS.
     let unmarked = state.hook_registry.rewriters().await;
     strip(&html, |id| {
         keep.contains(&id) || unmarked.contains(&id) || !marked.contains(&id)

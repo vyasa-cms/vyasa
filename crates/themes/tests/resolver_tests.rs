@@ -184,6 +184,7 @@ fn fake() -> FakeQueries {
                 blurhash: Some("LEHV6nWB2yk8pyo0adR*.7kCMdnj".into()),
                 thumb_width: None,
                 thumb_height: None,
+                thumb_srcset: String::new(),
                 date: "Aug 23, 2026".into(),
                 author: "Ada".into(),
             },
@@ -197,6 +198,7 @@ fn fake() -> FakeQueries {
                 blurhash: None,
                 thumb_width: None,
                 thumb_height: None,
+                thumb_srcset: String::new(),
                 date: "Aug 22, 2026".into(),
                 author: "Ada".into(),
             },
@@ -366,6 +368,7 @@ fn a_card_thumbnail_carries_its_focal_point_and_nothing_else() {
         blurhash: Some("LEHV6nWB2yk8".into()),
         thumb_width: None,
         thumb_height: None,
+        thumb_srcset: String::new(),
         date: "today".into(),
         author: "A".into(),
     };
@@ -389,6 +392,9 @@ fn the_first_card_picture_loads_at_once_with_its_size_and_renditions() {
         blurhash: Some("LEHV6nWB2yk8".into()),
         thumb_width: Some(768),
         thumb_height: Some(403),
+        thumb_srcset: "/api/v1/media/7/raw?variant=thumb 320w, \
+                       /api/v1/media/7/raw?variant=medium 768w"
+            .into(),
         date: "today".into(),
         author: "A".into(),
     };
@@ -401,8 +407,7 @@ fn the_first_card_picture_loads_at_once_with_its_size_and_renditions() {
     assert!(
         first.contains(
             " srcset=\"/api/v1/media/7/raw?variant=thumb 320w, \
-             /api/v1/media/7/raw?variant=medium 768w, \
-             /api/v1/media/7/raw?variant=large 1280w\" \
+             /api/v1/media/7/raw?variant=medium 768w\" \
              sizes=\"(max-width: 640px) 100vw, 366px\""
         ),
         "{first}"
@@ -419,11 +424,24 @@ fn the_first_card_picture_loads_at_once_with_its_size_and_renditions() {
         thumb_url: Some("https://cdn.example.com/t.jpg".into()),
         thumb_width: None,
         thumb_height: None,
-        ..card
+        thumb_srcset: String::new(),
+        ..card.clone()
     };
     let html = vyasa_themes::first_card_html_for_test(&external);
     assert!(
         !html.contains("srcset") && !html.contains("width="),
+        "{html}"
+    );
+
+    // A media-library picture the queries found no choice for (one
+    // rendition, or none yet): no `srcset` guessed from the size names.
+    let single = PostCardData {
+        thumb_srcset: String::new(),
+        ..card
+    };
+    let html = vyasa_themes::first_card_html_for_test(&single);
+    assert!(
+        !html.contains("srcset") && !html.contains("sizes="),
         "{html}"
     );
 }

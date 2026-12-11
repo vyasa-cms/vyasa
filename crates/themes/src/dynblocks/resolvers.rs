@@ -53,25 +53,17 @@ pub fn first_card_html_for_test(p: &PostCardData) -> String {
     out
 }
 
-/// `srcset`/`sizes` for a card picture served by the media library, with
-/// the sizes of a card ([`crate::render::CARD_IMAGE_SIZES`]) rather than
-/// of a full-width figure. Another URL gets none: its renditions are
-/// unknown. The endpoint serves the original for a rendition an upload
-/// lacks, so no candidate is ever a 404.
-fn card_srcset(thumb: &str) -> String {
-    let Some(id) = thumb
-        .strip_prefix("/api/v1/media/")
-        .and_then(|rest| rest.split_once("/raw"))
-        .filter(|(_, tail)| tail.is_empty() || tail.starts_with("?variant="))
-        .map(|(id, _)| id)
-        .filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
-    else {
+/// `srcset`/`sizes` for a card picture from the renditions the content
+/// queries found for it, with the sizes of a card
+/// ([`crate::render::CARD_IMAGE_SIZES`]) rather than of a full-width
+/// figure. Nothing when there is no choice to offer.
+fn card_srcset(srcset: &str) -> String {
+    if srcset.is_empty() {
         return String::new();
-    };
+    }
     format!(
-        " srcset=\"/api/v1/media/{id}/raw?variant=thumb 320w, \
-         /api/v1/media/{id}/raw?variant=medium 768w, \
-         /api/v1/media/{id}/raw?variant=large 1280w\" sizes=\"{}\"",
+        " srcset=\"{}\" sizes=\"{}\"",
+        esc(srcset),
         crate::render::CARD_IMAGE_SIZES
     )
 }
@@ -139,7 +131,7 @@ fn card_html(
                     "<img class=\"vy-post-card__thumb\" src=\"{}\"{}{size} \
                      alt=\"\" {load} decoding=\"async\" data-blurhash=\"{}\"{focal}>",
                     esc(thumb),
-                    card_srcset(thumb),
+                    card_srcset(&p.thumb_srcset),
                     esc(hash)
                 ),
             );

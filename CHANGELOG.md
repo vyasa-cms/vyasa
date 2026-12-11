@@ -25,7 +25,8 @@ follows [semantic versioning](https://semver.org) as described in
 ### Changed
 - Public pages link what they load from the site so it can be cached: a theme's bundled fonts and pictures as
   `/theme-assets/<path>?v=<hash>` (in the page, the theme stylesheet and the shared stylesheet), the components script as
-  `/theme-assets/components.js?v=<hash>` and the custom stylesheet as `/custom.css?v=<hash>`. Each answers
+  `/theme-assets/components.js?v=<hash>` and the custom stylesheet as `/custom.css?v=<hash>` (a hash of the served,
+  namespaced rules, so a release that changes the namespacing gives a new URL). Each answers
   `Cache-Control: public, max-age=31536000, immutable` for its current hash and keeps the short policy for a plain URL or
   an old hash. Themes need no change: the URLs are rewritten on the finished page.
 - A site with no custom CSS no longer links `/custom.css`, a render-blocking request for an empty file on every page.
@@ -33,8 +34,14 @@ follows [semantic versioning](https://semver.org) as described in
   content or comment filter has changed what it was given since it was loaded, or that declares no block or section,
   keeps it on every page. Plugin scripts are unchanged.
 - The `latest-posts` block loads its first picture at once (`loading="eager" fetchpriority="high"`), with `width` and
-  `height` when the media library knows them, and offers the 320, 768 and 1280 px renditions with `sizes` for a 366 px
-  card. Listing cards (`p.image`) give templates `srcset` and `sizes` for the same purpose.
+  `height` when the media library knows them, and a `srcset` with `sizes` for a 366 px card. The `srcset` names only
+  the renditions the upload has, with their real widths, up to 768 px (a phone never gets more than the single 768 px
+  picture it got before). Listing cards (`p.image`) give templates the same `srcset` and `sizes`.
+- `/api/v1/media/{id}/raw?variant=<name>` that has to serve the original (the rendition is not made yet, failed, or
+  does not exist for that upload) answers `Cache-Control: public, max-age=300`, not `immutable`, so the original is not
+  kept under the rendition's URL for a year.
+- Changing a bundled file of the active theme (the studio's file routes) relinks every page with the file's new
+  version and a new theme stylesheet URL; the stylesheet a page links is always served.
 
 ### Fixed
 - The sitemap lists a custom type's archive at the address that serves it, the type's URL base (`/docs` for a `doc` type whose base is `docs`), not its slug (`/doc`, which answered 404). A hierarchical type's archive, which redirects to its first page, and an archive whose address a page holds are left out. The archive page's canonical address and pagination links use the base too.

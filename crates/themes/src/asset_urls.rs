@@ -15,6 +15,7 @@
 //! template text itself is left alone, which also keeps the exact built-in
 //! script tag that unsigned themes may carry.
 
+use std::collections::HashMap;
 use std::sync::OnceLock;
 
 /// A file a theme bundles and the version its URLs carry.
@@ -64,6 +65,14 @@ pub fn components_js_version() -> &'static str {
     VERSION.get_or_init(|| format!("{:x}", fnv1a(crate::sections::COMPONENTS_JS.as_bytes())))
 }
 
+/// The version `/theme-assets/theme-toggle.js` is linked with: a hash of
+/// the script, so the server may cache the response for good.
+#[must_use]
+pub fn theme_toggle_js_version() -> &'static str {
+    static VERSION: OnceLock<String> = OnceLock::new();
+    VERSION.get_or_init(|| format!("{:x}", fnv1a(crate::sections::THEME_TOGGLE_JS.as_bytes())))
+}
+
 /// Links the components script with its version. Only the first plain
 /// link changes: it is the head's, and a page loads the script once.
 #[must_use]
@@ -106,53 +115,61 @@ pub fn apply_custom_css_link(html: String, link: &CustomCssLink) -> String {
 /// which is how a theme stylesheet served from `/theme-assets/` names a
 /// file beside it. A URL that already carries a query or continues into a
 /// longer path is left as written.
+///
+/// Only a URL that ends where an attribute value or a CSS `url()` ends is
+/// changed: at a quote or `)`, or, inside a tag, at a space, comma or `>`
+/// (a `srcset` or an unquoted attribute). The same path in a post's prose
+/// keeps its text. One pass per kind of URL, with the files in a map, so
+/// the cost does not grow with the number of files a theme bundles.
 #[must_use]
 pub fn version_theme_urls(text: &str, files: &[ThemeFileVersion], relative: bool) -> String {
     if files.is_empty() {
         return text.to_owned();
     }
-    let mut out = text.to_owned();
-    for f in files {
-        out = append_version(
-            &out,
-            &format!("/theme-assets/{}", f.path),
-            &f.version,
-            |_| true,
-        );
-        if relative {
-            out = append_version(&out, &f.path, &f.version, |before| {
-                ["url(", "url(\"", "url('"]
-                    .iter()
-                    .any(|p| before.ends_with(p))
-            });
-        }
+    let versions: HashMap<&str, &str> = files
+        .iter()
+        .map(|f| (f.path.as_str(), f.version.as_str()))
+        .collect();
+    let out = append_versions(text, "/theme-assets/", &versions);
+    if !relative {
+        return out;
     }
-    out
+    ["url(\"", "url('", "url("]
+        .iter()
+        .fold(out, |acc, opener| append_versions(&acc, opener, &versions))
 }
 
-/// `text` with `?v=<version>` after each `needle` that ends a URL and
-/// whose preceding text `prefix_ok` accepts.
-fn append_version(
-    text: &str,
-    needle: &str,
-    version: &str,
-    prefix_ok: impl Fn(&str) -> bool,
-) -> String {
-    if !text.contains(needle) {
+/// Whether `c` can be part of a bundled file's path.
+fn path_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | '/')
+}
+
+/// `text` with `?v=<version>` after each path that directly follows
+/// `marker` and names a file in `versions`.
+fn append_versions(text: &str, marker: &str, versions: &HashMap<&str, &str>) -> String {
+    if !text.contains(marker) {
         return text.to_owned();
     }
-    let mut out = String::with_capacity(text.len() + 32);
+    let mut out = String::with_capacity(text.len() + 64);
     let mut rest = text;
-    while let Some(at) = rest.find(needle) {
-        out.push_str(&rest[..at]);
-        let accepted = prefix_ok(&out);
-        out.push_str(needle);
-        rest = &rest[at + needle.len()..];
-        let ends = rest
-            .chars()
-            .next()
-            .is_none_or(|c| matches!(c, '"' | '\'' | ')' | '>' | ',' | ';') || c.is_whitespace());
-        if accepted && ends {
+    // Whether the copied text ends inside an HTML tag.
+    let mut in_tag = false;
+    while let Some(at) = rest.find(marker) {
+        let before = &rest[..at + marker.len()];
+        if let Some(i) = before.rfind(['<', '>']) {
+            in_tag = before.as_bytes().get(i) == Some(&b'<');
+        }
+        out.push_str(before);
+        rest = &rest[at + marker.len()..];
+        let len = rest.find(|c: char| !path_char(c)).unwrap_or(rest.len());
+        let (path, after) = rest.split_at(len);
+        out.push_str(path);
+        rest = after;
+        let ends = rest.chars().next().is_some_and(|c| {
+            matches!(c, '"' | '\'' | ')')
+                || (in_tag && (c.is_whitespace() || matches!(c, ',' | '>')))
+        });
+        if let (true, Some(version)) = (ends, versions.get(path)) {
             out.push_str("?v=");
             out.push_str(version);
         }
@@ -222,6 +239,26 @@ mod tests {
             "{out}"
         );
         assert!(out.contains("content:\"fonts/text.woff2\""), "{out}");
+    }
+
+    #[test]
+    fn a_path_in_prose_keeps_its_text() {
+        let html = "<p>Fonts live at /theme-assets/fonts/text.woff2, and \
+                    /theme-assets/images/logo.svg is the logo.</p>";
+        assert_eq!(version_theme_urls(html, &files(), false), html);
+    }
+
+    #[test]
+    fn srcset_and_unquoted_attributes_are_versioned() {
+        let html =
+            "<img srcset=\"/theme-assets/images/logo.svg 1x, /theme-assets/images/logo.svg 2x\">\
+                    <img src=/theme-assets/images/logo.svg>";
+        let out = version_theme_urls(html, &files(), false);
+        assert_eq!(
+            out.matches("logo.svg?v=fedcba9876543210").count(),
+            3,
+            "{out}"
+        );
     }
 
     #[test]

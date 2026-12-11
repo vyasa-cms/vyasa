@@ -39,6 +39,21 @@ fn link<'a>(html: &'a str, attr: &str, prefix: &str) -> Option<&'a str> {
         .find(|v| v.starts_with(prefix))
 }
 
+/// The theme stylesheet a page links: `/theme-assets/<hash>.css`.
+fn theme_css_href(html: &str) -> String {
+    html.split("href=\"")
+        .skip(1)
+        .filter_map(|r| r.split('"').next())
+        .find(|h| {
+            h.starts_with("/theme-assets/")
+                && std::path::Path::new(h)
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("css"))
+        })
+        .expect("the theme stylesheet")
+        .to_owned()
+}
+
 #[tokio::test]
 async fn pages_link_what_they_load_by_hash() {
     let db = TestDb::new().await;
@@ -79,18 +94,7 @@ async fn pages_link_what_they_load_by_hash() {
 
     // The theme stylesheet names the picture by its hash; the picture is
     // immutable for that hash only.
-    let css_href = html
-        .split("href=\"")
-        .skip(1)
-        .filter_map(|r| r.split('"').next())
-        .find(|h| {
-            h.starts_with("/theme-assets/")
-                && std::path::Path::new(h)
-                    .extension()
-                    .is_some_and(|e| e.eq_ignore_ascii_case("css"))
-        })
-        .expect("the theme stylesheet")
-        .to_owned();
+    let css_href = theme_css_href(&html);
     let css = get(base, &css_href).into_string().unwrap();
     assert!(css.contains(&format!("url(images/dot.svg?v={v})")), "{css}");
     assert_eq!(cache_of(base, &css_href), IMMUTABLE);
@@ -138,4 +142,73 @@ async fn pages_link_what_they_load_by_hash() {
     assert_eq!(cache_of(base, &custom), IMMUTABLE);
     assert_eq!(cache_of(base, "/custom.css"), "public, max-age=60");
     assert_eq!(cache_of(base, "/custom.css?v=stale"), "public, max-age=60");
+
+    // A file the stylesheet names changes in the active theme, without a
+    // new theme version: the next page links a stylesheet that exists and
+    // names the new picture, so the site never goes unstyled.
+    let svg2 = b"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"2\"/>".to_vec();
+    let v2 = hex::encode(Sha256::digest(&svg2))[..16].to_owned();
+    let put = http(
+        ureq::put(format!("{base}/api/v1/themes/{theme_id}/files/images/dot.svg").as_str())
+            .set("cookie", &cookie)
+            .send_bytes(&svg2),
+    );
+    assert_eq!(put.status(), 200);
+    let html = get(base, "/").into_string().unwrap();
+    let new_href = theme_css_href(&html);
+    assert_ne!(new_href, css_href, "the stylesheet URL follows the file");
+    let resp = get(base, &new_href);
+    assert_eq!(resp.status(), 200, "{new_href}");
+    let css = resp.into_string().unwrap();
+    assert!(
+        css.contains(&format!("url(images/dot.svg?v={v2})")),
+        "{css}"
+    );
+    assert_eq!(cache_of(base, &new_href), IMMUTABLE);
+}
+
+#[tokio::test]
+async fn a_missing_rendition_is_not_cached_for_good() {
+    let db = TestDb::new().await;
+    let admin = common::seed_user(db.pool(), Role::Admin).await;
+    let server = TestServer::builder(common::BIN, &db).start();
+    let base = server.base();
+    let cookie = common::login_cookie(base, &admin.email, &admin.password);
+    // An SVG gets no renditions: `?variant=` serves the original.
+    let boundary = "----vyasacache";
+    let mut body = Vec::new();
+    body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"dot.svg\"\r\nContent-Type: image/svg+xml\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(b"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"4\" height=\"4\"/>");
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    let up = http(
+        ureq::post(&format!("{base}/api/v1/media"))
+            .set("cookie", &cookie)
+            .set(
+                "content-type",
+                &format!("multipart/form-data; boundary={boundary}"),
+            )
+            .send_bytes(&body),
+    );
+    assert_eq!(up.status(), 201);
+    let v: serde_json::Value = up.into_json().unwrap();
+    let id = v["id"]
+        .as_i64()
+        .or_else(|| v["id"].as_str().and_then(|s| s.parse().ok()))
+        .expect("id");
+
+    assert_eq!(
+        cache_of(base, &format!("/api/v1/media/{id}/raw")),
+        IMMUTABLE
+    );
+    // The original under a rendition's URL: kept a few minutes, not a
+    // year, so the rendition replaces it once it exists.
+    assert_eq!(
+        cache_of(base, &format!("/api/v1/media/{id}/raw?variant=large")),
+        "public, max-age=300"
+    );
 }
