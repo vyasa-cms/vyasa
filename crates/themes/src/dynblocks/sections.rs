@@ -351,7 +351,7 @@ fn render_hero(s: &MapSettings, editor: bool) -> String {
                 "<img class=\"vy-hero-media\" src=\"{}\" alt=\"{}\" fetchpriority=\"high\"{}>",
                 esc(&src),
                 esc(&alt),
-                crate::renderer::blocks::responsive_attrs(&src)
+                crate::renderer::blocks::responsive_attrs(&src, None)
             )
         });
     let media = media.or_else(|| {
@@ -657,7 +657,7 @@ fn render_image(s: &MapSettings, editor: bool) -> String {
         "<figure class=\"vy-image\"><img src=\"{}\" alt=\"{}\" loading=\"lazy\"{}>{caption}</figure>",
         esc(&src),
         esc(&alt),
-        crate::renderer::blocks::responsive_attrs(&src)
+        crate::renderer::blocks::responsive_attrs(&src, None)
     )
 }
 

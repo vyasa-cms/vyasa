@@ -28,6 +28,9 @@ follows [semantic versioning](https://semver.org) as described in
   form's email fields now refuse lists and angle brackets, newsletter sign-up included.
 - `POST /form` answers JSON to a request that sends `Accept: application/json`: `{ok, message, field_errors}` with 200, 422 for a wrong or missing answer (`field_errors` maps the input's `name` to its problem, so a script can show it beside the field), 413, 429 (the form rate limit, with `Retry-After`), 500 or 503 (newsletter not set up). A site theme's script can then send a form in place. Without that header the confirmation page is the no-JavaScript fallback, unchanged but for two texts: a defined form whose submission cannot be stored now says "Something went wrong on our side" instead of showing the database error, and a defined form's refusal of a wrong or missing answer no longer starts with `validation failed:` (the page reads "Topic is required — go back and try again.").
 
+### Fixed
+- In-body `image` and `gallery` blocks now build `srcset` from the image's stored derivatives up to 1,280 px wide instead of emitting a fixed 320w/768w/1280w list, so narrow uploads and unresized formats do not advertise nonexistent `variant=medium` or `variant=large` candidates.
+
 ### Changed
 - Theme Studio on the Sarathi harness (`ai_harness = sarathi`) runs a model ladder by default: the cheapest registered text model priced below the default model runs first, and the default model runs from the unchanged draft only when that result fails the site's rules or changes nothing without saying the site already does it. An escalated request is billed for both runs. Settings > AI "Try a cheaper model first" (option `ai_ladder`) turns it off. A chain with one model, or no cheaper priced one, runs as before.
 - Sarathi runs on an Anthropic model use the prompt cache, and Theme Studio checks its own draft before it finishes.
