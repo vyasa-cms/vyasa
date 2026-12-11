@@ -19,7 +19,8 @@ updates:
     groups:
       cloudflare-minor: { update-types: [minor, patch] }
   - package-ecosystem: github-actions
-    directory: /
+    # "/" reads .github/workflows only; the composite action needs its own entry.
+    directories: [/, /.github/actions/docs-bundle]
     schedule: { interval: monthly }
     ignore:
       # Pinned to the Rust version in rust-toolchain.toml; bumped by hand.
