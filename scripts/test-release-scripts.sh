@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Tests for scripts/package-release.sh and scripts/release-notes.sh.
+# Tests for scripts/package-release.sh, release-notes.sh and check-release-version.sh.
 set -euo pipefail
 ROOT="$(git rev-parse --show-toplevel)"
 T="$(mktemp -d)"
@@ -54,6 +54,36 @@ cat > "$T/Cargo.toml" <<'TOML'
 [workspace.package]
 version = "0.1.0-rc.1"
 TOML
-CARGO_TOML="$T/Cargo.toml" "$ROOT/scripts/check-release-version.sh" 0.1.0-rc.1 >/dev/null || fail "matching version refused"
-if CARGO_TOML="$T/Cargo.toml" "$ROOT/scripts/check-release-version.sh" 0.1.0 >/dev/null 2>&1; then fail "mismatched version accepted"; fi
+printf '' > "$T/Cargo.lock"
+CARGO_TOML="$T/Cargo.toml" NESTED_LOCKS= "$ROOT/scripts/check-release-version.sh" 0.1.0-rc.1 >/dev/null || fail "matching version refused"
+if CARGO_TOML="$T/Cargo.toml" NESTED_LOCKS= "$ROOT/scripts/check-release-version.sh" 0.1.0 >/dev/null 2>&1; then fail "mismatched version accepted"; fi
+# A nested workspace's lockfile must record the root crates at the version.
+cat > "$T/Cargo.lock" <<'LOCK'
+[[package]]
+name = "vyasa-core"
+version = "0.1.0-rc.1"
+
+[[package]]
+name = "serde"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+LOCK
+mkdir -p "$T/nested"
+cat > "$T/nested/Cargo.lock" <<'LOCK'
+[[package]]
+name = "ctutils"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+
+[[package]]
+name = "vyasa-core"
+version = "0.1.0-rc.1"
+
+[[package]]
+name = "vyasa-docs-build"
+version = "0.0.1"
+LOCK
+CARGO_TOML="$T/Cargo.toml" NESTED_LOCKS=nested/Cargo.lock "$ROOT/scripts/check-release-version.sh" 0.1.0-rc.1 >/dev/null || fail "current nested lockfile refused"
+sed -i '/name = "vyasa-core"/{n;s/0.1.0-rc.1/0.0.9/}' "$T/nested/Cargo.lock"
+if CARGO_TOML="$T/Cargo.toml" NESTED_LOCKS=nested/Cargo.lock "$ROOT/scripts/check-release-version.sh" 0.1.0-rc.1 >/dev/null 2>&1; then fail "stale nested lockfile accepted"; fi
 echo "check-release-version: ok"
