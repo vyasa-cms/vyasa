@@ -51,9 +51,18 @@ echo "release-notes: ok"
 
 # --- check-release-version.sh ---------------------------------------------
 cat > "$T/Cargo.toml" <<'TOML'
+[workspace]
+members = ["crates/*"]
+exclude = ["crates/nested"]
+
 [workspace.package]
 version = "0.1.0-rc.1"
 TOML
+# Members are the crates that inherit the workspace version; the excluded
+# nested workspace is not one.
+mkdir -p "$T/crates/core" "$T/crates/nested"
+printf '[package]\nname = "vyasa-core"\nversion.workspace = true\n' > "$T/crates/core/Cargo.toml"
+printf '[package]\nname = "vyasa-docs-build"\nversion.workspace = true\n' > "$T/crates/nested/Cargo.toml"
 printf '' > "$T/Cargo.lock"
 CARGO_TOML="$T/Cargo.toml" NESTED_LOCKS= "$ROOT/scripts/check-release-version.sh" 0.1.0-rc.1 >/dev/null || fail "matching version refused"
 if CARGO_TOML="$T/Cargo.toml" NESTED_LOCKS= "$ROOT/scripts/check-release-version.sh" 0.1.0 >/dev/null 2>&1; then fail "mismatched version accepted"; fi
@@ -86,6 +95,13 @@ LOCK
 CARGO_TOML="$T/Cargo.toml" NESTED_LOCKS=nested/Cargo.lock "$ROOT/scripts/check-release-version.sh" 0.1.0-rc.1 >/dev/null || fail "current nested lockfile refused"
 sed -i '/name = "vyasa-core"/{n;s/0.1.0-rc.1/0.0.9/}' "$T/nested/Cargo.lock"
 if CARGO_TOML="$T/Cargo.toml" NESTED_LOCKS=nested/Cargo.lock "$ROOT/scripts/check-release-version.sh" 0.1.0-rc.1 >/dev/null 2>&1; then fail "stale nested lockfile accepted"; fi
+# The root lockfile alone stale is refused, and so are both stale at once
+# (membership comes from Cargo.toml, not from the lockfiles).
+sed -i '/name = "vyasa-core"/{n;s/0.0.9/0.1.0-rc.1/}' "$T/nested/Cargo.lock"
+sed -i '/name = "vyasa-core"/{n;s/0.1.0-rc.1/0.0.9/}' "$T/Cargo.lock"
+if CARGO_TOML="$T/Cargo.toml" NESTED_LOCKS=nested/Cargo.lock "$ROOT/scripts/check-release-version.sh" 0.1.0-rc.1 >/dev/null 2>&1; then fail "stale root lockfile accepted"; fi
+sed -i '/name = "vyasa-core"/{n;s/0.1.0-rc.1/0.0.9/}' "$T/nested/Cargo.lock"
+if CARGO_TOML="$T/Cargo.toml" NESTED_LOCKS=nested/Cargo.lock "$ROOT/scripts/check-release-version.sh" 0.1.0-rc.1 >/dev/null 2>&1; then fail "both lockfiles stale accepted"; fi
 echo "check-release-version: ok"
 
 # --- check-importer.sh ----------------------------------------------------
