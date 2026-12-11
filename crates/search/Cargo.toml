@@ -8,13 +8,19 @@ rust-version.workspace = true
 description = "Vyasa full-text search (Tantivy)"
 
 [dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 tantivy = "0.27"
 tracing = "0.1"
 vyasa-common = { path = "../common" }
 vyasa-core = { path = "../core" }
 
 [dev-dependencies]
+hex = "0.4"
+sha2 = "0.11"
+tar = { version = "0.4", default-features = false }
 tempfile = "3"
+zstd = { version = "0.13", default-features = false }
 
 [lints]
 workspace = true

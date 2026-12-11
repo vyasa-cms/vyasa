@@ -123,6 +123,11 @@ enum Command {
         #[command(subcommand)]
         command: AdminCommand,
     },
+    /// Docs bundles: versioned docs served by lookup (needs `docs_bundles = true`).
+    Docs {
+        #[command(subcommand)]
+        command: DocsCommand,
+    },
     /// Write the site's content as a Vyasa JSON archive or WordPress WXR.
     Export {
         /// `json` or `wxr`.
@@ -339,6 +344,33 @@ enum AdminCommand {
     },
 }
 
+/// Docs bundle subcommands.
+#[derive(Subcommand)]
+enum DocsCommand {
+    /// Point a channel at a bundle already unpacked in this node's docs cache,
+    /// creating the channel when it does not exist.
+    Activate {
+        /// The channel, `<product>/<slug>`; the slug is the bundle's version slug.
+        channel: String,
+        /// The bundle id (64 hex digits; the folder name in the docs cache).
+        bundle_id: String,
+        /// The bundle's archive (`<id>.tar.zst`): unpacked with every check and stored in the media storage,
+        /// where every node's warm-up fetches it. Without it the bundle must already be unpacked here (each file
+        /// is checked again) and its archive already in storage.
+        #[arg(long)]
+        archive: Option<std::path::PathBuf>,
+        /// The switcher label (a new channel takes the bundle's own).
+        #[arg(long)]
+        label: Option<String>,
+        /// The switcher position (ascending; a new channel takes 0).
+        #[arg(long)]
+        position: Option<i32>,
+        /// Make it the product's latest channel, where `/docs/<product>` goes.
+        #[arg(long)]
+        latest: bool,
+    },
+}
+
 /// `vyasa theme …`: no database, no configuration file.
 fn run_theme_command(command: &ThemeCommand) -> ExitCode {
     let ThemeCommand::Pack { dir, out, key } = command;
@@ -443,6 +475,7 @@ fn main() -> ExitCode {
             Command::Import { command } => cmd_import(&config, command).await,
             Command::Search { command } => cmd_search(&config, command).await,
             Command::Admin { command } => cmd_admin(&config, command).await,
+            Command::Docs { command } => cmd_docs(&config, command).await,
             Command::Setup { answers, print } => cmd_setup(&config, answers, print).await,
             Command::Export { format, out } => cmd_export(&config, &format, out).await,
             Command::Dev { command } => cmd_dev(&config, command).await,
@@ -642,6 +675,87 @@ async fn load_content_types(state: &AppState) {
 }
 
 /// Rebuilds the search index from stored content.
+async fn cmd_docs(config: &VyasaConfig, command: DocsCommand) -> ExitCode {
+    let DocsCommand::Activate {
+        channel,
+        bundle_id,
+        archive,
+        label,
+        position,
+        latest,
+    } = command;
+    let Some((product, slug)) = channel.split_once('/') else {
+        eprintln!("vyasa docs activate: the channel is <product>/<slug>, got {channel:?}");
+        return ExitCode::FAILURE;
+    };
+    let Some(dir) = config.docs_bundles.as_ref() else {
+        eprintln!("vyasa docs activate: docs bundles are off (set docs_bundles = true)");
+        return ExitCode::FAILURE;
+    };
+    let pg_pool = match pool(config).await {
+        Ok(pg_pool) => pg_pool,
+        Err(err) => {
+            eprintln!("vyasa docs activate: database unavailable: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let repo = vyasa_db::repo::DocsBundlesRepo::new(pg_pool.clone());
+    let cache = std::sync::Arc::new(vyasa_core::docs_bundles::Cache::new(dir));
+    // The storage the server uses, saved admin settings included, so the archive lands where the nodes look.
+    let state = AppState::new(config.clone(), pg_pool);
+    media_storage::apply_saved(&state).await;
+    let storage = state.media_storage.as_ref();
+    let req = vyasa_core::docs_bundles::ActivateRequest {
+        product,
+        slug,
+        bundle_id: &bundle_id,
+        label: label.as_deref(),
+        position,
+        latest,
+    };
+    let done = match &archive {
+        Some(file) => {
+            vyasa_core::docs_bundles::activate_archive(&repo, &cache, storage, file, &req).await
+        }
+        None => vyasa_core::docs_bundles::activate_unpacked(&repo, &cache, storage, &req).await,
+    };
+    match done {
+        Ok(vyasa_db::repo::Activation::Activated) => {
+            println!("vyasa docs activate: {product}/{slug} serves {bundle_id}");
+            ExitCode::SUCCESS
+        }
+        Ok(vyasa_db::repo::Activation::Unchanged) => {
+            println!(
+                "vyasa docs activate: {product}/{slug} already serves {bundle_id}; nothing changed"
+            );
+            ExitCode::SUCCESS
+        }
+        Ok(vyasa_db::repo::Activation::Updated {
+            label,
+            position,
+            latest,
+        }) => {
+            let changed: Vec<&str> = [
+                (label, "label"),
+                (position, "position"),
+                (latest, "latest mark"),
+            ]
+            .into_iter()
+            .filter_map(|(c, name)| c.then_some(name))
+            .collect();
+            println!(
+                "vyasa docs activate: {product}/{slug} already serves {bundle_id}; changed its {}",
+                changed.join(", ")
+            );
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("vyasa docs activate: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 async fn cmd_search(config: &VyasaConfig, command: SearchCommand) -> ExitCode {
     let SearchCommand::Reindex = command;
     let pg_pool = match pool(config).await {
@@ -1386,6 +1500,10 @@ async fn cmd_serve(config: &VyasaConfig) -> ExitCode {
     // instance booted, so a fresh or restarted node rebuilds its own copy
     // when it does not match the database.
     search_indexer::converge_on_boot(&state);
+
+    // A cold node unpacks the active docs bundles in the background, the
+    // latest channels first; the rest of the site serves meanwhile.
+    public::docs_bundles::warm_on_boot(&state);
 
     // Purges cached pages when content changes.
     cache_invalidator::spawn(&state);
