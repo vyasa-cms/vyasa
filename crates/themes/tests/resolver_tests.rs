@@ -182,6 +182,8 @@ fn fake() -> FakeQueries {
                 thumb_url: Some("https://cdn.example.com/t.jpg".into()),
                 thumb_focal: None,
                 blurhash: Some("LEHV6nWB2yk8pyo0adR*.7kCMdnj".into()),
+                thumb_width: None,
+                thumb_height: None,
                 date: "Aug 23, 2026".into(),
                 author: "Ada".into(),
             },
@@ -193,6 +195,8 @@ fn fake() -> FakeQueries {
                 thumb_url: None,
                 thumb_focal: None,
                 blurhash: None,
+                thumb_width: None,
+                thumb_height: None,
                 date: "Aug 22, 2026".into(),
                 author: "Ada".into(),
             },
@@ -360,6 +364,8 @@ fn a_card_thumbnail_carries_its_focal_point_and_nothing_else() {
         thumb_url: Some("/api/v1/media/1/raw?variant=medium".into()),
         thumb_focal: focal.map(str::to_owned),
         blurhash: Some("LEHV6nWB2yk8".into()),
+        thumb_width: None,
+        thumb_height: None,
         date: "today".into(),
         author: "A".into(),
     };
@@ -368,6 +374,81 @@ fn a_card_thumbnail_carries_its_focal_point_and_nothing_else() {
     let unsafe_html = vyasa_themes::card_html_for_test(&card(Some("30% 70%\" onload=\"x")));
     assert!(!unsafe_html.contains("onload"), "{unsafe_html}");
     assert!(!vyasa_themes::card_html_for_test(&card(None)).contains("object-position"));
+}
+
+#[test]
+fn the_first_card_picture_loads_at_once_with_its_size_and_renditions() {
+    use vyasa_themes::PostCardData;
+    let card = PostCardData {
+        id: 1,
+        title: "T".into(),
+        url: "/post/t".into(),
+        excerpt: String::new(),
+        thumb_url: Some("/api/v1/media/7/raw?variant=medium".into()),
+        thumb_focal: None,
+        blurhash: Some("LEHV6nWB2yk8".into()),
+        thumb_width: Some(768),
+        thumb_height: Some(403),
+        date: "today".into(),
+        author: "A".into(),
+    };
+    let first = vyasa_themes::first_card_html_for_test(&card);
+    assert!(
+        first.contains("loading=\"eager\" fetchpriority=\"high\" decoding=\"async\""),
+        "{first}"
+    );
+    assert!(first.contains(" width=\"768\" height=\"403\""), "{first}");
+    assert!(
+        first.contains(
+            " srcset=\"/api/v1/media/7/raw?variant=thumb 320w, \
+             /api/v1/media/7/raw?variant=medium 768w, \
+             /api/v1/media/7/raw?variant=large 1280w\" \
+             sizes=\"(max-width: 640px) 100vw, 366px\""
+        ),
+        "{first}"
+    );
+    let later = vyasa_themes::card_html_for_test(&card);
+    assert!(
+        later.contains("loading=\"lazy\" decoding=\"async\""),
+        "{later}"
+    );
+    assert!(!later.contains("fetchpriority"), "{later}");
+
+    // A picture from elsewhere: no renditions to offer, no size to guess.
+    let external = PostCardData {
+        thumb_url: Some("https://cdn.example.com/t.jpg".into()),
+        thumb_width: None,
+        thumb_height: None,
+        ..card
+    };
+    let html = vyasa_themes::first_card_html_for_test(&external);
+    assert!(
+        !html.contains("srcset") && !html.contains("width="),
+        "{html}"
+    );
+}
+
+#[test]
+fn latest_posts_loads_only_the_first_picture_at_once() {
+    // Both posts with a picture: only the first loads at once.
+    let mut q = fake();
+    let pictured = q.posts[0].clone();
+    q.posts[1] = PostCardData {
+        id: 2,
+        url: "/second".into(),
+        ..pictured
+    };
+    let spec = builtin_registry().get("latest-posts").expect("registered");
+    let ctx = ResolveContext::new(&q, None);
+    let html = payload_html(futures::executor::block_on(
+        spec.resolve(&ctx, &settings(&[])),
+    ));
+    assert_eq!(html.matches("fetchpriority=\"high\"").count(), 1, "{html}");
+    assert_eq!(html.matches("loading=\"lazy\"").count(), 1, "{html}");
+    assert!(
+        html.find("fetchpriority").unwrap() < html.find("loading=\"lazy\"").unwrap(),
+        "{html}"
+    );
 }
 
 #[test]

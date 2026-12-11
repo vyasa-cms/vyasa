@@ -22,6 +22,20 @@ follows [semantic versioning](https://semver.org) as described in
   `<key>_consent_at`, optional privacy link), `?held=true` on the submissions listing, and a forms docs page. Every
   form's email fields now refuse lists and angle brackets, newsletter sign-up included.
 
+### Changed
+- Public pages link what they load from the site so it can be cached: a theme's bundled fonts and pictures as
+  `/theme-assets/<path>?v=<hash>` (in the page, the theme stylesheet and the shared stylesheet), the components script as
+  `/theme-assets/components.js?v=<hash>` and the custom stylesheet as `/custom.css?v=<hash>`. Each answers
+  `Cache-Control: public, max-age=31536000, immutable` for its current hash and keeps the short policy for a plain URL or
+  an old hash. Themes need no change: the URLs are rewritten on the finished page.
+- A site with no custom CSS no longer links `/custom.css`, a render-blocking request for an empty file on every page.
+- A plugin's stylesheet is linked only on pages that show one of its blocks or sections. A plugin whose page-HTML,
+  content or comment filter has changed what it was given since it was loaded, or that declares no block or section,
+  keeps it on every page. Plugin scripts are unchanged.
+- The `latest-posts` block loads its first picture at once (`loading="eager" fetchpriority="high"`), with `width` and
+  `height` when the media library knows them, and offers the 320, 768 and 1280 px renditions with `sizes` for a 366 px
+  card. Listing cards (`p.image`) give templates `srcset` and `sizes` for the same purpose.
+
 ### Fixed
 - The sitemap lists a custom type's archive at the address that serves it, the type's URL base (`/docs` for a `doc` type whose base is `docs`), not its slug (`/doc`, which answered 404). A hierarchical type's archive, which redirects to its first page, and an archive whose address a page holds are left out. The archive page's canonical address and pagination links use the base too.
 - Render cache: publishing a post now drops the cached single pages too, not only archives and search. A page that lists posts through a latest-posts or collection block (a `/blog` page) kept its cached copy without the new post for up to the cache's 5-minute TTL; a scheduled post was missing from such a list after it went out.

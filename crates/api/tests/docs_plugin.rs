@@ -378,6 +378,29 @@ async fn documentation_renders_navigates_mirrors_and_searches() {
         page.contains("/plugin-assets/") && page.contains(".css"),
         "{page}"
     );
+    // The stylesheet only where the plugin shows: the home page has no
+    // docs block or section, so it does not wait for the docs rules. The
+    // script stays (it is deferred), and no marker is left on either page.
+    let css_href = page
+        .split("href=\"")
+        .filter_map(|rest| rest.split('"').next())
+        .find(|href| {
+            href.starts_with("/plugin-assets/")
+                && std::path::Path::new(href)
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("css"))
+        })
+        .expect("the docs stylesheet")
+        .to_owned();
+    let home = get(base, "/");
+    assert!(!home.contains(&css_href), "{home}");
+    assert!(
+        home.contains("/plugin-assets/") && home.contains(".js"),
+        "{home}"
+    );
+    for html in [&page, &home] {
+        assert!(!html.contains("vy-plugin-css"), "{html}");
+    }
 
     // An older version: banner linking to the counterpart, canonical not set by the seed.
     let old = get(base, "/docs/v1/guides/install");

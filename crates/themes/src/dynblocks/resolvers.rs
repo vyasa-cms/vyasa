@@ -41,8 +41,39 @@ fn str_of<'a>(settings: &'a MapSettings, key: &str) -> Option<&'a str> {
 #[must_use]
 pub fn card_html_for_test(p: &PostCardData) -> String {
     let mut out = String::new();
-    card_html(&mut out, p, true, true);
+    card_html(&mut out, p, true, true, false);
     out
+}
+
+/// The same card as the first picture of a list, which loads at once.
+#[must_use]
+pub fn first_card_html_for_test(p: &PostCardData) -> String {
+    let mut out = String::new();
+    card_html(&mut out, p, true, true, true);
+    out
+}
+
+/// `srcset`/`sizes` for a card picture served by the media library, with
+/// the sizes of a card ([`crate::render::CARD_IMAGE_SIZES`]) rather than
+/// of a full-width figure. Another URL gets none: its renditions are
+/// unknown. The endpoint serves the original for a rendition an upload
+/// lacks, so no candidate is ever a 404.
+fn card_srcset(thumb: &str) -> String {
+    let Some(id) = thumb
+        .strip_prefix("/api/v1/media/")
+        .and_then(|rest| rest.split_once("/raw"))
+        .filter(|(_, tail)| tail.is_empty() || tail.starts_with("?variant="))
+        .map(|(id, _)| id)
+        .filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
+    else {
+        return String::new();
+    };
+    format!(
+        " srcset=\"/api/v1/media/{id}/raw?variant=thumb 320w, \
+         /api/v1/media/{id}/raw?variant=medium 768w, \
+         /api/v1/media/{id}/raw?variant=large 1280w\" sizes=\"{}\"",
+        crate::render::CARD_IMAGE_SIZES
+    )
 }
 
 /// One entry card, shared by every card-list block so they all read the
@@ -57,7 +88,20 @@ fn card_meta(author: &str, date: &str) -> String {
         .join(" · ")
 }
 
-fn card_html(html: &mut String, p: &PostCardData, show_image: bool, show_excerpt: bool) {
+/// Writes one card; returns whether it showed a picture.
+///
+/// `first` marks the first picture of a list: on a blog front page it is
+/// the largest thing above the fold, so it loads at once and at high
+/// priority instead of waiting for layout to find it (the lazy default
+/// cost a measured 350 ms of largest-contentful-paint on a phone).
+fn card_html(
+    html: &mut String,
+    p: &PostCardData,
+    show_image: bool,
+    show_excerpt: bool,
+    first: bool,
+) -> bool {
+    let mut shown = false;
     let _ = std::fmt::Write::write_fmt(
         html,
         format_args!(
@@ -80,15 +124,26 @@ fn card_html(html: &mut String, p: &PostCardData, show_image: bool, show_excerpt
                         .all(|c| c.is_ascii_digit() || matches!(c, '%' | ' ' | '.'))
                 })
                 .map_or(String::new(), |f| format!(" style=\"object-position:{f}\""));
+            let size = match (p.thumb_width, p.thumb_height) {
+                (Some(w), Some(h)) if w > 0 && h > 0 => format!(" width=\"{w}\" height=\"{h}\""),
+                _ => String::new(),
+            };
+            let load = if first {
+                "loading=\"eager\" fetchpriority=\"high\""
+            } else {
+                "loading=\"lazy\""
+            };
             let _ = std::fmt::Write::write_fmt(
                 html,
                 format_args!(
-                    "<img class=\"vy-post-card__thumb\" src=\"{}\" \
-                     alt=\"\" loading=\"lazy\" data-blurhash=\"{}\"{focal}>",
+                    "<img class=\"vy-post-card__thumb\" src=\"{}\"{}{size} \
+                     alt=\"\" {load} decoding=\"async\" data-blurhash=\"{}\"{focal}>",
                     esc(thumb),
+                    card_srcset(thumb),
                     esc(hash)
                 ),
             );
+            shown = true;
         }
     }
     if show_excerpt && !p.excerpt.is_empty() {
@@ -98,6 +153,7 @@ fn card_html(html: &mut String, p: &PostCardData, show_image: bool, show_excerpt
         );
     }
     html.push_str("</article>");
+    shown
 }
 
 /// `latest-posts`: card list with thumbnails + blurhash LQIP hooks.
@@ -133,8 +189,13 @@ pub fn latest_posts<'a>(
             return Ok(BlockPayload::Empty);
         }
         let mut html = String::from("<div class=\"vy-latest-posts\">");
+        // Only the first page's first picture: an older page is reached by
+        // scrolling a list, and its pictures load as they come into view.
+        let mut first = page == 1;
         for p in &posts {
-            card_html(&mut html, p, true, true);
+            if card_html(&mut html, p, true, true, first) {
+                first = false;
+            }
         }
         html.push_str("</div>");
         if paginate && (page > 1 || older) {
@@ -199,7 +260,7 @@ pub fn collection<'a>(
             format_args!("<div class=\"vy-collection\" style=\"--vy-cols:{columns}\">"),
         );
         for p in &posts {
-            card_html(&mut html, p, show_image, show_excerpt);
+            card_html(&mut html, p, show_image, show_excerpt, false);
         }
         html.push_str("</div>");
         Ok(BlockPayload::Html(html))
