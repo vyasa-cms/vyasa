@@ -10,6 +10,7 @@ pub mod cache;
 pub mod channels;
 pub mod check;
 pub mod chrome;
+pub mod html;
 pub mod import;
 pub mod manifest;
 pub mod preview;

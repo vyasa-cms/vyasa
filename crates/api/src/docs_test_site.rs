@@ -31,7 +31,10 @@ pub(crate) fn packed(files: &[(&str, &str)], title: &str) -> (String, Vec<u8>) {
         .iter()
         .map(|(p, t)| ((*p).to_owned(), (*t).to_owned()))
         .collect();
-    all.push(("search/docs.jsonl".to_owned(), corpus));
+    // A test may bring its own corpus.
+    if !all.iter().any(|(path, _)| path == "search/docs.jsonl") {
+        all.push(("search/docs.jsonl".to_owned(), corpus));
+    }
     // Every page has its `.json` beside it, as the builder writes it (an unpack refuses a page without one).
     for p in &pages {
         let meta = format!("pages/{p}.json");

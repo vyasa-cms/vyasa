@@ -2,9 +2,10 @@
 //!
 //! Right after an activation through the API, the channel's live addresses are asked on this node the way a visitor
 //! asks them: its version root, up to [`SAMPLED_PAGES`] other pages of the bundle (evenly spaced over its sorted page
-//! list, so a rerun asks the same ones) and one search for a word of the first page's title. Each address must be
-//! routed to the bundle just activated (not handed off, not cold, not another bundle) and its handler must answer
-//! `200`; the search must answer JSON with at least one hit. A failure switches the channel back to the bundle it
+//! list, so a rerun asks the same ones) and one search for the corpus's first word
+//! ([`crate::docs_verify::probe_word`]). Each address must be routed to the bundle just activated (not handed off, not
+//! cold, not another bundle) and its handler must answer `200` (a page's body is not read); the search must answer
+//! JSON with at least one hit. A failure switches the channel back to the bundle it
 //! served before ([`crate::docs_activate::activate`] does that), counts `vyasa_docs_probe_failures_total` (the
 //! `VyasaDocsProbeFailed` alert) and logs at error level.
 //!
@@ -29,8 +30,9 @@ pub const SAMPLED_PAGES: usize = 20;
 /// The problems kept in a report.
 const MAX_PROBLEMS: usize = 10;
 
-/// The largest answer body read from a handler.
-const MAX_BODY: usize = 16 * 1024 * 1024;
+/// The largest search answer read from a handler (a page's body is never read: the probe judges a page by its status,
+/// so a page of any size the bundle may hold passes when it serves).
+const MAX_SEARCH_BODY: usize = 16 * 1024 * 1024;
 
 /// One live address: a page below the version root (empty for the root), or the version's search for `search`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -236,7 +238,8 @@ fn hits(body: &[u8]) -> usize {
         .unwrap_or(0)
 }
 
-/// Asks `ask` of this node's public docs handlers, as a visitor's request would reach them.
+/// Asks `ask` of this node's public docs handlers, as a visitor's request would reach them. Only a search answer
+/// comes with its body; a page answers its status and an empty body.
 pub async fn in_process(
     state: &AppState,
     product: &str,
@@ -245,6 +248,7 @@ pub async fn in_process(
 ) -> (StatusCode, Vec<u8>) {
     let state = State(state.clone());
     let headers = HeaderMap::new();
+    let search = matches!(ask, Ask::Search(_));
     let response = match ask {
         Ask::Page(path) if path.is_empty() => {
             docs_bundles::version_root(
@@ -285,7 +289,10 @@ pub async fn in_process(
         }
     };
     let status = response.status();
-    match axum::body::to_bytes(response.into_body(), MAX_BODY).await {
+    if !search {
+        return (status, Vec::new());
+    }
+    match axum::body::to_bytes(response.into_body(), MAX_SEARCH_BODY).await {
         Ok(body) => (status, body.to_vec()),
         Err(e) => {
             tracing::warn!(error = %e, "docs probe could not read an answer");

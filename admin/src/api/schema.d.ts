@@ -928,7 +928,7 @@ export interface paths {
         get?: never;
         put?: never;
         /** `POST /api/v1/docs/bundles` — fetch, check and record a docs bundle. */
-        post: operations["import"];
+        post: operations["docs_bundle_import"];
         delete?: never;
         options?: never;
         head?: never;
@@ -950,7 +950,7 @@ export interface paths {
          *     5, step 4). The live channel is then probed (step 5): its root, up to 20 pages and one search; when the probe
          *     fails the channel is switched back to the bundle it served before and the answer is a conflict.
          */
-        post: operations["activate"];
+        post: operations["docs_bundle_activate"];
         delete?: never;
         options?: never;
         head?: never;
@@ -970,7 +970,7 @@ export interface paths {
          * `POST /api/v1/docs/bundles/{bundle_id}/check` — crawl a verified bundle from this node's cache (every page opens,
          *     every link into its version resolves, search answers) and record `checked` or `failed` (design section 5, step 3).
          */
-        post: operations["check"];
+        post: operations["docs_bundle_check"];
         delete?: never;
         options?: never;
         head?: never;
@@ -990,7 +990,7 @@ export interface paths {
          * `POST /api/v1/docs/bundles/{bundle_id}/preview-token` — a token that opens `/docs/_preview/{bundle_id}/…` for an
          *     hour, for the check (design section 5, step 3). Only a bundle whose HTML passed verify has a preview.
          */
-        post: operations["preview_token"];
+        post: operations["docs_bundle_preview_token"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1010,7 +1010,7 @@ export interface paths {
          * `POST /api/v1/docs/channels/{product}/{slug}/rollback` — switch a channel back to its previous bundle and purge
          *     the edge cache (design section 5, step 6).
          */
-        post: operations["rollback"];
+        post: operations["docs_channel_rollback"];
         delete?: never;
         options?: never;
         head?: never;
@@ -8301,7 +8301,7 @@ export interface operations {
             };
         };
     };
-    import: {
+    docs_bundle_import: {
         parameters: {
             query?: never;
             header?: never;
@@ -8379,7 +8379,7 @@ export interface operations {
             };
         };
     };
-    activate: {
+    docs_bundle_activate: {
         parameters: {
             query?: never;
             header?: never;
@@ -8434,7 +8434,7 @@ export interface operations {
             };
         };
     };
-    check: {
+    docs_bundle_check: {
         parameters: {
             query?: {
                 /** @description Skip the 10% page-count and size gate against the bundle the channel serves now. */
@@ -8487,7 +8487,7 @@ export interface operations {
             };
         };
     };
-    preview_token: {
+    docs_bundle_preview_token: {
         parameters: {
             query?: never;
             header?: never;
@@ -8528,7 +8528,7 @@ export interface operations {
             };
         };
     };
-    rollback: {
+    docs_channel_rollback: {
         parameters: {
             query?: never;
             header?: never;

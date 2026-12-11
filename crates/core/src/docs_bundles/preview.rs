@@ -93,26 +93,26 @@ fn mac(secret: &[u8], payload: &[u8]) -> Result<HmacSha256, AppError> {
     Ok(mac)
 }
 
-/// `html` with every double-quoted attribute value that is the channel address `/docs/<product>/<slug>`, or starts
+/// `html` with every attribute value of its elements that is the channel address `/docs/<product>/<slug>`, or starts
 /// with it followed by `/`, `#` or `?`, moved below `to` (`/docs/_preview/<bundle_id>`). Other versions, other
-/// products and longer slugs (`0-30` for `0-3`) are left alone.
+/// products, longer slugs (`0-30` for `0-3`) and text (prose or a code example that quotes the address) are left
+/// alone.
 #[must_use]
 pub fn rebase(html: &str, product: &str, slug: &str, to: &str) -> String {
-    let from = format!("\"/docs/{product}/{slug}");
+    let from = format!("/docs/{product}/{slug}");
     let mut out = String::with_capacity(html.len());
-    let mut rest = html;
-    while let Some(at) = rest.find(&from) {
-        let after = &rest[at + from.len()..];
-        out.push_str(&rest[..at]);
-        if after.starts_with(['"', '/', '#', '?']) {
-            out.push('"');
+    let mut done = 0;
+    for a in super::html::attributes(html) {
+        let Some(after) = a.value.strip_prefix(&from) else {
+            continue;
+        };
+        if after.is_empty() || after.starts_with(['/', '#', '?']) {
+            out.push_str(&html[done..a.at]);
             out.push_str(to);
-        } else {
-            out.push_str(&from);
+            done = a.at + from.len();
         }
-        rest = after;
     }
-    out.push_str(rest);
+    out.push_str(&html[done..]);
     out
 }
 
@@ -177,14 +177,16 @@ mod tests {
         let html = r#"<a href="/docs/engine/0-3">r</a><a href="/docs/engine/0-3/guides/install#x">i</a>
 <a href="/docs/engine/0-3/guides?a=1">q</a><a href="/docs/engine/0-3#top">t</a><img src="/docs/engine/0-3/_assets/ab.png">
 <a href="/docs/engine/0-30/x">longer</a><a href="/docs/engine/0-2/old">older</a><a href="/docs/platform/0-3/x">p</a>
-<a href="https://example.com/docs/engine/0-3/x">e</a>/docs/engine/0-3/plain text"#;
+<a href="https://example.com/docs/engine/0-3/x">e</a>/docs/engine/0-3/plain text
+<p>Use "/docs/engine/0-3/guides".</p><a href="/docs/engine/0-3/guides">g</a>"#;
         let to = address(ID, "");
         let got = rebase(html, "engine", "0-3", &to);
         let want = format!(
             r#"<a href="{to}">r</a><a href="{to}/guides/install#x">i</a>
 <a href="{to}/guides?a=1">q</a><a href="{to}#top">t</a><img src="{to}/_assets/ab.png">
 <a href="/docs/engine/0-30/x">longer</a><a href="/docs/engine/0-2/old">older</a><a href="/docs/platform/0-3/x">p</a>
-<a href="https://example.com/docs/engine/0-3/x">e</a>/docs/engine/0-3/plain text"#
+<a href="https://example.com/docs/engine/0-3/x">e</a>/docs/engine/0-3/plain text
+<p>Use "/docs/engine/0-3/guides".</p><a href="{to}/guides">g</a>"#
         );
         assert_eq!(got, want);
     }

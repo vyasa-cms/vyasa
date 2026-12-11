@@ -98,9 +98,14 @@ pub async fn activate(
         AppError::Validation { message, .. } => AppError::conflict(message),
         e => e,
     })?;
-    if activation == Activation::Activated {
-        tracing::info!(bundle_id = %bundle_id, channel = %format!("{}/{}", manifest.product, manifest.version_slug), "docs channel activated");
-        cdn.purge_all().await;
+    match activation {
+        Activation::Activated => {
+            tracing::info!(bundle_id = %bundle_id, channel = %format!("{}/{}", manifest.product, manifest.version_slug), "docs channel activated");
+            cdn.purge_all().await;
+        }
+        // The switcher (label, position, latest) is on every docs page of the product, edge copies included.
+        Activation::Updated { .. } => cdn.purge_all().await,
+        Activation::Unchanged => {}
     }
     Ok(Activated {
         product: manifest.product,
@@ -164,7 +169,10 @@ where
             ..Probe::default()
         },
     };
-    let unchanged = matches!((&start, &end), (Ok(s), Ok(e)) if s == e);
+    // Judged only when the channel served `bundle_id` from before the probe to after it: a pair that starts on
+    // another bundle means a later activation came before the first read (during the purge, say).
+    let unchanged = matches!((&start, &end),
+        (Ok(s), Ok(e)) if s == e && s.0.as_deref() == Some(bundle_id));
     if !unchanged {
         tracing::warn!(channel = %channel, bundle_id = %bundle_id,
             "docs channel changed during the post-activation probe; not judged");
@@ -174,21 +182,18 @@ where
         return AfterProbe::Passed(probe);
     }
     metrics.inc_docs_probe_failure();
-    // Back to the previous bundle of the activation probed, and only that one.
-    let to = match &start {
-        Ok((Some(active), previous)) if active == bundle_id => previous.clone(),
-        _ => None,
+    // Back to the previous bundle of the activation probed, and only that one. An activation with no previous bundle
+    // (a channel's first) has nothing to go back to: whatever previous bundle the channel has later came from another
+    // switch, which this probe must not undo.
+    let Ok((_, Some(to))) = &start else {
+        tracing::error!(channel = %channel, bundle_id = %bundle_id, problems = ?probe.problems,
+            "docs post-activation probe failed; the channel had no previous bundle and still serves the bundle");
+        return AfterProbe::Kept {
+            probe,
+            reason: format!("docs channel {channel} had no previous bundle to go back to"),
+        };
     };
-    let back = rollback_from(
-        docs,
-        storage,
-        cdn,
-        product,
-        slug,
-        Some(bundle_id),
-        to.as_deref(),
-    )
-    .await;
+    let back = rollback_from(docs, storage, cdn, product, slug, Some(bundle_id), Some(to)).await;
     match back {
         Ok(back) => {
             tracing::error!(channel = %channel, bundle_id = %bundle_id, to = %back.active_bundle,
@@ -406,6 +411,23 @@ mod tests {
             .expect("again");
         assert_eq!(again.activation, Activation::Unchanged);
         assert_eq!(cdn.count(), 1, "no switch, no purge");
+        let renamed = Settings {
+            label: Some("Stable".to_owned()),
+            ..Settings::default()
+        };
+        let updated = activate(&site.docs, &site.storage, &cdn, &a, &renamed)
+            .await
+            .expect("settings");
+        assert!(
+            matches!(updated.activation, Activation::Updated { label: true, .. }),
+            "{:?}",
+            updated.activation
+        );
+        assert_eq!(
+            cdn.count(),
+            2,
+            "a settings change purges: the switcher is on every page"
+        );
 
         activate(&site.docs, &site.storage, &cdn, &b, &Settings::default())
             .await
@@ -443,7 +465,7 @@ mod tests {
             ),
             "the rolled-back bundle serves its pages"
         );
-        assert_eq!(cdn.count(), 3);
+        assert_eq!(cdn.count(), 4);
         // The bundle rolled away from stays servable: the roll-forward.
         assert_eq!(state(&site, &b).await, "active");
         let forward = activate(&site.docs, &site.storage, &cdn, &b, &Settings::default())
@@ -585,7 +607,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_failed_probe_keeps_a_first_bundle_and_never_undoes_a_later_one() {
+    async fn a_failed_probe_keeps_a_first_bundle_and_a_late_probe_is_not_judged() {
         let site = site().await;
         let cdn = Recorder::default();
         let metrics = Metrics::new();
@@ -609,7 +631,8 @@ mod tests {
         };
         assert!(reason.contains("no previous bundle"), "{reason}");
 
-        // The probe of `a` ends after `b` went live: the channel stays on `b`, and the probe finds it.
+        // A probe of `a` that starts after `b` went live (during the purge, say) is not judged: the channel stays on
+        // `b`, and no failure is counted for a bundle already replaced.
         activate(&site.docs, &site.storage, &cdn, &b, &Settings::default())
             .await
             .expect("second");
@@ -623,22 +646,22 @@ mod tests {
             answer("-", StatusCode::OK),
         )
         .await;
-        let AfterProbe::Kept { probe, reason } = after else {
-            panic!("kept: {after:?}");
+        let AfterProbe::Superseded(probe) = after else {
+            panic!("superseded: {after:?}");
         };
         assert!(
             probe.problems[0].contains(&format!("is served from bundle {b}")),
             "{probe:?}"
         );
-        assert!(
-            reason.contains(&format!("no longer serves {a}")),
-            "{reason}"
-        );
         assert_eq!(
             channel(&site).await.active_bundle.as_deref(),
             Some(b.as_str())
         );
-        assert_eq!(metrics.docs_probe_failures(), 2);
+        assert_eq!(
+            metrics.docs_probe_failures(),
+            1,
+            "only the first probe counted"
+        );
     }
 
     #[tokio::test]

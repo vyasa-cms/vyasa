@@ -2,17 +2,19 @@
 //! search index.
 //!
 //! [`crawl`] reads the bundle the way its preview serves it, from the node's cache: every page the manifest lists must
-//! open (its body and metadata read and parse), and every link into the bundle's own version (`href` and `src` in the
-//! page and sidebar HTML, and the URL strings in the page metadata: pager, breadcrumbs) must resolve to a page, a
-//! redirect to a page, an asset of the bundle or the version's search. Links to other versions, other products or
-//! other sites are not this bundle's to answer for and are skipped; fragments are not checked. [`size_within`] is the
-//! gate against the bundle a channel serves now: page count and total size within 10% unless forced.
+//! open (its body and metadata read and parse), every declared scope must have its sidebar, and every link into the
+//! bundle's own version (`href` and `src` of the elements in the page and sidebar HTML, and the pager and breadcrumb
+//! URLs of the page metadata) must resolve to a page, a redirect to a page, an asset of the bundle or the version's
+//! search. Links to other versions, other products or other sites are not this bundle's to answer for and are skipped;
+//! fragments are not checked. [`size_within`] is the gate against the bundle a channel serves now: page count and
+//! total size within 10% unless forced.
 
 use std::fmt::Write as _;
 
 use vyasa_common::AppError;
 
 use super::cache::{Cache, Index, Page};
+use super::html::attributes;
 use super::unpack::safe_segments;
 
 /// The most problems a check reports (the count is always whole).
@@ -70,9 +72,7 @@ pub fn crawl(cache: &Cache, bundle_id: &str) -> Result<Crawl, AppError> {
         for link in attribute_links(&page.html) {
             check_link(&index, &prefix, &at, &link, &mut out);
         }
-        let mut urls = Vec::new();
-        json_strings(&page.meta, &mut urls);
-        for url in urls {
+        for url in meta_links(&page.meta) {
             check_link(&index, &prefix, &at, url, &mut out);
         }
     }
@@ -87,14 +87,28 @@ pub fn crawl(cache: &Cache, bundle_id: &str) -> Result<Crawl, AppError> {
             .join(bundle_id)
             .join("nav")
             .join(format!("{}.html", scope.path));
-        match std::fs::read_to_string(&file) {
+        // `Cache::sidebar` serves this file for every page under the scope: a missing one is the bundle's content, a
+        // disk fault propagates (the check is retried, not recorded as failed).
+        let bytes = match std::fs::read(&file) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                out.problem(format!("{at}: nav/{}.html is missing", scope.path));
+                continue;
+            }
+            Err(e) => {
+                return Err(AppError::internal_msg(format!(
+                    "docs check: {}: {e}",
+                    file.display()
+                )));
+            }
+        };
+        match String::from_utf8(bytes) {
             Ok(html) => {
                 for link in attribute_links(&html) {
                     check_link(&index, &prefix, &at, &link, &mut out);
                 }
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => out.problem(format!("{at} does not open: {e}")),
+            Err(e) => out.problem(format!("{at} does not open: it is not UTF-8: {e}")),
         }
     }
     Ok(out)
@@ -137,30 +151,30 @@ fn check_link(index: &Index, prefix: &str, at: &str, link: &str, out: &mut Crawl
     }
 }
 
-/// The values of the `href` and `src` attributes of `html` (sanitized HTML quotes them with `"`), entity-decoded for
-/// the `&amp;` the sanitizer writes.
+/// The values of the `href` and `src` attributes of the elements of `html` (never text or code that holds such an
+/// attribute), entity-decoded for the `&amp;` the sanitizer writes.
 fn attribute_links(html: &str) -> Vec<String> {
-    let mut links = Vec::new();
-    for name in [" href=\"", " src=\""] {
-        let mut rest = html;
-        while let Some(at) = rest.find(name) {
-            rest = &rest[at + name.len()..];
-            let end = rest.find('"').unwrap_or(rest.len());
-            links.push(rest[..end].replace("&amp;", "&"));
-            rest = &rest[end..];
-        }
-    }
-    links
+    attributes(html)
+        .into_iter()
+        .filter(|a| a.name.eq_ignore_ascii_case("href") || a.name.eq_ignore_ascii_case("src"))
+        .map(|a| a.value.replace("&amp;", "&"))
+        .collect()
 }
 
-/// Every string in `v` that is an address on the site (starts with `/`).
-fn json_strings<'a>(v: &'a serde_json::Value, out: &mut Vec<&'a str>) {
-    match v {
-        serde_json::Value::String(s) if s.starts_with('/') => out.push(s),
-        serde_json::Value::Array(items) => items.iter().for_each(|i| json_strings(i, out)),
-        serde_json::Value::Object(map) => map.values().for_each(|i| json_strings(i, out)),
-        _ => {}
-    }
+/// The link targets of a page's metadata, the fields the chrome renders as links: the pager's `prev.url` and
+/// `next.url` and each breadcrumb's `url`. Titles, excerpts and block text are not links, whatever they hold.
+fn meta_links(meta: &serde_json::Value) -> Vec<&str> {
+    let pager = ["prev", "next"].map(|rel| &meta["pager"][rel]["url"]);
+    let crumbs = meta["breadcrumbs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|c| &c["url"]);
+    pager
+        .into_iter()
+        .chain(crumbs)
+        .filter_map(serde_json::Value::as_str)
+        .collect()
 }
 
 /// `s` with its `%XX` escapes decoded, as the router decodes a path; `None` for a bad escape or bytes that are not
@@ -377,6 +391,49 @@ mod tests {
             "{:?}",
             crawl.problems
         );
+    }
+
+    #[test]
+    fn a_declared_scope_without_its_sidebar_is_a_problem() {
+        let files = good();
+        let (d, cache, id) = cache_with(&refs(&files));
+        std::fs::remove_file(d.path().join(&id).join("nav/guides.html")).expect("rm");
+        let crawl = crawl(&cache, &id).expect("crawl");
+        assert_eq!(
+            crawl.problems,
+            vec!["sidebar guides: nav/guides.html is missing".to_owned()]
+        );
+    }
+
+    #[test]
+    fn a_sidebar_the_disk_cannot_read_propagates_its_error() {
+        let files = good();
+        let (d, cache, id) = cache_with(&refs(&files));
+        let nav = d.path().join(&id).join("nav/guides.html");
+        std::fs::remove_file(&nav).expect("rm");
+        std::fs::create_dir(&nav).expect("mkdir");
+        let err = crawl(&cache, &id).expect_err("a read fault propagates");
+        assert!(err.to_string().contains("guides.html"), "{err}");
+    }
+
+    #[test]
+    fn code_examples_and_titles_are_not_links() {
+        let mut files = good();
+        for (path, text) in &mut files {
+            if path == "pages/guides.html" {
+                *text = concat!(
+                    r#"<pre><code>&lt;img src="/docs/engine/0-3/_assets/example.png"&gt;</code></pre>"#,
+                    r#"<p>Use "/docs/engine/0-3/nope".</p>"#
+                )
+                .into();
+            }
+            if path == "pages/guides.json" {
+                *text = r#"{"title":"/docs/engine/0-3/nope","excerpt":"/docs/engine/0-3/nope2","breadcrumbs":[{"url":"/docs/engine/0-3"}]}"#.into();
+            }
+        }
+        let (_d, cache, id) = cache_with(&refs(&files));
+        let crawl = crawl(&cache, &id).expect("crawl");
+        assert!(crawl.problems.is_empty(), "{:?}", crawl.problems);
     }
 
     #[test]

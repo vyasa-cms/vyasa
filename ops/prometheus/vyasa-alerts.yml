@@ -60,18 +60,23 @@ groups:
             'dead'`.
 
       - alert: VyasaDocsProbeFailed
-        # The live probe after a docs activation failed; the channel was
-        # switched back to its last-good bundle where it had one.
+        # The live probe after a docs activation failed; a switch back to
+        # the last-good bundle was attempted where there was one.
         expr: increase(vyasa_docs_probe_failures_total[15m]) > 0
         labels:
           severity: warning
         annotations:
           summary: "A docs activation failed its live probe"
           description: >-
-            The activation answered 409 with the problems found and the
-            channel serves its previous bundle again (a first activation
-            has none and keeps the bundle). Look for "docs post-activation
-            probe failed" in the log and at GET /api/v1/docs/status.
+            The activation answered 409 with the problems found. The channel
+            was switched back to its previous bundle if it had one and the
+            switch back succeeded; a first activation has none, and a switch
+            back can fail (previous bundle not unpacked, frozen channel,
+            disk or database error), leaving the failed bundle live. Check
+            the log ("docs post-activation probe failed; the channel was
+            switched back" versus "...; the channel still serves the
+            bundle") and the active bundle at GET /api/v1/docs/status;
+            roll back by hand if it is still the failed one.
 
       - alert: VyasaQueueBacklog
         expr: vyasa_jobs_queue_depth{status="queued"} > 500

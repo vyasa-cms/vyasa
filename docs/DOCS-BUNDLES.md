@@ -82,7 +82,7 @@ A site takes a bundle from its release URL; CI holds no credential for a live si
 prefixes the site may fetch from:
 
 ```sh
-VYASA_DOCS_RELEASE_PREFIXES=https://github.com/<org>/<repo>/releases/download/
+export VYASA_DOCS_RELEASE_PREFIXES=https://github.com/<org>/<repo>/releases/download/
 vyasa docs import https://github.com/<org>/<repo>/releases/download/v0.3.0/engine-0-3.docs.tar.zst --sha256 <hex>
 ```
 
@@ -250,14 +250,22 @@ channel never points at a bundle the node cannot serve). `"activated": false` me
 The bundle the channel served becomes its previous bundle, the last-good one.
 
 Right after a switch the route probes the live channel on this node, as a visitor reaches it: the version root, up to
-20 other pages (evenly spaced over the sorted page list, the same ones on a rerun) and one search for a word of the
-first page's title. Each must be routed to the new bundle and answer `200`, the search with at least one hit. When
+20 other pages (evenly spaced over the sorted page list, the same ones on a rerun) and one search for the first word
+of the search corpus (its first document's title, else its headings, else its body). Each must be routed to the new
+bundle and answer `200` (a page's body is not read, whatever its size), the search with at least one hit. When
 the probe fails, the channel goes back to the bundle it served before (recorded as `docs.rollback` with the
 problems), `vyasa_docs_probe_failures_total` counts it (alert `VyasaDocsProbeFailed`), and the route answers `409`
 with the problems found. The switch back happens only while the channel still serves the probed bundle, so it never
 undoes a later activation; a first activation has no bundle to go back to and keeps serving, with the same `409` and
-alert. Other nodes are watched through `GET /api/v1/docs/status`. `vyasa docs activate` is the operator's forced path
-and runs no probe.
+alert. The switch back can also fail: the previous bundle is not cached on this node and its unpack fails or is
+already running, the channel was frozen meanwhile, or the database or disk errs. Then the failed bundle **stays
+active**, the route answers `409` saying "not switched back from <bundle>: <reason>", no `docs.rollback` is recorded,
+and the alert still fires: read the active bundle at `GET /api/v1/docs/status` and roll back by hand (below) once the
+cause is fixed. A probe during which the channel changed (another activation or rollback, or one that starts after a
+later activation already replaced the bundle) is not judged: `409`, nothing switched back, no alert. A settings-only
+call (the channel already serves the bundle, its label, position or latest mark change) is recorded as
+`docs.activate` with the settings changed and purges the edge, without a probe. Other nodes are watched through
+`GET /api/v1/docs/status`. `vyasa docs activate` is the operator's forced path and runs no probe.
 
 ```sh
 curl -X POST "https://<site>/api/v1/docs/channels/engine/0-3/rollback" -H "Authorization: Bearer <key>"

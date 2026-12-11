@@ -5,7 +5,9 @@
 //! HTML file a fixed point of [`vyasa_themes::sanitize_docs_html`]), builds its search index and asks it one probe
 //! query. All of it passing moves the bundle `uploaded` -> `verified`; a refusal moves it to `refused` and logs the
 //! reason (the table has no reason column). Both moves are compare-and-set, so two jobs on one bundle never both
-//! decide. An internal error (storage, disk) leaves the bundle `uploaded` for a later run.
+//! decide. A job claims its bundle and one of the node's unpack slots ([`vyasa_core::docs_bundles::warm::Claim`])
+//! before it reads the archive, so jobs on one bundle never run together and all of them share the warm-up's bound.
+//! An internal error (storage, disk, another job on the bundle) leaves the bundle `uploaded` for a later run.
 
 use std::sync::Arc;
 
@@ -50,12 +52,20 @@ pub async fn verify(
     if row.state != "uploaded" {
         return Ok(Outcome::Skipped(row.state));
     }
+    // One job per bundle, and every job holds one of the node's unpack slots from before the archive is read until
+    // its check ends: imports arriving together queue here instead of each holding an archive in memory.
+    let Some(claim) = docs.unpacking.claim(bundle_id).await? else {
+        return Err(internal(format!(
+            "{bundle_id} is being verified or unpacked by another job"
+        )));
+    };
     let archive = storage.get(&storage_path(bundle_id)).await?;
     let job = Arc::clone(docs);
     let id = bundle_id.to_owned();
     let checked = tokio::task::spawn_blocking(move || check(&job, &archive, &id))
         .await
         .map_err(|e| internal(format!("task: {e}")))?;
+    drop(claim);
     let (to, outcome) = match checked {
         Ok(()) => ("verified", Outcome::Verified),
         Err(AppError::Validation { message, .. }) => ("refused", Outcome::Refused(message)),
@@ -127,13 +137,15 @@ pub(crate) fn search_probe(docs: &DocsBundles, bundle_id: &str) -> Result<(), Ap
     let word = probe_word(docs, bundle_id)?;
     if index.search(&word, 1)?.is_empty() {
         return Err(AppError::validation(format!(
-            "docs bundle refused: the search probe {word:?} (a word of the first page's title) found nothing"
+            "docs bundle refused: the search probe {word:?} (the corpus's first word) found nothing"
         )));
     }
     Ok(())
 }
 
-/// A word of the first corpus document's title: the probe query, which the index must find.
+/// The probe query, which the index must find: the first word of the corpus (documents in order; in each its title,
+/// headings, then body). A word is a run of alphanumeric characters, as the index's default tokenizer cuts them, at
+/// most 40 bytes long (the tokenizer drops longer ones), so a one-letter title (`R 1.0`) probes `r`.
 pub(crate) fn probe_word(docs: &DocsBundles, bundle_id: &str) -> Result<String, AppError> {
     let corpus = docs
         .cache
@@ -143,23 +155,24 @@ pub(crate) fn probe_word(docs: &DocsBundles, bundle_id: &str) -> Result<String, 
         .join("docs.jsonl");
     let text = std::fs::read_to_string(&corpus)
         .map_err(|e| internal(format!("{}: {e}", corpus.display())))?;
-    let first = text
-        .lines()
-        .find(|l| !l.trim().is_empty())
-        .unwrap_or_default();
-    let title = serde_json::from_str::<serde_json::Value>(first)
-        .ok()
-        .and_then(|v| v["title"].as_str().map(str::to_owned))
-        .unwrap_or_default();
-    title
-        .split(|c: char| !c.is_alphanumeric())
-        .find(|w| w.chars().count() >= 2)
-        .map(str::to_lowercase)
-        .ok_or_else(|| {
-            AppError::validation(
-                "docs bundle refused: the first search document has no title word to probe",
-            )
-        })
+    let indexed = |w: &&str| !w.is_empty() && w.len() <= 40;
+    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+        let Ok(doc) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        let headings = doc["headings"].as_array().into_iter().flatten();
+        let fields = std::iter::once(&doc["title"])
+            .chain(headings)
+            .chain(std::iter::once(&doc["body"]));
+        for field in fields.filter_map(serde_json::Value::as_str) {
+            if let Some(word) = field.split(|c: char| !c.is_alphanumeric()).find(indexed) {
+                return Ok(word.to_lowercase());
+            }
+        }
+    }
+    Err(AppError::validation(
+        "docs bundle refused: its search documents have no word to probe",
+    ))
 }
 
 #[cfg(test)]
@@ -214,10 +227,57 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_corpus_without_a_title_word_refuses_the_bundle() {
+    async fn a_one_letter_title_is_probed_as_it_is_indexed() {
         let site = site().await;
         let page = clean("<p>x</p>");
-        let (id, archive) = packed(&[("pages/_root.html", page.as_str())], "—");
+        let (id, archive) = packed(&[("pages/_root.html", page.as_str())], "R 1.0");
+        uploaded(&site, &id, &archive).await;
+        assert_eq!(probe_word(&site.docs, &id).ok(), None, "not unpacked yet");
+        let outcome = verify(&site.docs, &site.storage, &id)
+            .await
+            .expect("verify");
+        assert_eq!(outcome, Outcome::Verified);
+        assert_eq!(probe_word(&site.docs, &id).expect("word"), "r");
+    }
+
+    #[tokio::test]
+    async fn the_probe_falls_back_to_headings_and_body() {
+        let site = site().await;
+        let page = clean("<p>x</p>");
+        let corpus = concat!(
+            r#"{"id":"_root","url":"/docs/engine/0-3","title":"—","headings":["· ·"],"body":"— Body words"}"#,
+            "\n"
+        );
+        let (id, archive) = packed(
+            &[
+                ("pages/_root.html", page.as_str()),
+                ("search/docs.jsonl", corpus),
+            ],
+            "—",
+        );
+        uploaded(&site, &id, &archive).await;
+        let outcome = verify(&site.docs, &site.storage, &id)
+            .await
+            .expect("verify");
+        assert_eq!(outcome, Outcome::Verified);
+        assert_eq!(probe_word(&site.docs, &id).expect("word"), "body");
+    }
+
+    #[tokio::test]
+    async fn a_corpus_without_a_word_refuses_the_bundle() {
+        let site = site().await;
+        let page = clean("<p>x</p>");
+        let corpus = concat!(
+            r#"{"id":"_root","url":"/docs/engine/0-3","title":"—","headings":[],"body":"— · —"}"#,
+            "\n"
+        );
+        let (id, archive) = packed(
+            &[
+                ("pages/_root.html", page.as_str()),
+                ("search/docs.jsonl", corpus),
+            ],
+            "—",
+        );
         uploaded(&site, &id, &archive).await;
         let outcome = verify(&site.docs, &site.storage, &id)
             .await
@@ -227,6 +287,41 @@ mod tests {
             "{outcome:?}"
         );
         assert_eq!(state(&site, &id).await, "refused");
+    }
+
+    #[tokio::test]
+    async fn a_job_waits_for_its_bundle_and_an_unpack_slot() {
+        let site = site().await;
+        let page = clean("<p>x</p>");
+        let (id, archive) = packed(&[("pages/_root.html", page.as_str())], "Root");
+        uploaded(&site, &id, &archive).await;
+        let held = site.docs.unpacking.claim(&id).await.expect("gate");
+        assert!(held.is_some());
+        let err = verify(&site.docs, &site.storage, &id)
+            .await
+            .expect_err("another job holds the bundle");
+        assert!(err.to_string().contains("another job"), "{err}");
+        assert_eq!(state(&site, &id).await, "uploaded");
+
+        // Every slot taken (the held claim and the rest): a job on another bundle waits before reading its archive.
+        let mut others = Vec::new();
+        for i in 1..vyasa_core::docs_bundles::warm::PARALLEL {
+            let claim = site.docs.unpacking.claim(&format!("{i:064}")).await;
+            others.push(claim.expect("gate").expect("claimed"));
+        }
+        let waiting = tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            site.docs.unpacking.claim(&"e".repeat(64)),
+        )
+        .await;
+        assert!(waiting.is_err(), "no slot is free");
+        drop((held, others));
+        assert_eq!(
+            verify(&site.docs, &site.storage, &id)
+                .await
+                .expect("verify"),
+            Outcome::Verified
+        );
     }
 
     #[tokio::test]

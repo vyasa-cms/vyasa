@@ -731,7 +731,13 @@ async fn a_verified_bundle_is_previewed_by_a_publisher_or_its_token_only() {
     let repo = DocsBundlesRepo::new(db.pool().clone());
     let live = bundle(&dirs, "0-4", true).await;
     activate(&repo, &dirs, "0-4", &live, 0, true).await;
-    let next = bundle(&dirs, "0-5", true).await;
+    let owned = files("0-5", true);
+    let mut borrowed: Vec<(&str, &str)> = owned
+        .iter()
+        .map(|(p, t)| (p.as_str(), t.as_str()))
+        .collect();
+    borrowed.push(("assets/ab12.png", "png bytes"));
+    let next = stored(&dirs, dirs.cache.path(), "0-5", &borrowed).await;
     record(&repo, &next, "0-5", "verified").await;
     let unchecked = bundle(&dirs, "0-6", true).await;
     record(&repo, &unchecked, "0-6", "uploaded").await;
@@ -780,6 +786,15 @@ async fn a_verified_bundle_is_previewed_by_a_publisher_or_its_token_only() {
         "no canonical or switcher link to the live version"
     );
     assert!(html.contains("noindex"), "the robots meta");
+    // An asset of the preview: private and noindex as well.
+    let res = http(
+        ureq::get(&format!("{base}/docs/_preview/{next}/_assets/ab12.png"))
+            .set("cookie", &admin_cookie)
+            .call(),
+    );
+    assert_eq!(res.status(), 200);
+    assert_eq!(res.header("cache-control"), Some("private, no-store"));
+    assert_eq!(res.header("x-robots-tag"), Some("noindex"));
 
     // `/` forms move to the canonical preview address; `_search` is not served here.
     let res = http(

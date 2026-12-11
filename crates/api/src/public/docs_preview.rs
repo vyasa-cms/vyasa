@@ -170,7 +170,8 @@ async fn serve(
             )
         }
     };
-    let mut response = answer(state, &docs, bundle_id, path, trailing, headers).await;
+    // Every answer past the access check, assets and a missing theme's 503 included, is private and noindex.
+    let mut response = private(answer(state, &docs, bundle_id, path, trailing, headers).await);
     if let Some((token, exp)) = set_cookie {
         let secure = if crate::feeds::origin_from_headers(headers).starts_with("https://") {
             "; Secure"

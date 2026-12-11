@@ -51,7 +51,7 @@ pub struct ImportedBundle {
 }
 
 /// `POST /api/v1/docs/bundles` — fetch, check and record a docs bundle.
-#[utoipa::path(post, path = "/api/v1/docs/bundles", tag = "docs", request_body = ImportRequest,
+#[utoipa::path(post, path = "/api/v1/docs/bundles", operation_id = "docs_bundle_import", tag = "docs", request_body = ImportRequest,
     security(("session_cookie" = []), ("api_key" = [])),
     responses((status = 201, description = "Imported and recorded as uploaded", body = ImportedBundle),
               (status = 200, description = "Already held; nothing changed", body = ImportedBundle),
@@ -120,7 +120,7 @@ pub struct PreviewToken {
 
 /// `POST /api/v1/docs/bundles/{bundle_id}/preview-token` — a token that opens `/docs/_preview/{bundle_id}/…` for an
 /// hour, for the check (design section 5, step 3). Only a bundle whose HTML passed verify has a preview.
-#[utoipa::path(post, path = "/api/v1/docs/bundles/{bundle_id}/preview-token", tag = "docs",
+#[utoipa::path(post, path = "/api/v1/docs/bundles/{bundle_id}/preview-token", operation_id = "docs_bundle_preview_token", tag = "docs",
     params(("bundle_id" = String, Path, description = "The bundle id, 64 hex digits")),
     security(("session_cookie" = []), ("api_key" = [])),
     responses((status = 200, description = "A token for the bundle's preview", body = PreviewToken),
@@ -197,7 +197,7 @@ pub struct CheckReport {
 
 /// `POST /api/v1/docs/bundles/{bundle_id}/check` — crawl a verified bundle from this node's cache (every page opens,
 /// every link into its version resolves, search answers) and record `checked` or `failed` (design section 5, step 3).
-#[utoipa::path(post, path = "/api/v1/docs/bundles/{bundle_id}/check", tag = "docs",
+#[utoipa::path(post, path = "/api/v1/docs/bundles/{bundle_id}/check", operation_id = "docs_bundle_check", tag = "docs",
     params(("bundle_id" = String, Path, description = "The bundle id, 64 hex digits"), CheckParams),
     security(("session_cookie" = []), ("api_key" = [])),
     responses((status = 200, description = "Checked: `state` is checked or failed", body = CheckReport),
@@ -273,11 +273,39 @@ pub struct ActivateReport {
     pub probed_pages: usize,
 }
 
+/// Records a settings-only activation (the channel already served the bundle; its label, position or latest mark
+/// changed) as `docs.activate` with the settings changed. The bundle served is the same, so nothing is probed.
+fn audit_settings(
+    state: &AppState,
+    principal: &Principal,
+    target: &str,
+    bundle_id: &str,
+    activation: vyasa_db::repo::Activation,
+) {
+    if let vyasa_db::repo::Activation::Updated {
+        label,
+        position,
+        latest,
+    } = activation
+    {
+        crate::audit::record(
+            state,
+            principal.user(),
+            "docs.activate",
+            target.to_owned(),
+            serde_json::json!({
+                "bundle_id": bundle_id,
+                "settings": { "label": label, "position": position, "latest": latest },
+            }),
+        );
+    }
+}
+
 /// `POST /api/v1/docs/bundles/{bundle_id}/activate` — serve a checked bundle on the channel of its version, creating
 /// the channel on first use; the bundle it served is kept as last-good, and the edge cache is purged (design section
 /// 5, step 4). The live channel is then probed (step 5): its root, up to 20 pages and one search; when the probe
 /// fails the channel is switched back to the bundle it served before and the answer is a conflict.
-#[utoipa::path(post, path = "/api/v1/docs/bundles/{bundle_id}/activate", tag = "docs",
+#[utoipa::path(post, path = "/api/v1/docs/bundles/{bundle_id}/activate", operation_id = "docs_bundle_activate", tag = "docs",
     params(("bundle_id" = String, Path, description = "The bundle id, 64 hex digits")),
     request_body(content = ActivateBody, description = "Optional channel settings"),
     security(("session_cookie" = []), ("api_key" = [])),
@@ -320,6 +348,7 @@ pub async fn activate(
         let activated = done.activation == vyasa_db::repo::Activation::Activated;
         let target = format!("docs:{}/{}", done.product, done.slug);
         let mut probed_pages = 0;
+        audit_settings(&state, &principal, &target, &bundle_id, done.activation);
         if activated {
             crate::audit::record(
                 &state,
@@ -400,7 +429,7 @@ pub struct RollbackReport {
 
 /// `POST /api/v1/docs/channels/{product}/{slug}/rollback` — switch a channel back to its previous bundle and purge
 /// the edge cache (design section 5, step 6).
-#[utoipa::path(post, path = "/api/v1/docs/channels/{product}/{slug}/rollback", tag = "docs",
+#[utoipa::path(post, path = "/api/v1/docs/channels/{product}/{slug}/rollback", operation_id = "docs_channel_rollback", tag = "docs",
     params(("product" = String, Path, description = "The product"),
            ("slug" = String, Path, description = "The channel slug")),
     security(("session_cookie" = []), ("api_key" = [])),
