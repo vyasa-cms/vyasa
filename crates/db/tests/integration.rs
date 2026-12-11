@@ -1175,3 +1175,236 @@ async fn webhook_fanout_matches_subscribed_events() {
         .expect("no subscribers")
         .is_empty());
 }
+
+#[tokio::test]
+async fn audience_counters_cap_keys_purge_and_report() {
+    use vyasa_db::repo::audience::{dim, MAX_KEYS_PER_DIM, OTHER_KEY};
+    use vyasa_db::repo::AudienceRepo;
+
+    let db = TestDb::new().await;
+    let repo = AudienceRepo::new(db.pool().clone());
+    let today = chrono::Utc::now().date_naive();
+
+    // count: the same key adds up; a new key past the cap lands in (other), an existing one keeps counting.
+    repo.count(dim::SEARCH, "rust", "", 1).await.expect("one");
+    repo.count(dim::SEARCH, "rust", "", 2).await.expect("two");
+    for i in 0..MAX_KEYS_PER_DIM {
+        repo.count_on(today, dim::NOT_FOUND, &format!("/p{i}"), "", 1)
+            .await
+            .expect("fill");
+    }
+    repo.count(dim::NOT_FOUND, "/one-too-many", "x.example", 4)
+        .await
+        .expect("over");
+    repo.count(dim::NOT_FOUND, "/p0", "", 1)
+        .await
+        .expect("existing");
+    let top = repo.top_of(dim::SEARCH, 7, 10).await.expect("top");
+    assert_eq!(top, [("rust".to_owned(), String::new(), 3)]);
+    let nf = repo.top_of(dim::NOT_FOUND, 7, 1000).await.expect("nf");
+    assert_eq!(i64::try_from(nf.len()).expect("len"), MAX_KEYS_PER_DIM + 1);
+    assert!(nf
+        .iter()
+        .any(|(k, e, n)| k == OTHER_KEY && e.is_empty() && *n == 4));
+    assert!(nf.iter().any(|(k, _, n)| k == "/p0" && *n == 2));
+
+    // first_visit_on: new once per day; purge drops earlier days' hashes and old counters.
+    let yesterday = today.pred_opt().expect("day");
+    assert!(repo.first_visit_on(yesterday, b"h1").await.expect("y"));
+    assert!(repo.first_visit_on(today, b"h1").await.expect("t"));
+    assert!(!repo.first_visit_on(today, b"h1").await.expect("again"));
+    repo.purge(today, 400).await.expect("purge");
+    assert!(repo.first_visit_on(yesterday, b"h1").await.expect("gone"));
+    assert!(!repo.first_visit_on(today, b"h1").await.expect("kept"));
+    let old = today - chrono::Duration::days(500);
+    repo.count_on(old, dim::SEARCH, "ancient", "", 1)
+        .await
+        .expect("old");
+    repo.record_view_on(old, "/ancient", "old.example")
+        .await
+        .expect("old view");
+    let old_views = || async {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM page_views WHERE day = $1")
+            .bind(old)
+            .fetch_one(db.pool())
+            .await
+            .expect("old views")
+    };
+    assert_eq!(old_views().await, 1);
+    repo.purge(today, 400).await.expect("purge counts");
+    let all = repo.top_of(dim::SEARCH, 1000, 10).await.expect("all");
+    assert!(all.iter().all(|(k, _, _)| k != "ancient"));
+    assert_eq!(old_views().await, 0, "views past keep_days are deleted too");
+
+    // Reports: daily traffic and path trends read what was recorded.
+    repo.record_view("/a", "").await.expect("v");
+    repo.count(dim::VISITOR, "", "", 1).await.expect("visitor");
+    repo.count(dim::BOT, "", "", 1).await.expect("bot");
+    let days = repo.daily_traffic(7).await.expect("traffic");
+    let last = days.last().expect("today");
+    assert_eq!((last.views, last.visitors, last.bots), (1, 1, 1));
+    let trends = repo.path_trends(7, 5).await.expect("trends");
+    assert_eq!(trends, [("/a".to_owned(), 1, 0)]);
+}
+
+#[tokio::test]
+async fn page_views_cap_referrers_and_rows_per_day() {
+    use vyasa_db::repo::audience::{MAX_KEYS_PER_DIM, MAX_VIEW_ROWS_PER_DAY, OTHER_KEY};
+    use vyasa_db::repo::AudienceRepo;
+
+    let db = TestDb::new().await;
+    let repo = AudienceRepo::new(db.pool().clone());
+    let day = chrono::NaiveDate::from_ymd_opt(2026, 12, 1).expect("day");
+    let rows = |sql: &'static str| {
+        let pool = db.pool().clone();
+        async move {
+            sqlx::query_as::<_, (String, String, i64)>(sql)
+                .bind(day)
+                .fetch_all(&pool)
+                .await
+                .expect("rows")
+        }
+    };
+
+    // Referring hosts: the first MAX_KEYS_PER_DIM are kept, a new one past them is (other); a known host and a
+    // direct view still count as themselves.
+    for i in 0..MAX_KEYS_PER_DIM {
+        repo.record_view_on(day, "/a", &format!("r{i}.example"))
+            .await
+            .expect("fill");
+    }
+    repo.record_view_on(day, "/a", "one-too-many.example")
+        .await
+        .expect("over");
+    repo.record_view_on(day, "/b", "r0.example")
+        .await
+        .expect("known host, new path");
+    repo.record_view_on(day, "/b", "").await.expect("direct");
+    let got = rows(
+        "SELECT path, referrer, views FROM page_views
+         WHERE day = $1 AND (referrer IN ('(other)', 'r0.example', '') OR referrer LIKE 'one-too-many%')
+         ORDER BY path COLLATE \"C\", referrer COLLATE \"C\"",
+    )
+    .await;
+    assert_eq!(
+        got,
+        [
+            ("/a".to_owned(), OTHER_KEY.to_owned(), 1),
+            ("/a".to_owned(), "r0.example".to_owned(), 1),
+            ("/b".to_owned(), String::new(), 1),
+            ("/b".to_owned(), "r0.example".to_owned(), 1),
+        ]
+    );
+
+    // Rows: past MAX_VIEW_ROWS_PER_DAY a new (path, referrer) pair is (other), (other); a known pair keeps counting.
+    sqlx::query(
+        "INSERT INTO page_views (day, path, referrer, views)
+         SELECT $1, '/fill/' || g, '', 1 FROM generate_series(1, $2::BIGINT) g",
+    )
+    .bind(day)
+    .bind(MAX_VIEW_ROWS_PER_DAY)
+    .execute(db.pool())
+    .await
+    .expect("fill rows");
+    repo.record_view_on(day, "/new-page", "")
+        .await
+        .expect("over rows");
+    repo.record_view_on(day, "/b", "")
+        .await
+        .expect("known pair");
+    let got = rows(
+        "SELECT path, referrer, views FROM page_views
+         WHERE day = $1 AND path IN ('(other)', '/new-page', '/b') AND referrer IN ('(other)', '')
+         ORDER BY path COLLATE \"C\", referrer COLLATE \"C\"",
+    )
+    .await;
+    assert_eq!(
+        got,
+        [
+            (OTHER_KEY.to_owned(), OTHER_KEY.to_owned(), 1),
+            ("/b".to_owned(), String::new(), 2),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_page_view_moves_every_counter_on_its_own_day() {
+    use vyasa_db::repo::audience::{dim, PageView};
+    use vyasa_db::repo::AudienceRepo;
+
+    use chrono::Timelike;
+    use std::str::FromStr;
+
+    let db = TestDb::new().await;
+    // A session time zone whose date is not the UTC date right now (UTC+14 in the UTC afternoon, UTC-12 in the
+    // morning) must not move any write or report off the UTC day.
+    let day = chrono::Utc::now().date_naive();
+    let set_zone = if chrono::Utc::now().hour() >= 12 {
+        "SET TIME ZONE 'Pacific/Kiritimati'"
+    } else {
+        "SET TIME ZONE 'Etc/GMT+12'"
+    };
+    // sqlx sends TimeZone=UTC at startup, which wins over a `-c TimeZone` option, so the zone is set after connecting.
+    let opts = sqlx::postgres::PgConnectOptions::from_str(db.url()).expect("url");
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(2)
+        .after_connect(move |conn, _meta| {
+            Box::pin(async move {
+                sqlx::query(set_zone).execute(conn).await?;
+                Ok(())
+            })
+        })
+        .connect_with(opts)
+        .await
+        .expect("zoned pool");
+    let local: chrono::NaiveDate = sqlx::query_scalar("SELECT CURRENT_DATE")
+        .fetch_one(&pool)
+        .await
+        .expect("local date");
+    assert_ne!(
+        local, day,
+        "the session's date must differ from UTC for this test to mean anything"
+    );
+    let repo = AudienceRepo::new(pool);
+    let tags = [(dim::UTM_SOURCE, "newsletter".to_owned())];
+    let view = PageView {
+        path: "/post/a",
+        referrer: "news.example",
+        device: "mobile",
+        browser: "Firefox",
+        tags: &tags,
+        entry: true,
+        search: None,
+        hash: b"visitor-1",
+    };
+    repo.record_page_view(day, &view).await.expect("first");
+    repo.record_page_view(day, &view).await.expect("second");
+
+    let counts: Vec<(chrono::NaiveDate, String, String, i64)> =
+        sqlx::query_as("SELECT day, dim, key, n FROM audience_counts ORDER BY dim, key")
+            .fetch_all(db.pool())
+            .await
+            .expect("counts");
+    assert_eq!(
+        counts,
+        [
+            (day, dim::BROWSER.to_owned(), "Firefox".to_owned(), 2),
+            (day, dim::DEVICE.to_owned(), "mobile".to_owned(), 2),
+            (day, dim::ENTRY.to_owned(), "/post/a".to_owned(), 2),
+            (day, dim::UTM_SOURCE.to_owned(), "newsletter".to_owned(), 2),
+            (day, dim::VISITOR.to_owned(), String::new(), 1),
+        ]
+    );
+    let views: Vec<(chrono::NaiveDate, String, String, i64)> =
+        sqlx::query_as("SELECT day, path, referrer, views FROM page_views")
+            .fetch_all(db.pool())
+            .await
+            .expect("views");
+    assert_eq!(
+        views,
+        [(day, "/post/a".to_owned(), "news.example".to_owned(), 2)]
+    );
+    let traffic = repo.daily_traffic(7).await.expect("traffic");
+    let last = traffic.last().expect("today");
+    assert_eq!((last.day, last.views, last.visitors), (day, 2, 1));
+}
