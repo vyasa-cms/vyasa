@@ -44,7 +44,7 @@ pub fn record(
 mod tests {
     /// The action vocabulary, kept in one place so a reader of the log can
     /// know what they might encounter.
-    const ACTIONS: [&str; 14] = [
+    const ACTIONS: [&str; 19] = [
         "user.create",
         "user.register",
         "user.confirm",
@@ -59,6 +59,11 @@ mod tests {
         "plugin.disable",
         "plugin.delete",
         "options.write",
+        "docs.import",
+        "docs.preview_token",
+        "docs.check",
+        "docs.activate",
+        "docs.rollback",
     ];
 
     #[test]

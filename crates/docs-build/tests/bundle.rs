@@ -50,7 +50,7 @@ fn fixture(name: &str) -> (PathBuf, tool::Options) {
             "docs/guides/install.md",
             "---\ntitle: Install\nredirect_from: [setup, /docs/engine/1-2/old/install]\n---\n\n<Tabs>\n<Tab title=\"pip\">\n\n```bash\npip install x\n```\n\n</Tab>\n</Tabs>\n\n```tree\na/\n```\n",
         ),
-        ("docs/guides/secret.md", "---\ntitle: Secret\nhide: true\n---\n\nHidden.\n"),
+        ("docs/guides/secret.md", "---\ntitle: Secret\nhide: true\n---\n\n## Why \"hidden\"\n\nHidden.\n"),
         ("docs/guides/img/shot.PNG", "png bytes"),
     ] {
         let file = repo.join(path);
@@ -194,6 +194,12 @@ fn a_small_tree_gives_the_expected_bundle() {
         assert!(dir.join(format!("pages/{path}.html")).is_file(), "{path}");
     }
     assert_eq!(read(dir.join("pages/guides/secret.json"))["noindex"], true);
+    // Heading anchors keep the renderer's `vy-h-N` ids (the docs HTML policy), so the page's toc links resolve.
+    let secret = read(dir.join("pages/guides/secret.json"));
+    let anchor = secret["toc"][0]["anchor"].as_str().unwrap().to_owned();
+    assert!(anchor.starts_with("#vy-h-"), "{anchor}");
+    let html = std::fs::read_to_string(dir.join("pages/guides/secret.html")).unwrap();
+    assert!(html.contains(&format!("id=\"{}\"", &anchor[1..])), "{html}");
 
     // Meta around the body, and the page's own source at the commit.
     assert_eq!(install["source"], "docs/guides/install.md");
@@ -246,7 +252,8 @@ fn format_2_files(out: &Path, dir: &Path) {
     let html = std::fs::read_to_string(dir.join("nav/guides.html")).unwrap();
     assert!(
         html.contains(
-            "<a href=\"/docs/engine/1-2/guides/install\" data-p=\"guides/install\">Install</a>"
+            // `data-p` stays the last attribute after the HTML policy: a site marks the current page by it.
+            "<a href=\"/docs/engine/1-2/guides/install\" rel=\"noopener noreferrer\" data-p=\"guides/install\">Install</a>"
         ),
         "{html}"
     );

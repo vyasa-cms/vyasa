@@ -39,7 +39,8 @@ pub use content_types::{
     ContentTypeRow, ContentTypeUpdate, ContentTypesRepo, NewContentType, TypeDeletion,
 };
 pub use docs_bundles::{
-    Activation, ChannelSettings, DocsBundleRow, DocsBundlesRepo, DocsChannelRow, NewDocsBundle,
+    Activation, ActivationGate, ChannelSettings, DocsBundleRow, DocsBundlesRepo, DocsChannelRow,
+    ImportLock, NewDocsBundle,
 };
 pub use managed::{ManagedInfoRow, ManagedRepo, ManagedRow};
 pub use media::{MediaFilter, MediaRepo, MediaStats, NewMedia};

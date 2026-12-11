@@ -133,7 +133,7 @@ pub trait DynamicBlock: Send + Sync {
     /// Resolves this block against render context and settings.
     ///
     /// The default returns [`BlockPayload::Empty`]; real resolvers live in
-    /// [`resolvers`] and are wired through `builtin_registry`.
+    /// `resolvers` and are wired through `builtin_registry`.
     fn resolve<'a>(
         &'a self,
         ctx: &'a ResolveContext<'a>,

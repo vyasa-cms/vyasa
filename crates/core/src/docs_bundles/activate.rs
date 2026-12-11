@@ -1,12 +1,20 @@
-//! `vyasa docs activate`: point a channel at a bundle (docs bundles stage 2a).
+//! Point a channel at a bundle: `vyasa docs activate` (docs bundles stage 2a) and the API's activate route
+//! (stage 2b).
 //!
-//! Stage 2a has no import or verify job yet. With an archive ([`activate_archive`]) the bundle is unpacked with every
-//! check of [`unpack`], stored at [`storage_path`] (where every other node's warm-up fetches it) and activated.
-//! Without one ([`activate_unpacked`]) the folder already in this node's cache is checked file by file as an unpack
-//! would ([`verify_unpacked`]: regular files only, the manifest's file set, sizes and sha256) and the archive must
-//! already be in storage and pass every check of an unpack for this id ([`check_archive`]), so no other node is
-//! left refusing the version this one serves. Either way the bundle is recorded
-//! (state `verified`), its channel created when it does not exist, and activated, in one transaction
+//! The CLI activates with [`ActivationGate::Force`]. With an archive ([`activate_archive`]) the bundle is unpacked
+//! with every check of [`unpack`], stored at [`storage_path`] (where every other node's warm-up fetches it) and
+//! activated. Without one ([`activate_unpacked`]) the folder already in this node's cache is checked file by file as
+//! an unpack would ([`verify_unpacked`]: regular files only, the manifest's file set, sizes and sha256) and the
+//! archive must already be in storage and pass every check of an unpack for this id ([`check_archive`]), so no
+//! other node is left refusing the version this one serves. Either way its HTML is checked against the site's
+//! sanitizer ([`super::verify::check_html`], as verify does), so a bundle that never passed it is not served
+//! (design section 5, step 2); an `uploaded` bundle is moved to `verified`, and the bundle is recorded (state
+//! `verified`) when the site does not hold it yet.
+//!
+//! The API activates with [`ActivationGate::Checked`]: the bundle must already be recorded and have passed the
+//! check (`checked`, or `active` for a roll-forward); its archive was stored by the import and checked by verify.
+//!
+//! Either way the channel is created when it does not exist, and the bundle is activated, in one transaction
 //! ([`DocsBundlesRepo::record_and_activate`]). The channel slug must be the bundle's `version_slug`: the pages link
 //! to `/docs/<product>/<version_slug>/…`, so another slug would break every internal link.
 
@@ -14,12 +22,15 @@ use std::path::Path;
 use std::sync::Arc;
 
 use vyasa_common::AppError;
-use vyasa_db::repo::{Activation, ChannelSettings, DocsBundlesRepo, NewDocsBundle};
+use vyasa_db::repo::{Activation, ActivationGate, ChannelSettings, DocsBundlesRepo, NewDocsBundle};
 
 use super::cache::{Cache, Index};
 use super::unpack::{check_archive, make_durable, unpack, verify_unpacked, MAX_BYTES};
 use super::warm::storage_path;
 use crate::media::storage::StorageBackend;
+
+/// The site's docs sanitizer (`vyasa_themes::sanitize_docs_html`), run under [`ActivationGate::Force`] only.
+pub type Sanitize = dyn Fn(&str) -> String + Send + Sync;
 
 /// What to activate.
 #[derive(Debug, Clone)]
@@ -84,6 +95,7 @@ pub async fn activate_archive(
     storage: &dyn StorageBackend,
     archive: &Path,
     req: &ActivateRequest<'_>,
+    sanitize: &Sanitize,
 ) -> Result<Activation, AppError> {
     let read_error = |e: std::io::Error| {
         AppError::validation(format!("docs bundle archive {}: {e}", archive.display()))
@@ -119,10 +131,28 @@ pub async fn activate_archive(
     if !stored {
         storage.put(&path, &bytes).await?;
     }
-    activate(repo, cache, storage, req, Stored::Checked).await
+    activate(
+        repo,
+        cache,
+        storage,
+        req,
+        Gate::Force(Stored::Checked, sanitize),
+    )
+    .await
+}
+
+/// How [`activate`] admits the bundle.
+#[derive(Clone, Copy)]
+enum Gate<'a> {
+    /// [`ActivationGate::Force`] (the CLI): the archive in storage as [`Stored`] says, the HTML against the
+    /// sanitizer.
+    Force(Stored, &'a Sanitize),
+    /// [`ActivationGate::Checked`] (the API): recorded, and passed the check.
+    Checked,
 }
 
 /// What [`activate`] knows of the archive in storage.
+#[derive(Clone, Copy)]
 enum Stored {
     /// Stored (or found equal) by [`activate_archive`] from the bytes it unpacked.
     Checked,
@@ -130,21 +160,34 @@ enum Stored {
     Unknown,
 }
 
-/// Checks the bundle unpacked in `cache` ([`check_unpacked`]) and that the archive in `storage` passes every check
-/// of an unpack for this id ([`check_archive`], nothing written), then records it, creates or updates the channel,
-/// and activates the bundle on it in one transaction.
+/// Checks the bundle unpacked in `cache` ([`check_unpacked`]), then creates or updates the channel and activates the
+/// bundle on it under `gate`, in one transaction.
+///
+/// Under [`ActivationGate::Force`] (the CLI) the archive in `storage` must pass every check of an unpack for this id
+/// ([`check_archive`], nothing written) and every page must be a fixed point of `sanitize`; the bundle is then
+/// recorded as `verified`, or moved there from `uploaded`. Under [`ActivationGate::Checked`] (the API) it must be
+/// recorded and `checked` or `active`; `sanitize` is not run (it passed in verify, before the check).
 ///
 /// # Errors
-/// The errors of [`check_unpacked`]; not found when the archive is not in storage, another storage error as it is,
-/// a refusal when the stored archive is not this bundle's (another bundle's, or truncated); the errors of
-/// [`DocsBundlesRepo::record_and_activate`] (a frozen channel is a conflict). Nothing is written on an error.
+/// The errors of [`check_unpacked`]; under [`ActivationGate::Force`] not found when the archive is not in storage,
+/// another storage error as it is, a refusal when the stored archive is not this bundle's (another bundle's, or
+/// truncated), a validation error when a page is not a fixed point of `sanitize`; under
+/// [`ActivationGate::Checked`] a validation error for a bundle the site does not hold or that did not pass the
+/// check; the errors of [`DocsBundlesRepo::record_and_activate`] (a frozen channel is a conflict). Nothing is
+/// written to the channels on an error.
 pub async fn activate_unpacked(
     repo: &DocsBundlesRepo,
     cache: &Arc<Cache>,
     storage: &dyn StorageBackend,
     req: &ActivateRequest<'_>,
+    gate: ActivationGate,
+    sanitize: &Sanitize,
 ) -> Result<Activation, AppError> {
-    activate(repo, cache, storage, req, Stored::Unknown).await
+    let gate = match gate {
+        ActivationGate::Force => Gate::Force(Stored::Unknown, sanitize),
+        ActivationGate::Checked => Gate::Checked,
+    };
+    activate(repo, cache, storage, req, gate).await
 }
 
 async fn activate(
@@ -152,7 +195,7 @@ async fn activate(
     cache: &Arc<Cache>,
     storage: &dyn StorageBackend,
     req: &ActivateRequest<'_>,
-    stored: Stored,
+    gate: Gate<'_>,
 ) -> Result<Activation, AppError> {
     let index = {
         let cache = Arc::clone(cache);
@@ -163,7 +206,18 @@ async fn activate(
     };
     // Every other node (and this one after a restart on an empty disk) unpacks the bundle from storage: what is
     // there must unpack as this bundle, or those nodes refuse the version this one serves.
-    if let Stored::Unknown = stored {
+    if let Gate::Checked = gate {
+        // Refuse before the channel is created or relabelled.
+        let state = repo.bundle(req.bundle_id).await?.map(|b| b.state);
+        if !matches!(state.as_deref(), Some("checked" | "active")) {
+            return Err(AppError::validation(format!(
+                "bundle {} is {}; it must pass the check before it is served",
+                req.bundle_id,
+                state.as_deref().unwrap_or("not recorded")
+            )));
+        }
+    }
+    if let Gate::Force(Stored::Unknown, _) = gate {
         let path = storage_path(req.bundle_id);
         let bytes = match storage.get(&path).await {
             Ok(b) => b,
@@ -185,6 +239,13 @@ async fn activate(
                      <file.tar.zst> to store it again"
                 ))
             })?;
+    }
+    if let Gate::Force(_, sanitize) = gate {
+        // Whatever put the files in the cache (warm, an operator, a verify that stopped between the unpack and its
+        // HTML check), nothing is served that the sanitizer would change.
+        super::verify::check_html(&cache.dir().join(req.bundle_id), sanitize)?;
+        // An import whose verify did not finish left it `uploaded`; its HTML has now passed, so the repo moves it to
+        // `verified` in the switch's own transaction (a refused switch leaves it `uploaded`).
     }
     let m = &index.manifest;
     let count = |n: u64, what: &str| {
@@ -212,6 +273,10 @@ async fn activate(
             new_label,
             position: req.position,
             latest: req.latest,
+        },
+        match gate {
+            Gate::Force(..) => ActivationGate::Force,
+            Gate::Checked => ActivationGate::Checked,
         },
     )
     .await

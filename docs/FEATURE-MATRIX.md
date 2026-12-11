@@ -37,7 +37,7 @@ phase doc, not that the feature is unfinished in a vague way.
 
 | Feature | Status | Notes |
 |---|---|---|
-| Users / RBAC | done | 5 built-in roles + custom roles, 12 capabilities |
+| Users / RBAC | done | 5 built-in roles + custom roles, 13 capabilities |
 | Sessions | done | Argon2, HTTP-only cookie |
 | Registration | done | Public self-registration, off by default; accounts start unconfirmed and cannot sign in until the mailbox confirms; generated usernames; default role capped at author-level power (never administrator or editor); a stored password survives confirmation only when the link holder types it; unconfirmed accounts purged after 7 days |
 | API keys | done | Create / list / revoke; a key cannot exceed its creator's capabilities |

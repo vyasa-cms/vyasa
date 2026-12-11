@@ -21,6 +21,19 @@ pub struct Page {
     pub meta: serde_json::Value,
 }
 
+impl Page {
+    /// A page from the bytes of its two files (`pages/<path>.html` and `pages/<path>.json`).
+    ///
+    /// # Errors
+    /// What is wrong with the content, as text: a body that is not UTF-8 or metadata that is not JSON.
+    pub fn from_bytes(html: Vec<u8>, meta: &[u8]) -> Result<Self, String> {
+        let html = String::from_utf8(html).map_err(|e| format!("the body is not UTF-8: {e}"))?;
+        let meta =
+            serde_json::from_slice(meta).map_err(|e| format!("the metadata is not JSON: {e}"))?;
+        Ok(Self { html, meta })
+    }
+}
+
 /// What a path below a version root is.
 #[derive(Debug, Clone)]
 pub enum Lookup {
@@ -71,6 +84,17 @@ impl Index {
     #[must_use]
     pub fn has_asset(&self, name: &str) -> bool {
         self.assets.contains(name)
+    }
+
+    /// The page paths of the bundle, in no order.
+    pub fn pages(&self) -> impl Iterator<Item = &str> {
+        self.pages.iter().map(String::as_str)
+    }
+
+    /// The page an old path of this version redirects to.
+    #[must_use]
+    pub fn redirect(&self, path: &str) -> Option<&str> {
+        self.redirects.get(path).map(String::as_str)
     }
 
     /// The version's top-level sections, in sidebar order.
@@ -133,6 +157,20 @@ impl Cache {
                 .insert(bundle_id.to_owned());
         }
         here
+    }
+
+    /// Forgets that `bundle_id` was found unpacked (and its index) when its folder is gone from disk, so the next
+    /// [`Self::is_unpacked`] looks again. For the rare paths that must not trust the memo: a switch to a bundle,
+    /// where a folder removed by hand would otherwise be served as missing pages.
+    pub fn recheck(&self, bundle_id: &str) {
+        if self.dir.join(bundle_id).join("manifest.json").is_file() {
+            return;
+        }
+        self.unpacked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(bundle_id);
+        self.lock().remove(bundle_id);
     }
 
     /// The index of an unpacked bundle, read on first use.
@@ -280,13 +318,14 @@ impl Cache {
             return Ok(Lookup::Missing);
         };
         let pages = self.dir.join(bundle_id).join("pages");
-        let html = pages.join(format!("{stem}.html"));
-        let meta = pages.join(format!("{stem}.json"));
-        let html = std::fs::read_to_string(&html).map_err(|e| io(&html, &e))?;
-        let bytes = std::fs::read(&meta).map_err(|e| io(&meta, &e))?;
-        let meta = serde_json::from_slice(&bytes)
-            .map_err(|e| AppError::internal_msg(format!("docs cache: {}: {e}", meta.display())))?;
-        Ok(Lookup::Page(Box::new(Page { html, meta })))
+        let html_file = pages.join(format!("{stem}.html"));
+        let meta_file = pages.join(format!("{stem}.json"));
+        let html = std::fs::read(&html_file).map_err(|e| io(&html_file, &e))?;
+        let meta = std::fs::read(&meta_file).map_err(|e| io(&meta_file, &e))?;
+        let page = Page::from_bytes(html, &meta).map_err(|e| {
+            AppError::internal_msg(format!("docs cache: {}: {e}", pages.join(stem).display()))
+        })?;
+        Ok(Lookup::Page(Box::new(page)))
     }
 }
 
