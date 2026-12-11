@@ -73,8 +73,12 @@ if ws.get("members") and not members:
 status = 0
 for lock in ["Cargo.lock", *nested]:
     path = os.path.join(root, lock)
-    if not os.path.isfile(path):
+    try:
+        os.stat(path)
+    except FileNotFoundError:
         continue
+    except OSError as e:
+        sys.exit(f"cannot read {path}: {e}")
     stale = [
         f"  {p['name']} {p.get('version')}"
         for p in load(path).get("package", [])

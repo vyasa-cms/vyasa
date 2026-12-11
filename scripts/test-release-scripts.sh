@@ -137,6 +137,13 @@ if [ "$(id -u)" != 0 ]; then
 fi
 rm -r "$B/crates/core"
 if CARGO_TOML="$B/Cargo.toml" NESTED_LOCKS= "$ROOT/scripts/check-release-version.sh" 0.1.0-rc.1 >/dev/null 2>&1; then fail "a workspace with no member accepted"; fi
+# A nested lockfile behind a directory that cannot be searched fails the
+# check instead of being taken as absent.
+if [ "$(id -u)" != 0 ]; then
+    chmod 000 "$T/nested"
+    if CARGO_TOML="$T/Cargo.toml" NESTED_LOCKS=nested/Cargo.lock "$ROOT/scripts/check-release-version.sh" 0.1.0-rc.1 >/dev/null 2>&1; then chmod 755 "$T/nested"; fail "unreadable nested lockfile accepted"; fi
+    chmod 755 "$T/nested"
+fi
 echo "check-release-version: ok"
 
 # --- check-importer.sh ----------------------------------------------------
