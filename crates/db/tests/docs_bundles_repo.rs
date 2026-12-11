@@ -37,12 +37,12 @@ async fn activation_keeps_last_good_and_rollback_swaps_back() {
         .unwrap();
 
     let v0 = repo.channels_version().await.unwrap();
-    assert_eq!(
+    assert!(matches!(
         repo.activate("engine", "0-3", &a, ActivationGate::Checked)
             .await
             .unwrap(),
-        Activation::Activated
-    );
+        Activation::Activated { .. }
+    ));
     let v1 = repo.channels_version().await.unwrap();
     assert!(v1 > v0, "activation bumps the counter");
     assert_eq!(
@@ -259,19 +259,19 @@ async fn the_checked_gate_serves_only_checked_or_once_active_bundles() {
             "{not_checked} must not be served unchecked"
         );
     }
-    assert_eq!(
+    assert!(matches!(
         repo.activate("engine", "0-3", &checked, ActivationGate::Checked)
             .await
             .unwrap(),
-        Activation::Activated
-    );
+        Activation::Activated { .. }
+    ));
     // The force path serves a verified bundle, never a refused one.
-    assert_eq!(
+    assert!(matches!(
         repo.activate("engine", "0-3", &verified, ActivationGate::Force)
             .await
             .unwrap(),
-        Activation::Activated
-    );
+        Activation::Activated { .. }
+    ));
     assert!(matches!(
         repo.activate("engine", "0-3", &refused, ActivationGate::Force)
             .await,
@@ -279,11 +279,11 @@ async fn the_checked_gate_serves_only_checked_or_once_active_bundles() {
     ));
     // After a rollback the once-active bundle may be served again.
     assert!(repo.rollback("engine", "0-3").await.unwrap().is_some());
-    assert_eq!(
+    assert!(matches!(
         repo.activate("engine", "0-3", &verified, ActivationGate::Checked)
             .await
             .unwrap(),
-        Activation::Activated
-    );
+        Activation::Activated { .. }
+    ));
     db.pool().close().await;
 }

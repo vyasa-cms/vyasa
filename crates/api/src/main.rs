@@ -882,7 +882,7 @@ async fn cmd_docs_activate(
         }
     };
     match done {
-        Ok(vyasa_db::repo::Activation::Activated) => {
+        Ok(vyasa_db::repo::Activation::Activated { .. }) => {
             // As the API's activation does: an edge copy would outlive the switch.
             cdn::from_config(config).purge_all().await;
             println!("vyasa docs activate: {product}/{slug} serves {bundle_id}");

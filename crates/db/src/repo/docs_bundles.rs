@@ -78,7 +78,12 @@ pub struct DocsChannelRow {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Activation {
     /// The channel now serves the bundle.
-    Activated,
+    Activated {
+        /// The channels' counter (`docs_channels_version`) as this switch
+        /// committed it: the post-activation probe judges and switches back
+        /// only while the counter is still this value.
+        version: i64,
+    },
     /// The channel already served it; nothing changed.
     Unchanged,
     /// The channel already served it; these of its settings changed.
@@ -715,5 +720,11 @@ async fn activate_in(
         .execute(&mut *conn)
         .await
         .map_err(activation_error)?;
-    Ok(Activation::Activated)
+    // The channel write above bumped the counter and holds its row lock until the commit, so this is the value the
+    // switch commits.
+    let version: i64 = sqlx::query_scalar("SELECT version FROM docs_channels_version")
+        .fetch_one(&mut *conn)
+        .await
+        .map_err(activation_error)?;
+    Ok(Activation::Activated { version })
 }

@@ -350,7 +350,10 @@ pub async fn activate(
             &settings,
         )
         .await?;
-        let activated = done.activation == vyasa_db::repo::Activation::Activated;
+        let activated = matches!(
+            done.activation,
+            vyasa_db::repo::Activation::Activated { .. }
+        );
         let target = format!("docs:{}/{}", done.product, done.slug);
         let mut probed_pages = 0;
         audit_settings(&state, &principal, &target, &bundle_id, done.activation);

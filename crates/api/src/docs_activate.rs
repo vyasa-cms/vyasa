@@ -99,7 +99,7 @@ pub async fn activate(
         e => e,
     })?;
     match activation {
-        Activation::Activated => {
+        Activation::Activated { .. } => {
             tracing::info!(bundle_id = %bundle_id, channel = %format!("{}/{}", manifest.product, manifest.version_slug), "docs channel activated");
             cdn.purge_all().await;
         }
@@ -126,8 +126,9 @@ pub enum AfterProbe {
         /// The bundle the channel serves now.
         to: String,
     },
-    /// The channels changed while it was probed (any activation or rollback moves their counter, even two that
-    /// restore the same pair), or the channel no longer served the bundle when the probe began: an answer may have
+    /// The channels changed after the activation committed, before or while it was probed (any activation or
+    /// rollback moves their counter, even two that restore the same pair), the call switched nothing, or the channel
+    /// no longer served the bundle when the probe began: an answer may have
     /// come from another bundle, so the probe is not judged and nothing is switched back.
     Superseded(Probe),
     /// The probe failed and the channel could not be switched back (`reason`): it has no previous bundle, it was
@@ -158,8 +159,13 @@ where
 {
     let (product, slug) = (done.product.as_str(), done.slug.as_str());
     let channel = format!("{product}/{slug}");
-    // The activation being probed: the channels' counter (bumped by every write to any channel, so two switches that
-    // restore the same pair still move it) and the channel's (active, previous) pair.
+    // The channels' counter as the activation probed committed it (bumped by every write to any channel, so two
+    // switches that restore the same pair still move it). `None` when the call switched nothing.
+    let activated = match done.activation {
+        Activation::Activated { version } => Some(version),
+        Activation::Unchanged | Activation::Updated { .. } => None,
+    };
+    // The channel's counter and (active, previous) pair before and after the probe.
     let start = channel_pair(docs, product, slug).await;
     let probed = docs_probe::probe(docs, product, slug, bundle_id, get).await;
     let end = channel_pair(docs, product, slug).await;
@@ -170,10 +176,11 @@ where
             ..Probe::default()
         },
     };
-    // Judged only when no channel was written during the probe and the channel served `bundle_id` throughout: a
-    // pair that starts on another bundle means a later activation came before the first read (during the purge, say).
-    let unchanged = matches!((&start, &end),
-        (Ok(s), Ok(e)) if s == e && s.1.0.as_deref() == Some(bundle_id));
+    // Judged only when no channel was written since the activation committed (during the purge or the probe) and the
+    // channel served `bundle_id` throughout: the counter read before and after the probe must both be the
+    // activation's own, so a switch before the first read (two rollbacks that restore the pair included) counts.
+    let unchanged = matches!((&start, &end, activated),
+        (Ok(s), Ok(e), Some(v)) if s == e && s.0 == v && s.1.0.as_deref() == Some(bundle_id));
     if !unchanged {
         tracing::warn!(channel = %channel, bundle_id = %bundle_id,
             "docs channel changed during the post-activation probe; not judged");
@@ -194,8 +201,8 @@ where
             reason: format!("docs channel {channel} had no previous bundle to go back to"),
         };
     };
-    // The switch back is also conditional on the counter read at the start, checked under the lock: a switch after the
-    // end read (two rollbacks that restore the pair included) makes it a conflict.
+    // The switch back is also conditional on the activation's counter (equal to the one read at the start), checked
+    // under the lock: a switch after the end read (two rollbacks that restore the pair included) makes it a conflict.
     let back = rollback_from(
         docs,
         storage,
@@ -427,9 +434,10 @@ mod tests {
             .await
             .expect("activate");
         assert_eq!(
-            (done.product.as_str(), done.slug.as_str(), done.activation),
-            ("engine", "0-3", Activation::Activated)
+            (done.product.as_str(), done.slug.as_str()),
+            ("engine", "0-3")
         );
+        assert!(matches!(done.activation, Activation::Activated { .. }));
         let c = channel(&site).await;
         assert_eq!((c.label.as_str(), c.latest), ("0.3", true));
         assert_eq!(cdn.count(), 1, "the edge is purged on a switch");
@@ -498,7 +506,7 @@ mod tests {
         let forward = activate(&site.docs, &site.storage, &cdn, &b, &Settings::default())
             .await
             .expect("forward");
-        assert_eq!(forward.activation, Activation::Activated);
+        assert!(matches!(forward.activation, Activation::Activated { .. }));
     }
 
     #[tokio::test]
@@ -689,6 +697,46 @@ mod tests {
             1,
             "only the first probe counted"
         );
+    }
+
+    #[tokio::test]
+    async fn two_rollbacks_before_the_probe_restore_the_pair_and_it_is_not_judged() {
+        let site = site().await;
+        let cdn = Recorder::default();
+        let metrics = Metrics::new();
+        let a = checked(&site, "first").await;
+        let b = checked(&site, "second").await;
+        activate(&site.docs, &site.storage, &cdn, &a, &latest())
+            .await
+            .expect("first");
+        let second = activate(&site.docs, &site.storage, &cdn, &b, &Settings::default())
+            .await
+            .expect("second");
+        // During the purge, before the probe's first read: back to `a`, then back to `b`. The pair is `(b, a)` again,
+        // but the channel now serves `b` from the later rollback, which a failed probe must not undo.
+        for to in [&a, &b] {
+            let back = rollback(&site.docs, &site.storage, &cdn, "engine", "0-3")
+                .await
+                .expect("rollback");
+            assert_eq!(&back.active_bundle, to);
+        }
+        let after = probe_after(
+            &site.docs,
+            &site.storage,
+            &cdn,
+            &metrics,
+            &second,
+            &b,
+            answer("", StatusCode::INTERNAL_SERVER_ERROR),
+        )
+        .await;
+        assert!(matches!(after, AfterProbe::Superseded(_)), "{after:?}");
+        let c = channel(&site).await;
+        assert_eq!(
+            (c.active_bundle.as_deref(), c.previous_bundle.as_deref()),
+            (Some(b.as_str()), Some(a.as_str()))
+        );
+        assert_eq!(metrics.docs_probe_failures(), 0);
     }
 
     #[tokio::test]

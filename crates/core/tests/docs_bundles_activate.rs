@@ -100,7 +100,10 @@ async fn activate_records_creates_and_keeps_last_good() {
         }
     };
 
-    assert_eq!(activate(&a, true).await.unwrap(), Activation::Activated);
+    assert!(matches!(
+        activate(&a, true).await.unwrap(),
+        Activation::Activated { .. }
+    ));
     let row = repo.bundle(&a).await.unwrap().expect("recorded");
     assert_eq!((row.state.as_str(), row.page_count), ("active", 1));
     let (_, channels) = repo.channels_at_version().await.unwrap();
@@ -283,7 +286,7 @@ async fn an_archive_is_unpacked_stored_and_activated() {
     )
     .await
     .unwrap();
-    assert_eq!(done, Activation::Activated);
+    assert!(matches!(done, Activation::Activated { .. }));
     assert!(site.cache.is_unpacked(&id));
     // The command exits once the activation is recorded: the folder is on disk and marked before it returns.
     let cache_dir = site.cache.dir();
@@ -386,7 +389,7 @@ async fn the_checked_gate_serves_only_a_checked_bundle_and_creates_nothing_befor
         .execute(db.pool())
         .await
         .unwrap();
-    assert_eq!(
+    assert!(matches!(
         activate_unpacked(
             &repo,
             &site.cache,
@@ -397,8 +400,8 @@ async fn the_checked_gate_serves_only_a_checked_bundle_and_creates_nothing_befor
         )
         .await
         .unwrap(),
-        Activation::Activated
-    );
+        Activation::Activated { .. }
+    ));
     assert_eq!(repo.bundle(&a).await.unwrap().unwrap().state, "active");
 }
 
@@ -448,7 +451,7 @@ async fn a_forced_activation_checks_the_html_first_and_promotes_an_uploaded_bund
     .await
     .expect_err("still not a fixed point");
     assert_eq!(repo.bundle(&a).await.unwrap().unwrap().state, "uploaded");
-    assert_eq!(
+    assert!(matches!(
         activate_unpacked(
             &repo,
             &site.cache,
@@ -459,8 +462,8 @@ async fn a_forced_activation_checks_the_html_first_and_promotes_an_uploaded_bund
         )
         .await
         .unwrap(),
-        Activation::Activated
-    );
+        Activation::Activated { .. }
+    ));
     assert_eq!(repo.bundle(&a).await.unwrap().unwrap().state, "active");
 }
 
