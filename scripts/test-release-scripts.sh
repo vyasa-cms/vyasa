@@ -102,6 +102,27 @@ sed -i '/name = "vyasa-core"/{n;s/0.1.0-rc.1/0.0.9/}' "$T/Cargo.lock"
 if CARGO_TOML="$T/Cargo.toml" NESTED_LOCKS=nested/Cargo.lock "$ROOT/scripts/check-release-version.sh" 0.1.0-rc.1 >/dev/null 2>&1; then fail "stale root lockfile accepted"; fi
 sed -i '/name = "vyasa-core"/{n;s/0.1.0-rc.1/0.0.9/}' "$T/nested/Cargo.lock"
 if CARGO_TOML="$T/Cargo.toml" NESTED_LOCKS=nested/Cargo.lock "$ROOT/scripts/check-release-version.sh" 0.1.0-rc.1 >/dev/null 2>&1; then fail "both lockfiles stale accepted"; fi
+# TOML read as TOML: a comment inside the members array, an indented
+# `version.workspace` and a relative CARGO_TOML still find the stale member.
+cat > "$T/Cargo.toml" <<'TOML'
+[workspace]
+members = [
+    # Workspace crates
+    "crates/*",
+]
+exclude = ["crates/nested"]
+
+[workspace.package]
+version = "0.1.0-rc.1"
+TOML
+printf '[package]\nname = "vyasa-core"\n  version.workspace = true\n' > "$T/crates/core/Cargo.toml"
+if CARGO_TOML="$T/Cargo.toml" NESTED_LOCKS= "$ROOT/scripts/check-release-version.sh" 0.1.0-rc.1 >/dev/null 2>&1; then fail "commented members array or indented version.workspace skipped a member"; fi
+if (cd "$(dirname "$T")" && CARGO_TOML="$(basename "$T")/Cargo.toml" NESTED_LOCKS= "$ROOT/scripts/check-release-version.sh" 0.1.0-rc.1 >/dev/null 2>&1); then fail "relative CARGO_TOML skipped the members"; fi
+sed -i '/name = "vyasa-core"/{n;s/0.0.9/0.1.0-rc.1/}' "$T/Cargo.lock"
+(cd "$(dirname "$T")" && CARGO_TOML="$(basename "$T")/Cargo.toml" NESTED_LOCKS= "$ROOT/scripts/check-release-version.sh" 0.1.0-rc.1 >/dev/null) || fail "relative CARGO_TOML refused a current lockfile"
+# A member manifest that is not valid TOML fails the check instead of being skipped.
+printf '[package\n' > "$T/crates/core/Cargo.toml"
+if CARGO_TOML="$T/Cargo.toml" NESTED_LOCKS= "$ROOT/scripts/check-release-version.sh" 0.1.0-rc.1 >/dev/null 2>&1; then fail "unreadable member manifest accepted"; fi
 echo "check-release-version: ok"
 
 # --- check-importer.sh ----------------------------------------------------

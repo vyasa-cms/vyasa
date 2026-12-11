@@ -6,7 +6,10 @@
 # The root Cargo.lock and the nested workspaces' lockfiles (crates/docs-build)
 # record the workspace crates by path; `cargo --locked` fails when those
 # entries still carry the previous version, so every such entry must carry
-# <version> too.
+# <version> too. The workspace crates are the directories that [workspace]
+# members names (minus exclude) whose [package] version is inherited from the
+# workspace; membership never depends on a lockfile. Every file is read as
+# TOML (Python's tomllib), and a manifest that cannot be read fails the check.
 #
 # Usage: check-release-version.sh <version>
 #   CARGO_TOML overrides the path of the root Cargo.toml; NESTED_LOCKS (a
@@ -14,55 +17,54 @@
 set -euo pipefail
 [ $# -eq 1 ] || { echo "usage: $0 <version>" >&2; exit 2; }
 file="${CARGO_TOML:-$(cd "$(dirname "$0")/.." && pwd)/Cargo.toml}"
-crate=$(awk '/^\[workspace.package\]/{w=1; next} /^\[/{w=0} w && /^version *=/{gsub(/.*= *"|".*/, ""); print; exit}' "$file")
-if [ "$crate" != "$1" ]; then
-    echo "tag version $1 does not match the workspace version $crate in $file" >&2
-    exit 1
-fi
+file="$(cd "$(dirname "$file")" && pwd)/$(basename "$file")"
+exec python3 -I - "$1" "$file" "${NESTED_LOCKS-crates/docs-build/Cargo.lock}" <<'PY'
+import glob, os, sys, tomllib
 
-# Workspace crates that inherit the workspace version: the directories that
-# [workspace] members globs name, minus exclude, whose Cargo.toml says
-# `version.workspace = true`. Membership never depends on a lockfile, so
-# lockfiles that all kept the previous version are still caught.
-root=$(dirname "$file")
-ws_array() {
-    awk -v key="$1" '/^\[workspace\]/{w=1; next} /^\[/{w=0}
-        w && $0 ~ "^"key" *=" {a=1}
-        a {line=line $0; if ($0 ~ /\]/) {a=0; print line; exit}}' "$file" \
-        | sed -e 's/^[^[]*\[//' -e 's/\].*//' | tr ',' '\n' | tr -d ' "' | sed '/^$/d'
-}
-members=$(
-    cd "$root"
-    excluded=$(ws_array exclude)
-    for glob in $(ws_array members); do
-        for dir in $glob; do
-            [ -f "$dir/Cargo.toml" ] || continue
-            printf '%s\n' "$excluded" | grep -qxF "$dir" && continue
-            grep -qE '^version(\.workspace *= *true| *= *\{ *workspace *= *true *\})' "$dir/Cargo.toml" || continue
-            awk '/^\[package\]/{p=1; next} /^\[/{p=0} p && /^name *=/{gsub(/.*= *"|".*/, ""); print; exit}' "$dir/Cargo.toml"
-        done
-    done
-)
+want, manifest, nested = sys.argv[1], sys.argv[2], sys.argv[3].split()
+root = os.path.dirname(manifest)
 
-# Path packages (no `source` line) of a lockfile, one "name version" a line.
-path_packages() {
-    awk '/^\[\[package\]\]/{if (n != "" && !src) print n, v; n=""; v=""; src=0; next}
-         /^name = /{n=$3; gsub(/"/, "", n)}
-         /^version = /{v=$3; gsub(/"/, "", v)}
-         /^source = /{src=1}
-         END{if (n != "" && !src) print n, v}' "$1"
-}
-status=0
-for lock in Cargo.lock ${NESTED_LOCKS-crates/docs-build/Cargo.lock}; do
-    [ -f "$root/$lock" ] || continue
-    stale=$(path_packages "$root/$lock" | awk -v ver="$1" -v m="$members" '
-        BEGIN{split(m, a, "\n"); for (i in a) want[a[i]]=1}
-        ($1 in want) && $2 != ver {print "  " $1 " " $2}')
-    if [ -n "$stale" ]; then
-        echo "$lock records workspace crates at another version than $1 (run cargo update -w in its directory):" >&2
-        echo "$stale" >&2
-        status=1
-    fi
-done
-[ "$status" -eq 0 ] || exit 1
-echo "version $1 matches Cargo.toml and the lockfiles"
+def load(path):
+    try:
+        with open(path, "rb") as f:
+            return tomllib.load(f)
+    except (OSError, tomllib.TOMLDecodeError) as e:
+        sys.exit(f"cannot read {path}: {e}")
+
+top = load(manifest)
+version = top.get("workspace", {}).get("package", {}).get("version")
+if version != want:
+    sys.exit(f"tag version {want} does not match the workspace version {version} in {manifest}")
+
+ws = top.get("workspace", {})
+excluded = {os.path.normpath(os.path.join(root, p)) for p in ws.get("exclude", [])}
+members = set()
+for pattern in ws.get("members", []):
+    for d in sorted(glob.glob(os.path.join(root, pattern))):
+        d = os.path.normpath(d)
+        cargo = os.path.join(d, "Cargo.toml")
+        if d in excluded or not os.path.isfile(cargo):
+            continue
+        package = load(cargo).get("package", {})
+        if package.get("version") == {"workspace": True}:
+            members.add(package["name"])
+
+status = 0
+for lock in ["Cargo.lock", *nested]:
+    path = os.path.join(root, lock)
+    if not os.path.isfile(path):
+        continue
+    stale = [
+        f"  {p['name']} {p.get('version')}"
+        for p in load(path).get("package", [])
+        if "source" not in p and p.get("name") in members and p.get("version") != want
+    ]
+    if stale:
+        print(f"{lock} records workspace crates at another version than {want} "
+              "(run cargo update -w in its directory):", file=sys.stderr)
+        print("\n".join(stale), file=sys.stderr)
+        status = 1
+if status:
+    sys.exit(1)
+print(f"version {want} matches Cargo.toml and the lockfiles")
+PY
