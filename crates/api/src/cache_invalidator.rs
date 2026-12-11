@@ -227,10 +227,42 @@ async fn purge_edge(
         purger.purge_all().await;
         return;
     };
-    purge_entry_edge(purger, cards, event, &post, base_url, pattern, linked).await;
+    let composed_pages = if post_id_of(event).is_some() {
+        let Ok(pages) = posts.published_with_layout().await else {
+            // Cannot read which pages hold a listing block; drop everything
+            // rather than leave a listing page stale at the edge.
+            purger.purge_all().await;
+            return;
+        };
+        pages
+    } else {
+        Vec::new()
+    };
+    purge_entry_edge(
+        purger,
+        cards,
+        event,
+        &post,
+        base_url,
+        pattern,
+        linked,
+        &composed_pages,
+    )
+    .await;
 }
 
-/// [`purge_edge`] for an event about `post`, once its row is loaded.
+/// Whether a page's section tree contains a listing block (`latest-posts` or
+/// `collection`), including nested descendants inside container sections.
+fn has_listing_block(layout: Option<&serde_json::Value>) -> bool {
+    vyasa_themes::page_sections(layout)
+        .iter()
+        .flat_map(vyasa_themes::Section::walk)
+        .any(|s| matches!(s.kind.as_str(), "latest-posts" | "collection"))
+}
+
+/// [`purge_edge`] for an event about `post`, once its row and candidate
+/// composed pages are loaded.
+#[allow(clippy::too_many_arguments)]
 async fn purge_entry_edge(
     purger: &Arc<dyn Purger>,
     cards: &crate::social_card::SocialCards,
@@ -239,12 +271,12 @@ async fn purge_entry_edge(
     base_url: Option<&str>,
     pattern: &vyasa_core::options::PermalinkPattern,
     linked: &[vyasa_db::content_models::PostRow],
+    composed_pages: &[vyasa_db::content_models::PostRow],
 ) {
-    // The listings an entry appears on. Deriving the exact set would mean
-    // resolving every archive it belongs to; the front page and the feeds
-    // cover what changes in practice, and a stale archive page corrects
-    // itself at the next event.
-    // Plus the pages that link to it as a neighbour or a related entry.
+    // The listings an entry appears on: the front page, the feeds, pages
+    // linking to it as a neighbour or related entry, and any live page holding
+    // a `latest-posts` or `collection` listing block (e.g. `/blog`).
+    let include_listings = post_id_of(event).is_some();
     let mut paths: Vec<String> = [
         pattern.path_for(post),
         "/".to_owned(),
@@ -253,12 +285,20 @@ async fn purge_entry_edge(
     ]
     .into_iter()
     .chain(linked.iter().map(|row| pattern.path_for(row)))
+    .chain(
+        composed_pages
+            .iter()
+            .filter(|page| include_listings && has_listing_block(page.layout.as_ref()))
+            .map(|page| pattern.path_for(page)),
+    )
     .collect();
     // The entry's served social cards (all of its type's, for a tree: a
     // child's label is its top ancestor's title). A comment changes no card.
-    if post_id_of(event).is_some() {
+    if include_listings {
         paths.extend(cards.take_urls(post.id, post.post_type));
     }
+    let mut seen = std::collections::HashSet::with_capacity(paths.len());
+    paths.retain(|p| seen.insert(p.clone()));
     // Cloudflare's purge takes absolute URLs and answers a path with a
     // 4xx. These were sent as paths, so every targeted purge was refused —
     // silently, since a refusal is only logged — and a correction sat
@@ -373,6 +413,7 @@ mod tests {
             Some("https://site/"),
             &pattern,
             &[],
+            &[],
         )
         .await;
         assert!(!recording.all.load(std::sync::atomic::Ordering::SeqCst));
@@ -435,5 +476,253 @@ mod tests {
         // (`CacheService::apply_domain_event`: a page can list entries);
         // the tree sweep and `forget_trees` are for hierarchical types only.
         assert!(!purges_singles(false, &published(1)));
+    }
+
+    fn test_post_row(
+        id: i64,
+        post_type: vyasa_db::content_models::PostType,
+        status: vyasa_db::content_models::PostStatus,
+        slug: &str,
+        layout: Option<serde_json::Value>,
+    ) -> vyasa_db::repo::NewPost {
+        vyasa_db::repo::NewPost {
+            id,
+            post_type,
+            status,
+            slug: slug.to_owned(),
+            title: slug.to_owned(),
+            content: serde_json::json!({"schema_version": 1, "blocks": []}),
+            excerpt: None,
+            author_id: 1,
+            parent_id: None,
+            meta: serde_json::json!({}),
+            published_at: Some(chrono::Utc::now()),
+            scheduled_for: None,
+            password_hash: None,
+            layout,
+            position: 0,
+            path_prefix: None,
+        }
+    }
+
+    async fn seed_listing_fixture(db: &vyasa_testkit::TestDb) -> vyasa_core::post::PostService {
+        use vyasa_db::content_models::{PostStatus, PostType};
+
+        vyasa_db::repo::UsersRepo::new(db.pool().clone())
+            .insert(&vyasa_db::repo::NewUser {
+                id: 1,
+                email: "edge-purge@example.com",
+                username: "edgepurge",
+                display_name: "EdgePurge",
+                password_hash: Some("hash"),
+                role: vyasa_db::models::Role::Admin,
+                bio: "",
+            })
+            .await
+            .expect("seed user");
+        let repo = vyasa_db::repo::PostsRepo::new(db.pool().clone());
+        let entries = [
+            test_post_row(
+                10,
+                PostType::Post,
+                PostStatus::Published,
+                "fresh-post",
+                None,
+            ),
+            test_post_row(
+                20,
+                PostType::Page,
+                PostStatus::Published,
+                "blog",
+                Some(serde_json::json!([{"id": "list", "kind": "latest-posts"}])),
+            ),
+            test_post_row(
+                21,
+                PostType::Page,
+                PostStatus::Published,
+                "library",
+                Some(serde_json::json!([{
+                    "id": "band",
+                    "kind": "band",
+                    "children": [{
+                        "id": "grid",
+                        "kind": "collection",
+                        "settings": {"bind": {"source": "post"}}
+                    }]
+                }])),
+            ),
+            test_post_row(
+                22,
+                PostType::Page,
+                PostStatus::Published,
+                "about",
+                Some(serde_json::json!([{"id": "hero", "kind": "hero"}])),
+            ),
+            test_post_row(23, PostType::Page, PostStatus::Published, "contact", None),
+            test_post_row(
+                24,
+                PostType::Page,
+                PostStatus::Draft,
+                "draft-blog",
+                Some(serde_json::json!([{"id": "list", "kind": "latest-posts"}])),
+            ),
+        ];
+        for entry in &entries {
+            repo.insert(entry).await.expect("insert entry");
+        }
+        vyasa_core::post::PostService::new(repo)
+    }
+
+    #[tokio::test]
+    async fn a_post_event_purges_pages_with_listing_blocks_and_skips_others() {
+        let db = vyasa_testkit::TestDb::new().await;
+        let posts = seed_listing_fixture(&db).await;
+        let pattern = vyasa_core::options::PermalinkPattern(
+            vyasa_core::options::PermalinkPattern::DEFAULT.into(),
+        );
+
+        for event in [
+            published(10),
+            events::Event::Updated(events::PostUpdated { post_id: 10 }),
+            events::Event::Trashed(events::PostTrashed { post_id: 10 }),
+            events::Event::Restored(events::PostRestored { post_id: 10 }),
+        ] {
+            let recording = Arc::new(Recording::default());
+            let purger: Arc<dyn Purger> = recording.clone();
+            let cards = crate::social_card::SocialCards::new(1 << 20);
+            purge_edge(
+                &purger,
+                &posts,
+                &cards,
+                &event,
+                Some("https://site/"),
+                &pattern,
+                &[],
+            )
+            .await;
+            assert!(
+                !recording.all.load(std::sync::atomic::Ordering::SeqCst),
+                "{event:?} should use targeted purge"
+            );
+            let urls = recording.urls.lock().unwrap().clone();
+            assert!(
+                urls.contains(&"https://site/blog".to_owned()),
+                "{event:?} must purge latest-posts page: {urls:?}"
+            );
+            assert!(
+                urls.contains(&"https://site/library".to_owned()),
+                "{event:?} must purge collection page: {urls:?}"
+            );
+            assert!(
+                !urls.contains(&"https://site/about".to_owned()),
+                "{event:?} must not purge non-listing page: {urls:?}"
+            );
+            assert!(
+                !urls.contains(&"https://site/contact".to_owned()),
+                "{event:?} must not purge plain page: {urls:?}"
+            );
+            assert!(
+                !urls.contains(&"https://site/draft-blog".to_owned()),
+                "{event:?} must not purge draft listing page: {urls:?}"
+            );
+        }
+
+        let recording = Arc::new(Recording::default());
+        let purger: Arc<dyn Purger> = recording.clone();
+        let cards = crate::social_card::SocialCards::new(1 << 20);
+        purge_edge(
+            &purger,
+            &posts,
+            &cards,
+            &events::Event::CommentAdded(events::CommentAdded {
+                comment_id: 1,
+                post_id: 10,
+            }),
+            Some("https://site/"),
+            &pattern,
+            &[],
+        )
+        .await;
+        let urls = recording.urls.lock().unwrap().clone();
+        assert!(
+            !urls.contains(&"https://site/blog".to_owned())
+                && !urls.contains(&"https://site/library".to_owned()),
+            "comments must not purge listing pages: {urls:?}"
+        );
+    }
+
+    #[test]
+    fn has_listing_block_detects_direct_and_nested_listings() {
+        assert!(!has_listing_block(None));
+        assert!(!has_listing_block(Some(&serde_json::json!([]))));
+        assert!(!has_listing_block(Some(&serde_json::json!([
+            {"id": "hero", "kind": "hero"}
+        ]))));
+        assert!(has_listing_block(Some(&serde_json::json!([
+            {"id": "list", "kind": "latest-posts"}
+        ]))));
+        assert!(has_listing_block(Some(&serde_json::json!([
+            {
+                "id": "wrap",
+                "kind": "columns",
+                "children": [{"id": "col", "kind": "collection"}]
+            }
+        ]))));
+    }
+
+    #[tokio::test]
+    async fn purge_entry_edge_adds_listing_pages_once_and_ignores_others() {
+        let recording = Arc::new(Recording::default());
+        let purger: Arc<dyn Purger> = recording.clone();
+        let cards = crate::social_card::SocialCards::new(1 << 20);
+        let pattern = vyasa_core::options::PermalinkPattern(
+            vyasa_core::options::PermalinkPattern::DEFAULT.into(),
+        );
+        let mut blog = row(20);
+        blog.post_type = vyasa_db::content_models::PostType::Page;
+        blog.slug = "blog".to_owned();
+        blog.layout = Some(serde_json::json!([
+            {"id": "list", "kind": "latest-posts"},
+            {"id": "col", "kind": "collection"}
+        ]));
+        let mut collection_page = row(21);
+        collection_page.post_type = vyasa_db::content_models::PostType::Page;
+        collection_page.slug = "catalog".to_owned();
+        collection_page.layout = Some(serde_json::json!([{
+            "id": "band",
+            "kind": "band",
+            "children": [{"id": "col", "kind": "collection"}]
+        }]));
+        let mut static_page = row(22);
+        static_page.post_type = vyasa_db::content_models::PostType::Page;
+        static_page.slug = "about".to_owned();
+        static_page.layout = Some(serde_json::json!([{"id": "hero", "kind": "hero"}]));
+
+        // Passing `blog` as both `post` and a composed page checks deduplication.
+        purge_entry_edge(
+            &purger,
+            &cards,
+            &published(20),
+            &blog,
+            Some("https://site/"),
+            &pattern,
+            &[],
+            &[blog.clone(), collection_page, static_page],
+        )
+        .await;
+
+        let urls = recording.urls.lock().unwrap().clone();
+        assert_eq!(
+            urls.iter()
+                .filter(|u| u.as_str() == "https://site/blog")
+                .count(),
+            1,
+            "{urls:?}"
+        );
+        assert!(
+            urls.contains(&"https://site/catalog".to_owned()),
+            "{urls:?}"
+        );
+        assert!(!urls.contains(&"https://site/about".to_owned()), "{urls:?}");
     }
 }

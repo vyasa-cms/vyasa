@@ -7,6 +7,9 @@ follows [semantic versioning](https://semver.org) as described in
 
 ## [Unreleased]
 
+### Fixed
+- Edge cache invalidation: post lifecycle events now also purge live pages whose layout holds a `latest-posts` or `collection` listing block (including inside nested containers) instead of leaving composed listing pages such as `/blog` stale until their edge TTL expires.
+
 ## [0.4.9] - 2026-12-11
 
 ### Security

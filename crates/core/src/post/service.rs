@@ -393,6 +393,15 @@ impl PostService {
         self.posts.list(filter).await
     }
 
+    /// Lists public live pages whose composed `layout` is populated.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::Db`] on database failure.
+    pub async fn published_with_layout(&self) -> Result<Vec<PostRow>, AppError> {
+        self.posts.published_with_layout().await
+    }
+
     /// Counts posts matching a filter.
     ///
     /// # Errors

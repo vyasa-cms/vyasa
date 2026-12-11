@@ -284,6 +284,30 @@ impl PostsRepo {
         self.list_visible(filter, true, None).await
     }
 
+    /// Lists public live pages whose composed `layout` is populated.
+    ///
+    /// Used by the cache invalidator to find pages whose listing blocks
+    /// (`latest-posts`, `collection`) go stale when another entry changes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::Db`] on database failure.
+    pub async fn published_with_layout(&self) -> Result<Vec<PostRow>, AppError> {
+        sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT {POST_COLUMNS} FROM posts p
+             WHERE p.type = 'page'
+               AND p.status = 'published'
+               AND p.password_hash IS NULL
+               AND p.layout IS NOT NULL
+               AND jsonb_typeof(p.layout) = 'array'
+               AND jsonb_array_length(p.layout) > 0
+             ORDER BY p.id ASC"
+        )))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|err| AppError::db(format!("listing composed pages failed: {err}")))
+    }
+
     /// Lists matching posts, restricted to unprotected published rows and
     /// the supplied author unless `all` is true. Visibility precedes pagination.
     ///
