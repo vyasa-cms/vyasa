@@ -237,6 +237,14 @@ pub(crate) async fn authorize(
     access: Access,
 ) -> Result<(), Response> {
     if access == Access::Public {
+        if let Some(charged) = parts
+            .extensions
+            .get::<crate::middleware::rate_limit::ChargedApiKey>()
+        {
+            if let Some(rejection) = charged.enforce_ordinary(state) {
+                return Err(rejection);
+            }
+        }
         return Ok(());
     }
     let principal = Principal::from_request_parts(parts, state)
