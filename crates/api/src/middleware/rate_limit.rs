@@ -313,6 +313,9 @@ pub async fn rate_limit_middleware(
     let path = req.uri().path();
     let bucket = bucket_for(method, path, req.headers());
     if !state.rate_limiter.check(bucket, &ip) {
+        if bucket == "form" && crate::public::form_submit::wants_json(req.headers()) {
+            return crate::public::form_submit::rate_limited_json();
+        }
         return too_many_requests();
     }
     if bucket == API_KEY {

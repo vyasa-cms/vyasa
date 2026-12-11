@@ -1,0 +1,141 @@
+//! `docs_bundles` / `docs_channels`: activation, rollback, frozen channels
+//! and the channel version counter.
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
+use vyasa_common::AppError;
+use vyasa_db::repo::{Activation, DocsBundlesRepo, NewDocsBundle};
+use vyasa_testkit::TestDb;
+
+fn id(n: u8) -> String {
+    format!("{n:02x}").repeat(32)
+}
+
+async fn bundle(repo: &DocsBundlesRepo, n: u8, product: &str, state: &str) -> String {
+    let bundle_id = id(n);
+    repo.insert_bundle(&NewDocsBundle {
+        bundle_id: &bundle_id,
+        product,
+        version: "0.3",
+        source_commit: "abc",
+        page_count: 10,
+        bytes: 1000,
+        state,
+    })
+    .await
+    .expect("insert bundle");
+    bundle_id
+}
+
+#[tokio::test]
+async fn activation_keeps_last_good_and_rollback_swaps_back() {
+    let db = TestDb::new().await;
+    let repo = DocsBundlesRepo::new(db.pool().clone());
+    let a = bundle(&repo, 1, "engine", "checked").await;
+    let b = bundle(&repo, 2, "engine", "checked").await;
+    repo.upsert_channel("engine", "0-3", "0.3", 1, true)
+        .await
+        .unwrap();
+
+    let v0 = repo.channels_version().await.unwrap();
+    assert_eq!(
+        repo.activate("engine", "0-3", &a).await.unwrap(),
+        Activation::Activated
+    );
+    let v1 = repo.channels_version().await.unwrap();
+    assert!(v1 > v0, "activation bumps the counter");
+    assert_eq!(
+        repo.activate("engine", "0-3", &a).await.unwrap(),
+        Activation::Unchanged
+    );
+    assert_eq!(
+        repo.channels_version().await.unwrap(),
+        v1,
+        "a no-op writes nothing"
+    );
+
+    repo.activate("engine", "0-3", &b).await.unwrap();
+    let (_, rows) = repo.channels_at_version().await.unwrap();
+    assert_eq!(rows[0].active_bundle.as_deref(), Some(b.as_str()));
+    assert_eq!(rows[0].previous_bundle.as_deref(), Some(a.as_str()));
+    assert_eq!(repo.bundle(&b).await.unwrap().unwrap().state, "active");
+
+    assert!(repo.rollback("engine", "0-3").await.unwrap());
+    let (version, rows) = repo.channels_at_version().await.unwrap();
+    assert_eq!(rows[0].active_bundle.as_deref(), Some(a.as_str()));
+    assert_eq!(rows[0].previous_bundle.as_deref(), Some(b.as_str()));
+    assert_eq!(version, repo.channels_version().await.unwrap());
+    db.pool().close().await;
+}
+
+#[tokio::test]
+async fn activation_refuses_frozen_foreign_and_failed_bundles() {
+    let db = TestDb::new().await;
+    let repo = DocsBundlesRepo::new(db.pool().clone());
+    let good = bundle(&repo, 1, "engine", "checked").await;
+    let other = bundle(&repo, 2, "platform", "checked").await;
+    let failed = bundle(&repo, 3, "engine", "failed").await;
+    repo.upsert_channel("engine", "0-2", "0.2", 0, false)
+        .await
+        .unwrap();
+
+    assert!(matches!(
+        repo.activate("engine", "0-2", &other).await,
+        Err(AppError::Validation { .. })
+    ));
+    assert!(matches!(
+        repo.activate("engine", "0-2", &failed).await,
+        Err(AppError::Validation { .. })
+    ));
+    assert!(matches!(
+        repo.activate("engine", "nope", &good).await,
+        Err(AppError::NotFound { .. })
+    ));
+    assert!(matches!(
+        repo.activate("engine", "0-2", &id(9)).await,
+        Err(AppError::NotFound { .. })
+    ));
+
+    assert!(repo.set_frozen("engine", "0-2", true).await.unwrap());
+    assert!(matches!(
+        repo.activate("engine", "0-2", &good).await,
+        Err(AppError::Conflict { .. })
+    ));
+    assert!(
+        !repo.rollback("engine", "0-2").await.unwrap(),
+        "no previous bundle"
+    );
+    assert!(!repo.set_frozen("engine", "nope", true).await.unwrap());
+    db.pool().close().await;
+}
+
+#[tokio::test]
+async fn one_latest_channel_per_product_and_reserved_slugs_refused() {
+    let db = TestDb::new().await;
+    let repo = DocsBundlesRepo::new(db.pool().clone());
+    repo.upsert_channel("engine", "0-2", "0.2", 0, true)
+        .await
+        .unwrap();
+    repo.upsert_channel("engine", "0-3", "0.3", 1, true)
+        .await
+        .unwrap();
+    repo.upsert_channel("platform", "0-1", "0.1", 0, true)
+        .await
+        .unwrap();
+    let (_, rows) = repo.channels_at_version().await.unwrap();
+    let latest: Vec<_> = rows
+        .iter()
+        .filter(|r| r.latest)
+        .map(|r| format!("{}/{}", r.product, r.slug))
+        .collect();
+    assert_eq!(latest, ["engine/0-3", "platform/0-1"]);
+
+    for bad in ["_search", "_preview", "", "A", "a/b", "../x"] {
+        assert!(
+            repo.upsert_channel("engine", bad, "x", 0, false)
+                .await
+                .is_err(),
+            "slug {bad:?} must be refused"
+        );
+    }
+    db.pool().close().await;
+}

@@ -1,14 +1,11 @@
-# cargo-audit policy. Everything not listed here fails the gate.
+# cargo-audit policy. Everything not listed here fails the gate. Each entry is
+# also in osv-scanner.toml, which carries its expiry date.
 #
 # cargo-audit reads the whole lockfile; cargo-deny (deny.toml) resolves the
 # real dependency graph, so an advisory for a crate that is locked but never
 # built appears here and not there.
 [advisories]
 ignore = [
-    # rsa 0.9 Marvin timing attack. Locked through sqlx-mysql, which this
-    # workspace never builds or connects with: Vyasa speaks Postgres only.
-    # No fixed rsa release exists yet; revisit when one does.
-    "RUSTSEC-2023-0071",
     # libsqlite3-sys 0.30.1 (bundled SQLite < 3.54): locked only through
     # sqlx-sqlite, which sqlx-macros-core pulls in for all drivers. Vyasa
     # speaks Postgres only and never builds or opens SQLite. Revisit when

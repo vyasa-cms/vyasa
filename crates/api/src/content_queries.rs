@@ -367,7 +367,7 @@ impl ApiContentQueries {
             .await
             .map_err(|e| e.to_string())?;
         let (pattern, zone, date_format) = self.presentation().await;
-        Ok(rows
+        let mut cards: Vec<PostCardData> = rows
             .into_iter()
             .map(|p| PostCardData {
                 id: p.id,
@@ -384,6 +384,9 @@ impl ApiContentQueries {
                     .get("featured_blurhash")
                     .and_then(|v| v.as_str())
                     .map(str::to_owned),
+                thumb_width: None,
+                thumb_height: None,
+                thumb_srcset: String::new(),
                 thumb_focal: p
                     .meta
                     .get("featured_focal")
@@ -394,7 +397,105 @@ impl ApiContentQueries {
                 }),
                 author: String::new(), // author join deferred to phase 40 cards
             })
-            .collect())
+            .collect();
+        self.fill_thumb_sizes(&mut cards).await;
+        Ok(cards)
+    }
+
+    /// The size and `srcset` of each card picture the media library
+    /// serves, in one query for the list, so a card reserves its space
+    /// before the picture arrives and offers only renditions that exist.
+    /// A picture from elsewhere, or a lookup that fails, leaves the size
+    /// unknown and the card as it was.
+    async fn fill_thumb_sizes(&self, cards: &mut [PostCardData]) {
+        let wanted: Vec<(usize, i64, Option<String>)> = cards
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| {
+                let (id, variant) = media_url_parts(c.thumb_url.as_deref()?)?;
+                Some((i, id, variant))
+            })
+            .collect();
+        if wanted.is_empty() {
+            return;
+        }
+        let mut ids: Vec<i64> = wanted.iter().map(|(_, id, _)| *id).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        let Ok(rows) = vyasa_db::repo::MediaRepo::new(self.pool.clone())
+            .get_many_live(&ids)
+            .await
+        else {
+            return;
+        };
+        let by_id: std::collections::HashMap<i64, vyasa_db::content_models::MediaRow> =
+            rows.into_iter().map(|m| (m.id, m)).collect();
+        for (i, id, variant) in wanted {
+            if let (Some(m), Some(card)) = (by_id.get(&id), cards.get_mut(i)) {
+                (card.thumb_width, card.thumb_height) = picture_size(m, variant.as_deref());
+                card.thumb_srcset = crate::public::routes::card_srcset(m);
+            }
+        }
+    }
+}
+
+/// The media id and rendition in `/api/v1/media/{id}/raw[?variant=name]`.
+fn media_url_parts(url: &str) -> Option<(i64, Option<String>)> {
+    let (id, tail) = url.strip_prefix("/api/v1/media/")?.split_once("/raw")?;
+    let id = id.parse().ok()?;
+    if tail.is_empty() {
+        return Some((id, None));
+    }
+    let name = tail.strip_prefix("?variant=")?;
+    (!name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+        .then(|| (id, Some(name.to_owned())))
+}
+
+/// The pixel size of what `/raw?variant=name` serves: the rendition when
+/// the upload has it (same aspect ratio, its own width), the original
+/// otherwise, which is what the endpoint falls back to.
+fn picture_size(
+    m: &vyasa_db::content_models::MediaRow,
+    variant: Option<&str>,
+) -> (Option<u32>, Option<u32>) {
+    let positive = |v: Option<i32>| v.and_then(|v| u32::try_from(v).ok()).filter(|v| *v > 0);
+    let (width, height) = (positive(m.width), positive(m.height));
+    let rendition = variant
+        .and_then(|name| m.derivatives.get(name))
+        .and_then(|d| d.get("width"))
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|w| u32::try_from(w).ok())
+        .filter(|w| *w > 0);
+    match rendition {
+        Some(rw) => {
+            let rh = width.zip(height).and_then(|(w, h)| {
+                u32::try_from((u64::from(h) * u64::from(rw) + u64::from(w) / 2) / u64::from(w)).ok()
+            });
+            (Some(rw), rh)
+        }
+        None => (width, height),
+    }
+}
+
+#[cfg(test)]
+mod thumb_size_tests {
+    use super::media_url_parts;
+
+    #[test]
+    fn a_media_library_url_names_its_item_and_rendition() {
+        assert_eq!(media_url_parts("/api/v1/media/42/raw"), Some((42, None)));
+        assert_eq!(
+            media_url_parts("/api/v1/media/42/raw?variant=medium"),
+            Some((42, Some("medium".to_owned())))
+        );
+        for other in [
+            "https://cdn.example.com/a.jpg",
+            "/api/v1/media/x/raw",
+            "/api/v1/media/42/rawx",
+            "/api/v1/media/42/raw?variant=a&b=c",
+        ] {
+            assert_eq!(media_url_parts(other), None, "{other}");
+        }
     }
 }
 
@@ -652,6 +753,9 @@ impl ContentQueries for ApiContentQueries {
                             thumb_url: None,
                             thumb_focal: None,
                             blurhash: None,
+                            thumb_width: None,
+                            thumb_height: None,
+                            thumb_srcset: String::new(),
                             date: p.published_at.map_or_else(String::new, |d| {
                                 d.with_timezone(&zone).format(&date_format).to_string()
                             }),

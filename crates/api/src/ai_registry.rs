@@ -127,6 +127,52 @@ pub async fn chain(state: &AppState, kind: ModelKind) -> Result<FailoverProvider
     })
 }
 
+/// Theme Studio's cheap rung ([`vyasa_ai::ladder`]): the chain's model
+/// priced below the default one, as a chain of its own (no failover: a
+/// rung that fails goes up to the default model), with the registry row
+/// for a Sarathi run. `None` when the `ai_ladder` option is false, the
+/// registry cannot be read, or no model is cheaper.
+pub async fn cheap_rung(
+    state: &AppState,
+    kind: ModelKind,
+) -> Option<(FailoverProvider, vyasa_core::ai_models::ResolvedModel)> {
+    let option = state.options.get(vyasa_ai::ladder::OPTION_KEY).await.ok();
+    if !vyasa_ai::ladder::enabled(option.as_ref()) {
+        return None;
+    }
+    let mut models = match state.ai_models.chain(kind).await {
+        Ok(models) => models,
+        Err(e) => {
+            tracing::warn!(error = %e, "the model registry could not be read for the ladder");
+            return None;
+        }
+    };
+    let costs: Vec<Option<f64>> = models.iter().map(|m| m.row.input_cost_per_mtok).collect();
+    let model = models.swap_remove(vyasa_ai::ladder::cheap_rung(&costs)?);
+    let provider = match vyasa_ai::catalog::chat_provider(
+        model.provider,
+        &model.api_key,
+        &model.base_url,
+        &model.row.settings,
+    ) {
+        Ok(provider) => provider,
+        Err(e) => {
+            tracing::warn!(error = %e, model = %model.row.model, "the ladder's cheap rung is unusable");
+            return None;
+        }
+    };
+    let breaker = breaker_for(
+        state,
+        &format!("{}/{}", model.provider.as_str(), model.row.model),
+    );
+    let chain = FailoverProvider::new(vec![ModelSlot {
+        slot: ProviderSlot { provider, breaker },
+        model: model.row.model.clone(),
+    }])
+    .ok()?;
+    Some((chain, model))
+}
+
 /// The text chain, which every current feature uses.
 ///
 /// # Errors
@@ -205,17 +251,16 @@ pub async fn sink(state: &AppState) -> Sink {
     }
 }
 
-impl vyasa_ai::AiUsageSink for Sink {
-    fn log_success(&self, provider_name: &str, model: &str, purpose: &str, pt: u32, ct: u32) {
-        let cost = vyasa_ai::compute_cost(
-            &self.costs,
-            model,
-            vyasa_ai::Usage {
-                prompt_tokens: pt,
-                completion_tokens: ct,
-                ..Default::default()
-            },
-        );
+impl Sink {
+    /// The cost of one billed reply: the cache split at the provider's
+    /// cache rates ([`vyasa_ai::billed_cost`]).
+    fn cost(&self, provider_name: &str, model: &str, billed: vyasa_ai::Billed) -> f64 {
+        vyasa_ai::billed_cost(&self.costs, provider_name, model, billed)
+    }
+
+    /// Writes one `ai_logs` row from a spawned task.
+    fn record(&self, provider_name: &str, model: &str, purpose: &str, billed: vyasa_ai::Billed) {
+        let cost = self.cost(provider_name, model, billed);
         let repo = vyasa_db::repo::AiLogRepo::new(self.pool.clone());
         let provider_name = provider_name.to_owned();
         let model = model.to_owned();
@@ -228,8 +273,8 @@ impl vyasa_ai::AiUsageSink for Sink {
                     &provider_name,
                     &model,
                     &purpose,
-                    i32::try_from(pt).unwrap_or(i32::MAX),
-                    i32::try_from(ct).unwrap_or(i32::MAX),
+                    i32::try_from(billed.prompt).unwrap_or(i32::MAX),
+                    i32::try_from(billed.completion).unwrap_or(i32::MAX),
                     cost,
                 )
                 .await
@@ -237,6 +282,40 @@ impl vyasa_ai::AiUsageSink for Sink {
                 tracing::error!(purpose, model, error = %e, "AI usage row not recorded");
             }
         });
+    }
+}
+
+impl vyasa_ai::AiUsageSink for Sink {
+    fn log_success(&self, provider_name: &str, model: &str, purpose: &str, pt: u32, ct: u32) {
+        self.record(
+            provider_name,
+            model,
+            purpose,
+            vyasa_ai::Billed {
+                prompt: pt,
+                completion: ct,
+                ..vyasa_ai::Billed::default()
+            },
+        );
+    }
+
+    // A reply the caller could not use was billed all the same: it counts
+    // towards the usage page and the month cap.
+    fn log_spend(&self, provider_name: &str, model: &str, purpose: &str, pt: u32, ct: u32) {
+        self.log_success(provider_name, model, purpose, pt, ct);
+    }
+
+    // One row per reply, priced with its cache split; the separate
+    // `log_cache` the default would add has nothing left to say.
+    fn log_billed(
+        &self,
+        provider_name: &str,
+        model: &str,
+        purpose: &str,
+        billed: vyasa_ai::Billed,
+        _usable: bool,
+    ) {
+        self.record(provider_name, model, purpose, billed);
     }
 
     fn log_failure(&self, provider_name: &str, model: &str, purpose: &str, error: &str) {
@@ -321,5 +400,47 @@ impl vyasa_plugins::host::AiBackend for PluginAi {
                 .map_err(|e| e.to_string())?;
             Ok(out.text)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sink() -> Sink {
+        let mut costs = std::collections::HashMap::new();
+        costs.insert(
+            "claude-sonnet-4-5".to_owned(),
+            vyasa_ai::ModelCost {
+                input_per_mtok: 3.0,
+                output_per_mtok: 15.0,
+            },
+        );
+        Sink {
+            pool: sqlx::PgPool::connect_lazy("postgres://unused@127.0.0.1/unused")
+                .expect("a lazy pool"),
+            costs,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_run_with_cache_reads_records_less_than_the_same_tokens_uncached() {
+        let sink = sink();
+        let uncached = vyasa_ai::Billed {
+            prompt: 40_000,
+            completion: 1_000,
+            ..vyasa_ai::Billed::default()
+        };
+        let cached = vyasa_ai::Billed {
+            cache_written: 2_000,
+            cache_read: 36_000,
+            ..uncached
+        };
+        let full = sink.cost("anthropic", "claude-sonnet-4-5", uncached);
+        let split = sink.cost("anthropic", "claude-sonnet-4-5", cached);
+        // 0.12 + 0.015 uncached; 2k plain 0.006, 2k written 0.0075,
+        // 36k read 0.0108, output 0.015 with the cache.
+        assert!((full - 0.135).abs() < 1e-9, "{full}");
+        assert!((split - 0.0393).abs() < 1e-9, "{split}");
     }
 }

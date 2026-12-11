@@ -407,6 +407,13 @@ pub struct VyasaConfig {
     /// `vyasa-docs:task_reads=20000`); see [`crate::plugin_quota`].
     #[serde(default)]
     pub plugin_quotas: Vec<crate::plugin_quota::PluginQuotaOverride>,
+    /// Serve `/docs/<product>/<version>/…` from docs bundles
+    /// (`VYASA_DOCS_BUNDLES=true`): the folder they are unpacked in
+    /// (`VYASA_DOCS_CACHE_DIR`, default `./docs-cache`; node-local, a new
+    /// node re-creates it from the media storage). `None`, the default:
+    /// the routes are not registered, and those addresses stay the site's
+    /// own.
+    pub docs_bundles: Option<PathBuf>,
 }
 
 /// Default [`VyasaConfig::social_card_cache_bytes`]: 32 MiB.
@@ -504,6 +511,8 @@ struct RawConfig {
     demo: Option<DemoConfig>,
     social_card_cache_bytes: Option<u64>,
     plugin_quotas: Option<String>,
+    docs_bundles: Option<bool>,
+    docs_cache_dir: Option<PathBuf>,
 }
 
 impl TryFrom<RawConfig> for VyasaConfig {
@@ -598,6 +607,10 @@ impl TryFrom<RawConfig> for VyasaConfig {
             social_card_cache_bytes,
             plugin_quotas,
             demo: raw.demo.unwrap_or_default(),
+            docs_bundles: raw.docs_bundles.unwrap_or(false).then(|| {
+                raw.docs_cache_dir
+                    .unwrap_or_else(|| PathBuf::from("docs-cache"))
+            }),
         })
     }
 }
@@ -714,6 +727,26 @@ mod tests {
         .expect("write config");
         let _env = env_lock();
         VyasaConfig::load_from_file(&path)
+    }
+
+    #[test]
+    fn docs_bundles_are_off_by_default_and_switch_on() {
+        let cfg = config_from("", "docs-default").expect("load");
+        assert_eq!(cfg.docs_bundles, None);
+        let cfg = config_from("docs_bundles = true\n", "docs-dir-default").expect("load");
+        assert_eq!(
+            cfg.docs_bundles,
+            Some(std::path::PathBuf::from("docs-cache"))
+        );
+        let cfg = config_from(
+            "docs_bundles = true\ndocs_cache_dir = \"/data/docs\"\n",
+            "docs-on",
+        )
+        .expect("load");
+        assert_eq!(
+            cfg.docs_bundles,
+            Some(std::path::PathBuf::from("/data/docs"))
+        );
     }
 
     #[test]

@@ -630,6 +630,9 @@ fn site_routes() -> Guarded {
             r.get(Cap(ManageOptions), updates::run_status)
         })
         .at("/version", |r| r.get(Public, version))
+        .at("/docs/status", |r| {
+            r.get(Public, crate::public::docs_bundles::status)
+        })
         .at("/audit-log", |r| r.get(Cap(ManageOptions), audit_log))
         .at("/search", |r| r.get(Public, search::search))
         .at("/search/reindex", |r| {
