@@ -7,6 +7,8 @@ follows [semantic versioning](https://semver.org) as described in
 
 ## [Unreleased]
 
+## [0.4.9] - 2026-12-11
+
 ### Security
 - The Docker image's base images (rust, node, debian) are pinned by digest; Dependabot moves the digests after a 7-day cooldown.
 - serde_json 1.0.157 (RUSTSEC-2026-0649, RUSTSEC-2026-0650, RUSTSEC-2026-0659) in the host, the docs plugin, the plugin SDK template and the examples.
@@ -23,8 +25,10 @@ follows [semantic versioning](https://semver.org) as described in
   entries and an admin link, never the answers. A `consent` field kind (required, stored with its time under
   `<key>_consent_at`, optional privacy link), `?held=true` on the submissions listing, and a forms docs page. Every
   form's email fields now refuse lists and angle brackets, newsletter sign-up included.
+- `vyasa-docs-build` (`crates/docs-build`, its own workspace): builds a versioned docs bundle (format `vyasa-docs-bundle/2`) from a docs folder at a git ref with the docs plugin's importer and Vyasa's block renderer: pages, navigation, a search corpus, assets, redirects and a manifest, as a reproducible `.tar.zst`. The build fails on broken links, clock- or plugin-dependent blocks, missing images and the size limits. Format reference: `docs/DOCS-BUNDLES.md`; a reusable CI action is in `.github/actions/docs-bundle`.
 
 ### Fixed
+- Docs: the sidebar tree of a hierarchical type reads navigation rows only, and requests that miss the tree cache together wait for one build. A 1,300-page docs site held about 60 MiB per build and rebuilt once per concurrent request after the cache expired; in a 300-URL crawl at concurrency 8 resident memory drops from 758 MiB to about 375 MiB. A tree built while it is invalidated is not cached, and the trees are dropped before any page is purged.
 - The sitemap lists a custom type's archive at the address that serves it, the type's URL base (`/docs` for a `doc` type whose base is `docs`), not its slug (`/doc`, which answered 404). A hierarchical type's archive, which redirects to its first page, and an archive whose address a page holds are left out. The archive page's canonical address and pagination links use the base too.
 - Render cache: publishing a post now drops the cached single pages too, not only archives and search. A page that lists posts through a latest-posts or collection block (a `/blog` page) kept its cached copy without the new post for up to the cache's 5-minute TTL; a scheduled post was missing from such a list after it went out.
 - Render cache: a post event now drops the cached home page, its later pages and home searches. The site stores each page under its key plus the request's origin and plugin epoch, so the exact-key purge of the home page matched nothing, and `/?page=2` and `/?s=` were keyed outside the theme's namespace; all three stayed until the TTL.

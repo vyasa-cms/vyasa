@@ -5879,7 +5879,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vyasa-ai"
-version = "0.4.8"
+version = "0.4.9"
 dependencies = [
  "base64 0.23.1",
  "reqwest",
@@ -5900,7 +5900,7 @@ dependencies = [
 
 [[package]]
 name = "vyasa-ai-eval"
-version = "0.4.8"
+version = "0.4.9"
 dependencies = [
  "sarathi-core",
  "sarathi-eval",
@@ -5915,7 +5915,7 @@ dependencies = [
 
 [[package]]
 name = "vyasa-api"
-version = "0.4.8"
+version = "0.4.9"
 dependencies = [
  "ammonia",
  "async-graphql",
@@ -5973,7 +5973,7 @@ dependencies = [
 
 [[package]]
 name = "vyasa-common"
-version = "0.4.8"
+version = "0.4.9"
 dependencies = [
  "config",
  "criterion",
@@ -5986,7 +5986,7 @@ dependencies = [
 
 [[package]]
 name = "vyasa-core"
-version = "0.4.8"
+version = "0.4.9"
 dependencies = [
  "ab_glyph",
  "argon2",
@@ -6025,7 +6025,7 @@ dependencies = [
 
 [[package]]
 name = "vyasa-db"
-version = "0.4.8"
+version = "0.4.9"
 dependencies = [
  "chrono",
  "serde",
@@ -6040,7 +6040,7 @@ dependencies = [
 
 [[package]]
 name = "vyasa-jobs"
-version = "0.4.8"
+version = "0.4.9"
 dependencies = [
  "chrono",
  "lettre",
@@ -6060,7 +6060,7 @@ dependencies = [
 
 [[package]]
 name = "vyasa-plugins"
-version = "0.4.8"
+version = "0.4.9"
 dependencies = [
  "ammonia",
  "chrono",
@@ -6086,7 +6086,7 @@ dependencies = [
 
 [[package]]
 name = "vyasa-search"
-version = "0.4.8"
+version = "0.4.9"
 dependencies = [
  "tantivy",
  "tempfile",
@@ -6097,7 +6097,7 @@ dependencies = [
 
 [[package]]
 name = "vyasa-testkit"
-version = "0.4.8"
+version = "0.4.9"
 dependencies = [
  "ed25519-dalek",
  "hex",
@@ -6114,7 +6114,7 @@ dependencies = [
 
 [[package]]
 name = "vyasa-themes"
-version = "0.4.8"
+version = "0.4.9"
 dependencies = [
  "ammonia",
  "chrono",
