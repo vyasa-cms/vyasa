@@ -228,15 +228,19 @@ async fn purge_edge(
         return;
     };
     let composed_pages = if post_id_of(event).is_some() {
-        let Ok(pages) = posts.published_with_layout().await else {
-            // Cannot read which pages hold a listing block; drop everything
-            // rather than leave a listing page stale at the edge.
-            purger.purge_all().await;
-            return;
-        };
-        pages
+        match posts.published_with_layout().await {
+            Ok(pages) => Some(pages),
+            Err(err) => {
+                // Keep evicting the entry, front page, feeds and cards via a
+                // targeted purge too; a zone purge failure must not strand them.
+                tracing::warn!(
+                    "listing page discovery failed; supplementing targeted edge purge with purge_all: {err}"
+                );
+                None
+            }
+        }
     } else {
-        Vec::new()
+        Some(Vec::new())
     };
     purge_entry_edge(
         purger,
@@ -246,7 +250,7 @@ async fn purge_edge(
         base_url,
         pattern,
         linked,
-        &composed_pages,
+        composed_pages.as_deref(),
     )
     .await;
 }
@@ -261,7 +265,7 @@ fn has_listing_block(layout: Option<&serde_json::Value>) -> bool {
 }
 
 /// [`purge_edge`] for an event about `post`, once its row and candidate
-/// composed pages are loaded.
+/// composed pages are loaded (`None` when listing discovery failed).
 #[allow(clippy::too_many_arguments)]
 async fn purge_entry_edge(
     purger: &Arc<dyn Purger>,
@@ -271,12 +275,13 @@ async fn purge_entry_edge(
     base_url: Option<&str>,
     pattern: &vyasa_core::options::PermalinkPattern,
     linked: &[vyasa_db::content_models::PostRow],
-    composed_pages: &[vyasa_db::content_models::PostRow],
+    composed_pages: Option<&[vyasa_db::content_models::PostRow]>,
 ) {
     // The listings an entry appears on: the front page, the feeds, pages
     // linking to it as a neighbour or related entry, and any live page holding
     // a `latest-posts` or `collection` listing block (e.g. `/blog`).
     let include_listings = post_id_of(event).is_some();
+    let pages = composed_pages.unwrap_or(&[]);
     let mut paths: Vec<String> = [
         pattern.path_for(post),
         "/".to_owned(),
@@ -286,7 +291,7 @@ async fn purge_entry_edge(
     .into_iter()
     .chain(linked.iter().map(|row| pattern.path_for(row)))
     .chain(
-        composed_pages
+        pages
             .iter()
             .filter(|page| include_listings && has_listing_block(page.layout.as_ref()))
             .map(|page| pattern.path_for(page)),
@@ -306,7 +311,12 @@ async fn purge_entry_edge(
     // configured there is nothing to make them absolute with, and the
     // blunt purge is the only honest one.
     match edge_urls(base_url, &paths) {
-        Some(urls) => purger.purge(urls).await,
+        Some(urls) => {
+            purger.purge(urls).await;
+            if composed_pages.is_none() {
+                purger.purge_all().await;
+            }
+        }
         None => purger.purge_all().await,
     }
 }
@@ -413,7 +423,7 @@ mod tests {
             Some("https://site/"),
             &pattern,
             &[],
-            &[],
+            Some(&[]),
         )
         .await;
         assert!(!recording.all.load(std::sync::atomic::Ordering::SeqCst));
@@ -707,7 +717,7 @@ mod tests {
             Some("https://site/"),
             &pattern,
             &[],
-            &[blog.clone(), collection_page, static_page],
+            Some(&[blog.clone(), collection_page, static_page]),
         )
         .await;
 
@@ -724,5 +734,76 @@ mod tests {
             "{urls:?}"
         );
         assert!(!urls.contains(&"https://site/about".to_owned()), "{urls:?}");
+    }
+
+    #[tokio::test]
+    async fn discovery_failure_sends_targeted_urls_even_when_zone_purge_errors() {
+        /// Simulates a CDN whose zone-wide `purge_all` call errors while
+        /// single-URL `purge` calls succeed cleanly.
+        #[derive(Default)]
+        struct ZoneFailingPurger {
+            urls: std::sync::Mutex<Vec<String>>,
+            zone_attempts: std::sync::atomic::AtomicUsize,
+        }
+
+        impl Purger for ZoneFailingPurger {
+            fn purge<'a>(
+                &'a self,
+                urls: Vec<String>,
+            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+                self.urls.lock().unwrap().extend(urls);
+                Box::pin(async {})
+            }
+
+            fn purge_all<'a>(
+                &'a self,
+            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+                self.zone_attempts
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                tracing::warn!("simulated zone purge refusal (HTTP 500)");
+                Box::pin(async {})
+            }
+        }
+
+        let purger_impl = Arc::new(ZoneFailingPurger::default());
+        let purger: Arc<dyn Purger> = purger_impl.clone();
+        let cards = crate::social_card::SocialCards::new(1 << 20);
+        cards.record_served_for_test(7, "post", "0123456789abcdef");
+        let pattern = vyasa_core::options::PermalinkPattern(
+            vyasa_core::options::PermalinkPattern::DEFAULT.into(),
+        );
+
+        purge_entry_edge(
+            &purger,
+            &cards,
+            &events::Event::Updated(events::PostUpdated { post_id: 7 }),
+            &row(7),
+            Some("https://site/"),
+            &pattern,
+            &[],
+            None,
+        )
+        .await;
+
+        assert_eq!(
+            purger_impl
+                .zone_attempts
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "discovery failure must still attempt a supplemental zone purge"
+        );
+        let urls = purger_impl.urls.lock().unwrap().clone();
+        for expected in [
+            "https://site/post/hello",
+            "https://site/",
+            "https://site/feed.xml",
+            "https://site/atom.xml",
+            "https://site/_card/7-0123456789abcdef.png",
+        ] {
+            assert!(
+                urls.contains(&expected.to_owned()),
+                "missing targeted URL {expected} in {urls:?}"
+            );
+        }
     }
 }
