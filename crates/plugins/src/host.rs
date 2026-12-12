@@ -690,6 +690,7 @@ impl host::Host for HostCtx {
                     post_id: id,
                     was_public: false,
                     prior_public_path: None,
+                    listing_changed: false,
                 })
             }
             host::EventKind::PostTrashed => {

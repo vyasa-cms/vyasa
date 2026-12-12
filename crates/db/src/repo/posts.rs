@@ -312,12 +312,11 @@ impl PostsRepo {
     /// render listing blocks (`latest-posts`, `collection`):
     /// - any non-block entry with a non-empty stored `layout`,
     /// - any entry whose type is in `inherited_types` (e.g. `"page"` when the
-    ///   theme `page` template lists posts, or custom types whose effective
-    ///   theme/plugin type layout lists posts),
-    /// - when `include_single_fallbacks` is true (theme `single` template lists
-    ///   posts), any non-block, non-page entry whose type is not in
-    ///   `excluded_single_types` (custom types overridden by a non-listing type
-    ///   layout).
+    ///   theme `page` template resolves a listing block, or custom types whose
+    ///   effective theme/plugin type layout holds a listing block),
+    /// - when `include_single_entries` is true (theme `single` template
+    ///   resolves a listing block in any region), every non-block, non-page
+    ///   entry.
     ///
     /// Omits `content`, `excerpt`, `meta` and other heavy columns.
     ///
@@ -327,8 +326,7 @@ impl PostsRepo {
     pub async fn published_listing_candidates(
         &self,
         inherited_types: &[String],
-        include_single_fallbacks: bool,
-        excluded_single_types: &[String],
+        include_single_entries: bool,
     ) -> Result<Vec<ListingCandidateRow>, AppError> {
         sqlx::query_as(
             "SELECT p.id, p.type AS post_type, p.slug, p.parent_id, p.path,
@@ -342,13 +340,12 @@ impl PostsRepo {
                     AND jsonb_typeof(p.layout) = 'array'
                     AND jsonb_array_length(p.layout) > 0)
                    OR p.type = ANY($1)
-                   OR ($2 AND p.type <> 'page' AND NOT (p.type = ANY($3)))
+                   OR ($2 AND p.type <> 'page')
                )
              ORDER BY p.id ASC",
         )
         .bind(inherited_types)
-        .bind(include_single_fallbacks)
-        .bind(excluded_single_types)
+        .bind(include_single_entries)
         .fetch_all(&self.pool)
         .await
         .map_err(|err| AppError::db(format!("listing composed candidates failed: {err}")))
@@ -1527,8 +1524,8 @@ impl PostsRepo {
             .begin()
             .await
             .map_err(|e| AppError::db(format!("plugin post update begin failed: {e}")))?;
-        let prior: Option<(String, String, Option<String>)> = sqlx::query_as(
-            "SELECT p.status, p.slug, p.path
+        let prior: Option<LockedPluginPost> = sqlx::query_as(
+            "SELECT p.status, p.slug, p.path, p.title, p.excerpt, p.content
              FROM posts p
              INNER JOIN plugin_posts pp ON pp.post_id = p.id
              WHERE p.id = $1 AND pp.plugin_id = $2
@@ -1539,9 +1536,34 @@ impl PostsRepo {
         .fetch_optional(&mut *tx)
         .await
         .map_err(|e| AppError::db(format!("plugin post ownership lock failed: {e}")))?;
-        let Some((status, slug, prior_path)) = prior else {
+        let Some(LockedPluginPost {
+            status,
+            slug,
+            path: prior_path,
+            title: prior_title,
+            excerpt: prior_excerpt,
+            content: prior_content,
+        }) = prior
+        else {
             return Ok(None);
         };
+        let status_changed = patch.status.is_some_and(|s| s != status);
+        let title_changed = patch.title.is_some_and(|t| t != prior_title);
+        let excerpt_changed = patch
+            .excerpt
+            .is_some_and(|e| prior_excerpt.as_deref() != Some(e));
+        let content_changed = patch.content.is_some_and(|c| *c != prior_content);
+        let effective_excerpt = patch.excerpt.or(prior_excerpt.as_deref());
+        let excerpt_empty = effective_excerpt.is_none_or(|e| e.trim().is_empty());
+        // Listing cards render title, URL, publication date, featured image and
+        // excerpt (falling back to body text only when no explicit excerpt is
+        // set). `PluginPostPatch` only writes status, title, excerpt and
+        // content.
+        let listing_changed = status_changed
+            || title_changed
+            || excerpt_changed
+            || (excerpt_empty && content_changed);
+        let any_changed = status_changed || title_changed || excerpt_changed || content_changed;
         sqlx::query(
             "UPDATE posts SET
                 title = COALESCE($2, title),
@@ -1550,7 +1572,7 @@ impl PostsRepo {
                 status = COALESCE($5, status),
                 published_at = CASE WHEN $5 = 'published' AND published_at IS NULL
                                     THEN now() ELSE published_at END,
-                updated_at = now()
+                updated_at = CASE WHEN $6 THEN now() ELSE updated_at END
              WHERE id = $1",
         )
         .bind(patch.post_id)
@@ -1558,6 +1580,7 @@ impl PostsRepo {
         .bind(patch.content)
         .bind(patch.excerpt)
         .bind(patch.status)
+        .bind(any_changed)
         .execute(&mut *tx)
         .await
         .map_err(|e| AppError::db(format!("plugin post update failed: {e}")))?;
@@ -1568,6 +1591,7 @@ impl PostsRepo {
             status,
             slug,
             path: prior_path,
+            listing_changed,
         }))
     }
 }
@@ -1622,6 +1646,16 @@ async fn apply_tree_in(
     Ok(())
 }
 
+#[derive(sqlx::FromRow)]
+struct LockedPluginPost {
+    status: String,
+    slug: String,
+    path: Option<String>,
+    title: String,
+    excerpt: Option<String>,
+    content: serde_json::Value,
+}
+
 /// Committed state of a plugin-owned post immediately before an update.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PluginPostPrior {
@@ -1631,6 +1665,10 @@ pub struct PluginPostPrior {
     pub slug: String,
     /// Prior hierarchical `posts.path`, when set.
     pub path: Option<String>,
+    /// Whether this patch changed any field visible in listing blocks or
+    /// archive cards (status, title, excerpt, or body when no explicit excerpt
+    /// is set).
+    pub listing_changed: bool,
 }
 
 /// Fields a plugin may update on a post it created.

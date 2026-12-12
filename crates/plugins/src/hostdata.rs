@@ -483,6 +483,7 @@ pub async fn update_post(ctx: &Ctx<'_>, id: u64, patch: PostPatch) -> Result<(),
             post_id: id,
             was_public,
             prior_public_path,
+            listing_changed: prior.listing_changed,
         },
     ));
     Ok(())

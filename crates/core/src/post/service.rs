@@ -412,15 +412,10 @@ impl PostService {
     pub async fn published_listing_candidates(
         &self,
         inherited_types: &[String],
-        include_single_fallbacks: bool,
-        excluded_single_types: &[String],
+        include_single_entries: bool,
     ) -> Result<Vec<vyasa_db::content_models::ListingCandidateRow>, AppError> {
         self.posts
-            .published_listing_candidates(
-                inherited_types,
-                include_single_fallbacks,
-                excluded_single_types,
-            )
+            .published_listing_candidates(inherited_types, include_single_entries)
             .await
     }
 
@@ -603,6 +598,21 @@ impl PostService {
             None => None,
         };
 
+        let excerpt_changed = input
+            .excerpt
+            .as_ref()
+            .is_some_and(|e| current.excerpt.as_deref() != Some(e.as_str()));
+        let effective_excerpt_empty = input
+            .excerpt
+            .as_deref()
+            .or(current.excerpt.as_deref())
+            .is_none_or(|e| e.trim().is_empty());
+        let title_changed = input.title.as_ref().is_some_and(|t| *t != current.title);
+        let password_changed = password_hash.is_some();
+        let meta_changed = input.meta.is_some();
+        let terms_changed = term_ids.is_some();
+        let address_changed = slug.is_some() || tree_changes.is_some();
+
         // One transaction for the lock, tree rewrite, fields, password and
         // terms; written only while the status is still the one the transition
         // was checked against, and capturing the committed prior status/path
@@ -641,6 +651,16 @@ impl PostService {
         // Exactly one event per save.
         let was_public = prior.status == PostStatus::Published;
         let prior_public_path = was_public.then(|| prior.path.unwrap_or(prior.slug));
+        let status_changed = input.status.is_some_and(|s| s != prior.status);
+        let listing_changed = status_changed
+            || password_changed
+            || address_changed
+            || title_changed
+            || excerpt_changed
+            || (effective_excerpt_empty && content_changed)
+            || meta_changed
+            || fields_changed
+            || terms_changed;
         match input.status {
             Some(PostStatus::Published) if !was_public => {
                 events::emit_published(updated.id, updated.author_id);
@@ -649,7 +669,12 @@ impl PostService {
                 events::emit_trashed(updated.id, was_public, prior_public_path);
             }
             Some(_) if leaving_trash => events::emit_restored(updated.id),
-            _ => events::emit_updated(updated.id, was_public, prior_public_path),
+            _ => events::emit_updated_with_listing(
+                updated.id,
+                was_public,
+                prior_public_path,
+                listing_changed,
+            ),
         }
 
         Ok(updated)

@@ -1480,9 +1480,10 @@ pub(crate) async fn effective_sections_for_entry(
     plugin_surface.type_layout(slug).await.unwrap_or_default()
 }
 
-/// The full section tree the renderer resolves for an entry: own layout,
-/// else active theme `types.<slug>`, else plugin type layout, else the
-/// active theme's `page` or `single` template tree.
+/// Every section the renderer resolves for an entry: both the active theme's
+/// `page`/`single` template tree (always resolved into `regions` by
+/// [`vyasa_themes::render_page`]) and the entry's own or type-level body tree
+/// ([`effective_sections_for_entry`]).
 pub(crate) async fn resolved_sections_for_entry(
     theme_layout: Option<&vyasa_themes::Layout>,
     plugin_surface: &crate::plugin_surface::PluginSurface,
@@ -1491,12 +1492,16 @@ pub(crate) async fn resolved_sections_for_entry(
 ) -> Vec<vyasa_themes::Section> {
     let entry_sections =
         effective_sections_for_entry(theme_layout, plugin_surface, post_type, stored_layout).await;
-    if !entry_sections.is_empty() {
-        return entry_sections;
+    match theme_layout {
+        Some(layout) => vyasa_themes::resolved_sections_iter(
+            layout,
+            template_for_post_type(post_type),
+            &entry_sections,
+        )
+        .cloned()
+        .collect(),
+        None => entry_sections,
     }
-    theme_layout
-        .map(|l| l.for_template(template_for_post_type(post_type)).to_vec())
-        .unwrap_or_default()
 }
 
 /// The entry's own composition, else its type's tree from the theme, else

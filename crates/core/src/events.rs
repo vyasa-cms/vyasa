@@ -17,6 +17,10 @@ pub struct PostPublished {
     pub author_id: i64,
 }
 
+const fn default_listing_changed() -> bool {
+    true
+}
+
 /// A post was updated (any mutable field, including status changes that
 /// are not terminal publish/trash/restore).
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -31,6 +35,12 @@ pub struct PostUpdated {
     /// subsequent rename still purges the old public URL.
     #[serde(default)]
     pub prior_public_path: Option<String>,
+    /// Whether the update changed any field rendered, filtered, or ordered by
+    /// listing blocks/templates (status/visibility, slug/path, title, excerpt,
+    /// body when no explicit excerpt is set, publication date, featured image
+    /// or custom fields in `meta`, or terms). Defaults to `true` when absent.
+    #[serde(default = "default_listing_changed")]
+    pub listing_changed: bool,
 }
 
 /// A post was moved to trash.
@@ -182,12 +192,23 @@ pub fn emit_published(post_id: i64, author_id: i64) {
     emit(Event::Published(PostPublished { post_id, author_id }));
 }
 
-/// Emits an updated event.
+/// Emits an updated event assuming listing-visible fields may have changed.
 pub fn emit_updated(post_id: i64, was_public: bool, prior_public_path: Option<String>) {
+    emit_updated_with_listing(post_id, was_public, prior_public_path, true);
+}
+
+/// Emits an updated event with an explicit `listing_changed` flag.
+pub fn emit_updated_with_listing(
+    post_id: i64,
+    was_public: bool,
+    prior_public_path: Option<String>,
+    listing_changed: bool,
+) {
     emit(Event::Updated(PostUpdated {
         post_id,
         was_public,
         prior_public_path,
+        listing_changed,
     }));
 }
 
@@ -254,6 +275,7 @@ mod tests {
                 post_id: 42,
                 was_public: false,
                 prior_public_path: None,
+                listing_changed: true,
             })
         );
 
@@ -266,6 +288,7 @@ mod tests {
                 post_id: 42,
                 was_public: true,
                 prior_public_path: None,
+                listing_changed: true,
             })
         );
 

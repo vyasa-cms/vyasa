@@ -116,6 +116,7 @@ mod tests {
                 post_id: 3,
                 was_public: true,
                 prior_public_path: None,
+                listing_changed: true,
             }),
             &gone,
         )

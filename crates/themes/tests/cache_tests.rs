@@ -93,6 +93,7 @@ fn mutation_events_purge_singles_too() {
             post_id: 1,
             was_public: false,
             prior_public_path: None,
+            listing_changed: true,
         }),
         events::Event::Trashed(events::PostTrashed {
             post_id: 1,

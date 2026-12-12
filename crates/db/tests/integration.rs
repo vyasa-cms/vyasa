@@ -1272,6 +1272,7 @@ async fn update_plugin_owned_returns_prior_status_and_refuses_other_plugins() {
             status: String::from("draft"),
             slug: String::from("plugin-owned"),
             path: None,
+            listing_changed: true,
         })
     );
     let live = posts.get(post_id).await.expect("reload live");
@@ -1298,6 +1299,7 @@ async fn update_plugin_owned_returns_prior_status_and_refuses_other_plugins() {
             status: String::from("published"),
             slug: String::from("plugin-owned"),
             path: None,
+            listing_changed: true,
         })
     );
     assert_eq!(
@@ -1448,20 +1450,16 @@ async fn published_listing_candidates_projects_lightweight_fields_and_filters_te
 
     // Without template fallbacks, only entries with their own non-empty layout match.
     let own_only = posts
-        .published_listing_candidates(&[], false, &[])
+        .published_listing_candidates(&[], false)
         .await
         .expect("own-only query");
     assert!(own_only.iter().any(|r| r.id == own_page_id));
     assert!(!own_only.iter().any(|r| r.id == plain_page_id));
     assert!(!own_only.iter().any(|r| r.id == fallback_custom_id));
 
-    // With `"page"` inherited + single fallback enabled + `proj-single-b` excluded:
+    // With `"page"` inherited + single entries included:
     let inherited = posts
-        .published_listing_candidates(
-            &[String::from("page")],
-            true,
-            &[String::from("proj-single-b")],
-        )
+        .published_listing_candidates(&[String::from("page")], true)
         .await
         .expect("inherited query");
     assert!(inherited.iter().any(|r| r.id == own_page_id));
@@ -1475,8 +1473,8 @@ async fn published_listing_candidates_projects_lightweight_fields_and_filters_te
         Some(format!("guides/fallback-{fallback_custom_id}").as_str())
     );
     assert!(
-        !inherited.iter().any(|r| r.id == excluded_custom_id),
-        "excluded custom type without own layout must be skipped"
+        inherited.iter().any(|r| r.id == excluded_custom_id),
+        "single-template entries are all candidates when single template lists posts"
     );
 
     pool.close().await;

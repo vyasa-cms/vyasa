@@ -29,6 +29,7 @@ fn every_plugin_visible_event_maps_to_an_action_and_the_rest_map_to_none() {
                 post_id: 7,
                 was_public: false,
                 prior_public_path: None,
+                listing_changed: true,
             }),
             Some((HookPoint::Content, ActionKind::PostUpdated)),
         ),
