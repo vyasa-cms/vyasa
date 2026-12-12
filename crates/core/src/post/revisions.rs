@@ -271,7 +271,10 @@ impl RevisionService {
                 layout: Some(rev.layout.clone().unwrap_or_else(|| serde_json::json!([]))),
             })
             .await?;
-        crate::events::emit_updated(updated.id);
+        crate::events::emit_updated(
+            updated.id,
+            post.status == vyasa_db::content_models::PostStatus::Published,
+        );
         Ok(Restored {
             post: updated,
             dropped_fields,

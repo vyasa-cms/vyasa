@@ -682,10 +682,16 @@ impl host::Host for HostCtx {
                 })
             }
             host::EventKind::PostUpdated => {
-                vyasa_core::events::Event::Updated(vyasa_core::events::PostUpdated { post_id: id })
+                vyasa_core::events::Event::Updated(vyasa_core::events::PostUpdated {
+                    post_id: id,
+                    was_public: false,
+                })
             }
             host::EventKind::PostTrashed => {
-                vyasa_core::events::Event::Trashed(vyasa_core::events::PostTrashed { post_id: id })
+                vyasa_core::events::Event::Trashed(vyasa_core::events::PostTrashed {
+                    post_id: id,
+                    was_public: false,
+                })
             }
             // A plugin cannot fabricate a comment or a render request:
             // those originate from a visitor, not from a plugin.

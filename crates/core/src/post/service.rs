@@ -249,7 +249,7 @@ impl PostService {
         if row.status == PostStatus::Published {
             events::emit_published(row.id, row.author_id);
         } else {
-            events::emit_updated(row.id);
+            events::emit_updated(row.id, false);
         }
         Ok(row)
     }
@@ -602,15 +602,16 @@ impl PostService {
             .await?;
 
         // Exactly one event per save.
+        let was_public = current.status == PostStatus::Published;
         match input.status {
-            Some(PostStatus::Published) if current.status != PostStatus::Published => {
+            Some(PostStatus::Published) if !was_public => {
                 events::emit_published(updated.id, updated.author_id);
             }
             Some(PostStatus::Trash) if current.status != PostStatus::Trash => {
-                events::emit_trashed(updated.id);
+                events::emit_trashed(updated.id, was_public);
             }
             Some(_) if leaving_trash => events::emit_restored(updated.id),
-            _ => events::emit_updated(updated.id),
+            _ => events::emit_updated(updated.id, was_public),
         }
 
         Ok(updated)
@@ -847,7 +848,7 @@ impl PostService {
         }
         let touched: Vec<i64> = touched.into_iter().collect();
         for id in &touched {
-            events::emit_updated(*id);
+            events::emit_updated(*id, false);
         }
         Ok(MoveOutcome {
             changed_paths,

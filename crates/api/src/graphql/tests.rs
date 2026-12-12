@@ -927,7 +927,7 @@ async fn subscription_post_published_and_updated() {
 
     // Emit events via the domain bus
     vyasa_core::events::emit_published(999_001, 91_001);
-    vyasa_core::events::emit_updated(existing_post_id);
+    vyasa_core::events::emit_updated(existing_post_id, true);
 
     // Also trigger a publish via service to ensure event bus works end-to-end
     // (create a scheduled post in the past and publish)

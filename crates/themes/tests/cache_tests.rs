@@ -89,8 +89,14 @@ fn home_page_keys_start_with_the_home_key() {
 #[test]
 fn mutation_events_purge_singles_too() {
     for event in [
-        events::Event::Updated(events::PostUpdated { post_id: 1 }),
-        events::Event::Trashed(events::PostTrashed { post_id: 1 }),
+        events::Event::Updated(events::PostUpdated {
+            post_id: 1,
+            was_public: false,
+        }),
+        events::Event::Trashed(events::PostTrashed {
+            post_id: 1,
+            was_public: false,
+        }),
         events::Event::Restored(events::PostRestored { post_id: 1 }),
         events::Event::Deleted(events::PostDeleted { post_id: 1 }),
     ] {

@@ -23,6 +23,9 @@ pub struct PostPublished {
 pub struct PostUpdated {
     /// Post id.
     pub post_id: i64,
+    /// Whether the entry was `published` immediately before this change.
+    #[serde(default)]
+    pub was_public: bool,
 }
 
 /// A post was moved to trash.
@@ -30,6 +33,9 @@ pub struct PostUpdated {
 pub struct PostTrashed {
     /// Post id.
     pub post_id: i64,
+    /// Whether the entry was `published` immediately before being trashed.
+    #[serde(default)]
+    pub was_public: bool,
 }
 
 /// A trashed post was restored to draft.
@@ -168,13 +174,19 @@ pub fn emit_published(post_id: i64, author_id: i64) {
 }
 
 /// Emits an updated event.
-pub fn emit_updated(post_id: i64) {
-    emit(Event::Updated(PostUpdated { post_id }));
+pub fn emit_updated(post_id: i64, was_public: bool) {
+    emit(Event::Updated(PostUpdated {
+        post_id,
+        was_public,
+    }));
 }
 
 /// Emits a trashed event.
-pub fn emit_trashed(post_id: i64) {
-    emit(Event::Trashed(PostTrashed { post_id }));
+pub fn emit_trashed(post_id: i64, was_public: bool) {
+    emit(Event::Trashed(PostTrashed {
+        post_id,
+        was_public,
+    }));
 }
 
 /// Emits a restored event.

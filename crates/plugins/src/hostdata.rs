@@ -449,15 +449,21 @@ pub async fn update_post(ctx: &Ctx<'_>, id: u64, patch: PostPatch) -> Result<(),
         .await?;
     // Ownership, not just capability: `db:write:posts` is a licence to
     // manage the plugin's own rows, never to rewrite a person's post.
-    let owned: Option<i64> =
-        sqlx::query_scalar("SELECT plugin_id FROM plugin_posts WHERE post_id = $1")
-            .bind(id)
-            .fetch_optional(ctx.pool)
-            .await
-            .map_err(|_| db_err("update-post"))?;
-    if owned != Some(ctx.plugin_id) {
+    let owned: Option<(i64, Option<String>)> = sqlx::query_as(
+        "SELECT pp.plugin_id, p.status
+         FROM plugin_posts pp
+         LEFT JOIN posts p ON p.id = pp.post_id
+         WHERE pp.post_id = $1",
+    )
+    .bind(id)
+    .fetch_optional(ctx.pool)
+    .await
+    .map_err(|_| db_err("update-post"))?;
+    let Some((plugin_id, prev_status)) = owned.filter(|(owner, _)| *owner == ctx.plugin_id) else {
         return Err(String::from("not your post"));
-    }
+    };
+    let _ = plugin_id;
+    let was_public = prev_status.as_deref() == Some("published");
     let title = match patch.title.as_deref().map(str::trim) {
         Some(t) if t.is_empty() || t.chars().count() > TITLE_MAX => {
             return Err(format!("title must be 1..={TITLE_MAX} characters"))
@@ -485,7 +491,10 @@ pub async fn update_post(ctx: &Ctx<'_>, id: u64, patch: PostPatch) -> Result<(),
     .await
     .map_err(|_| db_err("update-post"))?;
     vyasa_core::events::emit(vyasa_core::events::Event::Updated(
-        vyasa_core::events::PostUpdated { post_id: id },
+        vyasa_core::events::PostUpdated {
+            post_id: id,
+            was_public,
+        },
     ));
     Ok(())
 }

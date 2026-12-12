@@ -227,7 +227,8 @@ async fn purge_edge(
         purger.purge_all().await;
         return;
     };
-    let composed_pages = if post_id_of(event).is_some() {
+    let public_change = post_id_of(event).is_some() && affects_public_listing(event, &post);
+    let composed_pages = if public_change {
         match posts.published_with_layout().await {
             Ok(pages) => Some(pages),
             Err(err) => {
@@ -255,6 +256,25 @@ async fn purge_edge(
     .await;
 }
 
+/// Whether a change to `post` can affect a public page or listing: the entry
+/// is currently `published`, or was `published` immediately before this event.
+fn affects_public_listing(event: &events::Event, post: &vyasa_db::content_models::PostRow) -> bool {
+    if post.status == vyasa_db::content_models::PostStatus::Published {
+        return true;
+    }
+    match event {
+        events::Event::Published(_) => true,
+        events::Event::Updated(e) => e.was_public,
+        events::Event::Trashed(e) => e.was_public,
+        events::Event::Restored(_)
+        | events::Event::Deleted(_)
+        | events::Event::CommentAdded(_)
+        | events::Event::CommentApproved(_)
+        | events::Event::OptionChanged(_)
+        | events::Event::MenuChanged => false,
+    }
+}
+
 /// Whether a page's section tree contains a listing block (`latest-posts` or
 /// `collection`), including nested descendants inside container sections.
 fn has_listing_block(layout: Option<&serde_json::Value>) -> bool {
@@ -279,26 +299,34 @@ async fn purge_entry_edge(
 ) {
     // The listings an entry appears on: the front page, the feeds, pages
     // linking to it as a neighbour or related entry, and any live page holding
-    // a `latest-posts` or `collection` listing block (e.g. `/blog`).
-    let include_listings = post_id_of(event).is_some();
+    // a `latest-posts` or `collection` listing block (e.g. `/blog`). A change
+    // to an entry that was not public before and is still not public only
+    // purges the entry's own URL and leaves all live listings untouched.
+    let is_post_event = post_id_of(event).is_some();
+    let include_listings = is_post_event && affects_public_listing(event, post);
     let pages = composed_pages.unwrap_or(&[]);
-    let mut paths: Vec<String> = [
-        pattern.path_for(post),
-        "/".to_owned(),
-        "/feed.xml".to_owned(),
-        "/atom.xml".to_owned(),
-    ]
-    .into_iter()
-    .chain(linked.iter().map(|row| pattern.path_for(row)))
-    .chain(
-        pages
-            .iter()
-            .filter(|page| include_listings && has_listing_block(page.layout.as_ref()))
-            .map(|page| pattern.path_for(page)),
-    )
-    .collect();
+    let mut paths: Vec<String> = if is_post_event && !include_listings {
+        vec![pattern.path_for(post)]
+    } else {
+        [
+            pattern.path_for(post),
+            "/".to_owned(),
+            "/feed.xml".to_owned(),
+            "/atom.xml".to_owned(),
+        ]
+        .into_iter()
+        .chain(linked.iter().map(|row| pattern.path_for(row)))
+        .chain(
+            pages
+                .iter()
+                .filter(|page| include_listings && has_listing_block(page.layout.as_ref()))
+                .map(|page| pattern.path_for(page)),
+        )
+        .collect()
+    };
     // The entry's served social cards (all of its type's, for a tree: a
-    // child's label is its top ancestor's title). A comment changes no card.
+    // child's label is its top ancestor's title). A comment or non-public
+    // entry change changes no card.
     if include_listings {
         paths.extend(cards.take_urls(post.id, post.post_type));
     }
@@ -433,8 +461,11 @@ mod tests {
 
     #[tokio::test]
     async fn an_entry_change_purges_its_card_url_at_the_edge() {
-        let (urls, cards) =
-            edge_purge_of(&events::Event::Updated(events::PostUpdated { post_id: 7 })).await;
+        let (urls, cards) = edge_purge_of(&events::Event::Updated(events::PostUpdated {
+            post_id: 7,
+            was_public: true,
+        }))
+        .await;
         assert!(
             urls.contains(&"https://site/_card/7-0123456789abcdef.png".to_owned()),
             "{urls:?}"
@@ -472,11 +503,17 @@ mod tests {
         assert!(purges_singles(true, &published(1)));
         assert!(purges_singles(
             true,
-            &events::Event::Updated(events::PostUpdated { post_id: 1 })
+            &events::Event::Updated(events::PostUpdated {
+                post_id: 1,
+                was_public: true,
+            })
         ));
         assert!(purges_singles(
             true,
-            &events::Event::Trashed(events::PostTrashed { post_id: 1 })
+            &events::Event::Trashed(events::PostTrashed {
+                post_id: 1,
+                was_public: true,
+            })
         ));
     }
 
@@ -593,8 +630,14 @@ mod tests {
 
         for event in [
             published(10),
-            events::Event::Updated(events::PostUpdated { post_id: 10 }),
-            events::Event::Trashed(events::PostTrashed { post_id: 10 }),
+            events::Event::Updated(events::PostUpdated {
+                post_id: 10,
+                was_public: true,
+            }),
+            events::Event::Trashed(events::PostTrashed {
+                post_id: 10,
+                was_public: true,
+            }),
             events::Event::Restored(events::PostRestored { post_id: 10 }),
         ] {
             let recording = Arc::new(Recording::default());
@@ -776,7 +819,10 @@ mod tests {
         purge_entry_edge(
             &purger,
             &cards,
-            &events::Event::Updated(events::PostUpdated { post_id: 7 }),
+            &events::Event::Updated(events::PostUpdated {
+                post_id: 7,
+                was_public: true,
+            }),
             &row(7),
             Some("https://site/"),
             &pattern,
@@ -805,5 +851,253 @@ mod tests {
                 "missing targeted URL {expected} in {urls:?}"
             );
         }
+    }
+
+    async fn next_post_event(
+        rx: &mut tokio::sync::broadcast::Receiver<events::Event>,
+        target_post_id: i64,
+    ) -> events::Event {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                match rx.recv().await {
+                    Ok(event) if post_id_of(&event) == Some(target_post_id) => return event,
+                    Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(err) => panic!("event channel closed unexpectedly: {err}"),
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for post event")
+    }
+
+    async fn run_purge_edge(
+        posts: &vyasa_core::post::PostService,
+        event: &events::Event,
+        linked: &[vyasa_db::content_models::PostRow],
+    ) -> (Vec<String>, bool) {
+        let recording = Arc::new(Recording::default());
+        let purger: Arc<dyn Purger> = recording.clone();
+        let cards = crate::social_card::SocialCards::new(1 << 20);
+        let pattern = vyasa_core::options::PermalinkPattern(
+            vyasa_core::options::PermalinkPattern::DEFAULT.into(),
+        );
+        purge_edge(
+            &purger,
+            posts,
+            &cards,
+            event,
+            Some("https://site/"),
+            &pattern,
+            linked,
+        )
+        .await;
+        let urls = recording.urls.lock().unwrap().clone();
+        let purged_all = recording.all.load(std::sync::atomic::Ordering::SeqCst);
+        (urls, purged_all)
+    }
+
+    async fn create_test_post(
+        posts: &vyasa_core::post::PostService,
+        status: vyasa_db::content_models::PostStatus,
+        slug: &str,
+    ) -> vyasa_db::content_models::PostRow {
+        use vyasa_core::block::{Block, BlockDocument, BlockKind};
+        use vyasa_db::content_models::PostType;
+
+        posts
+            .create(vyasa_core::post::CreatePost {
+                post_type: PostType::Post,
+                status,
+                title: slug.to_owned(),
+                slug: Some(slug.to_owned()),
+                content: BlockDocument::new(vec![Block::new(
+                    BlockKind::Paragraph,
+                    serde_json::json!({"text": slug}),
+                )]),
+                excerpt: None,
+                author_id: 1,
+                parent_id: None,
+                scheduled_for: None,
+                password: None,
+                term_ids: None,
+                layout: None,
+                position: None,
+            })
+            .await
+            .expect("create post")
+    }
+
+    #[tokio::test]
+    async fn draft_only_save_sends_no_listing_urls() {
+        use vyasa_core::post::UpdatePost;
+        use vyasa_db::content_models::PostStatus;
+
+        let db = vyasa_testkit::TestDb::new().await;
+        let posts = seed_listing_fixture(&db).await;
+        let linked_live = posts.get(10).await.expect("seeded live post");
+        let draft = create_test_post(&posts, PostStatus::Draft, "contributor-draft").await;
+
+        let mut rx = events::subscribe();
+        posts
+            .update(
+                draft.id,
+                UpdatePost {
+                    title: Some("Contributor Draft Edited".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("update draft");
+        let save_event = next_post_event(&mut rx, draft.id).await;
+        assert_eq!(
+            save_event,
+            events::Event::Updated(events::PostUpdated {
+                post_id: draft.id,
+                was_public: false,
+            })
+        );
+
+        let (urls, purged_all) =
+            run_purge_edge(&posts, &save_event, std::slice::from_ref(&linked_live)).await;
+        assert!(!purged_all);
+        assert_eq!(
+            urls,
+            vec!["https://site/post/contributor-draft".to_owned()],
+            "draft-only save must not purge any listing or linked URLs"
+        );
+
+        posts.trash(draft.id).await.expect("trash draft");
+        let trash_event = next_post_event(&mut rx, draft.id).await;
+        assert_eq!(
+            trash_event,
+            events::Event::Trashed(events::PostTrashed {
+                post_id: draft.id,
+                was_public: false,
+            })
+        );
+        let (trash_urls, trash_all) =
+            run_purge_edge(&posts, &trash_event, std::slice::from_ref(&linked_live)).await;
+        assert!(!trash_all);
+        assert_eq!(
+            trash_urls,
+            vec!["https://site/post/contributor-draft".to_owned()],
+            "trashing a never-published draft must not purge listing URLs"
+        );
+    }
+
+    #[tokio::test]
+    async fn live_entry_turned_draft_still_evicts_its_listings() {
+        use vyasa_core::post::UpdatePost;
+        use vyasa_db::content_models::PostStatus;
+
+        let db = vyasa_testkit::TestDb::new().await;
+        let posts = seed_listing_fixture(&db).await;
+        let live = create_test_post(&posts, PostStatus::Published, "live-entry").await;
+
+        let mut rx = events::subscribe();
+        posts
+            .update(
+                live.id,
+                UpdatePost {
+                    status: Some(PostStatus::Draft),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("unpublish to draft");
+        let event = next_post_event(&mut rx, live.id).await;
+        assert_eq!(
+            event,
+            events::Event::Updated(events::PostUpdated {
+                post_id: live.id,
+                was_public: true,
+            })
+        );
+
+        let (urls, purged_all) = run_purge_edge(&posts, &event, &[]).await;
+        assert!(!purged_all);
+        for expected in [
+            "https://site/post/live-entry",
+            "https://site/",
+            "https://site/feed.xml",
+            "https://site/atom.xml",
+            "https://site/blog",
+            "https://site/library",
+        ] {
+            assert!(
+                urls.contains(&expected.to_owned()),
+                "live-to-draft change must purge {expected}: {urls:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn live_entry_slug_change_private_or_trash_still_evicts_its_listings() {
+        use vyasa_core::post::UpdatePost;
+        use vyasa_db::content_models::PostStatus;
+
+        let db = vyasa_testkit::TestDb::new().await;
+        let posts = seed_listing_fixture(&db).await;
+        let live = create_test_post(&posts, PostStatus::Published, "live-entry-2").await;
+
+        let mut rx = events::subscribe();
+        posts
+            .update(
+                live.id,
+                UpdatePost {
+                    slug: Some("live-entry-renamed".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("rename live slug");
+        let slug_event = next_post_event(&mut rx, live.id).await;
+        let (slug_urls, _) = run_purge_edge(&posts, &slug_event, &[]).await;
+        assert!(slug_urls.contains(&"https://site/post/live-entry-renamed".to_owned()));
+        assert!(slug_urls.contains(&"https://site/blog".to_owned()));
+
+        posts
+            .update(
+                live.id,
+                UpdatePost {
+                    status: Some(PostStatus::Private),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("make private");
+        let priv_event = next_post_event(&mut rx, live.id).await;
+        assert_eq!(
+            priv_event,
+            events::Event::Updated(events::PostUpdated {
+                post_id: live.id,
+                was_public: true,
+            })
+        );
+        let (priv_urls, _) = run_purge_edge(&posts, &priv_event, &[]).await;
+        assert!(priv_urls.contains(&"https://site/blog".to_owned()));
+
+        posts
+            .update(
+                live.id,
+                UpdatePost {
+                    status: Some(PostStatus::Published),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("republish before trash");
+        let _ = next_post_event(&mut rx, live.id).await;
+        posts.trash(live.id).await.expect("trash live post");
+        let trash_event = next_post_event(&mut rx, live.id).await;
+        assert_eq!(
+            trash_event,
+            events::Event::Trashed(events::PostTrashed {
+                post_id: live.id,
+                was_public: true,
+            })
+        );
+        let (trash_urls, _) = run_purge_edge(&posts, &trash_event, &[]).await;
+        assert!(trash_urls.contains(&"https://site/blog".to_owned()));
     }
 }
