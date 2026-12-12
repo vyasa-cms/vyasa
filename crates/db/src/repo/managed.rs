@@ -159,6 +159,22 @@ impl ManagedRepo {
         Ok(())
     }
 
+    /// Forgets what the plugin last wrote for an entry, so its next put of
+    /// the key is a write whatever the hash.
+    ///
+    /// # Errors
+    /// [`AppError::Db`] on failure.
+    pub async fn forget_hash(&self, post_id: i64) -> Result<(), AppError> {
+        sqlx::query(
+            "UPDATE managed_entries SET source_hash = '', updated_at = now() WHERE post_id = $1",
+        )
+        .bind(post_id)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| AppError::db(format!("managed write failed: {e}")))?;
+        Ok(())
+    }
+
     /// Bumps `updated_at` without changing anything else.
     ///
     /// # Errors

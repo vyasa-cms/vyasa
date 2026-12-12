@@ -623,8 +623,9 @@ fn apply_seo(
 /// Validated whole before anything is written; idempotent on `source_hash` and status (a matching
 /// hash with a different stored status updates only the status);
 /// parent-first (a child's `parent_key` must already exist); an entry an
-/// author detached is never touched; a trashed entry stays out of the way
-/// until its source changes.
+/// author detached is never touched; an entry an author trashed stays out
+/// of the way until its source changes, while one the plugin itself deleted
+/// is written again (out of the trash) the next time the plugin puts it.
 ///
 /// # Errors
 /// `capability-denied` without `entries:sync` (or without
@@ -859,9 +860,11 @@ pub async fn list_managed(ctx: &Ctx<'_>, post_type: String) -> Result<Vec<Manage
         .collect())
 }
 
-/// Moves a managed entry to the trash. A key the plugin never wrote, one
-/// an author detached, or one already in the trash is left alone, and
-/// spends no write quota.
+/// Moves a managed entry to the trash and forgets its source hash, so a key
+/// the plugin wants again later (a docs group back in the plan) is written
+/// out of the trash instead of answered `unchanged`. A key the plugin never
+/// wrote, one an author detached, or one already in the trash is left
+/// alone, and spends no write quota.
 ///
 /// # Errors
 /// `capability-denied` without `entries:sync`, or a storage message.
@@ -890,6 +893,12 @@ pub async fn delete_entry(ctx: &Ctx<'_>, key: String) -> Result<(), String> {
     }
     ctx.allow_write(&Capability::EntriesSync, &format!("delete-entry {key}"))
         .await?;
+    // Before the trash write: if that fails, an empty hash only means the
+    // next put rewrites the entry.
+    vyasa_db::repo::ManagedRepo::new(ctx.pool.clone())
+        .forget_hash(row.post_id)
+        .await
+        .map_err(|_| db_err("delete-entry"))?;
     svc.update(
         row.post_id,
         UpdatePost {

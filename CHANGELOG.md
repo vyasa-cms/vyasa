@@ -8,6 +8,7 @@ follows [semantic versioning](https://semver.org) as described in
 ## [Unreleased]
 
 ### Fixed
+- Plugins: `delete-entry` forgets the entry's source hash, so a key the plugin deleted and later puts again with the same hash is written back out of the trash instead of being answered `unchanged`. A docs group that left the sync's plan and came back stayed in the trash for good, its pages live under a trashed parent. An entry an author trashed in Admin still stays in the trash until its source changes.
 - Search and derived excerpts: `blocks_to_text` now strips inline HTML tags (`<code>`, `<em>`, links) and decodes entities from block text rather than leaving raw tags in fallback excerpts, and `search.html` renders `post.excerpt` consistently with `index.html` and `archive.html` instead of double-escaping it when a hit falls back to the excerpt (for example a title-only match).
 
 ## [0.4.9] - 2026-12-11
