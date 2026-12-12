@@ -618,6 +618,63 @@ fn apply_seo(
     }
 }
 
+/// Serialises `put_entry` and `delete_entry` for one `(plugin_id, key)`:
+/// an in-process mutex avoids exhausting a small DB pool when many local tasks
+/// target the same key, and the transaction-scoped PostgreSQL advisory lock
+/// serialises across separate pools and processes.
+///
+/// Field order matters: `db_lock` drops before `_local` on early returns so
+/// the PostgreSQL lock is released before another local waiter acquires it.
+struct SerializedManagedKey {
+    db_lock: vyasa_db::repo::ManagedKeyLock,
+    _local: tokio::sync::OwnedMutexGuard<()>,
+}
+
+impl SerializedManagedKey {
+    async fn acquire(
+        managed: &vyasa_db::repo::ManagedRepo,
+        plugin_id: i64,
+        key: &str,
+        op: &'static str,
+    ) -> Result<Self, String> {
+        use std::collections::HashMap;
+        use std::sync::{Arc, Mutex, OnceLock, Weak};
+
+        type KeyLockMap = Mutex<HashMap<(i64, String), Weak<tokio::sync::Mutex<()>>>>;
+        static LOCAL_LOCKS: OnceLock<KeyLockMap> = OnceLock::new();
+
+        let mutex = {
+            let map = LOCAL_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+            let mut guard = map
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.retain(|_, v| v.strong_count() > 0);
+            let k = (plugin_id, key.to_owned());
+            if let Some(existing) = guard.get(&k).and_then(Weak::upgrade) {
+                existing
+            } else {
+                let fresh = Arc::new(tokio::sync::Mutex::new(()));
+                guard.insert(k, Arc::downgrade(&fresh));
+                fresh
+            }
+        };
+
+        let local = mutex.lock_owned().await;
+        let db_lock = managed
+            .lock_key(plugin_id, key)
+            .await
+            .map_err(|_| db_err(op))?;
+        Ok(Self {
+            db_lock,
+            _local: local,
+        })
+    }
+
+    async fn release(self) {
+        self.db_lock.release().await;
+    }
+}
+
 /// Creates or updates the entry with this key, owned by the plugin.
 ///
 /// Validated whole before anything is written; idempotent on `source_hash` and status (a matching
@@ -672,6 +729,8 @@ pub async fn put_entry(ctx: &Ctx<'_>, input: EntryInput) -> Result<PutResult, St
     let term_ids = term_ids_for(ctx.pool, &input.terms).await?;
 
     let managed = vyasa_db::repo::ManagedRepo::new(ctx.pool.clone());
+    let key_lock =
+        SerializedManagedKey::acquire(&managed, ctx.plugin_id, &input.key, "put-entry").await?;
     let existing = managed
         .find(ctx.plugin_id, &input.key)
         .await
@@ -679,12 +738,13 @@ pub async fn put_entry(ctx: &Ctx<'_>, input: EntryInput) -> Result<PutResult, St
     if let Some(row) = &existing {
         let id = u64::try_from(row.post_id).map_err(|_| db_err("put-entry"))?;
         if row.detached {
+            key_lock.release().await;
             return Ok(PutResult {
                 id,
                 outcome: String::from("detached"),
             });
         }
-        if row.source_hash == input.source_hash {
+        if !row.plugin_deleted && row.source_hash == input.source_hash {
             // The hash says the content is current, not the status: an entry left in draft (or moved
             // between draft and published) is repaired in place. Scheduled, private and trashed entries
             // are answered `unchanged`: an author's choice, or a removal, until the source changes.
@@ -693,6 +753,7 @@ pub async fn put_entry(ctx: &Ctx<'_>, input: EntryInput) -> Result<PutResult, St
             let repairable = matches!(current.status, PostStatus::Draft | PostStatus::Published)
                 && matches!(status, PostStatus::Draft | PostStatus::Published);
             if !repairable || current.status == status {
+                key_lock.release().await;
                 return Ok(PutResult {
                     id,
                     outcome: String::from("unchanged"),
@@ -712,6 +773,7 @@ pub async fn put_entry(ctx: &Ctx<'_>, input: EntryInput) -> Result<PutResult, St
             )
             .await
             .map_err(|e| e.to_string())?;
+            key_lock.release().await;
             return Ok(PutResult {
                 id,
                 outcome: String::from("updated"),
@@ -831,6 +893,7 @@ pub async fn put_entry(ctx: &Ctx<'_>, input: EntryInput) -> Result<PutResult, St
         )
         .await
         .map_err(|_| db_err("put-entry"))?;
+    key_lock.release().await;
     Ok(PutResult {
         id: u64::try_from(id).map_err(|_| db_err("put-entry"))?,
         outcome: outcome.to_owned(),
@@ -860,11 +923,13 @@ pub async fn list_managed(ctx: &Ctx<'_>, post_type: String) -> Result<Vec<Manage
         .collect())
 }
 
-/// Moves a managed entry to the trash and forgets its source hash, so a key
-/// the plugin wants again later (a docs group back in the plan) is written
-/// out of the trash instead of answered `unchanged`. A key the plugin never
-/// wrote, one an author detached, or one already in the trash is left
-/// alone, and spends no write quota.
+/// Moves a managed entry to the trash and marks it plugin-deleted (keeping its
+/// `source_hash` intact), so a key the plugin wants again later (a docs group
+/// back in the plan) is written out of the trash instead of answered
+/// `unchanged`, even when `source_hash` is empty. Any Admin status change
+/// clears the flag and restores the hash rule. A key the plugin never wrote,
+/// one an author detached, or one already in the trash is left alone, and
+/// spends no write quota.
 ///
 /// # Errors
 /// `capability-denied` without `entries:sync`, or a storage message.
@@ -873,14 +938,19 @@ pub async fn delete_entry(ctx: &Ctx<'_>, key: String) -> Result<(), String> {
     use vyasa_db::content_models::PostStatus;
 
     ctx.allow(&Capability::EntriesSync).await?;
-    let Some(row) = vyasa_db::repo::ManagedRepo::new(ctx.pool.clone())
+    let managed = vyasa_db::repo::ManagedRepo::new(ctx.pool.clone());
+    let key_lock =
+        SerializedManagedKey::acquire(&managed, ctx.plugin_id, &key, "delete-entry").await?;
+    let Some(row) = managed
         .find(ctx.plugin_id, &key)
         .await
         .map_err(|_| db_err("delete-entry"))?
     else {
+        key_lock.release().await;
         return Ok(());
     };
     if row.detached {
+        key_lock.release().await;
         return Ok(());
     }
     let svc = PostService::new(vyasa_db::repo::PostsRepo::new(ctx.pool.clone()));
@@ -889,16 +959,11 @@ pub async fn delete_entry(ctx: &Ctx<'_>, key: String) -> Result<(), String> {
         // Nothing to write: a prune that resumes after a stop deletes the
         // same keys again, and must not spend the write quota or add an
         // audit row for pages already in the trash.
+        key_lock.release().await;
         return Ok(());
     }
     ctx.allow_write(&Capability::EntriesSync, &format!("delete-entry {key}"))
         .await?;
-    // Before the trash write: if that fails, an empty hash only means the
-    // next put rewrites the entry.
-    vyasa_db::repo::ManagedRepo::new(ctx.pool.clone())
-        .forget_hash(row.post_id)
-        .await
-        .map_err(|_| db_err("delete-entry"))?;
     svc.update(
         row.post_id,
         UpdatePost {
@@ -908,6 +973,14 @@ pub async fn delete_entry(ctx: &Ctx<'_>, key: String) -> Result<(), String> {
     )
     .await
     .map_err(|e| e.to_string())?;
+    // After the trash write (which clears any stale `plugin_deleted` flag in
+    // `PostsRepo::update`), mark this trash state as plugin-owned while still
+    // holding the `(plugin_id, key)` lock. Guarded by `p.status = 'trash'`.
+    managed
+        .mark_plugin_deleted(row.post_id)
+        .await
+        .map_err(|_| db_err("delete-entry"))?;
+    key_lock.release().await;
     Ok(())
 }
 

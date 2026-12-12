@@ -573,3 +573,213 @@ async fn deleting_a_page_already_in_the_trash_spends_no_quota_and_writes_no_audi
         "a page already in the trash costs nothing"
     );
 }
+
+#[tokio::test]
+async fn an_empty_hash_entry_deleted_by_plugin_comes_back_when_put_again() {
+    let e = setup().await;
+    let c = ctx(&e, e.plugin);
+    let managed = vyasa_db::repo::ManagedRepo::new(e.pool.clone());
+
+    let a = hostdata::put_entry(&c, entry("empty.md", None, "Empty Hash", ""))
+        .await
+        .unwrap();
+    assert_eq!(a.outcome, "created");
+    assert_eq!(status_of(&e.pool, a.id).await, "published");
+
+    // Live entry with empty hash is still idempotent.
+    assert_eq!(
+        hostdata::put_entry(&c, entry("empty.md", None, "Empty Hash", ""))
+            .await
+            .unwrap()
+            .outcome,
+        "unchanged"
+    );
+
+    hostdata::delete_entry(&c, "empty.md".into()).await.unwrap();
+    assert_eq!(status_of(&e.pool, a.id).await, "trash");
+    let row = managed.find(e.plugin, "empty.md").await.unwrap().unwrap();
+    assert!(row.plugin_deleted);
+    assert_eq!(row.source_hash, "");
+
+    // Re-putting the same empty hash brings the plugin-deleted entry back.
+    assert_eq!(
+        hostdata::put_entry(&c, entry("empty.md", None, "Empty Hash", ""))
+            .await
+            .unwrap()
+            .outcome,
+        "updated"
+    );
+    assert_eq!(status_of(&e.pool, a.id).await, "published");
+    let row = managed.find(e.plugin, "empty.md").await.unwrap().unwrap();
+    assert!(!row.plugin_deleted);
+
+    // Subsequent empty-hash put on the live entry is unchanged again.
+    assert_eq!(
+        hostdata::put_entry(&c, entry("empty.md", None, "Empty Hash", ""))
+            .await
+            .unwrap()
+            .outcome,
+        "unchanged"
+    );
+}
+
+#[tokio::test]
+async fn admin_restore_then_trash_restores_hash_guard_after_plugin_delete() {
+    let e = setup().await;
+    let c = ctx(&e, e.plugin);
+    let managed = vyasa_db::repo::ManagedRepo::new(e.pool.clone());
+    let posts = vyasa_core::post::PostService::new(vyasa_db::repo::PostsRepo::new(e.pool.clone()));
+
+    let a = hostdata::put_entry(&c, entry("a.md", None, "A", "h1"))
+        .await
+        .unwrap();
+    let post_id = i64::try_from(a.id).unwrap();
+
+    hostdata::delete_entry(&c, "a.md".into()).await.unwrap();
+    assert_eq!(status_of(&e.pool, a.id).await, "trash");
+    assert!(
+        managed
+            .find(e.plugin, "a.md")
+            .await
+            .unwrap()
+            .unwrap()
+            .plugin_deleted
+    );
+
+    // Editor restores the entry to draft in Admin, then trashes it again.
+    posts.restore(post_id).await.unwrap();
+    assert_eq!(status_of(&e.pool, a.id).await, "draft");
+    let after_restore = managed.find(e.plugin, "a.md").await.unwrap().unwrap();
+    assert!(
+        !after_restore.plugin_deleted,
+        "Admin restore clears plugin_deleted"
+    );
+    assert_eq!(
+        after_restore.source_hash, "h1",
+        "original source_hash is preserved for the hash rule"
+    );
+
+    posts.trash(post_id).await.unwrap();
+    assert_eq!(status_of(&e.pool, a.id).await, "trash");
+    assert!(
+        !managed
+            .find(e.plugin, "a.md")
+            .await
+            .unwrap()
+            .unwrap()
+            .plugin_deleted
+    );
+
+    // Same-hash put now respects the author's trash and stays in the trash.
+    assert_eq!(
+        hostdata::put_entry(&c, entry("a.md", None, "A", "h1"))
+            .await
+            .unwrap()
+            .outcome,
+        "unchanged"
+    );
+    assert_eq!(status_of(&e.pool, a.id).await, "trash");
+
+    // A changed source hash still brings it back.
+    assert_eq!(
+        hostdata::put_entry(&c, entry("a.md", None, "A", "h2"))
+            .await
+            .unwrap()
+            .outcome,
+        "updated"
+    );
+    assert_eq!(status_of(&e.pool, a.id).await, "published");
+}
+
+#[tokio::test]
+async fn concurrent_put_and_delete_on_same_key_stay_consistent() {
+    let e = setup().await;
+    let managed = vyasa_db::repo::ManagedRepo::new(e.pool.clone());
+
+    let c = ctx(&e, e.plugin);
+    let created = hostdata::put_entry(&c, entry("race.md", None, "Race", "h1"))
+        .await
+        .unwrap();
+
+    // 1. Cross-connection advisory lock: holding `lock_key` directly blocks a
+    // concurrent `delete_entry` until the lock transaction releases.
+    let held = managed.lock_key(e.plugin, "race.md").await.unwrap();
+    let pool_bg = e.pool.clone();
+    let plugin_id = e.plugin;
+    let del_handle = tokio::spawn(async move {
+        let broker_bg = Broker::new(
+            vyasa_db::repo::PluginsRepo::new(pool_bg.clone()),
+            pool_bg.clone(),
+        );
+        let c_bg = Ctx {
+            broker: &broker_bg,
+            pool: &pool_bg,
+            plugin_id,
+            task: true,
+        };
+        hostdata::delete_entry(&c_bg, "race.md".into()).await
+    });
+
+    // Wait until the spawned delete is queued on the Postgres advisory lock.
+    let mut waiting_on_lock = false;
+    for _ in 0..40 {
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM pg_stat_activity
+             WHERE wait_event_type = 'Lock'
+               AND wait_event = 'advisory'
+               AND query LIKE '%managed_entry:%'",
+        )
+        .fetch_one(&e.pool)
+        .await
+        .unwrap();
+        if waiting > 0 {
+            waiting_on_lock = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert!(
+        waiting_on_lock,
+        "delete_entry should wait on the (plugin, key) advisory lock"
+    );
+    assert_eq!(status_of(&e.pool, created.id).await, "published");
+    held.release().await;
+    del_handle.await.unwrap().unwrap();
+    assert_eq!(status_of(&e.pool, created.id).await, "trash");
+    assert!(
+        managed
+            .find(e.plugin, "race.md")
+            .await
+            .unwrap()
+            .unwrap()
+            .plugin_deleted
+    );
+
+    // 2. Overlapping put + delete tasks on the same key always finish in a
+    // coherent `(status, plugin_deleted)` pair.
+    for round in 0..6 {
+        let hash = format!("h-round-{round}");
+        let p_c = ctx(&e, e.plugin);
+        let d_c = ctx(&e, e.plugin);
+        let (put_res, del_res) = tokio::join!(
+            hostdata::put_entry(&p_c, entry("race.md", None, "Race", &hash)),
+            hostdata::delete_entry(&d_c, "race.md".into()),
+        );
+        put_res.unwrap();
+        del_res.unwrap();
+
+        let status = status_of(&e.pool, created.id).await;
+        let row = managed.find(e.plugin, "race.md").await.unwrap().unwrap();
+        match status.as_str() {
+            "trash" => assert!(
+                row.plugin_deleted,
+                "round {round}: trashed entry must have plugin_deleted = true"
+            ),
+            "published" => assert!(
+                !row.plugin_deleted && row.source_hash == hash,
+                "round {round}: live entry must have plugin_deleted = false and updated hash"
+            ),
+            other => panic!("unexpected status {other} in round {round}"),
+        }
+    }
+}

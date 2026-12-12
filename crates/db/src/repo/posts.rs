@@ -651,6 +651,20 @@ impl PostsRepo {
                 AppError::not_found("post", post.id)
             });
         };
+        if post.status.is_some() {
+            // Any status transition (e.g. an editor restoring or trashing the
+            // entry in Admin) ends plugin-deleted ownership of the trash state
+            // and restores the normal source-hash rule.
+            sqlx::query(
+                "UPDATE managed_entries
+                 SET plugin_deleted = FALSE, updated_at = now()
+                 WHERE post_id = $1 AND plugin_deleted",
+            )
+            .bind(post.id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|err| AppError::db(format!("managed status sync failed: {err}")))?;
+        }
         if let Some(ids) = &post.term_ids {
             crate::repo::terms::replace_post_terms(&mut tx, post.id, ids).await?;
         }

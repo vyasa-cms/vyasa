@@ -18,6 +18,10 @@ pub struct ManagedRow {
     pub edit_url: String,
     /// An author took the entry over; the plugin leaves it alone.
     pub detached: bool,
+    /// The owning plugin itself moved this entry to the trash via
+    /// `delete-entry`. Separate from `source_hash` (which may be empty) and
+    /// cleared on any non-plugin status transition or subsequent `put-entry`.
+    pub plugin_deleted: bool,
 }
 
 /// An entry's managed state with its plugin's name, for the editor.
@@ -33,7 +37,24 @@ pub struct ManagedInfoRow {
     pub detached: bool,
 }
 
-const COLUMNS: &str = "post_id, plugin_id, ext_key, source_hash, edit_url, detached";
+const COLUMNS: &str =
+    "post_id, plugin_id, ext_key, source_hash, edit_url, detached, plugin_deleted";
+
+/// Transaction-scoped PostgreSQL advisory lock serialising `put-entry` and
+/// `delete-entry` calls for one `(plugin_id, ext_key)` across tasks and nodes.
+///
+/// The advisory lock is released when [`Self::release`] commits the lock
+/// transaction or when the guard is dropped.
+pub struct ManagedKeyLock {
+    tx: sqlx::Transaction<'static, sqlx::Postgres>,
+}
+
+impl ManagedKeyLock {
+    /// Releases the advisory lock promptly by closing its transaction.
+    pub async fn release(self) {
+        let _ = self.tx.commit().await;
+    }
+}
 
 /// Data access for `managed_entries`.
 #[derive(Clone, Debug)]
@@ -46,6 +67,26 @@ impl ManagedRepo {
     #[must_use]
     pub fn new(pool: PgPool) -> Self {
         Self { pool }
+    }
+
+    /// Acquires a transaction-scoped advisory lock for `(plugin_id, key)`,
+    /// serialising concurrent `put-entry` and `delete-entry` calls on the same
+    /// managed key across tasks and processes.
+    ///
+    /// # Errors
+    /// [`AppError::Db`] on failure.
+    pub async fn lock_key(&self, plugin_id: i64, key: &str) -> Result<ManagedKeyLock, AppError> {
+        let map = |e: sqlx::Error| AppError::db(format!("managed key lock failed: {e}"));
+        let mut tx = self.pool.begin().await.map_err(map)?;
+        sqlx::query(
+            "SELECT pg_advisory_xact_lock(hashtextextended('managed_entry:' || $1::text || ':' || $2, 0))",
+        )
+        .bind(plugin_id)
+        .bind(key)
+        .execute(&mut *tx)
+        .await
+        .map_err(map)?;
+        Ok(ManagedKeyLock { tx })
     }
 
     /// The row for a plugin's key.
@@ -102,7 +143,7 @@ impl ManagedRepo {
     /// [`AppError::Db`] on failure.
     pub async fn list(&self, plugin_id: i64, post_type: &str) -> Result<Vec<ManagedRow>, AppError> {
         sqlx::query_as(
-            "SELECT m.post_id, m.plugin_id, m.ext_key, m.source_hash, m.edit_url, m.detached
+            "SELECT m.post_id, m.plugin_id, m.ext_key, m.source_hash, m.edit_url, m.detached, m.plugin_deleted
              FROM managed_entries m JOIN posts p ON p.id = m.post_id
              WHERE m.plugin_id = $1 AND p.type = $2 AND NOT m.detached
              ORDER BY m.ext_key",
@@ -127,10 +168,10 @@ impl ManagedRepo {
         edit_url: &str,
     ) -> Result<(), AppError> {
         sqlx::query(
-            "INSERT INTO managed_entries (post_id, plugin_id, ext_key, source_hash, edit_url)
-             VALUES ($1, $2, $3, $4, $5)
+            "INSERT INTO managed_entries (post_id, plugin_id, ext_key, source_hash, edit_url, plugin_deleted)
+             VALUES ($1, $2, $3, $4, $5, FALSE)
              ON CONFLICT (post_id) DO UPDATE
-                SET source_hash = $4, edit_url = $5, updated_at = now()",
+                SET source_hash = $4, edit_url = $5, plugin_deleted = FALSE, updated_at = now()",
         )
         .bind(post_id)
         .bind(plugin_id)
@@ -159,14 +200,21 @@ impl ManagedRepo {
         Ok(())
     }
 
-    /// Forgets what the plugin last wrote for an entry, so its next put of
-    /// the key is a write whatever the hash.
+    /// Records that the owning plugin itself trashed this entry, leaving
+    /// `source_hash` intact so an author who later restores and re-trashes it
+    /// in Admin gets the hash-guarded trash behaviour back. Only marks the row
+    /// while the post is still in `trash`.
     ///
     /// # Errors
     /// [`AppError::Db`] on failure.
-    pub async fn forget_hash(&self, post_id: i64) -> Result<(), AppError> {
+    pub async fn mark_plugin_deleted(&self, post_id: i64) -> Result<(), AppError> {
         sqlx::query(
-            "UPDATE managed_entries SET source_hash = '', updated_at = now() WHERE post_id = $1",
+            "UPDATE managed_entries m
+             SET plugin_deleted = TRUE, updated_at = now()
+             FROM posts p
+             WHERE m.post_id = $1
+               AND p.id = m.post_id
+               AND p.status = 'trash'",
         )
         .bind(post_id)
         .execute(&self.pool)
