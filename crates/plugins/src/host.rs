@@ -681,6 +681,10 @@ impl host::Host for HostCtx {
                     author_id: 0,
                 })
             }
+            // Generic sandbox announcements cannot carry a verified prior
+            // status, so `was_public` is always `false` and never read from
+            // `payload`; cache subscribers check the loaded row instead of
+            // trusting a plugin-supplied status or event kind.
             host::EventKind::PostUpdated => {
                 vyasa_core::events::Event::Updated(vyasa_core::events::PostUpdated {
                     post_id: id,

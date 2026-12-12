@@ -447,23 +447,6 @@ pub async fn update_post(ctx: &Ctx<'_>, id: u64, patch: PostPatch) -> Result<(),
     }
     ctx.allow_write(&Capability::DbWritePosts, &format!("update-post {id}"))
         .await?;
-    // Ownership, not just capability: `db:write:posts` is a licence to
-    // manage the plugin's own rows, never to rewrite a person's post.
-    let owned: Option<(i64, Option<String>)> = sqlx::query_as(
-        "SELECT pp.plugin_id, p.status
-         FROM plugin_posts pp
-         LEFT JOIN posts p ON p.id = pp.post_id
-         WHERE pp.post_id = $1",
-    )
-    .bind(id)
-    .fetch_optional(ctx.pool)
-    .await
-    .map_err(|_| db_err("update-post"))?;
-    let Some((plugin_id, prev_status)) = owned.filter(|(owner, _)| *owner == ctx.plugin_id) else {
-        return Err(String::from("not your post"));
-    };
-    let _ = plugin_id;
-    let was_public = prev_status.as_deref() == Some("published");
     let title = match patch.title.as_deref().map(str::trim) {
         Some(t) if t.is_empty() || t.chars().count() > TITLE_MAX => {
             return Err(format!("title must be 1..={TITLE_MAX} characters"))
@@ -471,6 +454,29 @@ pub async fn update_post(ctx: &Ctx<'_>, id: u64, patch: PostPatch) -> Result<(),
         other => other.map(str::to_owned),
     };
     let content = patch.body_html.as_deref().map(body_document).transpose()?;
+
+    // Verify ownership, lock the post row, capture its prior status, and write
+    // the update in one transaction so a concurrent publish cannot slip
+    // between reading `was_public` and writing the new status.
+    let mut tx = ctx.pool.begin().await.map_err(|_| db_err("update-post"))?;
+    // Ownership, not just capability: `db:write:posts` is a licence to
+    // manage the plugin's own rows, never to rewrite a person's post.
+    let prev_status: Option<String> = sqlx::query_scalar(
+        "SELECT p.status
+         FROM posts p
+         INNER JOIN plugin_posts pp ON pp.post_id = p.id
+         WHERE p.id = $1 AND pp.plugin_id = $2
+         FOR UPDATE OF p",
+    )
+    .bind(id)
+    .bind(ctx.plugin_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|_| db_err("update-post"))?;
+    let Some(prev_status) = prev_status else {
+        return Err(String::from("not your post"));
+    };
+    let was_public = prev_status == "published";
     sqlx::query(
         "UPDATE posts SET
             title = COALESCE($2, title),
@@ -487,9 +493,11 @@ pub async fn update_post(ctx: &Ctx<'_>, id: u64, patch: PostPatch) -> Result<(),
     .bind(&content)
     .bind(&patch.excerpt)
     .bind(status)
-    .execute(ctx.pool)
+    .execute(&mut *tx)
     .await
     .map_err(|_| db_err("update-post"))?;
+    tx.commit().await.map_err(|_| db_err("update-post"))?;
+
     vyasa_core::events::emit(vyasa_core::events::Event::Updated(
         vyasa_core::events::PostUpdated {
             post_id: id,
