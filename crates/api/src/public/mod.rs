@@ -7,6 +7,9 @@
 
 pub mod cacheable;
 pub mod comment_form;
+pub mod docs_bundles;
+pub mod docs_preview;
+pub mod docs_search;
 mod errors;
 pub mod form_submit;
 pub mod health;
@@ -22,7 +25,29 @@ use crate::state::AppState;
 
 /// Builds the public router (mounted at the root, before /api).
 pub fn router(state: &AppState) -> Router<AppState> {
-    Router::new()
+    let router = Router::new();
+    // Off by default: without the flag `/docs/…` is the site's own, through `/{type}/{*rest}`.
+    let router = if state.docs_bundles.is_some() {
+        router
+            .route("/docs/{product}", get(docs_bundles::product_root))
+            .route("/docs/{product}/", get(docs_bundles::product_root_slash))
+            .route("/docs/{product}/{slug}", get(docs_bundles::version_root))
+            .route(
+                "/docs/{product}/{slug}/",
+                get(docs_bundles::version_root_slash),
+            )
+            .route("/docs/{product}/{slug}/{*path}", get(docs_bundles::page))
+            // A literal segment wins over `{product}`, so these never reach the channel routes.
+            .route("/docs/_preview/{bundle_id}", get(docs_preview::root))
+            .route("/docs/_preview/{bundle_id}/", get(docs_preview::root_slash))
+            .route(
+                "/docs/_preview/{bundle_id}/{*path}",
+                get(docs_preview::page),
+            )
+    } else {
+        router
+    };
+    router
         .route("/", get(routes::home))
         .route("/post/{slug}", get(routes::single_post))
         .route("/post/{slug}/password", post(routes::unlock_post))
@@ -47,6 +72,14 @@ pub fn router(state: &AppState) -> Router<AppState> {
         .route("/search", get(routes::search))
         .route("/comment", post(comment_form::submit))
         .route("/form", post(form_submit::submit))
+        .route(
+            "/form/confirm",
+            get(form_submit::form_confirm_page).post(form_submit::form_confirm),
+        )
+        .route(
+            "/form/delete",
+            get(form_submit::form_delete_page).post(form_submit::form_delete),
+        )
         .route("/newsletter/confirm", get(form_submit::confirm))
         .route("/newsletter/unsubscribe", get(form_submit::unsubscribe))
         .route("/preview/{post_id}", get(routes::preview))

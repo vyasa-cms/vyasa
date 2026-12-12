@@ -60,6 +60,16 @@ fn every_first_segment_the_site_serves_is_a_reserved_type_slug() {
             "scan missed {expected}: {found:?}"
         );
     }
+    // Shared on purpose: the docs bundle routes (`docs_bundles`, off by default) hand every address they do not
+    // serve to the site's `/{type}/{*rest}`, and the docs plugin's `doc` type has the URL base `docs`, which a
+    // reserved word would refuse. The exemption goes when the plugin path is retired (docs bundles stage 5).
+    let shared_on_purpose = ["docs"];
+    for shared in shared_on_purpose {
+        assert!(
+            found.remove(shared),
+            "{shared} is no longer routed; drop it from shared_on_purpose"
+        );
+    }
     let missing: Vec<&String> = found
         .iter()
         .filter(|s| !vyasa_core::content::RESERVED_TYPE_SLUGS.contains(&s.as_str()))

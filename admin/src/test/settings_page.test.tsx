@@ -161,7 +161,7 @@ describe("settings page", () => {
 const ALL_CAPS = [
   "edit_posts", "publish_posts", "edit_others", "delete_posts", "manage_categories",
   "moderate_comments", "upload_media", "manage_users", "manage_themes", "manage_plugins",
-  "manage_options", "view_admin",
+  "manage_options", "view_admin", "publish_docs",
 ];
 
 const ROLES = [

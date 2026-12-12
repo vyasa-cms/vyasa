@@ -407,6 +407,19 @@ pub struct VyasaConfig {
     /// `vyasa-docs:task_reads=20000`); see [`crate::plugin_quota`].
     #[serde(default)]
     pub plugin_quotas: Vec<crate::plugin_quota::PluginQuotaOverride>,
+    /// Serve `/docs/<product>/<version>/…` from docs bundles
+    /// (`VYASA_DOCS_BUNDLES=true`): the folder they are unpacked in
+    /// (`VYASA_DOCS_CACHE_DIR`, default `./docs-cache`; node-local, a new
+    /// node re-creates it from the media storage). `None`, the default:
+    /// the routes are not registered, and those addresses stay the site's
+    /// own.
+    pub docs_bundles: Option<PathBuf>,
+    /// Where `vyasa docs import` and `POST /api/v1/docs/bundles` may fetch a
+    /// bundle from (`VYASA_DOCS_RELEASE_PREFIXES`, comma-separated
+    /// `https://<host>/<path>/` prefixes, e.g.
+    /// `https://github.com/<org>/<repo>/releases/download/`). Empty, the
+    /// default: every import is refused.
+    pub docs_release_prefixes: Vec<String>,
 }
 
 /// Default [`VyasaConfig::social_card_cache_bytes`]: 32 MiB.
@@ -504,12 +517,15 @@ struct RawConfig {
     demo: Option<DemoConfig>,
     social_card_cache_bytes: Option<u64>,
     plugin_quotas: Option<String>,
+    docs_bundles: Option<bool>,
+    docs_cache_dir: Option<PathBuf>,
+    docs_release_prefixes: Option<Vec<String>>,
 }
 
 impl TryFrom<RawConfig> for VyasaConfig {
     type Error = crate::AppError;
 
-    fn try_from(raw: RawConfig) -> Result<Self, Self::Error> {
+    fn try_from(mut raw: RawConfig) -> Result<Self, Self::Error> {
         let database_url = raw.database_url.ok_or_else(|| {
             crate::AppError::validation(
                 "missing required configuration: database_url \
@@ -561,6 +577,7 @@ impl TryFrom<RawConfig> for VyasaConfig {
         let plugin_quotas =
             crate::plugin_quota::parse_plugin_quotas(raw.plugin_quotas.as_deref().unwrap_or(""))
                 .map_err(crate::AppError::validation)?;
+        let docs_release_prefixes = release_prefixes(raw.docs_release_prefixes.take())?;
         let trusted_proxies = raw
             .trusted_proxies
             .unwrap_or_default()
@@ -598,8 +615,51 @@ impl TryFrom<RawConfig> for VyasaConfig {
             social_card_cache_bytes,
             plugin_quotas,
             demo: raw.demo.unwrap_or_default(),
+            docs_bundles: raw.docs_bundles.unwrap_or(false).then(|| {
+                raw.docs_cache_dir
+                    .unwrap_or_else(|| PathBuf::from("docs-cache"))
+            }),
+            docs_release_prefixes,
         })
     }
+}
+
+/// The configured docs release prefixes, trimmed, blanks dropped, each checked.
+fn release_prefixes(raw: Option<Vec<String>>) -> Result<Vec<String>, crate::AppError> {
+    let prefixes: Vec<String> = raw
+        .unwrap_or_default()
+        .into_iter()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .collect();
+    for prefix in &prefixes {
+        check_release_prefix(prefix)?;
+    }
+    Ok(prefixes)
+}
+
+/// Checks a docs release prefix: `https://<host>/<path>/`, ending in `/`,
+/// with no query, fragment, user, escape or dot segment.
+fn check_release_prefix(prefix: &str) -> Result<(), crate::AppError> {
+    let bad = |why: &str| {
+        crate::AppError::validation(format!(
+            "VYASA_DOCS_RELEASE_PREFIXES: {prefix:?} {why} (want https://<host>/<path>/)"
+        ))
+    };
+    let rest = prefix
+        .strip_prefix("https://")
+        .ok_or_else(|| bad("is not https://"))?;
+    let host = rest.split('/').next().unwrap_or_default();
+    if host.is_empty() || !prefix.ends_with('/') || rest.len() == host.len() + 1 {
+        return Err(bad("is not a path below a host ending in /"));
+    }
+    if prefix.contains(['?', '#', '@', '%', '\\'])
+        || prefix.contains("/../")
+        || prefix.contains("/./")
+    {
+        return Err(bad("has a character it may not have"));
+    }
+    Ok(())
 }
 
 impl VyasaConfig {
@@ -661,7 +721,8 @@ impl VyasaConfig {
                     .list_separator(",")
                     .with_list_parse_key("plugin_trusted_keys")
                     .with_list_parse_key("package_trusted_keys")
-                    .with_list_parse_key("trusted_proxies"),
+                    .with_list_parse_key("trusted_proxies")
+                    .with_list_parse_key("docs_release_prefixes"),
             )
             .build()
             .map_err(|err| {
@@ -714,6 +775,52 @@ mod tests {
         .expect("write config");
         let _env = env_lock();
         VyasaConfig::load_from_file(&path)
+    }
+
+    #[test]
+    fn docs_bundles_are_off_by_default_and_switch_on() {
+        let cfg = config_from("", "docs-default").expect("load");
+        assert_eq!(cfg.docs_bundles, None);
+        let cfg = config_from("docs_bundles = true\n", "docs-dir-default").expect("load");
+        assert_eq!(
+            cfg.docs_bundles,
+            Some(std::path::PathBuf::from("docs-cache"))
+        );
+        let cfg = config_from(
+            "docs_bundles = true\ndocs_cache_dir = \"/data/docs\"\n",
+            "docs-on",
+        )
+        .expect("load");
+        assert_eq!(
+            cfg.docs_bundles,
+            Some(std::path::PathBuf::from("/data/docs"))
+        );
+    }
+
+    #[test]
+    fn docs_release_prefixes_are_checked_https_paths() {
+        let cfg = config_from("", "docs-prefix-default").expect("load");
+        assert!(cfg.docs_release_prefixes.is_empty());
+        let cfg = config_from(
+            "docs_release_prefixes = [\"https://github.com/o/r/releases/download/\", \" \"]\n",
+            "docs-prefix-on",
+        )
+        .expect("load");
+        assert_eq!(
+            cfg.docs_release_prefixes,
+            vec!["https://github.com/o/r/releases/download/".to_owned()]
+        );
+        for bad in [
+            "http://github.com/o/",
+            "https://github.com/o",
+            "https://github.com/",
+            "https://u@github.com/o/",
+            "https://github.com/o/../x/",
+            "https://github.com/o/?x/",
+        ] {
+            let toml = format!("docs_release_prefixes = [\"{bad}\"]\n");
+            assert!(config_from(&toml, "docs-prefix-bad").is_err(), "{bad}");
+        }
     }
 
     #[test]

@@ -250,7 +250,7 @@ function TimezoneField({ id, value, onChange }: { id: string; value: string; onC
 
 /**
  * Capabilities that make a role too powerful to be handed to anyone who
- * merely fills out a public form: the same seven the server refuses at save
+ * merely fills out a public form: the same eight the server refuses at save
  * time and falls back away from at run time (`FORBIDDEN_DEFAULT_ROLE_CAPS`
  * in `vyasa-core`). Running the site, and power over other people's work or
  * comments or the categories everyone files under: a stranger gets at most
@@ -258,6 +258,7 @@ function TimezoneField({ id, value, onChange }: { id: string; value: string; onC
  */
 const REGISTRATION_INELIGIBLE_CAPS = [
   "manage_users", "manage_options", "manage_plugins", "manage_themes", "edit_others", "moderate_comments", "manage_categories",
+  "publish_docs",
 ];
 
 /**
@@ -403,6 +404,13 @@ const SECTIONS: Section[] = [
           { value: "vyasa", label: "Vyasa (default)" },
           { value: "sarathi", label: "Sarathi" },
         ],
+      },
+      {
+        key: "ai_ladder",
+        label: "Try a cheaper model first",
+        hint: "Theme Studio on Sarathi: runs the cheapest registered text model priced below the default first, and the default model only when that result fails the site's rules or changes nothing. A request that escalates is billed for both runs. Needs input prices on the Models page; on by default.",
+        kind: "toggle",
+        defaultOn: true,
       },
     ],
   },

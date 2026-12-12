@@ -61,8 +61,18 @@ fn dummy_config(dir: &Path) -> VyasaConfig {
         debug: true,
         package_trusted_keys: Vec::new(),
         plugin_quotas: Vec::new(),
-        marketplace: vyasa_common::config::SourceConfig::default(),
-        updates: vyasa_common::config::SourceConfig::default(),
+        // Off for the same reason as `updates` below: `GET /registry` fetched the live marketplace index.
+        marketplace: vyasa_common::config::SourceConfig {
+            enabled: false,
+            ..vyasa_common::config::SourceConfig::default()
+        },
+        // Off: the default fetches the live update channel, so `POST /updates/apply` answered by what that channel
+        // offered compared to this build's version (400 while up to date; past validation, even starting the
+        // updater, once a newer release was out). Off, it stops at validation and nothing leaves the process.
+        updates: vyasa_common::config::SourceConfig {
+            enabled: false,
+            ..vyasa_common::config::SourceConfig::default()
+        },
         db: DbConfig {
             max_connections: 4,
             acquire_timeout_secs: 5,
@@ -78,6 +88,8 @@ fn dummy_config(dir: &Path) -> VyasaConfig {
         trust_cf_connecting_ip: false,
         csp_cloudflare_web_analytics: false,
         social_card_cache_bytes: vyasa_common::config::DEFAULT_SOCIAL_CARD_CACHE_BYTES,
+        docs_bundles: None,
+        docs_release_prefixes: Vec::new(),
         demo: vyasa_common::config::DemoConfig::default(),
     }
 }

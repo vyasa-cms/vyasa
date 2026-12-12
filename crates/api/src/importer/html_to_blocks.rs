@@ -9,6 +9,7 @@
 #![cfg(feature = "importer")]
 
 use std::collections::BTreeSet;
+use std::fmt::Write as _;
 
 use super::rcdom::{Handle, NodeData, RcDom};
 use html5ever::tendril::TendrilSink;
@@ -39,7 +40,7 @@ fn is_blank(b: &Block) -> bool {
         .get("text")
         .or_else(|| b.attrs.get("html"))
         .and_then(serde_json::Value::as_str)
-        .map_or(false, |t| t.trim().is_empty())
+        .is_some_and(|t| t.trim().is_empty())
 }
 
 fn walk_children(handle: &Handle, out: &mut Vec<Block>, warnings: &mut Vec<String>) {
@@ -245,8 +246,10 @@ fn serialize(handle: &Handle, allow: &BTreeSet<&str>, root: bool) -> String {
                 .borrow()
                 .iter()
                 .filter(|a| matches!(&*a.name.local, "href" | "src" | "alt"))
-                .map(|a| format!(" {}=\"{}\"", a.name.local, esc(&a.value)))
-                .collect::<String>();
+                .fold(String::new(), |mut out, a| {
+                    let _ = write!(out, " {}=\"{}\"", a.name.local, esc(&a.value));
+                    out
+                });
             format!(
                 "<{tag}{open_attrs}>{}</{tag}>",
                 serialize_children(handle, allow)
@@ -266,7 +269,6 @@ fn inline_leaf(handle: &Handle) -> bool {
 }
 
 fn plain_text(handle: &Handle) -> String {
-    let mut out = String::new();
     fn rec(handle: &Handle, out: &mut String) {
         if let NodeData::Text { contents } = &handle.data {
             out.push_str(&contents.borrow());
@@ -275,6 +277,7 @@ fn plain_text(handle: &Handle) -> String {
             rec(c, out);
         }
     }
+    let mut out = String::new();
     rec(handle, &mut out);
     collapse_ws(&out)
 }

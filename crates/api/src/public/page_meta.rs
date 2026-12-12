@@ -177,7 +177,7 @@ pub fn excerpt_for(post: &PostRow) -> String {
 /// can carry inline HTML (`<a href=...>`), which a meta `content` must not:
 /// cut at a word boundary it leaves a half tag (`&lt;a…`). Text with no `<`
 /// is returned as it is.
-fn plain_text(text: &str) -> String {
+pub(crate) fn plain_text(text: &str) -> String {
     if text.contains('<') {
         crate::seo::strip_tags(text)
     } else {
@@ -820,6 +820,56 @@ mod tests {
             "Links are listed in the docs and more."
         );
         assert_eq!(plain_text("plain & simple"), "plain & simple");
+    }
+
+    #[test]
+    fn excerpt_for_strips_inline_code_from_blocks_and_explicit_excerpts() {
+        use vyasa_db::content_models::PostStatus;
+        let now = chrono::Utc::now();
+        let make_row = |excerpt: Option<&str>, content: serde_json::Value| PostRow {
+            id: 1,
+            post_type: PostType::Custom("doc"),
+            status: PostStatus::Published,
+            slug: "agent".into(),
+            title: "Agents".into(),
+            content,
+            layout: None,
+            excerpt: excerpt.map(str::to_owned),
+            author_id: 1,
+            parent_id: None,
+            meta: serde_json::json!({}),
+            password_hash: None,
+            sticky: false,
+            published_at: Some(now),
+            scheduled_for: None,
+            created_at: now,
+            updated_at: now,
+            lang: String::new(),
+            translation_group: None,
+            path: None,
+            position: 0,
+        };
+
+        let derived = make_row(
+            None,
+            serde_json::json!({
+                "schema_version": 1,
+                "blocks": [{
+                    "kind": "paragraph",
+                    "attrs": {"text": "One agent (<code>setu-agent.service</code>) &amp; `cli`."}
+                }]
+            }),
+        );
+        assert_eq!(
+            excerpt_for(&derived),
+            "One agent (setu-agent.service) & `cli`."
+        );
+
+        let explicit = make_row(
+            Some("Use <code>x</code> and `y`"),
+            serde_json::json!({"blocks": []}),
+        );
+        assert_eq!(excerpt_for(&explicit), "Use x and `y`");
     }
 
     #[test]

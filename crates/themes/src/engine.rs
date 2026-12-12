@@ -9,6 +9,7 @@
 
 use std::collections::HashMap;
 
+use tera::ast::Node;
 use tera::Tera;
 
 /// Engine setup or template-compilation failure.
@@ -150,6 +151,91 @@ fn every_referenced_template(src: &str) -> Vec<String> {
     out
 }
 
+/// The longest chain of templates that include or extend one another.
+const MAX_REFERENCE_DEPTH: usize = 32;
+
+/// The templates `nodes` include, at any nesting.
+fn included_templates<'a>(nodes: &'a [Node], out: &mut Vec<&'a str>) {
+    for node in nodes {
+        match node {
+            Node::Include(_, names, _) => out.extend(names.iter().map(String::as_str)),
+            Node::Block(_, block, _) => included_templates(&block.body, out),
+            Node::MacroDefinition(_, definition, _) => included_templates(&definition.body, out),
+            Node::FilterSection(_, section, _) => included_templates(&section.body, out),
+            Node::Forloop(_, forloop, _) => {
+                included_templates(&forloop.body, out);
+                if let Some(body) = &forloop.empty_body {
+                    included_templates(body, out);
+                }
+            }
+            Node::If(condition, _) => {
+                for (_, _, body) in &condition.conditions {
+                    included_templates(body, out);
+                }
+                if let Some((_, body)) = &condition.otherwise {
+                    included_templates(body, out);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Refuses templates that include or extend each other in a circle, or in a
+/// chain deeper than [`MAX_REFERENCE_DEPTH`]. Rendering follows these
+/// references with no limit of its own.
+fn check_reference_chains(tera: &Tera) -> Result<(), EngineError> {
+    let references = |name: &str| -> Vec<&str> {
+        let mut out = Vec::new();
+        if let Some(template) = tera.templates.get(name) {
+            out.extend(template.parent.as_deref());
+            included_templates(&template.ast, &mut out);
+        }
+        out.retain(|n| tera.templates.contains_key(*n));
+        out
+    };
+    // The depth of each template already walked.
+    let mut depths: HashMap<&str, usize> = HashMap::new();
+    let mut names: Vec<&str> = tera.templates.keys().map(String::as_str).collect();
+    names.sort_unstable();
+    for start in names {
+        // An explicit stack: the chain being walked is the package author's.
+        let mut path = vec![(start, references(start), 1)];
+        while let Some((name, pending, depth)) = path.last_mut() {
+            if depths.contains_key(*name) {
+                path.pop();
+                continue;
+            }
+            let Some(next) = pending.pop() else {
+                let (name, depth) = (*name, *depth);
+                if depth > MAX_REFERENCE_DEPTH {
+                    return Err(EngineError(format!(
+                        "template \"{name}\": includes and extends are nested more than \
+                         {MAX_REFERENCE_DEPTH} deep"
+                    )));
+                }
+                depths.insert(name, depth);
+                path.pop();
+                if let Some((_, _, parent)) = path.last_mut() {
+                    *parent = (*parent).max(depth + 1);
+                }
+                continue;
+            };
+            if let Some(known) = depths.get(next) {
+                *depth = (*depth).max(known + 1);
+            } else if path.iter().any(|(n, _, _)| *n == next) {
+                return Err(EngineError(format!(
+                    "template \"{next}\": includes or extends itself, directly or through \
+                     another template"
+                )));
+            } else {
+                path.push((next, references(next), 1));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// A compiled set of templates: the built-in page set plus any installed
 /// theme overrides.
 pub struct Engine {
@@ -192,25 +278,13 @@ impl Engine {
         &mut self,
         templates: &[(&str, &str)],
     ) -> Result<(), EngineError> {
-        // Validate all sources first so installation is atomic.
+        // Validate everything first so installation is atomic.
+        let names: Vec<&str> = templates.iter().map(|(n, _)| *n).collect();
         for (name, src) in templates {
-            scan_source(name, src)?;
-            for reference in referenced_templates(src) {
-                let known = self.tera.templates.contains_key(&reference)
-                    || templates.iter().any(|(n, _)| *n == reference)
-                    || reference.starts_with("partials/");
-                if !known {
-                    return Err(EngineError(format!(
-                        "template \"{name}\": references unknown template \"{reference}\" \
-                         (includes/extends are limited to this theme's files)"
-                    )));
-                }
-            }
+            self.check_theme_source(name, src, &names)?;
         }
+        self.tera = self.compile_theme_templates(templates)?;
         for (name, src) in templates {
-            self.tera
-                .add_raw_template(name, src)
-                .map_err(|e| EngineError(format!("template \"{name}\": {e}")))?;
             self.sources.insert((*name).to_owned(), (*src).to_owned());
         }
         Ok(())
@@ -381,15 +455,29 @@ fn collect_region_ids(src: &str, out: &mut std::collections::HashSet<String>) {
 
 impl Engine {
     /// Validates a theme-supplied source against this engine's sandbox
-    /// rules **without** installing it (used by the package parser).
+    /// rules **without** installing it.
     ///
     /// # Errors
     /// Same as [`Self::install_theme_templates`] but nothing is mutated.
     pub fn validate_theme_source(&self, name: &str, src: &str) -> Result<(), EngineError> {
+        self.check_theme_source(name, src, &[name])?;
+        self.compile_theme_templates(&[(name, src)]).map(drop)
+    }
+
+    /// What can be said of one template of a package on its own: allowed
+    /// constructs, syntax, and that it names only templates that are built
+    /// in or among `package` (registered names such as `card.html`).
+    pub(crate) fn check_theme_source(
+        &self,
+        name: &str,
+        src: &str,
+        package: &[&str],
+    ) -> Result<(), EngineError> {
         scan_source(name, src)?;
         for reference in referenced_templates(src) {
-            let known =
-                self.tera.templates.contains_key(&reference) || reference.starts_with("partials/");
+            let known = self.tera.templates.contains_key(&reference)
+                || package.contains(&reference.as_str())
+                || reference.starts_with("partials/");
             if !known {
                 return Err(EngineError(format!(
                     "template \"{name}\": references unknown template \"{reference}\" \
@@ -397,13 +485,37 @@ impl Engine {
                 )));
             }
         }
-        // Compile against the built-in set to catch syntax errors and
-        // missing parents without registering anything.
-        let mut probe = probe_tera();
-        probe
-            .add_raw_template(name, src)
-            .map_err(|e| EngineError(format!("template \"{name}\": {e}")))?;
+        tera::Template::new(name, None, src)
+            .map_err(|e| EngineError(format!("template \"{name}\": {}", format_causes(&e))))?;
         Ok(())
+    }
+
+    /// This engine's templates with `templates` added together, so one may
+    /// extend another whatever their order. Nothing is mutated.
+    ///
+    /// # Errors
+    /// A missing or circular parent, a macro import, templates that include
+    /// or extend each other in a circle, or a chain too deep to render.
+    pub(crate) fn compile_theme_templates(
+        &self,
+        templates: &[(&str, &str)],
+    ) -> Result<Tera, EngineError> {
+        let mut tera = self.tera.clone();
+        tera.add_raw_templates(templates.iter().copied())
+            .map_err(|e| EngineError(format!("templates: {}", format_causes(&e))))?;
+        for (name, _) in templates {
+            let imports = tera
+                .templates
+                .get(*name)
+                .is_some_and(|t| !t.imported_macro_files.is_empty());
+            if imports {
+                return Err(EngineError(format!(
+                    "template \"{name}\": forbidden construct \"import\""
+                )));
+            }
+        }
+        check_reference_chains(&tera)?;
+        Ok(tera)
     }
 
     /// Renders a registered template with a JSON context.
@@ -436,28 +548,17 @@ const PAGE: &str = include_str!("../templates/page.html");
 const SEARCH: &str = include_str!("../templates/search.html");
 const NOT_FOUND: &str = include_str!("../templates/not-found.html");
 const COMPOSED: &str = include_str!("../templates/composed.html");
-
-/// A throwaway engine preloaded with only the built-in templates.
-fn probe_tera() -> Tera {
-    let mut tera = Tera::default();
-    for (name, src) in builtin_templates() {
-        // Built-ins are compile-checked in `Engine::builtin` too; a failure
-        // here is a release-blocking bug, not user input.
-        if let Err(e) = tera.add_raw_template(name, src) {
-            unreachable!("builtin template {name} failed to compile: {e}");
-        }
-    }
-    tera
-}
+/// A page of a docs bundle: `page` for the type slug `docs`, so a theme overrides it by name.
+const PAGE_DOCS: &str = include_str!("../templates/page-docs.html");
 
 /// The built-in template sources by engine name, so editors can show an
 /// author what they are overriding.
 #[must_use]
-pub fn builtin_sources() -> [(&'static str, &'static str); 8] {
+pub fn builtin_sources() -> [(&'static str, &'static str); 9] {
     builtin_templates()
 }
 
-fn builtin_templates() -> [(&'static str, &'static str); 8] {
+fn builtin_templates() -> [(&'static str, &'static str); 9] {
     [
         ("base.html", BASE),
         ("index.html", INDEX),
@@ -467,6 +568,7 @@ fn builtin_templates() -> [(&'static str, &'static str); 8] {
         ("search.html", SEARCH),
         ("not-found.html", NOT_FOUND),
         ("composed.html", COMPOSED),
+        ("page-docs.html", PAGE_DOCS),
     ]
 }
 

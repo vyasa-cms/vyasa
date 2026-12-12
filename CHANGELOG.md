@@ -7,11 +7,88 @@ follows [semantic versioning](https://semver.org) as described in
 
 ## [Unreleased]
 
+### Fixed
+- Plugins: `delete-entry` forgets the entry's source hash, so a key the plugin deleted and later puts again with the same hash is written back out of the trash instead of being answered `unchanged`. A docs group that left the sync's plan and came back stayed in the trash for good, its pages live under a trashed parent. An entry an author trashed in Admin still stays in the trash until its source changes.
+- Search and derived excerpts: `blocks_to_text` now strips inline HTML tags (`<code>`, `<em>`, links) and decodes entities from block text rather than leaving raw tags in fallback excerpts, and `search.html` renders `post.excerpt` consistently with `index.html` and `archive.html` instead of double-escaping it when a hit falls back to the excerpt (for example a title-only match).
+
+## [0.4.9] - 2026-12-11
+
+### Security
+- WordPress importer: an imported account now gets a random 256-bit password from the operating system's generator. Builds made from source with the `importer` feature before this release gave imported accounts guessable passwords: if you imported a WordPress site with one, reset the passwords of the imported accounts (or ask their owners to use the password reset).
+- WordPress importer: `--media-url` must be https, also through redirects (an https address that redirects to http is refused); a fetched file over the media upload limit is refused instead of being read into memory whole, and at most four fetched files wait in memory to be stored.
+- The Docker image's base images (rust, node, debian) are pinned by digest; Dependabot moves the digests after a 7-day cooldown.
+- serde_json 1.0.157 (RUSTSEC-2026-0649, RUSTSEC-2026-0650, RUSTSEC-2026-0659) in the host, the docs plugin, the plugin SDK template and the examples.
+- Security checks in CI: an OSV scan of every lockfile fails on a high, critical or unscored finding; every advisory exception has a reason and an expiry date (`osv-scanner.toml`); CodeQL analyses the TypeScript and JavaScript; GitHub Actions are pinned by commit SHA; a draft pull request runs no CI job and stays red. `rustix` is updated to 1.1.6.
+- deploy/cloudflare: wrangler 4.172.1 (lockfile only), which brings ws 8.23.1 (GHSA-37g9-w4hg-h9qr, memory exhaustion through unbounded pong replies; the OSV gate fails on ws 8.21.0).
+- lettre 0.11.26 (RUSTSEC-2026-0665, RUSTSEC-2026-0666, RUSTSEC-2026-0667, RUSTSEC-2026-0668, RUSTSEC-2026-0669) for the mail jobs: SMTP command and header injection through line breaks, a path traversal in the file transport, a quadratic line-ending conversion and predictable MIME boundaries on wasm32.
+
+### Added
+- Release binaries and the Docker image carry `vyasa import wp` (WordPress) and `vyasa import json` (Vyasa archive); both were left out of release builds before. The WordPress importer reads a Postgres copy of the WordPress database (pgloader's defaults): it keeps publication and comment dates, attaches categories and tags, keeps reply threads and fetches attachments by their upload path. A second run stores no file twice, a category or tag whose slug already exists is reused, and pingbacks, trackbacks and comments on posts that are not imported are left out (the summary counts the last). New docs page: [Importing content](docs/IMPORT.md).
+- Forms can hold each entry until its sender confirms by email (double opt-in). A held entry stays out of the
+  inbox, the CSV and the unread counts. The confirmation mail's links (`/form/confirm`, `/form/delete`) open a page
+  with a button, so a mail scanner that fetches them changes nothing; one confirms the entry and one deletes it. One
+  address gets at most three confirmation mails an hour (the registration budget); past it the form answers as
+  usual and sends nothing. The owner is mailed only after the click, with the form's name, the count of confirmed
+  entries and an admin link, never the answers. A `consent` field kind (required, stored with its time under
+  `<key>_consent_at`, optional privacy link), `?held=true` on the submissions listing, and a forms docs page. Every
+  form's email fields now refuse lists and angle brackets, newsletter sign-up included.
+- `POST /form` answers JSON to a request that sends `Accept: application/json`: `{ok, message, field_errors}` with 200, 422 for a wrong or missing answer (`field_errors` maps the input's `name` to its problem, so a script can show it beside the field), 413, 429 (the form rate limit, with `Retry-After`), 500 or 503 (newsletter not set up). A site theme's script can then send a form in place. Without that header the confirmation page is the no-JavaScript fallback, unchanged but for two texts: a defined form whose submission cannot be stored now says "Something went wrong on our side" instead of showing the database error, and a defined form's refusal of a wrong or missing answer no longer starts with `validation failed:` (the page reads "Topic is required — go back and try again.").
+- `vyasa-docs-build` (`crates/docs-build`, its own workspace): builds a versioned docs bundle (format `vyasa-docs-bundle/2`) from a docs folder at a git ref with the docs plugin's importer and Vyasa's block renderer: pages, navigation, a search corpus, assets, redirects and a manifest, as a reproducible `.tar.zst`. The build fails on broken links, clock- or plugin-dependent blocks, missing images and the size limits. Format reference: `docs/DOCS-BUNDLES.md`; a reusable CI action is in `.github/actions/docs-bundle`.
+- Docs bundles, read path (`docs_bundles = true` / `VYASA_DOCS_BUNDLES=true`, default off): `/docs/<product>/<slug>/…` is served from a prebuilt `vyasa-docs-bundle/2` unpacked in the docs cache (`docs_cache_dir`), by the channel that points at it in `docs_channels`; a product or version with no active channel falls through to the site as before. `vyasa docs activate <product>/<slug> <bundle_id> [--archive <file.tar.zst>] [--label] [--position] [--latest]` points a channel at a bundle, creating the channel on first use; a frozen channel refuses. With `--archive` the bundle is unpacked with every check and its archive stored in the media storage, where every node fetches it; without it the bundle must already be unpacked on the node and its archive already in storage, or the command fails before the channel is created. A bundled page is drawn in the active theme's new built-in `page-docs.html` (overridable) with the sidebar of its section, a version switcher and older-version banner built from the channels (canonical to the latest version's page), breadcrumbs, contents, pager and edit link, through the render cache with a strong ETag and `304`. `/docs/<product>/<slug>/_search?q=` searches a version (or every version with `all=1`) over a Tantivy index each node builds from the bundle's `search/docs.jsonl` after the unpack, as a themed page or as JSON (`format=json`); `GET /api/v1/docs/status` shows per channel the active bundle, commit, page count and whether this node has it unpacked, is unpacking it and has its search index. Import, verify and rollback follow in the write path.
+- Docs bundles, import: `vyasa docs import <url> --sha256 <hex>` fetches a `vyasa-docs-bundle/2` from a release URL below a `VYASA_DOCS_RELEASE_PREFIXES` prefix (`docs_release_prefixes`, `https://<host>/<path>/`, default none, so imports are refused), through the guarded client with every redirect checked and the body capped at 512 MiB; checks its sha256 and its manifest, stores it as `docs-bundles/<bundle_id>.tar.zst` in the media storage and records it as `uploaded`. A bundle already held is left as it is.
+- Docs bundles, import over HTTP: `POST /api/v1/docs/bundles` (`{url, sha256}`), the same import for a deploy step's API key, behind the new `publish_docs` capability (administrators only by default; never on the self-registration role); `201` new, `200` already held, `404` while `docs_bundles` is off.
+
+### Fixed
+- In-body `image` and `gallery` blocks now build `srcset` from the image's stored derivatives up to 1,280 px wide instead of emitting a fixed 320w/768w/1280w list, so narrow uploads and unresized formats do not advertise nonexistent `variant=medium` or `variant=large` candidates.
+
+### Changed
+- Theme Studio on the Sarathi harness (`ai_harness = sarathi`) runs a model ladder by default: the cheapest registered text model priced below the default model runs first, and the default model runs from the unchanged draft only when that result fails the site's rules or changes nothing without saying the site already does it. An escalated request is billed for both runs. Settings > AI "Try a cheaper model first" (option `ai_ladder`) turns it off. A chain with one model, or no cheaper priced one, runs as before.
+- Sarathi runs on an Anthropic model use the prompt cache, and Theme Studio checks its own draft before it finishes.
+- Plugin runtime: `wasmtime` and `wasmtime-wasi` 50.0.4 -> 51.0.1 together (they share a major). No host code change; the plugin tests pass on it. `serde` 1.0.229, which was yanked, -> 1.0.230.
+- Public pages link what they load from the site so it can be cached: a theme's bundled fonts and pictures as
+  `/theme-assets/<path>?v=<hash>` (in the page, the theme stylesheet and the shared stylesheet), the components script as
+  `/theme-assets/components.js?v=<hash>` and the custom stylesheet as `/custom.css?v=<hash>` (a hash of the served,
+  namespaced rules, so a release that changes the namespacing gives a new URL). Each answers
+  `Cache-Control: public, max-age=31536000, immutable` for its current hash and keeps the short policy for a plain URL or
+  an old hash. Themes need no change: the URLs are rewritten on the finished page.
+- A site with no custom CSS no longer links `/custom.css`, a render-blocking request for an empty file on every page.
+- A plugin's stylesheet is linked only on pages that show one of its blocks or sections. A plugin whose page-HTML,
+  content or comment filter has changed what it was given since it was loaded, or that declares no block or section,
+  keeps it on every page. Plugin scripts are unchanged.
+- The `latest-posts` block loads its first picture at once (`loading="eager" fetchpriority="high"`), with `width` and
+  `height` when the media library knows them, and a `srcset` with `sizes` for a 366 px card. The `srcset` names only
+  the renditions the upload has, with their real widths, up to 768 px (a phone never gets more than the single 768 px
+  picture it got before). Listing cards (`p.image`) give templates the same `srcset` and `sizes`.
+- `/api/v1/media/{id}/raw?variant=<name>` that has to serve the original (the rendition is not made yet, failed, or
+  does not exist for that upload) answers `Cache-Control: public, max-age=300`, not `immutable`, so the original is not
+  kept under the rendition's URL for a year.
+- Changing a bundled file of the active theme (the studio's file routes) relinks every page with the file's new
+  version and a new theme stylesheet URL; the stylesheet a page links is always served (a page rendered before the
+  change, or kept by an edge cache, gets the current stylesheet under `public, max-age=60`).
+- Rate limiting: requests carrying `Authorization: Bearer vy_...` on `/api/v1/` (outside `/api/v1/plugin/`) and `/api/graphql` get a separate `api-key` bucket (600/min per address) so automation does not exhaust the 60/min `write` bucket; strict path rules (`auth`, `form`), non-API routes, `Access::Public` REST endpoints, and `/api/graphql` requests whose key does not resolve keep their ordinary per-address limits.
+
+### Fixed
+- Docs: the sidebar tree of a hierarchical type reads navigation rows only, and requests that miss the tree cache together wait for one build. A 1,300-page docs site held about 60 MiB per build and rebuilt once per concurrent request after the cache expired; in a 300-URL crawl at concurrency 8 resident memory drops from 758 MiB to about 375 MiB. A tree built while it is invalidated is not cached, and the trees are dropped before any page is purged.
+- The sitemap lists a custom type's archive at the address that serves it, the type's URL base (`/docs` for a `doc` type whose base is `docs`), not its slug (`/doc`, which answered 404). A hierarchical type's archive, which redirects to its first page, and an archive whose address a page holds are left out. The archive page's canonical address and pagination links use the base too.
+- Media: uploading the same SVG twice returns the library's copy instead of storing a second one. The duplicate check compared the bytes as sent, but an SVG is stored sanitised, so the two never matched.
+- Render cache: publishing a post now drops the cached single pages too, not only archives and search. A page that lists posts through a latest-posts or collection block (a `/blog` page) kept its cached copy without the new post for up to the cache's 5-minute TTL; a scheduled post was missing from such a list after it went out.
+- Render cache: a post event now drops the cached home page, its later pages and home searches. The site stores each page under its key plus the request's origin and plugin epoch, so the exact-key purge of the home page matched nothing, and `/?page=2` and `/?s=` were keyed outside the theme's namespace; all three stayed until the TTL.
+- Themes: a packaged theme whose templates include or extend one another now passes the install check. Templates that include or extend themselves, directly or indirectly, or nest very deeply are refused with a message.
+- Themes: a theme that overrides `base.html` and keeps the built-in `components.js` script tag no longer needs a signature for that tag. Any other script still does.
+- AI usage rows (`ai_logs.cost_usd`, the usage page and the month cap) price Anthropic prompt-cache reads at a tenth of the input price and cache writes at 1.25 times it, instead of the full input price. Other providers' cached input stays at the full input price (their discounts differ by model). A structured reply the server could not use is recorded with what the provider billed for it on registry models too.
+
+## [0.4.8] - 2026-12-04
+
+### Security
+- Admin: `dompurify` 3.4.17 -> 3.5.1 (GHSA-hrxw-jjj6-2g2j, high; GHSA-qm7q-q8h9-jg8q, moderate; via `monaco-editor`; lockfile override only).
+- Plugin runtime: `wasmtime` 50.0.3 -> 50.0.4 with its `cranelift` 0.137.4 and `wiggle` crates (RUSTSEC-2026-0633 to RUSTSEC-2026-0648; patch release in the 50.x line, no API change).
+- Admin build tooling: `cross-spawn` 7.1.0 -> 7.1.2 (GHSA-w3gc-668g-rf8f, high; via `eslint`; lockfile override only).
+- Dependencies: `pin-project-lite` 0.2.19 and `sha2` 0.11.3 replace yanked releases.
+
 ### Added
 - Docs plugin 0.1.19: a "Maximum docs pages" setting (default 5,000, from 100 to 5,000) replaces the fixed 5,000-document cap of a sync. The refusal names the setting, and the sync status line in the plugin settings warns from 80% of the limit; `GET /api/v1/plugin/vyasa-docs/status` adds `documents`, `max_pages` and `near_limit`. The ceiling is both the host's docs sidebar limit (5,000 tree nodes) and the largest measured sync inside a quarter of the guest's 64 MiB (5,000 documents peak at about 12 MiB per run; 10,000 at about 24 MiB, past that margin).
 
 ### Fixed
-- Plugins: `delete-entry` forgets the entry's source hash, so a key the plugin deleted and later puts again with the same hash is written back out of the trash instead of being answered `unchanged`. A docs group that left the sync's plan and came back stayed in the trash for good, its pages live under a trashed parent. An entry an author trashed in Admin still stays in the trash until its source changes.
 - Plugins: `put-entry`'s `seo-json` is the entry's whole set of plugin SEO keys. On an update, a key it leaves out (`canonical-path`, `noindex`, `title`, `description`) is removed from the entry, so a docs version that is released stops being `noindex` (it stayed out of search, the sitemap and the llms files for good) and a page that stops pointing elsewhere loses its old canonical. Other meta is kept.
 - Docs plugin 0.1.19: releasing a docs version (taking it out of "Unreleased versions") rewrites its pages and its generated root without `noindex`. The flag was not part of a page's hash, so an unchanged page kept it.
 - `llms.txt` and `llms-full.txt` leave out entries marked `noindex` (`seo_noindex`), as the site's own search already did, so a hidden docs page, a page of an unreleased docs version or a near-empty group page is no longer offered to models. They also leave out an entry whose canonical is another page (an older docs version), by the sitemap's rule, so `llms-full.txt` no longer carries every older version's text beside the latest.
@@ -20,6 +97,8 @@ follows [semantic versioning](https://semver.org) as described in
 - Site options are read from a cache instead of the database on every lookup (the most frequent query on a public page): a request's first option read costs one query, the rest none. The cache is checked against a counter that a trigger on the `options` table bumps on every write, by any instance or tool (migration `0056_options_version`), so a request sees every option write committed before its first option read; a request that sees a lower counter than the cache (a database restored to an earlier point) reads the database. A restore with triggers disabled needs the instances restarted, or any option saved. It does not rely on the cross-instance events, which a transaction pooler does not deliver. Jobs and other work outside a request read the database as before.
 - Saving a hierarchical entry (a docs page) with the slug, parent and position it already has no longer reads and checks the type's whole tree; a docs sync re-puts every page that way.
 - `db.statement_timeout_secs` (`VYASA_DB__STATEMENT_TIMEOUT_SECS`, default 30, `0` = off): PostgreSQL cancels a statement on a pooled connection after that long, so a runaway query frees its connection instead of holding one of the pool's few. Vyasa sends it as the `statement_timeout` startup parameter. A pooler that refuses it (PgBouncer, so Neon's pooled URL) gets a warning and a pool without it; set `ALTER ROLE <role> SET statement_timeout = '30s'` there. Migrations open a connection of their own with the limit off (no `SET` on a pooled session).
+- Saving a plugin's settings, a plugin trap, or the admin re-reading a plugin's settings form no longer compiles the plugin again: the host keeps each plugin's compiled component (by the sha-256 of its artifact) and the reload only links it. Every compile of the docs plugin left about 10 MiB with the allocator, so a site grew with each save or trap until a 512 MiB limit killed it (12 cores, 30 settings saves: 108 -> 247 MiB anonymous before, 102 -> 128 MiB now). An upgrade still compiles its new bytes.
+- The container image sets `MALLOC_ARENA_MAX=2`: glibc keeps up to eight malloc arenas per core and memory freed in one stays with it (80 MiB instead of 108 MiB at start with the docs plugin; 124 MiB instead of 237 MiB after 20 plugin reloads, before the fix above). For a systemd unit, set `Environment=MALLOC_ARENA_MAX=2`.
 
 ## [0.4.7] - 2026-11-30
 

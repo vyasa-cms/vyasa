@@ -59,6 +59,32 @@ groups:
             Inspect `SELECT id, kind, last_error FROM jobs WHERE status =
             'dead'`.
 
+      - alert: VyasaDocsProbeFailed
+        # The live probe after a docs activation failed; a switch back to
+        # the last-good bundle was attempted where there was one.
+        expr: increase(vyasa_docs_probe_failures_total[15m]) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "A docs activation failed its live probe"
+          description: >-
+            The activation answered 409 with the problems found. The channel
+            was switched back to its previous bundle if it had one and the
+            switch back succeeded; a first activation has none, and a switch
+            back can fail (previous bundle not unpacked, frozen channel,
+            disk or database error), leaving the failed bundle live. Check
+            the log ("docs post-activation probe failed; the channel was
+            switched back" versus "...; the channel still serves the
+            bundle") and the active bundle at GET /api/v1/docs/status.
+            If the failed bundle is still active, the channel has a
+            previous bundle and the channel is not frozen, roll back by hand (vyasa docs rollback or the
+            rollback route); if a later bundle is active, do nothing. A
+            frozen channel refuses rollback and activation (409) and stays
+            on the failed bundle until it is unfrozen (no API yet). After a
+            failed first activation there is no previous bundle (rollback
+            answers 409): activate another checked bundle, or import and
+            activate a fixed one. See docs/DOCS-BUNDLES.md "Activate and roll back".
+
       - alert: VyasaQueueBacklog
         expr: vyasa_jobs_queue_depth{status="queued"} > 500
         for: 15m

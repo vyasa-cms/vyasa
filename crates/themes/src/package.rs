@@ -300,18 +300,35 @@ pub fn parse_vytheme(bytes: &[u8]) -> Result<ParsedTheme, PackageError> {
         serde_json::to_value(&layout).map_err(|e| err(format!("layout.json: {e}")))?;
 
     // Pass 3: optional Tera overrides (validated against the builtin engine
-    // so extends/include targets must exist there or under partials/).
+    // so extends/include targets must exist there, in the package or under
+    // partials/).
     let engine = Engine::builtin().map_err(|e| err(e.to_string()))?;
+    // Register name: strip .tera → the template it overrides.
+    let target_of = |rest: &str| -> Option<String> {
+        let cut = rest.len().checked_sub(".tera".len())?;
+        let suffix = rest.get(cut..)?;
+        suffix
+            .eq_ignore_ascii_case(".tera")
+            .then(|| format!("{}.html", &rest[..cut]))
+    };
+    // The registered names of every template in the package: one may
+    // include or extend another, as install allows.
+    let siblings: Vec<String> = names
+        .iter()
+        .filter_map(|n| n.strip_prefix("templates/"))
+        .filter_map(target_of)
+        .collect();
+    let sibling_refs: Vec<&str> = siblings.iter().map(String::as_str).collect();
     let mut templates = BTreeMap::new();
     for name in &names {
         let Some(rest) = name.strip_prefix("templates/") else {
             continue;
         };
-        if !rest.to_ascii_lowercase().ends_with(".tera") {
+        let Some(target) = target_of(rest) else {
             return Err(err(format!(
                 "unexpected file \"{name}\" — only templates/*.tera may live under templates/"
             )));
-        }
+        };
         if rest.contains('/') {
             return Err(err(format!(
                 "\"{name}\": nested directories under templates/ are not supported"
@@ -320,15 +337,19 @@ pub fn parse_vytheme(bytes: &[u8]) -> Result<ParsedTheme, PackageError> {
         let src_bytes = read_required(&mut archive, name)?;
         let src = String::from_utf8(src_bytes)
             .map_err(|_| err(format!("\"{name}\" is not valid UTF-8")))?;
-        // Register name: strip .tera → the template it overrides.
-        let target = rest
-            .strip_suffix(".tera")
-            .map_or_else(|| rest.to_owned(), |s| format!("{s}.html"));
         engine
-            .validate_theme_source(&target, &src)
+            .check_theme_source(&target, &src, &sibling_refs)
             .map_err(|e| package_engine_error(name, &e))?;
-        templates.insert(target.clone(), src);
+        templates.insert(target, src);
     }
+    // Then all of them together: parents and chains span files.
+    let together: Vec<(&str, &str)> = templates
+        .iter()
+        .map(|(n, src)| (n.as_str(), src.as_str()))
+        .collect();
+    engine
+        .compile_theme_templates(&together)
+        .map_err(|e| package_engine_error("templates", &e))?;
 
     // Pass 4: optional assets the theme ships with itself.
     //

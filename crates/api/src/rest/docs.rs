@@ -103,6 +103,11 @@ use crate::rest::UserResponse;
         crate::rest::api_keys::create,
         crate::rest::api_keys::list,
         crate::rest::api_keys::revoke,
+        crate::rest::docs_bundles::import,
+        crate::rest::docs_bundles::preview_token,
+        crate::rest::docs_bundles::check,
+        crate::rest::docs_bundles::activate,
+        crate::rest::docs_bundles::rollback,
         crate::rest::menus::update_item,
         crate::rest::options::put_many,
         crate::rest::plugins::install,
@@ -407,6 +412,13 @@ use crate::rest::UserResponse;
             crate::rest::theme_studio::PublishRequest,
             crate::rest::theme_studio::CandidateRequest,
             crate::rest::theme_studio::ChatRequest,
+            crate::rest::docs_bundles::ImportRequest,
+            crate::rest::docs_bundles::ImportedBundle,
+            crate::rest::docs_bundles::PreviewToken,
+            crate::rest::docs_bundles::CheckReport,
+            crate::rest::docs_bundles::ActivateBody,
+            crate::rest::docs_bundles::ActivateReport,
+            crate::rest::docs_bundles::RollbackReport,
         )
     ),
     tags(
@@ -418,8 +430,9 @@ use crate::rest::UserResponse;
         (name = "comments", description = "Comments and moderation"),
         (name = "media", description = "Media library"),
         (name = "themes", description = "Installed themes and the theme studio"),
+        (name = "docs", description = "Versioned docs bundles"),
     ),
-    modifiers(&SecurityAddon)
+    modifiers(&SecurityAddon, &OptionalBodies)
 )]
 pub struct ApiDoc;
 
@@ -448,6 +461,30 @@ impl utoipa::Modify for SecurityAddon {
                         .build(),
                 ),
             );
+        }
+    }
+}
+
+/// Request bodies a handler accepts or does without (`Option<Json<_>>`). `request_body(content = Option<T>)` would
+/// also advertise `null`, which the handler refuses, so the body keeps its plain schema and is marked not required
+/// here.
+pub struct OptionalBodies;
+
+/// The paths whose POST request body is optional.
+const OPTIONAL_BODIES: &[&str] = &["/api/v1/docs/bundles/{bundle_id}/activate"];
+
+impl utoipa::Modify for OptionalBodies {
+    fn modify(&self, openapi: &mut utoipa::openapi::OpenApi) {
+        for path in OPTIONAL_BODIES {
+            if let Some(utoipa::openapi::RefOr::T(body)) = openapi
+                .paths
+                .paths
+                .get_mut(*path)
+                .and_then(|item| item.post.as_mut())
+                .and_then(|op| op.request_body.as_mut())
+            {
+                body.required = Some(utoipa::openapi::Required::False);
+            }
         }
     }
 }

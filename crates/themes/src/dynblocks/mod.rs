@@ -9,7 +9,7 @@
 mod product;
 pub mod queries;
 mod resolvers;
-pub use resolvers::card_html_for_test;
+pub use resolvers::{card_html_for_test, first_card_html_for_test};
 pub mod sections;
 
 pub use queries::{
@@ -133,7 +133,7 @@ pub trait DynamicBlock: Send + Sync {
     /// Resolves this block against render context and settings.
     ///
     /// The default returns [`BlockPayload::Empty`]; real resolvers live in
-    /// [`resolvers`] and are wired through `builtin_registry`.
+    /// `resolvers` and are wired through `builtin_registry`.
     fn resolve<'a>(
         &'a self,
         ctx: &'a ResolveContext<'a>,
