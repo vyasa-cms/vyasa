@@ -1426,4 +1426,80 @@ impl PostsRepo {
             .map(|r| r.rows_affected())
             .map_err(|e| AppError::db(format!("clear failed: {e}")))
     }
+
+    /// Updates a post owned by `patch.plugin_id` in a single transaction,
+    /// locking the `posts` row (`FOR UPDATE OF p`) so the returned prior
+    /// status reflects the committed row immediately before this write.
+    ///
+    /// Returns `Ok(Some(prior_status))` when the update committed, or
+    /// `Ok(None)` when the post does not exist or is not owned by
+    /// `patch.plugin_id`.
+    ///
+    /// # Errors
+    /// [`AppError::Db`] on failure.
+    pub async fn update_plugin_owned(
+        &self,
+        patch: &PluginPostPatch<'_>,
+    ) -> Result<Option<String>, AppError> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| AppError::db(format!("plugin post update begin failed: {e}")))?;
+        let prev_status: Option<String> = sqlx::query_scalar(
+            "SELECT p.status
+             FROM posts p
+             INNER JOIN plugin_posts pp ON pp.post_id = p.id
+             WHERE p.id = $1 AND pp.plugin_id = $2
+             FOR UPDATE OF p",
+        )
+        .bind(patch.post_id)
+        .bind(patch.plugin_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| AppError::db(format!("plugin post ownership lock failed: {e}")))?;
+        let Some(prev_status) = prev_status else {
+            return Ok(None);
+        };
+        sqlx::query(
+            "UPDATE posts SET
+                title = COALESCE($2, title),
+                content = COALESCE($3, content),
+                excerpt = COALESCE($4, excerpt),
+                status = COALESCE($5, status),
+                published_at = CASE WHEN $5 = 'published' AND published_at IS NULL
+                                    THEN now() ELSE published_at END,
+                updated_at = now()
+             WHERE id = $1",
+        )
+        .bind(patch.post_id)
+        .bind(patch.title)
+        .bind(patch.content)
+        .bind(patch.excerpt)
+        .bind(patch.status)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| AppError::db(format!("plugin post update failed: {e}")))?;
+        tx.commit()
+            .await
+            .map_err(|e| AppError::db(format!("plugin post update commit failed: {e}")))?;
+        Ok(Some(prev_status))
+    }
+}
+
+/// Fields a plugin may update on a post it created.
+#[derive(Debug, Clone)]
+pub struct PluginPostPatch<'a> {
+    /// Post id.
+    pub post_id: i64,
+    /// Owning plugin id (checked against `plugin_posts.plugin_id`).
+    pub plugin_id: i64,
+    /// Replacement title, when set.
+    pub title: Option<&'a str>,
+    /// Replacement block document JSON, when set.
+    pub content: Option<&'a serde_json::Value>,
+    /// Replacement excerpt, when set.
+    pub excerpt: Option<&'a str>,
+    /// Replacement status string (`draft` or `published`), when set.
+    pub status: Option<&'a str>,
 }

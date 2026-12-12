@@ -35,22 +35,9 @@ pub fn spawn(state: &AppState) {
     let mut rx = events::subscribe();
 
     tokio::spawn(async move {
-        loop {
-            let event = match rx.recv().await {
-                Ok(event) => event,
-                // Dropped events mean we cannot know what is stale. Purging
-                // everything costs a re-render; guessing costs correctness.
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
-                    tracing::warn!("cache invalidator lagged {n} events; purging everything");
-                    if let Some(cache) = &cache {
-                        cache.invalidate_theme();
-                    }
-                    purger.purge_all().await;
-                    continue;
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-            };
-
+        while let Some(event) =
+            recv_or_recover_lag(&mut rx, queries.as_ref(), cache.as_ref(), &purger).await
+        {
             let linked = match post_id_of(&event) {
                 Some(id) => linked_entries(&repo, id).await,
                 None => Some(Vec::new()),
@@ -89,6 +76,36 @@ pub fn spawn(state: &AppState) {
             .await;
         }
     });
+}
+
+/// Waits for the next domain event from `rx`, recovering from any channel lag
+/// before returning. Returns `None` when the channel closes.
+///
+/// On lag, navigation trees are forgotten before rendered HTML is invalidated:
+/// a request arriving between a page purge and a tree drop would re-render the
+/// purged page from stale navigation trees and cache it past the tree's TTL.
+async fn recv_or_recover_lag(
+    rx: &mut tokio::sync::broadcast::Receiver<events::Event>,
+    queries: &dyn vyasa_themes::ContentQueries,
+    cache: Option<&Arc<RenderCache>>,
+    purger: &Arc<dyn Purger>,
+) -> Option<events::Event> {
+    loop {
+        match rx.recv().await {
+            Ok(event) => return Some(event),
+            // Dropped events mean we cannot know what is stale. Purging
+            // everything costs a re-render; guessing costs correctness.
+            Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                tracing::warn!("cache invalidator lagged {n} events; purging everything");
+                queries.forget_trees();
+                if let Some(cache) = cache {
+                    cache.invalidate_theme();
+                }
+                purger.purge_all().await;
+            }
+            Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+        }
+    }
 }
 
 /// The entry an event is about, when it is about a post.
@@ -1410,6 +1427,167 @@ mod tests {
             !urls.contains(&"https://site/blog".to_owned())
                 && !urls.contains(&"https://site/library".to_owned()),
             "spoofed publish event for draft must not purge composed listing pages: {urls:?}"
+        );
+    }
+
+    struct LagOrderQueries {
+        cache: Arc<RenderCache>,
+        cache_key: String,
+        forgot_count: std::sync::atomic::AtomicUsize,
+        cache_still_warm_on_forget: std::sync::atomic::AtomicBool,
+    }
+
+    impl vyasa_themes::ContentQueries for LagOrderQueries {
+        fn entries<'a>(
+            &'a self,
+            _: &'a str,
+            _: vyasa_themes::dynblocks::EntrySort,
+            _: u32,
+            _: Option<&'a str>,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<Vec<vyasa_themes::dynblocks::PostCardData>, String>,
+                    > + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(std::future::ready(Ok(Vec::new())))
+        }
+
+        fn categories<'a>(
+            &'a self,
+            _: bool,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<Vec<vyasa_themes::dynblocks::TermLinkData>, String>,
+                    > + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(std::future::ready(Ok(Vec::new())))
+        }
+
+        fn popular_tags<'a>(
+            &'a self,
+            _: u32,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<Vec<vyasa_themes::dynblocks::TermLinkData>, String>,
+                    > + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(std::future::ready(Ok(Vec::new())))
+        }
+
+        fn monthly_archives<'a>(
+            &'a self,
+            _: u32,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<Vec<vyasa_themes::dynblocks::MonthArchiveData>, String>,
+                    > + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(std::future::ready(Ok(Vec::new())))
+        }
+
+        fn navigation_menu<'a>(
+            &'a self,
+            _: &'a str,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, String>> + Send + 'a>>
+        {
+            Box::pin(std::future::ready(Ok(String::new())))
+        }
+
+        fn page_tree<'a>(
+            &'a self,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<Vec<vyasa_themes::PageNodeData>, String>>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(std::future::ready(Ok(Vec::new())))
+        }
+
+        fn forget_trees(&self) {
+            // Trees must be forgotten before rendered HTML is invalidated.
+            let warm = self.cache.get(&self.cache_key).is_some();
+            self.cache_still_warm_on_forget
+                .store(warm, std::sync::atomic::Ordering::SeqCst);
+            self.forgot_count
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        fn approved_comments<'a>(
+            &'a self,
+            _: i64,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<Vec<vyasa_themes::dynblocks::CommentNodeData>, String>,
+                    > + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(std::future::ready(Ok(Vec::new())))
+        }
+    }
+
+    #[tokio::test]
+    async fn lagged_recv_forgets_trees_before_clearing_render_cache_and_edge() {
+        let cache = Arc::new(RenderCache::new(1 << 20, 300));
+        let key = "theme:1:/docs/intro".to_owned();
+        cache.insert(&key, vyasa_themes::cache::CachedPage::new("<p>cached</p>"));
+        assert!(cache.get(&key).is_some());
+
+        let queries = LagOrderQueries {
+            cache: Arc::clone(&cache),
+            cache_key: key.clone(),
+            forgot_count: std::sync::atomic::AtomicUsize::new(0),
+            cache_still_warm_on_forget: std::sync::atomic::AtomicBool::new(false),
+        };
+        let recording = Arc::new(Recording::default());
+        let purger: Arc<dyn Purger> = recording.clone();
+
+        // Overflow a capacity-1 channel so `rx.recv()` yields `RecvError::Lagged`,
+        // then delivers the surviving event.
+        let (tx, mut rx) = tokio::sync::broadcast::channel(1);
+        tx.send(events::Event::MenuChanged).expect("send 1");
+        tx.send(events::Event::MenuChanged).expect("send 2");
+        let last = published(99);
+        tx.send(last.clone()).expect("send 3");
+        drop(tx);
+
+        let received = recv_or_recover_lag(&mut rx, &queries, Some(&cache), &purger).await;
+        assert_eq!(received, Some(last));
+        assert_eq!(
+            queries
+                .forgot_count
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "lag recovery must forget cached navigation trees"
+        );
+        assert!(
+            queries
+                .cache_still_warm_on_forget
+                .load(std::sync::atomic::Ordering::SeqCst),
+            "trees must be forgotten before the render cache is invalidated"
+        );
+        assert!(
+            cache.get(&key).is_none(),
+            "lag recovery must invalidate the render cache"
+        );
+        assert!(
+            recording.all.load(std::sync::atomic::Ordering::SeqCst),
+            "lag recovery must trigger an edge purge_all"
         );
     }
 }

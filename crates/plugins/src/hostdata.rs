@@ -458,45 +458,24 @@ pub async fn update_post(ctx: &Ctx<'_>, id: u64, patch: PostPatch) -> Result<(),
     // Verify ownership, lock the post row, capture its prior status, and write
     // the update in one transaction so a concurrent publish cannot slip
     // between reading `was_public` and writing the new status.
-    let mut tx = ctx.pool.begin().await.map_err(|_| db_err("update-post"))?;
     // Ownership, not just capability: `db:write:posts` is a licence to
     // manage the plugin's own rows, never to rewrite a person's post.
-    let prev_status: Option<String> = sqlx::query_scalar(
-        "SELECT p.status
-         FROM posts p
-         INNER JOIN plugin_posts pp ON pp.post_id = p.id
-         WHERE p.id = $1 AND pp.plugin_id = $2
-         FOR UPDATE OF p",
-    )
-    .bind(id)
-    .bind(ctx.plugin_id)
-    .fetch_optional(&mut *tx)
-    .await
-    .map_err(|_| db_err("update-post"))?;
-    let Some(prev_status) = prev_status else {
+    let repo = vyasa_db::repo::PostsRepo::new(ctx.pool.clone());
+    let Some(prev_status) = repo
+        .update_plugin_owned(&vyasa_db::repo::PluginPostPatch {
+            post_id: id,
+            plugin_id: ctx.plugin_id,
+            title: title.as_deref(),
+            content: content.as_ref(),
+            excerpt: patch.excerpt.as_deref(),
+            status,
+        })
+        .await
+        .map_err(|_| db_err("update-post"))?
+    else {
         return Err(String::from("not your post"));
     };
     let was_public = prev_status == "published";
-    sqlx::query(
-        "UPDATE posts SET
-            title = COALESCE($2, title),
-            content = COALESCE($3, content),
-            excerpt = COALESCE($4, excerpt),
-            status = COALESCE($5, status),
-            published_at = CASE WHEN $5 = 'published' AND published_at IS NULL
-                                THEN now() ELSE published_at END,
-            updated_at = now()
-         WHERE id = $1",
-    )
-    .bind(id)
-    .bind(&title)
-    .bind(&content)
-    .bind(&patch.excerpt)
-    .bind(status)
-    .execute(&mut *tx)
-    .await
-    .map_err(|_| db_err("update-post"))?;
-    tx.commit().await.map_err(|_| db_err("update-post"))?;
 
     vyasa_core::events::emit(vyasa_core::events::Event::Updated(
         vyasa_core::events::PostUpdated {
