@@ -28,7 +28,7 @@ describe("storage panel", () => {
     mocked.storageSettings.mockResolvedValue({ ...base, provider: "s3", bucket: "env-bucket", endpoint: "https://s3.example", source: "environment", has_secret: true, access_key_id_hint: "AB12" });
     mount();
     expect(await screen.findByText(/Set by the operator/)).toBeInTheDocument();
-    expect(screen.getByLabelText("Bucket")).toBeDisabled();
+    expect(await screen.findByLabelText("Bucket")).toBeDisabled();
     expect(screen.queryByRole("button", { name: "Save storage" })).not.toBeInTheDocument();
     expect(screen.getByText(/ending in AB12/)).toBeInTheDocument();
   });

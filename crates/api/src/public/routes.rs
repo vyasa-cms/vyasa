@@ -633,6 +633,24 @@ const CARD_MAX_WIDTH: u32 = 768;
 /// GIF, or a rendition still being made has none of that name). Empty
 /// with fewer than two candidates: there is nothing to choose.
 pub(crate) fn card_srcset(m: &MediaRow) -> String {
+    media_srcset(m, CARD_MAX_WIDTH)
+}
+
+/// Widest derivative width used for in-body figures and galleries, taken
+/// from [`vyasa_core::media::derivatives::SIZES`] so huge originals are never
+/// offered as `srcset` candidates.
+fn figure_max_width() -> u32 {
+    vyasa_core::media::derivatives::SIZES
+        .iter()
+        .map(|(_, w)| *w)
+        .max()
+        .unwrap_or(1280)
+}
+
+/// Builds a `srcset` string from real derivatives up to `max_width`,
+/// smallest first, then the original when it is wider than all derivatives
+/// and still no wider than `max_width`.
+pub(crate) fn media_srcset(m: &MediaRow, max_width: u32) -> String {
     let original_width = m
         .width
         .and_then(|w| u32::try_from(w).ok())
@@ -646,13 +664,13 @@ pub(crate) fn card_srcset(m: &MediaRow) -> String {
                 .get("width")?
                 .as_u64()
                 .and_then(|w| u32::try_from(w).ok())
-                .filter(|w| *w > 0 && *w <= CARD_MAX_WIDTH)?;
+                .filter(|w| *w > 0 && *w <= max_width)?;
             Some((w, format!("/api/v1/media/{}/raw?variant={name}", m.id)))
         })
         .collect();
     candidates.sort_by_key(|(w, _)| *w);
     candidates.dedup_by_key(|(w, _)| *w);
-    if let Some(w) = original_width.filter(|w| *w <= CARD_MAX_WIDTH) {
+    if let Some(w) = original_width.filter(|w| *w <= max_width) {
         if candidates.last().is_none_or(|(widest, _)| w > *widest) {
             candidates.push((w, format!("/api/v1/media/{}/raw", m.id)));
         }
@@ -665,6 +683,70 @@ pub(crate) fn card_srcset(m: &MediaRow) -> String {
         .map(|(w, url)| format!("{url} {w}w"))
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+fn push_media_library_id(attrs: &serde_json::Value, ids: &mut Vec<i64>) {
+    let Some(src) = vyasa_themes::renderer::blocks::media_src_of(attrs) else {
+        return;
+    };
+    let Some(id_str) = src
+        .strip_prefix("/api/v1/media/")
+        .and_then(|rest| rest.strip_suffix("/raw"))
+    else {
+        return;
+    };
+    if !id_str.is_empty() && id_str.bytes().all(|b| b.is_ascii_digit()) {
+        if let Ok(id) = id_str.parse::<i64>() {
+            ids.push(id);
+        }
+    }
+}
+
+fn collect_block_media_ids(blocks: &[vyasa_core::block::Block], ids: &mut Vec<i64>) {
+    use vyasa_core::block::BlockKind;
+    for block in blocks {
+        match block.kind {
+            BlockKind::Image => push_media_library_id(&block.attrs, ids),
+            BlockKind::Gallery => {
+                if let Some(items) = block
+                    .attrs
+                    .get("items")
+                    .and_then(serde_json::Value::as_array)
+                {
+                    for item in items {
+                        push_media_library_id(item, ids);
+                    }
+                }
+            }
+            _ => {}
+        }
+        collect_block_media_ids(&block.children, ids);
+    }
+}
+
+async fn render_post_blocks(
+    state: &AppState,
+    blocks: &[vyasa_core::block::Block],
+) -> Result<String, vyasa_themes::RenderError> {
+    let mut ids = Vec::new();
+    collect_block_media_ids(blocks, &mut ids);
+    ids.sort_unstable();
+    ids.dedup();
+    if ids.is_empty() {
+        return vyasa_themes::render_blocks(blocks);
+    }
+    let Ok(rows) = vyasa_db::repo::MediaRepo::new(state.pool.clone())
+        .get_many_live(&ids)
+        .await
+    else {
+        return vyasa_themes::render_blocks(blocks);
+    };
+    let cap = figure_max_width();
+    let media: std::collections::HashMap<u64, String> = rows
+        .into_iter()
+        .filter_map(|m| Some((u64::try_from(m.id).ok()?, media_srcset(&m, cap))))
+        .collect();
+    vyasa_themes::render_blocks_with_media(blocks, &media)
 }
 
 /// The `entry` object a single template reads: id, title, type and the
@@ -1213,7 +1295,9 @@ pub(super) async fn render_single(
         crate::plugin_blocks::resolve(state_ref, &mut doc.blocks).await;
         crate::patterns::resolve(state_ref, &mut doc.blocks).await;
         crate::forms::resolve(state_ref, &mut doc.blocks).await;
-        let content_html = vyasa_themes::render_blocks(&doc.blocks).map_err(internal)?;
+        let content_html = render_post_blocks(state_ref, &doc.blocks)
+            .await
+            .map_err(internal)?;
         // `content` runs on the entry body before the template wraps it.
         // Nothing was ever registered on this stage, so post-published
         // and post-updated actions — addressed to the same audience —
@@ -1354,7 +1438,18 @@ pub(super) async fn render_single(
     if protected {
         respond_private(render).await
     } else {
-        Box::pin(respond_cached(state_ref, &headers, key, render)).await
+        // Paginated sub-pages (`?page=N`) are not purged individually at the
+        // edge on post events (targeted purges cover the base page path such
+        // as `/blog`), so omit `s-maxage` while keeping page-1 edge caching.
+        let edge_seconds = params.page.is_some().then_some(0);
+        Box::pin(respond_cached_with_edge(
+            state_ref,
+            &headers,
+            key,
+            edge_seconds,
+            render,
+        ))
+        .await
     }
 }
 
@@ -2459,7 +2554,7 @@ pub async fn preview(
     crate::plugin_blocks::resolve(&state, &mut doc.blocks).await;
     crate::patterns::resolve(&state, &mut doc.blocks).await;
     crate::forms::resolve(&state, &mut doc.blocks).await;
-    let content_html = match vyasa_themes::render_blocks(&doc.blocks) {
+    let content_html = match render_post_blocks(&state, &doc.blocks).await {
         Ok(h) => h,
         Err(e) => return internal(e),
     };
@@ -2747,7 +2842,9 @@ pub async fn render_entry_candidate(
     crate::plugin_blocks::resolve(state, &mut doc.blocks).await;
     crate::patterns::resolve(state, &mut doc.blocks).await;
     crate::forms::resolve(state, &mut doc.blocks).await;
-    let content_html = vyasa_themes::render_blocks(&doc.blocks).map_err(|e| e.to_string())?;
+    let content_html = render_post_blocks(state, &doc.blocks)
+        .await
+        .map_err(|e| e.to_string())?;
     let page = PageContext {
         title: post.title.clone(),
         post_title: Some(post.title.clone()),
@@ -2849,7 +2946,9 @@ async fn preview_single(
     crate::plugin_blocks::resolve(state, &mut doc.blocks).await;
     crate::patterns::resolve(state, &mut doc.blocks).await;
     crate::forms::resolve(state, &mut doc.blocks).await;
-    let content_html = vyasa_themes::render_blocks(&doc.blocks).map_err(|e| e.to_string())?;
+    let content_html = render_post_blocks(state, &doc.blocks)
+        .await
+        .map_err(|e| e.to_string())?;
     let page = PageContext {
         title: post.title.clone(),
         post_title: Some(post.title.clone()),
@@ -3482,5 +3581,267 @@ mod card_image_tests {
             None
         );
         assert_eq!(featured_media_id(&(serde_json::json!({}))), None);
+    }
+
+    #[test]
+    fn figure_srcset_reaches_large_without_exceeding_max() {
+        let large = media(
+            Some(2400),
+            Some(1350),
+            serde_json::json!({
+                "large": {"path": "1/1/large_card.png", "width": 1280},
+                "medium": {"path": "1/1/medium_card.png", "width": 768},
+                "thumb": {"path": "1/1/thumb_card.png", "width": 320},
+            }),
+        );
+        assert_eq!(
+            super::media_srcset(&large, super::figure_max_width()),
+            "/api/v1/media/42/raw?variant=thumb 320w, \
+             /api/v1/media/42/raw?variant=medium 768w, \
+             /api/v1/media/42/raw?variant=large 1280w"
+        );
+        let small = media(
+            Some(500),
+            Some(300),
+            serde_json::json!({"thumb": {"path": "1/1/thumb_card.png", "width": 320}}),
+        );
+        assert_eq!(
+            super::media_srcset(&small, super::figure_max_width()),
+            "/api/v1/media/42/raw?variant=thumb 320w, /api/v1/media/42/raw 500w"
+        );
+    }
+
+    fn test_state(db: &vyasa_testkit::TestDb) -> (super::AppState, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = vyasa_common::VyasaConfig {
+            secret_key: None,
+            database_url: vyasa_common::Secret::new("postgres://dummy".to_owned()),
+            bind_addr: "127.0.0.1:0".to_owned(),
+            media_dir: dir.path().join("media"),
+            index_dir: dir.path().join("index"),
+            registry_dir: dir.path().join("registry"),
+            run_dir: dir.path().join(".run"),
+            debug: true,
+            package_trusted_keys: Vec::new(),
+            plugin_quotas: Vec::new(),
+            marketplace: vyasa_common::config::SourceConfig::default(),
+            updates: vyasa_common::config::SourceConfig::default(),
+            db: vyasa_common::DbConfig {
+                max_connections: 4,
+                acquire_timeout_secs: 5,
+                statement_timeout_secs: 30,
+            },
+            log: vyasa_common::LogConfig::default(),
+            jobs: vyasa_common::JobsConfig::default(),
+            ai: vyasa_common::AiConfig::default(),
+            smtp: None,
+            cdn: None,
+            storage: None,
+            trusted_proxies: Vec::new(),
+            trust_cf_connecting_ip: false,
+            csp_cloudflare_web_analytics: false,
+            social_card_cache_bytes: vyasa_common::config::DEFAULT_SOCIAL_CARD_CACHE_BYTES,
+            docs_bundles: None,
+            docs_release_prefixes: Vec::new(),
+            demo: vyasa_common::config::DemoConfig::default(),
+        };
+        (super::AppState::new(cfg, db.pool().clone()), dir)
+    }
+
+    #[tokio::test]
+    async fn small_upload_figure_and_gallery_omit_nonexistent_large_srcset() {
+        let db = vyasa_testkit::TestDb::new().await;
+        let users = vyasa_db::repo::UsersRepo::new(db.pool().clone());
+        let media_repo = vyasa_db::repo::MediaRepo::new(db.pool().clone());
+        let pw = vyasa_core::user::password::hash_password("pw-secret-1").unwrap();
+        users
+            .insert(&vyasa_db::repo::NewUser {
+                id: 97_101,
+                email: "figure@example.test",
+                username: "figureauthor",
+                display_name: "Figure Author",
+                password_hash: Some(&pw),
+                role: vyasa_db::models::Role::Author,
+                bio: "",
+            })
+            .await
+            .unwrap();
+        let row = media_repo
+            .insert(&vyasa_db::repo::NewMedia {
+                id: 97_102,
+                owner_id: 97_101,
+                file_name: "small.png",
+                mime: "image/png",
+                byte_size: 1024,
+                storage: vyasa_db::content_models::MediaStorage::Local,
+                path: "102/97102/small.png",
+                width: Some(500),
+                height: Some(300),
+                blurhash: None,
+                alt: Some("small diagram"),
+                caption: None,
+                derivatives: serde_json::json!({
+                    "thumb": {"path": "102/97102/thumb_small.png", "width": 320}
+                }),
+                sha256: None,
+            })
+            .await
+            .unwrap();
+
+        let (state, _dir) = test_state(&db);
+        let id = row.id;
+        let blocks = vec![
+            vyasa_core::block::Block {
+                kind: vyasa_core::block::BlockKind::Image,
+                plugin_kind: None,
+                attrs: serde_json::json!({
+                    "mediaId": id,
+                    "alt": "small figure"
+                }),
+                children: vec![],
+            },
+            vyasa_core::block::Block {
+                kind: vyasa_core::block::BlockKind::Gallery,
+                plugin_kind: None,
+                attrs: serde_json::json!({}),
+                children: vec![vyasa_core::block::Block {
+                    kind: vyasa_core::block::BlockKind::Image,
+                    plugin_kind: None,
+                    attrs: serde_json::json!({
+                        "url": format!("/api/v1/media/{id}/raw"),
+                        "alt": "small gallery tile"
+                    }),
+                    children: vec![],
+                }],
+            },
+        ];
+
+        let html = super::render_post_blocks(&state, &blocks).await.unwrap();
+        let expected_srcset = format!(
+            "srcset=\"/api/v1/media/{id}/raw?variant=thumb 320w, /api/v1/media/{id}/raw 500w\""
+        );
+        assert!(html.contains(&expected_srcset), "{html}");
+        assert!(!html.contains("variant=large"), "{html}");
+        assert!(!html.contains("variant=medium"), "{html}");
+    }
+}
+
+#[cfg(test)]
+mod search_excerpt_tests {
+    use chrono::Utc;
+    use vyasa_db::content_models::{PostRow, PostStatus, PostType};
+    use vyasa_themes::Engine;
+
+    use super::{escape_text, page_meta};
+
+    fn row(id: i64, excerpt: Option<&str>, block_text: &str) -> PostRow {
+        let now = Utc::now();
+        PostRow {
+            id,
+            post_type: PostType::Custom("doc"),
+            status: PostStatus::Published,
+            slug: format!("doc-{id}"),
+            title: format!("Doc {id}"),
+            content: serde_json::json!({
+                "schema_version": 1,
+                "blocks": [{"kind": "paragraph", "attrs": {"text": block_text}}]
+            }),
+            layout: None,
+            excerpt: excerpt.map(str::to_owned),
+            author_id: 1,
+            parent_id: None,
+            meta: serde_json::json!({}),
+            password_hash: None,
+            sticky: false,
+            published_at: Some(now),
+            scheduled_for: None,
+            created_at: now,
+            updated_at: now,
+            lang: String::new(),
+            translation_group: None,
+            path: None,
+            position: 0,
+        }
+    }
+
+    #[test]
+    fn search_renders_excerpts_without_literal_code_or_live_tags() {
+        let derived = row(
+            1,
+            None,
+            "One agent (<code>x</code>) on `y` &amp; <script>alert(1)</script>.",
+        );
+        let explicit = row(
+            2,
+            Some("Run <code>x</code> and `y` & <script>alert(2)</script>."),
+            "",
+        );
+        let escaped_code_text = row(3, None, "Literal <code>&lt;b&gt;tag&lt;/b&gt;</code>");
+        let literal_angles = row(4, None, "Checks a < b, 1<2, and trailing <");
+
+        let posts: Vec<serde_json::Value> = [derived, explicit, escaped_code_text, literal_angles]
+            .into_iter()
+            .map(|r| {
+                serde_json::json!({
+                    "title": r.title,
+                    "url": format!("/docs/{}", r.slug),
+                    "excerpt": escape_text(&page_meta::excerpt_for(&r)),
+                    "snippet": "",
+                    "date": "2026-12-11",
+                })
+            })
+            .collect();
+
+        let engine = Engine::builtin().expect("builtin engine");
+        let html = engine
+            .render_json(
+                "search.html",
+                &serde_json::json!({
+                    "site": {"name": "Site", "tagline": "", "lang": "en"},
+                    "page": {
+                        "title": "Search",
+                        "archive_title": "agents",
+                        "direction": "ltr",
+                        "tokens_css": "",
+                    },
+                    "posts": posts,
+                    "pagination": {},
+                    "regions": {
+                        "header": "", "nav": "",
+                        "sidebar_left": "", "sidebar_right": "",
+                        "content": "", "footer": "",
+                    },
+                }),
+            )
+            .expect("renders");
+
+        assert!(
+            html.contains("One agent (x) on `y` &amp; alert(1)."),
+            "{html}"
+        );
+        assert!(html.contains("Run x and `y` &amp; alert(2)."), "{html}");
+        assert!(html.contains("Literal &lt;b&gt;tag&lt;/b&gt;"), "{html}");
+        assert!(
+            html.contains("Checks a &lt; b, 1&lt;2, and trailing &lt;"),
+            "{html}"
+        );
+        assert!(
+            !html.contains("&lt;code&gt;"),
+            "escaped <code> in HTML: {html}"
+        );
+        assert!(!html.contains("&amp;lt;"), "double-escaped html: {html}");
+        assert!(
+            !html.contains("&amp;amp;"),
+            "double-escaped ampersand: {html}"
+        );
+        assert!(
+            !html.contains("<code>"),
+            "live <code> tag from user text: {html}"
+        );
+        assert!(
+            !html.contains("<b>"),
+            "live <b> tag from escaped user text: {html}"
+        );
+        assert!(!html.contains("<script>"), "live <script> tag: {html}");
     }
 }
