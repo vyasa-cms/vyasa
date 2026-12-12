@@ -69,24 +69,62 @@ impl ManagedRepo {
         Self { pool }
     }
 
-    /// Acquires a transaction-scoped advisory lock for `(plugin_id, key)`,
-    /// serialising concurrent `put-entry` and `delete-entry` calls on the same
-    /// managed key across tasks and processes.
+    /// Acquires a transaction-scoped advisory lock for `(plugin_id, key)` on
+    /// the caller's transaction `tx`, serialising concurrent `put-entry` and
+    /// `delete-entry` calls on the same managed key without consuming a second
+    /// pool connection.
     ///
     /// # Errors
     /// [`AppError::Db`] on failure.
-    pub async fn lock_key(&self, plugin_id: i64, key: &str) -> Result<ManagedKeyLock, AppError> {
-        let map = |e: sqlx::Error| AppError::db(format!("managed key lock failed: {e}"));
-        let mut tx = self.pool.begin().await.map_err(map)?;
+    pub async fn lock_key_in(
+        tx: &mut sqlx::Transaction<'static, sqlx::Postgres>,
+        plugin_id: i64,
+        key: &str,
+    ) -> Result<(), AppError> {
         sqlx::query(
             "SELECT pg_advisory_xact_lock(hashtextextended('managed_entry:' || $1::text || ':' || $2, 0))",
         )
         .bind(plugin_id)
         .bind(key)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await
-        .map_err(map)?;
+        .map_err(|e| AppError::db(format!("managed key lock failed: {e}")))?;
+        Ok(())
+    }
+
+    /// Acquires a transaction-scoped advisory lock for `(plugin_id, key)` on a
+    /// dedicated transaction. Prefer [`Self::lock_key_in`] when performing work
+    /// on the same pool so a 1-connection pool never deadlocks.
+    ///
+    /// # Errors
+    /// [`AppError::Db`] on failure.
+    pub async fn lock_key(&self, plugin_id: i64, key: &str) -> Result<ManagedKeyLock, AppError> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| AppError::db(format!("managed key lock failed: {e}")))?;
+        Self::lock_key_in(&mut tx, plugin_id, key).await?;
         Ok(ManagedKeyLock { tx })
+    }
+
+    /// The row for a plugin's key, read on an existing transaction.
+    ///
+    /// # Errors
+    /// [`AppError::Db`] on failure.
+    pub async fn find_in(
+        tx: &mut sqlx::Transaction<'static, sqlx::Postgres>,
+        plugin_id: i64,
+        key: &str,
+    ) -> Result<Option<ManagedRow>, AppError> {
+        sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT {COLUMNS} FROM managed_entries WHERE plugin_id = $1 AND ext_key = $2"
+        )))
+        .bind(plugin_id)
+        .bind(key)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(|e| AppError::db(format!("managed lookup failed: {e}")))
     }
 
     /// The row for a plugin's key.
@@ -155,6 +193,56 @@ impl ManagedRepo {
         .map_err(|e| AppError::db(format!("managed list failed: {e}")))
     }
 
+    /// Records (or updates) a plugin's key for an entry on an existing
+    /// transaction, clearing `plugin_deleted`.
+    ///
+    /// # Errors
+    /// [`AppError::Db`] on failure.
+    pub async fn upsert_row_in(
+        tx: &mut sqlx::Transaction<'static, sqlx::Postgres>,
+        post_id: i64,
+        plugin_id: i64,
+        key: &str,
+        source_hash: &str,
+        edit_url: &str,
+    ) -> Result<(), AppError> {
+        sqlx::query(
+            "INSERT INTO managed_entries (post_id, plugin_id, ext_key, source_hash, edit_url, plugin_deleted)
+             VALUES ($1, $2, $3, $4, $5, FALSE)
+             ON CONFLICT (post_id) DO UPDATE
+                SET source_hash = $4, edit_url = $5, plugin_deleted = FALSE, updated_at = now()",
+        )
+        .bind(post_id)
+        .bind(plugin_id)
+        .bind(key)
+        .bind(source_hash)
+        .bind(edit_url)
+        .execute(&mut **tx)
+        .await
+        .map_err(|e| AppError::db(format!("managed write failed: {e}")))?;
+        Ok(())
+    }
+
+    /// Records `plugin_posts` ownership on an existing transaction.
+    ///
+    /// # Errors
+    /// [`AppError::Db`] on failure.
+    pub async fn record_plugin_post_in(
+        tx: &mut sqlx::Transaction<'static, sqlx::Postgres>,
+        post_id: i64,
+        plugin_id: i64,
+    ) -> Result<(), AppError> {
+        sqlx::query(
+            "INSERT INTO plugin_posts (post_id, plugin_id) VALUES ($1, $2) ON CONFLICT DO NOTHING",
+        )
+        .bind(post_id)
+        .bind(plugin_id)
+        .execute(&mut **tx)
+        .await
+        .map_err(|e| AppError::db(format!("plugin post link failed: {e}")))?;
+        Ok(())
+    }
+
     /// Records (or updates) a plugin's key for an entry.
     ///
     /// # Errors
@@ -195,6 +283,32 @@ impl ManagedRepo {
         .bind(post_id)
         .bind(detached)
         .execute(&self.pool)
+        .await
+        .map_err(|e| AppError::db(format!("managed write failed: {e}")))?;
+        Ok(())
+    }
+
+    /// Records that the owning plugin itself trashed this entry on an existing
+    /// transaction (committed atomically with `posts.status = 'trash'`),
+    /// leaving `source_hash` intact so an author who later restores and
+    /// re-trashes it in Admin gets the hash-guarded trash behaviour back.
+    ///
+    /// # Errors
+    /// [`AppError::Db`] on failure.
+    pub async fn mark_plugin_deleted_in(
+        tx: &mut sqlx::Transaction<'static, sqlx::Postgres>,
+        post_id: i64,
+    ) -> Result<(), AppError> {
+        sqlx::query(
+            "UPDATE managed_entries m
+             SET plugin_deleted = TRUE, updated_at = now()
+             FROM posts p
+             WHERE m.post_id = $1
+               AND p.id = m.post_id
+               AND p.status = 'trash'",
+        )
+        .bind(post_id)
+        .execute(&mut **tx)
         .await
         .map_err(|e| AppError::db(format!("managed write failed: {e}")))?;
         Ok(())

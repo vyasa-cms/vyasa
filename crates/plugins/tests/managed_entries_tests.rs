@@ -783,3 +783,289 @@ async fn concurrent_put_and_delete_on_same_key_stay_consistent() {
         }
     }
 }
+
+#[tokio::test]
+async fn put_and_delete_work_on_a_single_connection_pool() {
+    let e = setup().await;
+    let one_conn = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .acquire_timeout(std::time::Duration::from_secs(5))
+        .connect(e._db.url())
+        .await
+        .unwrap();
+    let broker = Broker::new(
+        vyasa_db::repo::PluginsRepo::new(one_conn.clone()),
+        one_conn.clone(),
+    );
+    let c = Ctx {
+        broker: &broker,
+        pool: &one_conn,
+        plugin_id: e.plugin,
+        task: true,
+    };
+    let managed = vyasa_db::repo::ManagedRepo::new(one_conn.clone());
+
+    let created = hostdata::put_entry(&c, entry("single.md", None, "Single", "h1"))
+        .await
+        .unwrap();
+    assert_eq!(created.outcome, "created");
+    assert_eq!(status_of(&one_conn, created.id).await, "published");
+
+    // Idempotent put on 1-connection pool.
+    let same = hostdata::put_entry(&c, entry("single.md", None, "Single", "h1"))
+        .await
+        .unwrap();
+    assert_eq!(same.outcome, "unchanged");
+
+    // Status-only repair on 1-connection pool.
+    let mut as_draft = entry("single.md", None, "Single", "h1");
+    as_draft.status = "draft".into();
+    assert_eq!(
+        hostdata::put_entry(&c, as_draft).await.unwrap().outcome,
+        "updated"
+    );
+    assert_eq!(status_of(&one_conn, created.id).await, "draft");
+
+    // Full update with new hash on 1-connection pool.
+    assert_eq!(
+        hostdata::put_entry(&c, entry("single.md", None, "Single v2", "h2"))
+            .await
+            .unwrap()
+            .outcome,
+        "updated"
+    );
+    assert_eq!(status_of(&one_conn, created.id).await, "published");
+
+    // Delete and restore on 1-connection pool.
+    hostdata::delete_entry(&c, "single.md".into())
+        .await
+        .unwrap();
+    assert_eq!(status_of(&one_conn, created.id).await, "trash");
+    assert!(
+        managed
+            .find(e.plugin, "single.md")
+            .await
+            .unwrap()
+            .unwrap()
+            .plugin_deleted
+    );
+
+    // Retried delete is a no-op.
+    hostdata::delete_entry(&c, "single.md".into())
+        .await
+        .unwrap();
+    assert_eq!(status_of(&one_conn, created.id).await, "trash");
+    assert!(
+        managed
+            .find(e.plugin, "single.md")
+            .await
+            .unwrap()
+            .unwrap()
+            .plugin_deleted
+    );
+
+    // Same-hash put restores out of trash on 1-connection pool.
+    assert_eq!(
+        hostdata::put_entry(&c, entry("single.md", None, "Single v2", "h2"))
+            .await
+            .unwrap()
+            .outcome,
+        "updated"
+    );
+    assert_eq!(status_of(&one_conn, created.id).await, "published");
+    assert!(
+        !managed
+            .find(e.plugin, "single.md")
+            .await
+            .unwrap()
+            .unwrap()
+            .plugin_deleted
+    );
+
+    one_conn.close().await;
+}
+
+#[tokio::test]
+async fn delete_commits_trash_and_plugin_deleted_atomically_and_preserves_author_trash() {
+    let e = setup().await;
+    let c = ctx(&e, e.plugin);
+    let managed = vyasa_db::repo::ManagedRepo::new(e.pool.clone());
+    let posts = vyasa_core::post::PostService::new(vyasa_db::repo::PostsRepo::new(e.pool.clone()));
+
+    // 1. Author-trashed entry stays a no-op under delete_entry (flag remains false).
+    let author_entry = hostdata::put_entry(&c, entry("author.md", None, "Author", "h1"))
+        .await
+        .unwrap();
+    posts
+        .trash(i64::try_from(author_entry.id).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(status_of(&e.pool, author_entry.id).await, "trash");
+    assert!(
+        !managed
+            .find(e.plugin, "author.md")
+            .await
+            .unwrap()
+            .unwrap()
+            .plugin_deleted
+    );
+
+    hostdata::delete_entry(&c, "author.md".into())
+        .await
+        .unwrap();
+    let author_row = managed.find(e.plugin, "author.md").await.unwrap().unwrap();
+    assert!(
+        !author_row.plugin_deleted,
+        "author trash must keep flag false"
+    );
+    let audit_count: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM plugin_audit WHERE plugin_id = $1 AND detail = 'delete-entry author.md'",
+    )
+    .bind(e.plugin)
+    .fetch_one(&e.pool)
+    .await
+    .unwrap();
+    assert_eq!(audit_count, 0, "author-trashed entry spends no write quota");
+    assert_eq!(
+        hostdata::put_entry(&c, entry("author.md", None, "Author", "h1"))
+            .await
+            .unwrap()
+            .outcome,
+        "unchanged"
+    );
+    assert_eq!(status_of(&e.pool, author_entry.id).await, "trash");
+
+    // 2. An interrupted delete transaction (rolled back between status=trash and
+    // mark_plugin_deleted_in) leaves neither trash nor plugin_deleted behind.
+    let atomic_entry = hostdata::put_entry(&c, entry("atomic.md", None, "Atomic", "h1"))
+        .await
+        .unwrap();
+    let post_id = i64::try_from(atomic_entry.id).unwrap();
+    {
+        let mut tx = e.pool.begin().await.unwrap();
+        vyasa_db::repo::ManagedRepo::lock_key_in(&mut tx, e.plugin, "atomic.md")
+            .await
+            .unwrap();
+        vyasa_core::post::PostService::update_managed_in(
+            &mut tx,
+            post_id,
+            vyasa_core::post::UpdatePost {
+                status: Some(vyasa_db::content_models::PostStatus::Trash),
+                ..vyasa_core::post::UpdatePost::default()
+            },
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        // Simulated interruption before `mark_plugin_deleted_in` and commit.
+        tx.rollback().await.unwrap();
+    }
+    assert_eq!(
+        status_of(&e.pool, atomic_entry.id).await,
+        "published",
+        "rolled-back delete cannot leave status=trash with plugin_deleted=false"
+    );
+    assert!(
+        !managed
+            .find(e.plugin, "atomic.md")
+            .await
+            .unwrap()
+            .unwrap()
+            .plugin_deleted
+    );
+
+    // Running delete_entry commits both status=trash and plugin_deleted=true together.
+    hostdata::delete_entry(&c, "atomic.md".into())
+        .await
+        .unwrap();
+    assert_eq!(status_of(&e.pool, atomic_entry.id).await, "trash");
+    assert!(
+        managed
+            .find(e.plugin, "atomic.md")
+            .await
+            .unwrap()
+            .unwrap()
+            .plugin_deleted
+    );
+}
+
+#[tokio::test]
+async fn restore_with_invalid_slug_keeps_plugin_deleted_and_retry_fails_the_same_way() {
+    let e = setup().await;
+    let c = ctx(&e, e.plugin);
+    let managed = vyasa_db::repo::ManagedRepo::new(e.pool.clone());
+
+    let a = hostdata::put_entry(&c, entry("a.md", None, "A", "h1"))
+        .await
+        .unwrap();
+    hostdata::delete_entry(&c, "a.md".into()).await.unwrap();
+    assert_eq!(status_of(&e.pool, a.id).await, "trash");
+    assert!(
+        managed
+            .find(e.plugin, "a.md")
+            .await
+            .unwrap()
+            .unwrap()
+            .plugin_deleted
+    );
+
+    // Attempting to restore with a slug that normalises to empty must roll back
+    // completely: no intermediate Draft status, and plugin_deleted stays true.
+    let mut bad = entry("a.md", None, "A", "h1");
+    bad.slug = "!!!".into();
+    let err1 = hostdata::put_entry(&c, bad.clone()).await.unwrap_err();
+    assert!(
+        err1.contains("slug must not be empty"),
+        "unexpected error: {err1}"
+    );
+    assert_eq!(
+        status_of(&e.pool, a.id).await,
+        "trash",
+        "failed restore must not leave the post in draft"
+    );
+    assert!(
+        managed
+            .find(e.plugin, "a.md")
+            .await
+            .unwrap()
+            .unwrap()
+            .plugin_deleted,
+        "failed restore must keep plugin_deleted = true"
+    );
+
+    // Retrying the exact same bad payload must fail the same way rather than
+    // falling into the same-hash status-only branch.
+    let err2 = hostdata::put_entry(&c, bad).await.unwrap_err();
+    assert_eq!(err2, err1);
+    assert_eq!(status_of(&e.pool, a.id).await, "trash");
+    assert!(
+        managed
+            .find(e.plugin, "a.md")
+            .await
+            .unwrap()
+            .unwrap()
+            .plugin_deleted
+    );
+
+    // Supplying a valid slug restores the entry cleanly and clears plugin_deleted.
+    let mut fixed = entry("a.md", None, "A", "h1");
+    fixed.slug = "a-restored".into();
+    let restored = hostdata::put_entry(&c, fixed).await.unwrap();
+    assert_eq!(restored.outcome, "updated");
+    assert_eq!(status_of(&e.pool, a.id).await, "published");
+    let slug: String = sqlx::query_scalar("SELECT slug FROM posts WHERE id = $1")
+        .bind(i64::try_from(a.id).unwrap())
+        .fetch_one(&e.pool)
+        .await
+        .unwrap();
+    assert_eq!(slug, "a-restored");
+    assert!(
+        !managed
+            .find(e.plugin, "a.md")
+            .await
+            .unwrap()
+            .unwrap()
+            .plugin_deleted
+    );
+}

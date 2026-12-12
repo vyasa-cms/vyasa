@@ -14,6 +14,45 @@ use crate::post::token;
 // Re-export transition helpers for tests.
 pub use crate::post::status::{ensure_transition, transition_allowed};
 
+/// Event prepared inside a caller-owned transaction, emitted after commit.
+#[derive(Debug, Clone, Copy)]
+pub enum DeferredPostEvent {
+    /// Entry transitioned to published (or was created published).
+    Published {
+        /// Entry id.
+        id: i64,
+        /// Entry author id.
+        author_id: i64,
+    },
+    /// Entry moved into trash.
+    Trashed {
+        /// Entry id.
+        id: i64,
+    },
+    /// Entry left trash without becoming published.
+    Restored {
+        /// Entry id.
+        id: i64,
+    },
+    /// Entry updated in place (or created as non-published).
+    Updated {
+        /// Entry id.
+        id: i64,
+    },
+}
+
+impl DeferredPostEvent {
+    /// Broadcasts the prepared event after its transaction has committed.
+    pub fn emit(self) {
+        match self {
+            Self::Published { id, author_id } => events::emit_published(id, author_id),
+            Self::Trashed { id } => events::emit_trashed(id),
+            Self::Restored { id } => events::emit_restored(id),
+            Self::Updated { id } => events::emit_updated(id),
+        }
+    }
+}
+
 /// Post lifecycle operations.
 #[derive(Clone, Debug)]
 pub struct PostService {
@@ -254,6 +293,312 @@ impl PostService {
         Ok(row)
     }
 
+    /// Creates a plugin-managed entry on a caller-owned transaction, using
+    /// pre-validated `meta` and `term_ids` (already verified by the caller
+    /// before starting `tx` so a single-connection pool never deadlocks).
+    ///
+    /// Returns the created row and a [`DeferredPostEvent`] for the caller to
+    /// emit after committing `tx`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::Validation`] for empty titles, invalid blocks,
+    /// empty slugs, or invalid hierarchy placement; [`AppError::Conflict`] or
+    /// [`AppError::Db`] on database failure.
+    #[allow(clippy::too_many_lines)]
+    pub async fn create_managed_in(
+        tx: &mut sqlx::Transaction<'static, sqlx::Postgres>,
+        input: CreatePost,
+        meta: serde_json::Value,
+    ) -> Result<(PostRow, DeferredPostEvent), AppError> {
+        let title = input.title.trim().to_string();
+        if title.is_empty() {
+            return Err(AppError::validation("title must not be empty"));
+        }
+        input.content.validate()?;
+        if !meta.is_object() {
+            return Err(AppError::validation("meta must be a JSON object"));
+        }
+        if input.status == PostStatus::Scheduled && input.scheduled_for.is_none() {
+            return Err(AppError::validation("scheduled posts need scheduled_for"));
+        }
+        if input.status == PostStatus::Private {
+            if let Some(pwd) = &input.password {
+                if !pwd.is_empty() && pwd.len() < 8 {
+                    return Err(AppError::validation(
+                        "password must be at least 8 characters",
+                    ));
+                }
+            }
+        }
+        let base_slug = match &input.slug {
+            Some(slug) => {
+                let slug = slugify(slug);
+                if slug.is_empty() {
+                    return Err(AppError::validation("slug must not be empty"));
+                }
+                slug
+            }
+            None => slugify(&title),
+        };
+        let base_slug = if base_slug.is_empty() {
+            format!("post-{}", vyasa_common::next_id_i64())
+        } else {
+            base_slug
+        };
+        let password_hash = match input.password {
+            Some(pwd) if !pwd.is_empty() => Some(crate::user::password::hash_password(&pwd)?),
+            _ => None,
+        };
+        let term_ids = input.term_ids.map(|mut ids| {
+            ids.sort_unstable();
+            ids.dedup();
+            ids
+        });
+        let (path_prefix, position) = if input.post_type.is_hierarchical() {
+            Self::placement_in(
+                tx,
+                input.post_type,
+                input.parent_id,
+                &base_slug,
+                input.position,
+            )
+            .await?
+        } else {
+            (None, 0)
+        };
+
+        let published_at = (input.status == PostStatus::Published).then(chrono::Utc::now);
+        let content = input.content.to_json();
+        let mut attempt = 0;
+        let row = loop {
+            attempt += 1;
+            let mut sp = sqlx::Acquire::begin(&mut **tx)
+                .await
+                .map_err(|err| AppError::db(format!("savepoint begin failed: {err}")))?;
+            let result = PostsRepo::insert_with_unique_slug_in(
+                &mut sp,
+                &NewPost {
+                    id: vyasa_common::next_id_i64(),
+                    post_type: input.post_type,
+                    status: input.status,
+                    slug: base_slug.clone(),
+                    title: title.clone(),
+                    content: content.clone(),
+                    excerpt: input.excerpt.clone(),
+                    author_id: input.author_id,
+                    parent_id: input.parent_id,
+                    meta: meta.clone(),
+                    published_at,
+                    scheduled_for: input.scheduled_for,
+                    password_hash: password_hash.clone(),
+                    layout: input.layout.clone(),
+                    position,
+                    path_prefix: path_prefix.clone(),
+                },
+                term_ids.as_deref(),
+            )
+            .await;
+            match result {
+                Ok(row) => {
+                    sp.commit()
+                        .await
+                        .map_err(|err| AppError::db(format!("savepoint commit failed: {err}")))?;
+                    break row;
+                }
+                Err(AppError::Conflict { .. }) if attempt < SLUG_ATTEMPTS => {
+                    let _ = sp.rollback().await;
+                }
+                Err(err) => {
+                    let _ = sp.rollback().await;
+                    return Err(err);
+                }
+            }
+        };
+        let event = if row.status == PostStatus::Published {
+            DeferredPostEvent::Published {
+                id: row.id,
+                author_id: row.author_id,
+            }
+        } else {
+            DeferredPostEvent::Updated { id: row.id }
+        };
+        Ok((row, event))
+    }
+
+    /// Updates a plugin-managed entry on a caller-owned transaction without
+    /// acquiring any extra pool connections.
+    ///
+    /// Custom field values in `new_fields` are pre-validated by the caller
+    /// before opening `tx`. When `allow_direct_restore` is true, a trashed
+    /// entry may transition directly to `Draft` or `Published` in one write so
+    /// no intermediate `Draft` state is ever committed. Does not clear
+    /// `managed_entries.plugin_deleted`; the caller updates `managed_entries`
+    /// atomically in the same transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::Validation`], [`AppError::Conflict`],
+    /// [`AppError::NotFound`] or [`AppError::Db`].
+    #[allow(clippy::too_many_lines)]
+    pub async fn update_managed_in(
+        tx: &mut sqlx::Transaction<'static, sqlx::Postgres>,
+        id: i64,
+        input: UpdatePost,
+        new_fields: Option<serde_json::Map<String, serde_json::Value>>,
+        allow_direct_restore: bool,
+    ) -> Result<(PostRow, DeferredPostEvent), AppError> {
+        let current = PostsRepo::get_for_update_in(tx, id).await?;
+        if let Some(content) = &input.content {
+            content.validate()?;
+        }
+        if input.meta.as_ref().is_some_and(|m| !m.is_object()) {
+            return Err(AppError::validation("meta must be a JSON object"));
+        }
+        if let Some(status) = input.status {
+            let direct_restore = allow_direct_restore
+                && current.status == PostStatus::Trash
+                && matches!(status, PostStatus::Draft | PostStatus::Published);
+            if !direct_restore {
+                post_status::ensure_transition(current.status, status)?;
+            }
+            let has_date = input.scheduled_for.is_some()
+                || (!input.clear_schedule && current.scheduled_for.is_some());
+            if status == PostStatus::Scheduled && !has_date {
+                return Err(AppError::validation("scheduled posts need scheduled_for"));
+            }
+        }
+        let mut slug = None;
+        if let Some(requested) = &input.slug {
+            let candidate = slugify(requested);
+            if candidate.is_empty() {
+                return Err(AppError::validation("slug must not be empty"));
+            }
+            if candidate != current.slug {
+                slug = Some(candidate);
+            }
+        }
+        let leaving_trash = current.status == PostStatus::Trash
+            && input.status.is_some_and(|s| s != PostStatus::Trash);
+        let hier = current.post_type.is_hierarchical();
+        if !hier && input.position.is_some() {
+            return Err(AppError::validation("this type is not hierarchical"));
+        }
+        let wanted_slug = slug.as_deref().unwrap_or(&current.slug);
+        if !hier
+            && (slug.is_some() || leaving_trash)
+            && PostsRepo::slug_taken_in(tx, current.post_type, wanted_slug, Some(id)).await?
+        {
+            return Err(AppError::conflict(if slug.is_some() {
+                format!("slug {wanted_slug:?} is already in use")
+            } else {
+                format!("slug {wanted_slug:?} was taken by another post while this one was trashed")
+            }));
+        }
+        let stored_fields = current.meta.get("fields");
+        let fields_changed = new_fields.as_ref().is_some_and(|values| {
+            stored_fields.and_then(serde_json::Value::as_object) != Some(values)
+                && !(values.is_empty() && stored_fields.is_none())
+        });
+        let content_changed = input.content.as_ref().is_some_and(|c| {
+            serde_json::to_string(&c.to_json()).map_or(true, |s| {
+                s != serde_json::to_string(&current.content).unwrap_or_default()
+            })
+        });
+        let touched = content_changed
+            || fields_changed
+            || input.title.as_ref().is_some_and(|t| *t != current.title)
+            || input.excerpt.is_some()
+            || slug.is_some()
+            || input
+                .layout
+                .as_ref()
+                .is_some_and(|l| current.layout.as_ref() != Some(l));
+
+        let places = leaving_trash
+            || slug.is_some()
+            || input.parent_id.is_some()
+            || input.position.is_some();
+        let moves = leaving_trash
+            || current.path.is_none()
+            || slug.as_deref().is_some_and(|s| s != current.slug)
+            || input.parent_id.is_some_and(|p| p != current.parent_id)
+            || input.position.is_some_and(|p| p != current.position);
+        let tree_changes = if hier && places && moves {
+            Some(
+                Self::subtree_changes_in(
+                    tx,
+                    &current,
+                    slug.as_deref(),
+                    input.parent_id,
+                    input.position,
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
+
+        let password_hash = match input.password {
+            None => None,
+            Some(pwd) if pwd.is_empty() => Some(None),
+            Some(pwd) if pwd.len() < 8 => {
+                return Err(AppError::validation(
+                    "password must be at least 8 characters",
+                ));
+            }
+            Some(pwd) => Some(Some(crate::user::password::hash_password(&pwd)?)),
+        };
+        let term_ids = input.term_ids.map(|mut ids| {
+            ids.sort_unstable();
+            ids.dedup();
+            ids
+        });
+
+        if let Some(changes) = &tree_changes {
+            PostsRepo::apply_tree_in(tx, current.post_type, changes).await?;
+        }
+        let updated = PostsRepo::update_in(
+            tx,
+            &PostUpdate {
+                id,
+                status: input.status,
+                slug,
+                title: input.title,
+                content: input.content.map(|c| c.to_json()),
+                excerpt: input.excerpt,
+                parent_id: if hier { None } else { input.parent_id },
+                position: None,
+                meta: input.meta,
+                fields: new_fields.map(serde_json::Value::Object),
+                scheduled_for: input.scheduled_for,
+                clear_schedule: input.clear_schedule,
+                password_hash,
+                term_ids,
+                expect_status: Some(current.status),
+                touch_updated_at: touched,
+                layout: input.layout,
+            },
+            false,
+        )
+        .await?;
+
+        let event = match input.status {
+            Some(PostStatus::Published) if current.status != PostStatus::Published => {
+                DeferredPostEvent::Published {
+                    id: updated.id,
+                    author_id: updated.author_id,
+                }
+            }
+            Some(PostStatus::Trash) if current.status != PostStatus::Trash => {
+                DeferredPostEvent::Trashed { id: updated.id }
+            }
+            Some(_) if leaving_trash => DeferredPostEvent::Restored { id: updated.id },
+            _ => DeferredPostEvent::Updated { id: updated.id },
+        };
+        Ok((updated, event))
+    }
+
     /// Dedups `ids` and checks that each names a term.
     async fn checked_term_ids(&self, ids: Vec<i64>) -> Result<Vec<i64>, AppError> {
         let mut deduped = ids;
@@ -263,6 +608,89 @@ impl PostService {
             self.terms.get(*term_id).await?;
         }
         Ok(deduped)
+    }
+
+    /// The live entries of a hierarchical type as the rules' nodes, read on
+    /// an existing transaction.
+    async fn hierarchy_nodes_in(
+        tx: &mut sqlx::Transaction<'static, sqlx::Postgres>,
+        post_type: PostType,
+    ) -> Result<Vec<hierarchy::Node>, AppError> {
+        Ok(PostsRepo::tree_rows_in(tx, post_type)
+            .await?
+            .into_iter()
+            .map(|r| hierarchy::Node {
+                id: r.id,
+                parent_id: r.parent_id,
+                position: r.position,
+                slug: r.slug,
+                path: r.path,
+            })
+            .collect())
+    }
+
+    /// Where a new entry of a hierarchical type goes, read on an existing
+    /// transaction.
+    async fn placement_in(
+        tx: &mut sqlx::Transaction<'static, sqlx::Postgres>,
+        post_type: PostType,
+        parent_id: Option<i64>,
+        slug: &str,
+        position: Option<i32>,
+    ) -> Result<(Option<String>, i32), AppError> {
+        let prefix = match parent_id {
+            None => {
+                if hierarchy::RESERVED_ROOT_SLUGS.contains(&slug) {
+                    return Err(AppError::validation(format!(
+                        "the slug {slug:?} is reserved at the top level of this type"
+                    )));
+                }
+                String::new()
+            }
+            Some(pid) => {
+                let parent = match PostsRepo::get_in(tx, pid).await {
+                    Ok(p) => p,
+                    Err(AppError::NotFound { .. }) => {
+                        return Err(AppError::validation(
+                            "parent must be a live entry of the same type",
+                        ));
+                    }
+                    Err(e) => return Err(e),
+                };
+                if parent.post_type != post_type || parent.status == PostStatus::Trash {
+                    return Err(AppError::validation(
+                        "parent must be a live entry of the same type",
+                    ));
+                }
+                let limit = i32::try_from(hierarchy::MAX_DEPTH + 1).unwrap_or(i32::MAX);
+                let depth = PostsRepo::tree_depth_in(tx, post_type, pid, limit)
+                    .await?
+                    .and_then(|d| usize::try_from(d).ok())
+                    .unwrap_or(1);
+                if depth + 1 > hierarchy::MAX_DEPTH {
+                    let reach = if depth > hierarchy::MAX_DEPTH {
+                        format!(
+                            "more than {} levels deep (or its parent chain loops back on itself)",
+                            hierarchy::MAX_DEPTH
+                        )
+                    } else {
+                        format!("{} levels deep", depth + 1)
+                    };
+                    return Err(AppError::validation(format!(
+                        "an entry would sit {reach}; the limit is {}",
+                        hierarchy::MAX_DEPTH
+                    )));
+                }
+                format!("{}/", parent.path.as_deref().unwrap_or(&parent.slug))
+            }
+        };
+        let position = match position {
+            Some(p) => p,
+            None => PostsRepo::max_sibling_position_in(tx, post_type, parent_id)
+                .await?
+                .map_or(10, |max| max.saturating_add(10)),
+        };
+        Ok((Some(prefix), position))
     }
 
     /// The live entries of a hierarchical type as the rules' nodes.
@@ -874,6 +1302,21 @@ impl PostService {
 
     /// The writes that give `current` a new slug, parent or position (or
     /// bring it back from the trash) and its subtree the paths that follow,
+    /// read on an existing transaction.
+    #[allow(clippy::option_option)]
+    async fn subtree_changes_in(
+        tx: &mut sqlx::Transaction<'static, sqlx::Postgres>,
+        current: &PostRow,
+        new_slug: Option<&str>,
+        new_parent: Option<Option<i64>>,
+        new_position: Option<i32>,
+    ) -> Result<Vec<vyasa_db::repo::TreeChange>, AppError> {
+        let nodes = Self::hierarchy_nodes_in(tx, current.post_type).await?;
+        Self::compute_subtree_changes(current, nodes, new_slug, new_parent, new_position)
+    }
+
+    /// The writes that give `current` a new slug, parent or position (or
+    /// bring it back from the trash) and its subtree the paths that follow,
     /// after checking the resulting tree as a whole.
     #[allow(clippy::option_option)]
     async fn subtree_changes(
@@ -883,7 +1326,18 @@ impl PostService {
         new_parent: Option<Option<i64>>,
         new_position: Option<i32>,
     ) -> Result<Vec<vyasa_db::repo::TreeChange>, AppError> {
-        let mut nodes = self.hierarchy_nodes(current.post_type).await?;
+        let nodes = self.hierarchy_nodes(current.post_type).await?;
+        Self::compute_subtree_changes(current, nodes, new_slug, new_parent, new_position)
+    }
+
+    #[allow(clippy::option_option)]
+    fn compute_subtree_changes(
+        current: &PostRow,
+        mut nodes: Vec<hierarchy::Node>,
+        new_slug: Option<&str>,
+        new_parent: Option<Option<i64>>,
+        new_position: Option<i32>,
+    ) -> Result<Vec<vyasa_db::repo::TreeChange>, AppError> {
         // Not in the tree: coming back from the trash.
         let joining = !nodes.iter().any(|n| n.id == current.id);
         if joining {
