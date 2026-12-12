@@ -23,7 +23,7 @@ pub const PAGE_SIZE: i64 = 10;
 /// A loaded theme bundle ready to render.
 pub struct ThemeBundle {
     engine: Engine,
-    layout: Layout,
+    pub(crate) layout: Layout,
     tokens: TokenSet,
     version: String,
     /// The theme's own CSS and JS, as `<link>`/`<script>` tags.
@@ -154,7 +154,7 @@ impl BundleCache {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn get(&self, version: &str) -> Option<std::sync::Arc<ThemeBundle>> {
+    pub(crate) fn get(&self, version: &str) -> Option<std::sync::Arc<ThemeBundle>> {
         self.lock()
             .bundle
             .as_ref()
@@ -1455,9 +1455,9 @@ pub(super) async fn render_single(
 
 /// The entry's own composition, else its type's tree from the theme, else
 /// the one its plugin supplies, else none (the theme's `single` template).
-async fn sections_for_entry(
-    state: &AppState,
-    bundle: &ThemeBundle,
+pub(crate) async fn effective_sections_for_entry(
+    theme_layout: Option<&vyasa_themes::Layout>,
+    plugin_surface: &crate::plugin_surface::PluginSurface,
     post: &PostRow,
 ) -> Vec<vyasa_themes::Section> {
     let own = vyasa_themes::page_sections(post.layout.as_ref());
@@ -1467,14 +1467,20 @@ async fn sections_for_entry(
     let PostType::Custom(slug) = post.post_type else {
         return Vec::new();
     };
-    if let Some(tree) = bundle.layout.type_sections(slug) {
+    if let Some(tree) = theme_layout.and_then(|l| l.type_sections(slug)) {
         return tree.to_vec();
     }
-    state
-        .plugin_surface
-        .type_layout(slug)
-        .await
-        .unwrap_or_default()
+    plugin_surface.type_layout(slug).await.unwrap_or_default()
+}
+
+/// The entry's own composition, else its type's tree from the theme, else
+/// the one its plugin supplies, else none (the theme's `single` template).
+async fn sections_for_entry(
+    state: &AppState,
+    bundle: &ThemeBundle,
+    post: &PostRow,
+) -> Vec<vyasa_themes::Section> {
+    effective_sections_for_entry(Some(&bundle.layout), &state.plugin_surface, post).await
 }
 
 /// `hreflang` alternates for an entry that belongs to a translation

@@ -308,6 +308,37 @@ impl PostsRepo {
         .map_err(|err| AppError::db(format!("listing composed pages failed: {err}")))
     }
 
+    /// Lists public, unprotected entries that can render composed listing
+    /// blocks: any non-block entry with a non-empty stored `layout`, plus any
+    /// entry whose custom type slug is in `inherited_types` (types whose
+    /// effective fallback type layout contains a listing block).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::Db`] on database failure.
+    pub async fn published_listing_candidates(
+        &self,
+        inherited_types: &[String],
+    ) -> Result<Vec<PostRow>, AppError> {
+        sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT {POST_COLUMNS} FROM posts p
+             WHERE p.status = 'published'
+               AND p.password_hash IS NULL
+               AND p.type <> 'block'
+               AND (
+                   (p.layout IS NOT NULL
+                    AND jsonb_typeof(p.layout) = 'array'
+                    AND jsonb_array_length(p.layout) > 0)
+                   OR p.type = ANY($1)
+               )
+             ORDER BY p.id ASC"
+        )))
+        .bind(inherited_types)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|err| AppError::db(format!("listing composed candidates failed: {err}")))
+    }
+
     /// Lists matching posts, restricted to unprotected published rows and
     /// the supplied author unless `all` is true. Visibility precedes pagination.
     ///

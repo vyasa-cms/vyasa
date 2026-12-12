@@ -402,6 +402,21 @@ impl PostService {
         self.posts.published_with_layout().await
     }
 
+    /// Lists public, unprotected entries with their own non-empty `layout` or
+    /// belonging to a custom type in `inherited_types`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::Db`] on database failure.
+    pub async fn published_listing_candidates(
+        &self,
+        inherited_types: &[String],
+    ) -> Result<Vec<PostRow>, AppError> {
+        self.posts
+            .published_listing_candidates(inherited_types)
+            .await
+    }
+
     /// Whether `post_id` has at least one `published` descendant in its tree.
     ///
     /// # Errors
