@@ -52,7 +52,7 @@ step "Creating scratch database ${SCRATCH_DB}"
 psql "$ADMIN_URL" -q -c "CREATE DATABASE ${SCRATCH_DB}"
 
 step "Building the release binary"
-cargo build --release --bin vyasa
+cargo build --release --locked --bin vyasa --features vyasa-api/importer
 
 BIN=./target/release/vyasa
 export VYASA_DATABASE_URL="$SCRATCH_URL"
