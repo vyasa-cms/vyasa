@@ -92,10 +92,12 @@ fn mutation_events_purge_singles_too() {
         events::Event::Updated(events::PostUpdated {
             post_id: 1,
             was_public: false,
+            prior_public_path: None,
         }),
         events::Event::Trashed(events::PostTrashed {
             post_id: 1,
             was_public: false,
+            prior_public_path: None,
         }),
         events::Event::Restored(events::PostRestored { post_id: 1 }),
         events::Event::Deleted(events::PostDeleted { post_id: 1 }),

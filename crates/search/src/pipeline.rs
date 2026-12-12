@@ -82,6 +82,7 @@ mod tests {
             Event::Trashed(vyasa_core::events::PostTrashed {
                 post_id: 7,
                 was_public: true,
+                prior_public_path: None,
             }),
             &lookup,
         )
@@ -114,6 +115,7 @@ mod tests {
             Event::Updated(vyasa_core::events::PostUpdated {
                 post_id: 3,
                 was_public: true,
+                prior_public_path: None,
             }),
             &gone,
         )

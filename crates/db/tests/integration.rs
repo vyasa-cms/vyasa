@@ -1266,7 +1266,14 @@ async fn update_plugin_owned_returns_prior_status_and_refuses_other_plugins() {
         })
         .await
         .expect("publish update ok");
-    assert_eq!(prior.as_deref(), Some("draft"));
+    assert_eq!(
+        prior,
+        Some(vyasa_db::repo::PluginPostPrior {
+            status: String::from("draft"),
+            slug: String::from("plugin-owned"),
+            path: None,
+        })
+    );
     let live = posts.get(post_id).await.expect("reload live");
     assert_eq!(live.title, "Live Title");
     assert_eq!(live.excerpt.as_deref(), Some("Summary"));
@@ -1285,7 +1292,14 @@ async fn update_plugin_owned_returns_prior_status_and_refuses_other_plugins() {
         })
         .await
         .expect("unpublish update ok");
-    assert_eq!(prior_live.as_deref(), Some("published"));
+    assert_eq!(
+        prior_live,
+        Some(vyasa_db::repo::PluginPostPrior {
+            status: String::from("published"),
+            slug: String::from("plugin-owned"),
+            path: None,
+        })
+    );
     assert_eq!(
         posts.get(post_id).await.expect("reload draft").status,
         PostStatus::Draft

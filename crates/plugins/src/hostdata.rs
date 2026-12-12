@@ -461,7 +461,7 @@ pub async fn update_post(ctx: &Ctx<'_>, id: u64, patch: PostPatch) -> Result<(),
     // Ownership, not just capability: `db:write:posts` is a licence to
     // manage the plugin's own rows, never to rewrite a person's post.
     let repo = vyasa_db::repo::PostsRepo::new(ctx.pool.clone());
-    let Some(prev_status) = repo
+    let Some(prior) = repo
         .update_plugin_owned(&vyasa_db::repo::PluginPostPatch {
             post_id: id,
             plugin_id: ctx.plugin_id,
@@ -475,12 +475,14 @@ pub async fn update_post(ctx: &Ctx<'_>, id: u64, patch: PostPatch) -> Result<(),
     else {
         return Err(String::from("not your post"));
     };
-    let was_public = prev_status == "published";
+    let was_public = prior.status == "published";
+    let prior_public_path = was_public.then(|| prior.path.unwrap_or(prior.slug));
 
     vyasa_core::events::emit(vyasa_core::events::Event::Updated(
         vyasa_core::events::PostUpdated {
             post_id: id,
             was_public,
+            prior_public_path,
         },
     ));
     Ok(())

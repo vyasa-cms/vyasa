@@ -244,8 +244,8 @@ async fn purge_edge(
         purger.purge_all().await;
         return;
     };
-    let public_change = post_id_of(event).is_some() && affects_public_listing(event, &post);
-    let composed_pages = if public_change {
+    let include_listings = affects_public_listing(posts, event, &post).await;
+    let composed_pages = if include_listings {
         match posts.published_with_layout().await {
             Ok(pages) => Some(pages),
             Err(err) => {
@@ -268,40 +268,105 @@ async fn purge_edge(
         base_url,
         pattern,
         linked,
+        include_listings,
         composed_pages.as_deref(),
     )
     .await;
 }
 
-/// Whether a change to `post` should trigger composed listing page discovery
-/// and eviction.
+/// Whether `event` on `post` can affect public composed listing pages.
 ///
 /// - Publication announcements are only trusted when the loaded row is
 ///   `published` now (a plugin with `events:emit` cannot force listing
 ///   discovery for a draft by announcing `PostPublished`).
 /// - Updates, trashes, restores and deletes discover listings when the entry
 ///   is `published` now, was verified `published` immediately before the
-///   mutation, or belongs to a hierarchical type (renaming or retitling a
-///   non-public parent rewrites published descendants' paths and card labels).
+///   mutation, or has published descendants (so renaming or retitling a
+///   non-public parent still refreshes descendants' listings while creating
+///   a standalone hierarchical draft does not).
 /// - Comment and non-post events never discover listing pages.
-fn affects_public_listing(event: &events::Event, post: &vyasa_db::content_models::PostRow) -> bool {
+fn affects_public_listing_row(
+    event: &events::Event,
+    post: &vyasa_db::content_models::PostRow,
+    has_published_descendants: bool,
+) -> bool {
     let is_published = post.status == vyasa_db::content_models::PostStatus::Published;
     match event {
         events::Event::Published(_) => is_published,
         events::Event::Updated(e) => {
-            is_published || e.was_public || post.post_type.is_hierarchical()
+            is_published
+                || e.was_public
+                || (post.post_type.is_hierarchical() && has_published_descendants)
         }
         events::Event::Trashed(e) => {
-            is_published || e.was_public || post.post_type.is_hierarchical()
+            is_published
+                || e.was_public
+                || (post.post_type.is_hierarchical() && has_published_descendants)
         }
         events::Event::Restored(_) | events::Event::Deleted(_) => {
-            is_published || post.post_type.is_hierarchical()
+            is_published || (post.post_type.is_hierarchical() && has_published_descendants)
         }
         events::Event::CommentAdded(_)
         | events::Event::CommentApproved(_)
         | events::Event::OptionChanged(_)
         | events::Event::MenuChanged => false,
     }
+}
+
+async fn affects_public_listing(
+    posts: &vyasa_core::post::PostService,
+    event: &events::Event,
+    post: &vyasa_db::content_models::PostRow,
+) -> bool {
+    if affects_public_listing_row(event, post, false) {
+        return true;
+    }
+    if !post.post_type.is_hierarchical()
+        || !matches!(
+            event,
+            events::Event::Updated(_)
+                | events::Event::Trashed(_)
+                | events::Event::Restored(_)
+                | events::Event::Deleted(_)
+        )
+    {
+        return false;
+    }
+    match posts.has_published_descendants(post.id).await {
+        Ok(has) => has,
+        Err(err) => {
+            tracing::warn!(
+                "published descendants check failed for post {}; purging listings: {err}",
+                post.id
+            );
+            true
+        }
+    }
+}
+
+/// Resolves the previous public URL path carried on an `Updated` or `Trashed`
+/// event, if any, so a withdrawal processed after a later rename still purges
+/// the address that served the entry.
+fn prior_public_url_path(
+    event: &events::Event,
+    post: &vyasa_db::content_models::PostRow,
+    pattern: &vyasa_core::options::PermalinkPattern,
+) -> Option<String> {
+    let prior = match event {
+        events::Event::Updated(e) => e.prior_public_path.as_deref(),
+        events::Event::Trashed(e) => e.prior_public_path.as_deref(),
+        _ => None,
+    }?;
+    if prior.is_empty() {
+        return None;
+    }
+    if prior.starts_with('/') {
+        return Some(prior.to_owned());
+    }
+    let mut prev_row = post.clone();
+    prior.clone_into(&mut prev_row.slug);
+    prev_row.path = Some(prior.to_owned());
+    Some(pattern.path_for(&prev_row))
 }
 
 /// Whether a page's section tree contains a listing block (`latest-posts` or
@@ -324,14 +389,15 @@ async fn purge_entry_edge(
     base_url: Option<&str>,
     pattern: &vyasa_core::options::PermalinkPattern,
     linked: &[vyasa_db::content_models::PostRow],
+    include_listings: bool,
     composed_pages: Option<&[vyasa_db::content_models::PostRow]>,
 ) {
-    // Base purges (entry URL, front page, feeds, linked entries, and recorded
-    // social cards for post events) always run as before. Only composed
-    // listing page discovery and eviction (`latest-posts` / `collection`
-    // blocks, e.g. `/blog`) are gated on `affects_public_listing`.
+    // Base purges (entry URL, prior public URL if renamed/withdrawn, front
+    // page, feeds, linked entries, and recorded social cards for post events)
+    // always run as before. Only composed listing page discovery and eviction
+    // (`latest-posts` / `collection` blocks, e.g. `/blog`) are gated on
+    // `include_listings`.
     let is_post_event = post_id_of(event).is_some();
-    let include_listings = is_post_event && affects_public_listing(event, post);
     let pages = composed_pages.unwrap_or(&[]);
     let mut paths: Vec<String> = [
         pattern.path_for(post),
@@ -340,6 +406,7 @@ async fn purge_entry_edge(
         "/atom.xml".to_owned(),
     ]
     .into_iter()
+    .chain(prior_public_url_path(event, post, pattern))
     .chain(linked.iter().map(|row| pattern.path_for(row)))
     .chain(
         pages
@@ -466,14 +533,16 @@ mod tests {
         let pattern = vyasa_core::options::PermalinkPattern(
             vyasa_core::options::PermalinkPattern::DEFAULT.into(),
         );
+        let post = row(7);
         purge_entry_edge(
             &purger,
             &cards,
             event,
-            &row(7),
+            &post,
             Some("https://site/"),
             &pattern,
             &[],
+            affects_public_listing_row(event, &post, false),
             Some(&[]),
         )
         .await;
@@ -487,6 +556,7 @@ mod tests {
         let (urls, cards) = edge_purge_of(&events::Event::Updated(events::PostUpdated {
             post_id: 7,
             was_public: true,
+            prior_public_path: None,
         }))
         .await;
         assert!(
@@ -529,6 +599,7 @@ mod tests {
             &events::Event::Updated(events::PostUpdated {
                 post_id: 1,
                 was_public: true,
+                prior_public_path: None,
             })
         ));
         assert!(purges_singles(
@@ -536,6 +607,7 @@ mod tests {
             &events::Event::Trashed(events::PostTrashed {
                 post_id: 1,
                 was_public: true,
+                prior_public_path: None,
             })
         ));
     }
@@ -656,10 +728,12 @@ mod tests {
             events::Event::Updated(events::PostUpdated {
                 post_id: 10,
                 was_public: true,
+                prior_public_path: None,
             }),
             events::Event::Trashed(events::PostTrashed {
                 post_id: 10,
                 was_public: true,
+                prior_public_path: None,
             }),
             events::Event::Restored(events::PostRestored { post_id: 10 }),
         ] {
@@ -783,6 +857,7 @@ mod tests {
             Some("https://site/"),
             &pattern,
             &[],
+            true,
             Some(&[blog.clone(), collection_page, static_page]),
         )
         .await;
@@ -845,11 +920,13 @@ mod tests {
             &events::Event::Updated(events::PostUpdated {
                 post_id: 7,
                 was_public: true,
+                prior_public_path: None,
             }),
             &row(7),
             Some("https://site/"),
             &pattern,
             &[],
+            true,
             None,
         )
         .await;
@@ -977,6 +1054,7 @@ mod tests {
             events::Event::Updated(events::PostUpdated {
                 post_id: draft.id,
                 was_public: false,
+                prior_public_path: None,
             })
         );
 
@@ -1008,6 +1086,7 @@ mod tests {
             events::Event::Trashed(events::PostTrashed {
                 post_id: draft.id,
                 was_public: false,
+                prior_public_path: None,
             })
         );
         let (trash_urls, trash_all) =
@@ -1050,6 +1129,7 @@ mod tests {
             events::Event::Updated(events::PostUpdated {
                 post_id: live.id,
                 was_public: true,
+                prior_public_path: Some("live-entry".to_owned()),
             })
         );
 
@@ -1111,6 +1191,7 @@ mod tests {
             events::Event::Updated(events::PostUpdated {
                 post_id: live.id,
                 was_public: true,
+                prior_public_path: Some("live-entry-renamed".to_owned()),
             })
         );
         let (priv_urls, _) = run_purge_edge(&posts, &priv_event, &[]).await;
@@ -1134,6 +1215,7 @@ mod tests {
             events::Event::Trashed(events::PostTrashed {
                 post_id: live.id,
                 was_public: true,
+                prior_public_path: Some("live-entry-renamed".to_owned()),
             })
         );
         let (trash_urls, _) = run_purge_edge(&posts, &trash_event, &[]).await;
@@ -1247,6 +1329,7 @@ mod tests {
             events::Event::Updated(events::PostUpdated {
                 post_id: parent.id,
                 was_public: false,
+                prior_public_path: None,
             })
         );
         let child_after = posts.get(child.id).await.expect("reload child");
@@ -1379,6 +1462,7 @@ mod tests {
             events::Event::Updated(events::PostUpdated {
                 post_id,
                 was_public: true,
+                prior_public_path: Some("plugin-race-draft".to_owned()),
             })
         );
         let reloaded = posts.get(post_id).await.expect("reload post");
@@ -1406,7 +1490,7 @@ mod tests {
             author_id: 0,
         });
         assert!(
-            !affects_public_listing(&spoofed, &draft),
+            !affects_public_listing_row(&spoofed, &draft, false),
             "published announcement for a draft row must not trigger listing discovery"
         );
 
@@ -1417,7 +1501,7 @@ mod tests {
         let mut hier_draft = draft.clone();
         hier_draft.post_type = ty;
         assert!(
-            !affects_public_listing(&spoofed, &hier_draft),
+            !affects_public_listing_row(&spoofed, &hier_draft, true),
             "published announcement for a hierarchical draft must not discover listings"
         );
 
@@ -1588,6 +1672,128 @@ mod tests {
         assert!(
             recording.all.load(std::sync::atomic::Ordering::SeqCst),
             "lag recovery must trigger an edge purge_all"
+        );
+    }
+
+    #[tokio::test]
+    async fn late_withdrawal_after_draft_rename_still_purges_old_public_path() {
+        use vyasa_core::post::UpdatePost;
+        use vyasa_db::content_models::PostStatus;
+
+        let db = vyasa_testkit::TestDb::new().await;
+        let posts = seed_listing_fixture(&db).await;
+        let live = create_test_post(&posts, PostStatus::Published, "public-before-rename").await;
+
+        let mut rx = events::subscribe();
+        // Withdraw to draft, then rename the draft BEFORE either event is
+        // processed by the edge invalidator.
+        posts
+            .update(
+                live.id,
+                UpdatePost {
+                    status: Some(PostStatus::Draft),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("withdraw to draft");
+        let withdraw_event = next_post_event(&mut rx, live.id).await;
+        posts
+            .update(
+                live.id,
+                UpdatePost {
+                    slug: Some("draft-after-rename".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("rename draft");
+        let rename_event = next_post_event(&mut rx, live.id).await;
+
+        // Now process both events late, when the DB row already holds the new slug.
+        let (withdraw_urls, withdraw_all) = run_purge_edge(&posts, &withdraw_event, &[]).await;
+        assert!(!withdraw_all);
+        assert!(
+            withdraw_urls.contains(&"https://site/post/public-before-rename".to_owned()),
+            "late withdrawal must purge the old public URL: {withdraw_urls:?}"
+        );
+        assert!(
+            withdraw_urls.contains(&"https://site/post/draft-after-rename".to_owned()),
+            "late withdrawal also purges current path: {withdraw_urls:?}"
+        );
+        assert!(
+            withdraw_urls.contains(&"https://site/blog".to_owned())
+                && withdraw_urls.contains(&"https://site/library".to_owned()),
+            "late withdrawal must still evict listings: {withdraw_urls:?}"
+        );
+
+        let (rename_urls, rename_all) = run_purge_edge(&posts, &rename_event, &[]).await;
+        assert!(!rename_all);
+        assert!(
+            !rename_urls.contains(&"https://site/blog".to_owned())
+                && !rename_urls.contains(&"https://site/library".to_owned()),
+            "subsequent draft rename must not discover listings: {rename_urls:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn plugin_draft_creation_of_hierarchical_type_does_not_purge_listings() {
+        use vyasa_core::post::UpdatePost;
+        use vyasa_db::content_models::{PostStatus, PostType};
+
+        let db = vyasa_testkit::TestDb::new().await;
+        let posts = seed_listing_fixture(&db).await;
+        let ty = PostType::register("guide-draft-gate").expect("register hierarchical type");
+        PostType::set_traits("guide-draft-gate", true, None).expect("set hierarchical traits");
+
+        let mut rx = events::subscribe();
+        let draft = create_typed_post(
+            &posts,
+            ty,
+            PostStatus::Draft,
+            "new-doc-draft",
+            "New Doc Draft",
+            None,
+        )
+        .await;
+        let create_event = next_post_event(&mut rx, draft.id).await;
+        let (draft_urls, draft_all) = run_purge_edge(&posts, &create_event, &[]).await;
+        assert!(!draft_all);
+        assert!(
+            !draft_urls.contains(&"https://site/blog".to_owned())
+                && !draft_urls.contains(&"https://site/library".to_owned()),
+            "creating a standalone hierarchical draft must not purge listings: {draft_urls:?}"
+        );
+
+        // Publish then withdraw the same hierarchical entry: withdrawal must purge listings.
+        posts
+            .update(
+                draft.id,
+                UpdatePost {
+                    status: Some(PostStatus::Published),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("publish doc");
+        let _ = next_post_event(&mut rx, draft.id).await;
+        posts
+            .update(
+                draft.id,
+                UpdatePost {
+                    status: Some(PostStatus::Draft),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("withdraw doc");
+        let withdraw_event = next_post_event(&mut rx, draft.id).await;
+        let (withdraw_urls, withdraw_all) = run_purge_edge(&posts, &withdraw_event, &[]).await;
+        assert!(!withdraw_all);
+        assert!(
+            withdraw_urls.contains(&"https://site/blog".to_owned())
+                && withdraw_urls.contains(&"https://site/library".to_owned()),
+            "withdrawing a public hierarchical entry must purge listings: {withdraw_urls:?}"
         );
     }
 }

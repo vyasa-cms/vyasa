@@ -249,7 +249,7 @@ impl PostService {
         if row.status == PostStatus::Published {
             events::emit_published(row.id, row.author_id);
         } else {
-            events::emit_updated(row.id, false);
+            events::emit_updated(row.id, false, None);
         }
         Ok(row)
     }
@@ -400,6 +400,15 @@ impl PostService {
     /// Returns [`AppError::Db`] on database failure.
     pub async fn published_with_layout(&self) -> Result<Vec<PostRow>, AppError> {
         self.posts.published_with_layout().await
+    }
+
+    /// Whether `post_id` has at least one `published` descendant in its tree.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::Db`] on database failure.
+    pub async fn has_published_descendants(&self, post_id: i64) -> Result<bool, AppError> {
+        self.posts.has_published_descendants(post_id).await
     }
 
     /// Counts posts matching a filter.
@@ -603,15 +612,17 @@ impl PostService {
 
         // Exactly one event per save.
         let was_public = current.status == PostStatus::Published;
+        let prior_public_path =
+            was_public.then(|| current.path.clone().unwrap_or_else(|| current.slug.clone()));
         match input.status {
             Some(PostStatus::Published) if !was_public => {
                 events::emit_published(updated.id, updated.author_id);
             }
             Some(PostStatus::Trash) if current.status != PostStatus::Trash => {
-                events::emit_trashed(updated.id, was_public);
+                events::emit_trashed(updated.id, was_public, prior_public_path);
             }
             Some(_) if leaving_trash => events::emit_restored(updated.id),
-            _ => events::emit_updated(updated.id, was_public),
+            _ => events::emit_updated(updated.id, was_public, prior_public_path),
         }
 
         Ok(updated)
@@ -847,8 +858,12 @@ impl PostService {
             self.posts.apply_tree(post_type, &changes).await?;
         }
         let touched: Vec<i64> = touched.into_iter().collect();
+        let old_paths: std::collections::HashMap<i64, String> = changed_paths
+            .iter()
+            .map(|(id, old, _)| (*id, old.clone()))
+            .collect();
         for id in &touched {
-            events::emit_updated(*id, false);
+            events::emit_updated(*id, false, old_paths.get(id).cloned());
         }
         Ok(MoveOutcome {
             changed_paths,

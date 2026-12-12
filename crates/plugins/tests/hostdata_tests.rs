@@ -646,6 +646,7 @@ async fn concurrent_publish_during_update_post_sets_was_public_true() {
         PostUpdated {
             post_id,
             was_public: true,
+            prior_public_path: Some(String::from("race")),
         }
     );
 

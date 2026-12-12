@@ -1427,11 +1427,33 @@ impl PostsRepo {
             .map_err(|e| AppError::db(format!("clear failed: {e}")))
     }
 
+    /// Whether `post_id` has at least one `published` descendant anywhere
+    /// below it in the `parent_id` tree.
+    ///
+    /// # Errors
+    /// [`AppError::Db`] on failure.
+    pub async fn has_published_descendants(&self, post_id: i64) -> Result<bool, AppError> {
+        sqlx::query_scalar(
+            "WITH RECURSIVE descendants(id, status) AS (
+                 SELECT id, status FROM posts WHERE parent_id = $1
+                 UNION
+                 SELECT p.id, p.status
+                 FROM posts p
+                 INNER JOIN descendants d ON p.parent_id = d.id
+             )
+             SELECT EXISTS (SELECT 1 FROM descendants WHERE status = 'published')",
+        )
+        .bind(post_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| AppError::db(format!("published descendants check failed: {e}")))
+    }
+
     /// Updates a post owned by `patch.plugin_id` in a single transaction,
     /// locking the `posts` row (`FOR UPDATE OF p`) so the returned prior
-    /// status reflects the committed row immediately before this write.
+    /// state reflects the committed row immediately before this write.
     ///
-    /// Returns `Ok(Some(prior_status))` when the update committed, or
+    /// Returns `Ok(Some(prior))` when the update committed, or
     /// `Ok(None)` when the post does not exist or is not owned by
     /// `patch.plugin_id`.
     ///
@@ -1440,14 +1462,14 @@ impl PostsRepo {
     pub async fn update_plugin_owned(
         &self,
         patch: &PluginPostPatch<'_>,
-    ) -> Result<Option<String>, AppError> {
+    ) -> Result<Option<PluginPostPrior>, AppError> {
         let mut tx = self
             .pool
             .begin()
             .await
             .map_err(|e| AppError::db(format!("plugin post update begin failed: {e}")))?;
-        let prev_status: Option<String> = sqlx::query_scalar(
-            "SELECT p.status
+        let prior: Option<(String, String, Option<String>)> = sqlx::query_as(
+            "SELECT p.status, p.slug, p.path
              FROM posts p
              INNER JOIN plugin_posts pp ON pp.post_id = p.id
              WHERE p.id = $1 AND pp.plugin_id = $2
@@ -1458,7 +1480,7 @@ impl PostsRepo {
         .fetch_optional(&mut *tx)
         .await
         .map_err(|e| AppError::db(format!("plugin post ownership lock failed: {e}")))?;
-        let Some(prev_status) = prev_status else {
+        let Some((status, slug, prior_path)) = prior else {
             return Ok(None);
         };
         sqlx::query(
@@ -1483,8 +1505,23 @@ impl PostsRepo {
         tx.commit()
             .await
             .map_err(|e| AppError::db(format!("plugin post update commit failed: {e}")))?;
-        Ok(Some(prev_status))
+        Ok(Some(PluginPostPrior {
+            status,
+            slug,
+            path: prior_path,
+        }))
     }
+}
+
+/// Committed state of a plugin-owned post immediately before an update.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginPostPrior {
+    /// Prior `posts.status`.
+    pub status: String,
+    /// Prior `posts.slug`.
+    pub slug: String,
+    /// Prior hierarchical `posts.path`, when set.
+    pub path: Option<String>,
 }
 
 /// Fields a plugin may update on a post it created.

@@ -26,6 +26,11 @@ pub struct PostUpdated {
     /// Whether the entry was `published` immediately before this change.
     #[serde(default)]
     pub was_public: bool,
+    /// Prior slug or hierarchical path when the entry was `published`
+    /// immediately before this change, so late edge invalidation after a
+    /// subsequent rename still purges the old public URL.
+    #[serde(default)]
+    pub prior_public_path: Option<String>,
 }
 
 /// A post was moved to trash.
@@ -36,6 +41,10 @@ pub struct PostTrashed {
     /// Whether the entry was `published` immediately before being trashed.
     #[serde(default)]
     pub was_public: bool,
+    /// Prior slug or hierarchical path when the entry was `published`
+    /// immediately before being trashed.
+    #[serde(default)]
+    pub prior_public_path: Option<String>,
 }
 
 /// A trashed post was restored to draft.
@@ -174,18 +183,20 @@ pub fn emit_published(post_id: i64, author_id: i64) {
 }
 
 /// Emits an updated event.
-pub fn emit_updated(post_id: i64, was_public: bool) {
+pub fn emit_updated(post_id: i64, was_public: bool, prior_public_path: Option<String>) {
     emit(Event::Updated(PostUpdated {
         post_id,
         was_public,
+        prior_public_path,
     }));
 }
 
 /// Emits a trashed event.
-pub fn emit_trashed(post_id: i64, was_public: bool) {
+pub fn emit_trashed(post_id: i64, was_public: bool, prior_public_path: Option<String>) {
     emit(Event::Trashed(PostTrashed {
         post_id,
         was_public,
+        prior_public_path,
     }));
 }
 
@@ -229,6 +240,55 @@ mod tests {
             Event::Published(super::PostPublished {
                 post_id: 42,
                 author_id: 7
+            })
+        );
+    }
+
+    #[test]
+    fn deserializes_legacy_events_without_prior_public_path() {
+        let old_updated: Event =
+            serde_json::from_str(r#"{"Updated":{"post_id":42}}"#).expect("legacy updated");
+        assert_eq!(
+            old_updated,
+            Event::Updated(super::PostUpdated {
+                post_id: 42,
+                was_public: false,
+                prior_public_path: None,
+            })
+        );
+
+        let mid_updated: Event =
+            serde_json::from_str(r#"{"Updated":{"post_id":42,"was_public":true}}"#)
+                .expect("updated without prior_public_path");
+        assert_eq!(
+            mid_updated,
+            Event::Updated(super::PostUpdated {
+                post_id: 42,
+                was_public: true,
+                prior_public_path: None,
+            })
+        );
+
+        let old_trashed: Event =
+            serde_json::from_str(r#"{"Trashed":{"post_id":7}}"#).expect("legacy trashed");
+        assert_eq!(
+            old_trashed,
+            Event::Trashed(super::PostTrashed {
+                post_id: 7,
+                was_public: false,
+                prior_public_path: None,
+            })
+        );
+
+        let mid_trashed: Event =
+            serde_json::from_str(r#"{"Trashed":{"post_id":7,"was_public":true}}"#)
+                .expect("trashed without prior_public_path");
+        assert_eq!(
+            mid_trashed,
+            Event::Trashed(super::PostTrashed {
+                post_id: 7,
+                was_public: true,
+                prior_public_path: None,
             })
         );
     }

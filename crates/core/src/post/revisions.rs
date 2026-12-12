@@ -271,10 +271,10 @@ impl RevisionService {
                 layout: Some(rev.layout.clone().unwrap_or_else(|| serde_json::json!([]))),
             })
             .await?;
-        crate::events::emit_updated(
-            updated.id,
-            post.status == vyasa_db::content_models::PostStatus::Published,
-        );
+        let was_public = post.status == vyasa_db::content_models::PostStatus::Published;
+        let prior_public_path =
+            was_public.then(|| post.path.clone().unwrap_or_else(|| post.slug.clone()));
+        crate::events::emit_updated(updated.id, was_public, prior_public_path);
         Ok(Restored {
             post: updated,
             dropped_fields,

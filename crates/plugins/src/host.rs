@@ -689,12 +689,14 @@ impl host::Host for HostCtx {
                 vyasa_core::events::Event::Updated(vyasa_core::events::PostUpdated {
                     post_id: id,
                     was_public: false,
+                    prior_public_path: None,
                 })
             }
             host::EventKind::PostTrashed => {
                 vyasa_core::events::Event::Trashed(vyasa_core::events::PostTrashed {
                     post_id: id,
                     was_public: false,
+                    prior_public_path: None,
                 })
             }
             // A plugin cannot fabricate a comment or a render request:
