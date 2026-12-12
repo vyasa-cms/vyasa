@@ -197,22 +197,50 @@ impl PermalinkPattern {
     /// Canonical path; pages and plugin types keep their own namespaces.
     #[must_use]
     pub fn path_for(&self, post: &vyasa_db::content_models::PostRow) -> String {
+        self.path_for_parts(
+            post.post_type,
+            &post.slug,
+            post.path.as_deref(),
+            post.published_at,
+            post.created_at,
+        )
+    }
+
+    /// Canonical public path for a lightweight listing-discovery candidate row.
+    #[must_use]
+    pub fn path_for_candidate(
+        &self,
+        candidate: &vyasa_db::content_models::ListingCandidateRow,
+    ) -> String {
+        self.path_for_parts(
+            candidate.post_type,
+            &candidate.slug,
+            candidate.path.as_deref(),
+            candidate.published_at,
+            candidate.created_at,
+        )
+    }
+
+    fn path_for_parts(
+        &self,
+        post_type: vyasa_db::content_models::PostType,
+        slug: &str,
+        path: Option<&str>,
+        published_at: Option<chrono::DateTime<chrono::Utc>>,
+        created_at: chrono::DateTime<chrono::Utc>,
+    ) -> String {
         use chrono::Datelike as _;
         use vyasa_db::content_models::PostType;
-        match post.post_type {
-            PostType::Page => format!("/{}", post.slug),
+        match post_type {
+            PostType::Page => format!("/{slug}"),
             // A custom type lives under its base; a hierarchical entry's
             // address is its path, the slugs from the root.
-            PostType::Custom(_) => format!(
-                "/{}/{}",
-                post.post_type.base(),
-                post.path.as_deref().unwrap_or(&post.slug)
-            ),
+            PostType::Custom(_) => format!("/{}/{}", post_type.base(), path.unwrap_or(slug)),
             _ => {
-                let at = post.published_at.unwrap_or(post.created_at);
+                let at = published_at.unwrap_or(created_at);
                 self.url_for(
-                    post.post_type.as_str(),
-                    &post.slug,
+                    post_type.as_str(),
+                    slug,
                     at.year(),
                     u8::try_from(at.month()).unwrap_or(1),
                 )

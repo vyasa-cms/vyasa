@@ -246,34 +246,38 @@ impl RevisionService {
         let _ = self
             .snapshot_if_changed(post.id, requester_id, &Snapshot::of(&post))
             .await?;
-        let updated = self
+        let outcome = self
             .posts
-            .update(&PostUpdate {
-                id: post_id,
-                status: None,
-                slug: None,
-                title: Some(rev.title.clone()),
-                content: Some(rev.content.clone()),
-                excerpt: None,
-                parent_id: None,
-                position: None,
-                meta: None,
-                fields,
-                scheduled_for: None,
-                clear_schedule: false,
-                password_hash: None,
-                term_ids: None,
-                expect_status: None,
-                touch_updated_at: true,
-                // A revision predating page composition has no layout of
-                // its own; restoring it must not silently keep the
-                // arrangement the author is reverting away from.
-                layout: Some(rev.layout.clone().unwrap_or_else(|| serde_json::json!([]))),
-            })
+            .update_with_prior(
+                &PostUpdate {
+                    id: post_id,
+                    status: None,
+                    slug: None,
+                    title: Some(rev.title.clone()),
+                    content: Some(rev.content.clone()),
+                    excerpt: None,
+                    parent_id: None,
+                    position: None,
+                    meta: None,
+                    fields,
+                    scheduled_for: None,
+                    clear_schedule: false,
+                    password_hash: None,
+                    term_ids: None,
+                    expect_status: None,
+                    touch_updated_at: true,
+                    // A revision predating page composition has no layout of
+                    // its own; restoring it must not silently keep the
+                    // arrangement the author is reverting away from.
+                    layout: Some(rev.layout.clone().unwrap_or_else(|| serde_json::json!([]))),
+                },
+                None,
+            )
             .await?;
-        let was_public = post.status == vyasa_db::content_models::PostStatus::Published;
-        let prior_public_path =
-            was_public.then(|| post.path.clone().unwrap_or_else(|| post.slug.clone()));
+        let updated = outcome.row;
+        let prior = outcome.prior;
+        let was_public = prior.status == vyasa_db::content_models::PostStatus::Published;
+        let prior_public_path = was_public.then(|| prior.path.unwrap_or(prior.slug));
         crate::events::emit_updated(updated.id, was_public, prior_public_path);
         Ok(Restored {
             post: updated,

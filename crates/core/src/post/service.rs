@@ -402,8 +402,9 @@ impl PostService {
         self.posts.published_with_layout().await
     }
 
-    /// Lists public, unprotected entries with their own non-empty `layout` or
-    /// belonging to a custom type in `inherited_types`.
+    /// Lists lightweight projections of public, unprotected entries that can
+    /// render listing blocks (`latest-posts`, `collection`), omitting heavy
+    /// columns (`content`, `excerpt`, `meta`).
     ///
     /// # Errors
     ///
@@ -411,9 +412,15 @@ impl PostService {
     pub async fn published_listing_candidates(
         &self,
         inherited_types: &[String],
-    ) -> Result<Vec<PostRow>, AppError> {
+        include_single_fallbacks: bool,
+        excluded_single_types: &[String],
+    ) -> Result<Vec<vyasa_db::content_models::ListingCandidateRow>, AppError> {
         self.posts
-            .published_listing_candidates(inherited_types)
+            .published_listing_candidates(
+                inherited_types,
+                include_single_fallbacks,
+                excluded_single_types,
+            )
             .await
     }
 
@@ -596,44 +603,49 @@ impl PostService {
             None => None,
         };
 
-        // One transaction for the fields, password and terms; written only
-        // while the status is still the one the transition was checked
-        // against (the publisher may have moved it since).
-        if let Some(changes) = &tree_changes {
-            self.posts.apply_tree(current.post_type, changes).await?;
-        }
-        let updated = self
+        // One transaction for the lock, tree rewrite, fields, password and
+        // terms; written only while the status is still the one the transition
+        // was checked against, and capturing the committed prior status/path
+        // under `FOR UPDATE` so a concurrent rename cannot leave a stale path
+        // on the emitted event.
+        let outcome = self
             .posts
-            .update(&PostUpdate {
-                id,
-                status: input.status,
-                slug,
-                title: input.title,
-                content: input.content.map(|c| c.to_json()),
-                excerpt: input.excerpt,
-                parent_id: if hier { None } else { input.parent_id },
-                position: None,
-                meta: input.meta,
-                fields: new_fields.map(serde_json::Value::Object),
-                scheduled_for: input.scheduled_for,
-                clear_schedule: input.clear_schedule,
-                password_hash,
-                term_ids,
-                expect_status: Some(current.status),
-                touch_updated_at: touched,
-                layout: input.layout,
-            })
+            .update_with_prior(
+                &PostUpdate {
+                    id,
+                    status: input.status,
+                    slug,
+                    title: input.title,
+                    content: input.content.map(|c| c.to_json()),
+                    excerpt: input.excerpt,
+                    parent_id: if hier { None } else { input.parent_id },
+                    position: None,
+                    meta: input.meta,
+                    fields: new_fields.map(serde_json::Value::Object),
+                    scheduled_for: input.scheduled_for,
+                    clear_schedule: input.clear_schedule,
+                    password_hash,
+                    term_ids,
+                    expect_status: Some(current.status),
+                    touch_updated_at: touched,
+                    layout: input.layout,
+                },
+                tree_changes
+                    .as_deref()
+                    .map(|changes| (current.post_type, changes)),
+            )
             .await?;
+        let updated = outcome.row;
+        let prior = outcome.prior;
 
         // Exactly one event per save.
-        let was_public = current.status == PostStatus::Published;
-        let prior_public_path =
-            was_public.then(|| current.path.clone().unwrap_or_else(|| current.slug.clone()));
+        let was_public = prior.status == PostStatus::Published;
+        let prior_public_path = was_public.then(|| prior.path.unwrap_or(prior.slug));
         match input.status {
             Some(PostStatus::Published) if !was_public => {
                 events::emit_published(updated.id, updated.author_id);
             }
-            Some(PostStatus::Trash) if current.status != PostStatus::Trash => {
+            Some(PostStatus::Trash) if prior.status != PostStatus::Trash => {
                 events::emit_trashed(updated.id, was_public, prior_public_path);
             }
             Some(_) if leaving_trash => events::emit_restored(updated.id),

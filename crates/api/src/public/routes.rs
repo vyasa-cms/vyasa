@@ -1417,10 +1417,7 @@ pub(super) async fn render_single(
         page_ctx
             .head
             .push_str(&hreflang_links(state_ref, &site, post.id).await);
-        let template = match post.post_type {
-            PostType::Page => TemplateType::Page,
-            _ => TemplateType::Single,
-        };
+        let template = template_for_post_type(post.post_type);
         // The entry's own blocks drive the `toc` block, which resolved to
         // nothing on every public page before they were passed through.
         render_entry(
@@ -1453,18 +1450,28 @@ pub(super) async fn render_single(
     }
 }
 
+/// The template slot an entry renders through.
+pub(crate) fn template_for_post_type(post_type: PostType) -> TemplateType {
+    match post_type {
+        PostType::Page => TemplateType::Page,
+        _ => TemplateType::Single,
+    }
+}
+
 /// The entry's own composition, else its type's tree from the theme, else
-/// the one its plugin supplies, else none (the theme's `single` template).
+/// the one its plugin supplies, else empty (meaning `render_page` falls
+/// back to the theme's `page` or `single` template tree).
 pub(crate) async fn effective_sections_for_entry(
     theme_layout: Option<&vyasa_themes::Layout>,
     plugin_surface: &crate::plugin_surface::PluginSurface,
-    post: &PostRow,
+    post_type: PostType,
+    stored_layout: Option<&serde_json::Value>,
 ) -> Vec<vyasa_themes::Section> {
-    let own = vyasa_themes::page_sections(post.layout.as_ref());
+    let own = vyasa_themes::page_sections(stored_layout);
     if !own.is_empty() {
         return own;
     }
-    let PostType::Custom(slug) = post.post_type else {
+    let PostType::Custom(slug) = post_type else {
         return Vec::new();
     };
     if let Some(tree) = theme_layout.and_then(|l| l.type_sections(slug)) {
@@ -1473,14 +1480,40 @@ pub(crate) async fn effective_sections_for_entry(
     plugin_surface.type_layout(slug).await.unwrap_or_default()
 }
 
+/// The full section tree the renderer resolves for an entry: own layout,
+/// else active theme `types.<slug>`, else plugin type layout, else the
+/// active theme's `page` or `single` template tree.
+pub(crate) async fn resolved_sections_for_entry(
+    theme_layout: Option<&vyasa_themes::Layout>,
+    plugin_surface: &crate::plugin_surface::PluginSurface,
+    post_type: PostType,
+    stored_layout: Option<&serde_json::Value>,
+) -> Vec<vyasa_themes::Section> {
+    let entry_sections =
+        effective_sections_for_entry(theme_layout, plugin_surface, post_type, stored_layout).await;
+    if !entry_sections.is_empty() {
+        return entry_sections;
+    }
+    theme_layout
+        .map(|l| l.for_template(template_for_post_type(post_type)).to_vec())
+        .unwrap_or_default()
+}
+
 /// The entry's own composition, else its type's tree from the theme, else
-/// the one its plugin supplies, else none (the theme's `single` template).
+/// the one its plugin supplies, else none (the theme's `page` / `single`
+/// template).
 async fn sections_for_entry(
     state: &AppState,
     bundle: &ThemeBundle,
     post: &PostRow,
 ) -> Vec<vyasa_themes::Section> {
-    effective_sections_for_entry(Some(&bundle.layout), &state.plugin_surface, post).await
+    effective_sections_for_entry(
+        Some(&bundle.layout),
+        &state.plugin_surface,
+        post.post_type,
+        post.layout.as_ref(),
+    )
+    .await
 }
 
 /// `hreflang` alternates for an entry that belongs to a translation
@@ -2585,10 +2618,7 @@ pub async fn preview(
     };
     // The template the entry will actually publish through, not always
     // `single`: a page previewed as a post got a byline and a date.
-    let template = match post.post_type {
-        PostType::Page => TemplateType::Page,
-        _ => TemplateType::Single,
-    };
+    let template = template_for_post_type(post.post_type);
     match do_render(&state, &bundle, template, &page_ctx, Some(post.id)).await {
         // Token-gated and unpublished: nothing between here and the
         // author may keep a copy.
@@ -2867,10 +2897,7 @@ pub async fn render_entry_candidate(
         sections,
         ..PageContext::default()
     };
-    let template = match post.post_type {
-        PostType::Page => TemplateType::Page,
-        _ => TemplateType::Single,
-    };
+    let template = template_for_post_type(post.post_type);
     render_raw(
         state,
         &bundle,
@@ -2977,10 +3004,7 @@ async fn preview_single(
         entry_slug: Some(post.slug.clone()),
         ..PageContext::default()
     };
-    let template = match post.post_type {
-        PostType::Page => TemplateType::Page,
-        _ => TemplateType::Single,
-    };
+    let template = template_for_post_type(post.post_type);
     render_raw(
         state,
         bundle,

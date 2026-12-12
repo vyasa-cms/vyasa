@@ -1323,3 +1323,161 @@ async fn update_plugin_owned_returns_prior_status_and_refuses_other_plugins() {
 
     pool.close().await;
 }
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn published_listing_candidates_projects_lightweight_fields_and_filters_templates() {
+    use vyasa_db::content_models::{PostStatus, PostType};
+    use vyasa_db::repo::{NewPost, NewUser, PostsRepo, UsersRepo};
+
+    let db = TestDb::new().await;
+    let pool = db.pool().clone();
+    let users = UsersRepo::new(pool.clone());
+    let posts = PostsRepo::new(pool.clone());
+
+    let author_id = vyasa_common::next_id_i64();
+    let username = format!("proj_{author_id}");
+    let email = format!("proj_{author_id}@example.test");
+    let _author = users
+        .insert(&NewUser {
+            id: author_id,
+            username: &username,
+            email: &email,
+            password_hash: Some("h"),
+            display_name: "Author",
+            role: vyasa_db::models::Role::Admin,
+            bio: "",
+        })
+        .await
+        .expect("insert author");
+
+    let custom_a = PostType::register("proj-single-a").expect("register proj-single-a");
+    let custom_b = PostType::register("proj-single-b").expect("register proj-single-b");
+
+    let own_page_id = vyasa_common::next_id_i64();
+    posts
+        .insert(&NewPost {
+            id: own_page_id,
+            post_type: PostType::Page,
+            status: PostStatus::Published,
+            slug: format!("own-page-{own_page_id}"),
+            title: "Own".into(),
+            content: serde_json::json!([{"type": "paragraph", "text": "heavy body"}]),
+            excerpt: Some("heavy excerpt".into()),
+            author_id,
+            parent_id: None,
+            meta: serde_json::json!({"heavy": true}),
+            published_at: Some(chrono::Utc::now()),
+            scheduled_for: None,
+            password_hash: None,
+            layout: Some(serde_json::json!([{"id": "list", "kind": "latest-posts"}])),
+            position: 0,
+            path_prefix: None,
+        })
+        .await
+        .expect("insert own page");
+
+    let plain_page_id = vyasa_common::next_id_i64();
+    posts
+        .insert(&NewPost {
+            id: plain_page_id,
+            post_type: PostType::Page,
+            status: PostStatus::Published,
+            slug: format!("plain-page-{plain_page_id}"),
+            title: "Plain".into(),
+            content: serde_json::json!([]),
+            excerpt: None,
+            author_id,
+            parent_id: None,
+            meta: serde_json::json!({}),
+            published_at: Some(chrono::Utc::now()),
+            scheduled_for: None,
+            password_hash: None,
+            layout: None,
+            position: 0,
+            path_prefix: None,
+        })
+        .await
+        .expect("insert plain page");
+
+    let fallback_custom_id = vyasa_common::next_id_i64();
+    posts
+        .insert(&NewPost {
+            id: fallback_custom_id,
+            post_type: custom_a,
+            status: PostStatus::Published,
+            slug: format!("fallback-{fallback_custom_id}"),
+            title: "Fallback".into(),
+            content: serde_json::json!([]),
+            excerpt: None,
+            author_id,
+            parent_id: None,
+            meta: serde_json::json!({}),
+            published_at: Some(chrono::Utc::now()),
+            scheduled_for: None,
+            password_hash: None,
+            layout: None,
+            position: 0,
+            path_prefix: Some("guides/".into()),
+        })
+        .await
+        .expect("insert fallback custom");
+
+    let excluded_custom_id = vyasa_common::next_id_i64();
+    posts
+        .insert(&NewPost {
+            id: excluded_custom_id,
+            post_type: custom_b,
+            status: PostStatus::Published,
+            slug: format!("excluded-{excluded_custom_id}"),
+            title: "Excluded".into(),
+            content: serde_json::json!([]),
+            excerpt: None,
+            author_id,
+            parent_id: None,
+            meta: serde_json::json!({}),
+            published_at: Some(chrono::Utc::now()),
+            scheduled_for: None,
+            password_hash: None,
+            layout: None,
+            position: 0,
+            path_prefix: None,
+        })
+        .await
+        .expect("insert excluded custom");
+
+    // Without template fallbacks, only entries with their own non-empty layout match.
+    let own_only = posts
+        .published_listing_candidates(&[], false, &[])
+        .await
+        .expect("own-only query");
+    assert!(own_only.iter().any(|r| r.id == own_page_id));
+    assert!(!own_only.iter().any(|r| r.id == plain_page_id));
+    assert!(!own_only.iter().any(|r| r.id == fallback_custom_id));
+
+    // With `"page"` inherited + single fallback enabled + `proj-single-b` excluded:
+    let inherited = posts
+        .published_listing_candidates(
+            &[String::from("page")],
+            true,
+            &[String::from("proj-single-b")],
+        )
+        .await
+        .expect("inherited query");
+    assert!(inherited.iter().any(|r| r.id == own_page_id));
+    assert!(inherited.iter().any(|r| r.id == plain_page_id));
+    let fallback_row = inherited
+        .iter()
+        .find(|r| r.id == fallback_custom_id)
+        .expect("fallback custom entry returned");
+    assert_eq!(
+        fallback_row.path.as_deref(),
+        Some(format!("guides/fallback-{fallback_custom_id}").as_str())
+    );
+    assert!(
+        !inherited.iter().any(|r| r.id == excluded_custom_id),
+        "excluded custom type without own layout must be skipped"
+    );
+
+    pool.close().await;
+}

@@ -29,6 +29,7 @@ pub fn spawn(state: &AppState) {
     let themes = state.themes.clone();
     let theme_bundle = state.theme_bundle.clone();
     let plugin_surface = std::sync::Arc::clone(&state.plugin_surface);
+    let docs_bundles_enabled = state.docs_bundles.is_some();
     let purger = std::sync::Arc::clone(&state.cdn);
     let posts = state.posts.clone();
     let queries = std::sync::Arc::clone(&state.content_queries);
@@ -72,6 +73,7 @@ pub fn spawn(state: &AppState) {
                 &themes,
                 &theme_bundle,
                 &plugin_surface,
+                docs_bundles_enabled,
                 &cards,
                 &event,
                 base_url.as_deref(),
@@ -227,6 +229,7 @@ async fn purge_edge(
     themes: &vyasa_db::repo::themes::ThemesRepo,
     theme_bundle: &crate::public::routes::BundleCache,
     plugin_surface: &crate::plugin_surface::PluginSurface,
+    docs_bundles_enabled: bool,
     cards: &crate::social_card::SocialCards,
     event: &events::Event,
     base_url: Option<&str>,
@@ -254,20 +257,29 @@ async fn purge_edge(
         return;
     };
     let include_listings = affects_public_listing(posts, event, &post).await;
-    let listing_pages = if include_listings {
-        match discover_listing_pages(posts, themes, theme_bundle, plugin_surface).await {
-            Ok(pages) => Some(pages),
+    let (listing_pages, zone_fallback) = if include_listings {
+        match discover_listing_pages(
+            posts,
+            themes,
+            theme_bundle,
+            plugin_surface,
+            docs_bundles_enabled,
+        )
+        .await
+        {
+            Ok(ListingDiscovery::Entries(pages)) => (pages, false),
+            Ok(ListingDiscovery::ZoneFallback(pages)) => (pages, true),
             Err(err) => {
                 // Keep evicting the entry, front page, feeds and cards via a
                 // targeted purge too; a zone purge failure must not strand them.
                 tracing::warn!(
                     "listing page discovery failed; supplementing targeted edge purge with purge_all: {err}"
                 );
-                None
+                (Vec::new(), true)
             }
         }
     } else {
-        Some(Vec::new())
+        (Vec::new(), false)
     };
     purge_entry_edge(
         purger,
@@ -278,9 +290,22 @@ async fn purge_edge(
         pattern,
         linked,
         include_listings,
-        listing_pages.as_deref(),
+        &listing_pages,
+        zone_fallback,
     )
     .await;
+}
+
+/// Outcome of listing-block discovery for an edge purge.
+enum ListingDiscovery {
+    /// Every public URL rendering a listing block was enumerated as a targeted
+    /// entry candidate.
+    Entries(Vec<vyasa_db::content_models::ListingCandidateRow>),
+    /// In addition to the enumerated entry URLs, unenumerable public routes
+    /// (for example composing/collection `archive` or `search` templates, or
+    /// mounted docs bundles under a listing `page` template) render listing
+    /// blocks, so supplement targeted URL purges with `purge_all`.
+    ZoneFallback(Vec<vyasa_db::content_models::ListingCandidateRow>),
 }
 
 /// Active theme's parsed layout, preferring the in-memory bundle cache before
@@ -305,17 +330,48 @@ async fn active_theme_layout(
     Ok(Some(layout))
 }
 
-/// Published, unprotected entries whose effective layout (own layout if
-/// non-empty, else active theme `types.<slug>`, else plugin type layout via
-/// [`crate::public::routes::effective_sections_for_entry`]) contains a listing
-/// block (`latest-posts` or `collection`).
+/// Whether a non-entry listing template (`archive` or `search`) actually
+/// renders a listing block (`latest-posts` or `collection`).
+///
+/// Mirrors [`vyasa_themes::render_page`]: when the template composes, the full
+/// section tree is rendered via `sections`; on a flat template, `latest-posts`
+/// is suppressed by `placed_by_template` (the template renders its route's own
+/// `posts` context), whereas `collection` is not and renders into `page.extras`.
+fn non_entry_template_renders_listing(sections: &[vyasa_themes::Section]) -> bool {
+    if vyasa_themes::sections::composes(sections) {
+        sections_have_listing_block(sections)
+    } else {
+        sections
+            .iter()
+            .flat_map(vyasa_themes::Section::walk)
+            .any(|s| s.kind == "collection")
+    }
+}
+
+/// Discovers published, unprotected entries whose resolved section tree (own
+/// layout > theme `types.<slug>` > plugin type layout > theme `page`/`single`
+/// template via [`crate::public::routes::resolved_sections_for_entry`])
+/// contains a listing block (`latest-posts` or `collection`), and flags when
+/// unenumerable non-entry routes also render a listing block.
 async fn discover_listing_pages(
     posts: &vyasa_core::post::PostService,
     themes: &vyasa_db::repo::themes::ThemesRepo,
     theme_bundle: &crate::public::routes::BundleCache,
     plugin_surface: &crate::plugin_surface::PluginSurface,
-) -> Result<Vec<vyasa_db::content_models::PostRow>, vyasa_common::AppError> {
+    docs_bundles_enabled: bool,
+) -> Result<ListingDiscovery, vyasa_common::AppError> {
     let theme_layout = active_theme_layout(themes, theme_bundle).await?;
+    let page_template_has_listing = theme_layout
+        .as_ref()
+        .is_some_and(|l| sections_have_listing_block(&l.page));
+    let single_template_has_listing = theme_layout
+        .as_ref()
+        .is_some_and(|l| sections_have_listing_block(&l.single));
+    let non_entry_needs_zone_purge = theme_layout.as_ref().is_some_and(|l| {
+        non_entry_template_renders_listing(&l.archive)
+            || non_entry_template_renders_listing(&l.search)
+    }) || (docs_bundles_enabled && page_template_has_listing);
+
     let mut candidate_types = std::collections::BTreeSet::new();
     if let Some(layout) = &theme_layout {
         for slug in layout.types.keys() {
@@ -326,44 +382,63 @@ async fn discover_listing_pages(
         candidate_types.insert(slug);
     }
 
-    // Only pull entries without an own layout for custom types whose fallback
-    // type layout (theme winning over plugin, matching the renderer) actually
-    // contains a listing block.
+    // Partition types whose entries without an own layout inherit a listing
+    // block from those whose non-empty type layout suppresses a listing
+    // `single` template fallback.
     let mut inherited_listing_types = Vec::new();
+    let mut excluded_single_types = Vec::new();
+    if page_template_has_listing {
+        inherited_listing_types.push("page".to_owned());
+    }
     for slug in candidate_types {
-        let fallback_has_listing =
+        let effective_type_tree =
             if let Some(tree) = theme_layout.as_ref().and_then(|l| l.type_sections(&slug)) {
-                sections_have_listing_block(tree)
-            } else if let Some(tree) = plugin_surface.type_layout(&slug).await {
-                sections_have_listing_block(&tree)
+                Some(tree.to_vec())
             } else {
-                false
+                plugin_surface
+                    .type_layout(&slug)
+                    .await
+                    .filter(|tree| !tree.is_empty())
             };
-        if fallback_has_listing {
-            inherited_listing_types.push(slug);
+        if let Some(tree) = effective_type_tree {
+            if sections_have_listing_block(&tree) {
+                inherited_listing_types.push(slug);
+            } else {
+                excluded_single_types.push(slug);
+            }
         }
     }
 
     let candidates = posts
-        .published_listing_candidates(&inherited_listing_types)
+        .published_listing_candidates(
+            &inherited_listing_types,
+            single_template_has_listing,
+            &excluded_single_types,
+        )
         .await?;
-    Ok(filter_listing_entries(candidates, theme_layout.as_ref(), plugin_surface).await)
+    let matched = filter_listing_entries(candidates, theme_layout.as_ref(), plugin_surface).await;
+    if non_entry_needs_zone_purge {
+        Ok(ListingDiscovery::ZoneFallback(matched))
+    } else {
+        Ok(ListingDiscovery::Entries(matched))
+    }
 }
 
-/// Filters candidate entries to those whose effective layout (resolved via the
-/// renderer's [`crate::public::routes::effective_sections_for_entry`]) contains
+/// Filters candidate entries to those whose resolved section tree (via the
+/// renderer's [`crate::public::routes::resolved_sections_for_entry`]) contains
 /// a listing block.
 async fn filter_listing_entries(
-    candidates: Vec<vyasa_db::content_models::PostRow>,
+    candidates: Vec<vyasa_db::content_models::ListingCandidateRow>,
     theme_layout: Option<&vyasa_themes::Layout>,
     plugin_surface: &crate::plugin_surface::PluginSurface,
-) -> Vec<vyasa_db::content_models::PostRow> {
+) -> Vec<vyasa_db::content_models::ListingCandidateRow> {
     let mut matched = Vec::new();
     for entry in candidates {
-        let sections = crate::public::routes::effective_sections_for_entry(
+        let sections = crate::public::routes::resolved_sections_for_entry(
             theme_layout,
             plugin_surface,
-            &entry,
+            entry.post_type,
+            entry.layout.as_ref(),
         )
         .await;
         if sections_have_listing_block(&sections) {
@@ -485,7 +560,9 @@ fn has_listing_block(layout: Option<&serde_json::Value>) -> bool {
 }
 
 /// [`purge_edge`] for an event about `post`, once its row and resolved listing
-/// pages are loaded (`None` when listing discovery failed).
+/// pages are loaded (`zone_fallback` supplements the targeted URL purge with
+/// `purge_all` when discovery failed or an unenumerable template renders a
+/// listing block).
 #[allow(clippy::too_many_arguments)]
 async fn purge_entry_edge(
     purger: &Arc<dyn Purger>,
@@ -496,7 +573,8 @@ async fn purge_entry_edge(
     pattern: &vyasa_core::options::PermalinkPattern,
     linked: &[vyasa_db::content_models::PostRow],
     include_listings: bool,
-    listing_pages: Option<&[vyasa_db::content_models::PostRow]>,
+    listing_pages: &[vyasa_db::content_models::ListingCandidateRow],
+    zone_fallback: bool,
 ) {
     // Base purges (entry URL, prior public URL if renamed/withdrawn, front
     // page, feeds, linked entries, and recorded social cards for post events)
@@ -504,7 +582,6 @@ async fn purge_entry_edge(
     // (`latest-posts` / `collection` blocks, e.g. `/blog`) are gated on
     // `include_listings`.
     let is_post_event = post_id_of(event).is_some();
-    let pages = listing_pages.unwrap_or(&[]);
     let mut paths: Vec<String> = [
         pattern.path_for(post),
         "/".to_owned(),
@@ -515,10 +592,10 @@ async fn purge_entry_edge(
     .chain(prior_public_url_path(event, post, pattern))
     .chain(linked.iter().map(|row| pattern.path_for(row)))
     .chain(
-        pages
+        listing_pages
             .iter()
             .filter(|_| include_listings)
-            .map(|page| pattern.path_for(page)),
+            .map(|page| pattern.path_for_candidate(page)),
     )
     .collect();
     // The entry's served social cards (all of its type's, for a tree: a
@@ -537,7 +614,7 @@ async fn purge_entry_edge(
     match edge_urls(base_url, &paths) {
         Some(urls) => {
             purger.purge(urls).await;
-            if listing_pages.is_none() {
+            if zone_fallback {
                 purger.purge_all().await;
             }
         }
@@ -649,7 +726,8 @@ mod tests {
             &pattern,
             &[],
             affects_public_listing_row(event, &post, false),
-            Some(&[]),
+            &[],
+            false,
         )
         .await;
         assert!(!recording.all.load(std::sync::atomic::Ordering::SeqCst));
@@ -856,6 +934,7 @@ mod tests {
                 &themes,
                 &theme_bundle,
                 &plugin_surface,
+                false,
                 &cards,
                 &event,
                 Some("https://site/"),
@@ -899,6 +978,7 @@ mod tests {
             &themes,
             &theme_bundle,
             &plugin_surface,
+            false,
             &cards,
             &events::Event::CommentAdded(events::CommentAdded {
                 comment_id: 1,
@@ -964,9 +1044,25 @@ mod tests {
         static_page.slug = "about".to_owned();
         static_page.layout = Some(serde_json::json!([{"id": "hero", "kind": "hero"}]));
 
+        let candidate_of =
+            |r: &vyasa_db::content_models::PostRow| vyasa_db::content_models::ListingCandidateRow {
+                id: r.id,
+                post_type: r.post_type,
+                slug: r.slug.clone(),
+                parent_id: r.parent_id,
+                path: r.path.clone(),
+                layout: r.layout.clone(),
+                published_at: r.published_at,
+                created_at: r.created_at,
+            };
+
         let plugin_surface = crate::plugin_surface::PluginSurface::new();
         let filtered = filter_listing_entries(
-            vec![blog.clone(), collection_page, static_page],
+            vec![
+                candidate_of(&blog),
+                candidate_of(&collection_page),
+                candidate_of(&static_page),
+            ],
             None,
             &plugin_surface,
         )
@@ -982,7 +1078,8 @@ mod tests {
             &pattern,
             &[],
             true,
-            Some(&filtered),
+            &filtered,
+            false,
         )
         .await;
 
@@ -1051,7 +1148,8 @@ mod tests {
             &pattern,
             &[],
             true,
-            None,
+            &[],
+            true,
         )
         .await;
 
@@ -1115,6 +1213,7 @@ mod tests {
             &themes,
             &theme_bundle,
             plugin_surface,
+            false,
             &cards,
             event,
             Some("https://site/"),
@@ -1499,6 +1598,7 @@ mod tests {
             &themes,
             &theme_bundle,
             &plugin_surface,
+            false,
             &cards,
             &event,
             Some("https://site/"),
@@ -2141,6 +2241,338 @@ mod tests {
                 && !urls.contains(&"https://site/blog".to_owned())
                 && !urls.contains(&"https://site/library".to_owned()),
             "draft save of unrelated never-public post must not purge type-layout listings: {urls:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn theme_page_template_with_listing_purges_page_with_empty_own_layout() {
+        use vyasa_db::content_models::{PostStatus, PostType};
+
+        let db = vyasa_testkit::TestDb::new().await;
+        let posts = seed_listing_fixture(&db).await;
+        activate_theme_with_layout(
+            &db,
+            "theme-page-listing",
+            serde_json::json!({
+                "page": [
+                    {"id": "header", "kind": "header"},
+                    {"id": "feed", "kind": "latest-posts"},
+                    {"id": "footer", "kind": "footer"}
+                ]
+            }),
+        )
+        .await;
+
+        let plain = create_typed_post(
+            &posts,
+            PostType::Page,
+            PostStatus::Published,
+            "plain-blog",
+            "Plain Blog",
+            None,
+        )
+        .await;
+        assert!(plain.layout.is_none());
+
+        let (urls, purged_all) = run_purge_edge(&db, &posts, &published(10), &[]).await;
+        assert!(!purged_all);
+        assert!(
+            urls.contains(&"https://site/plain-blog".to_owned()),
+            "page with empty own layout under listing `page` template must be purged: {urls:?}"
+        );
+
+        // Draft save of an unrelated never-public post must still skip listing purges.
+        let draft = create_test_post(&posts, PostStatus::Draft, "never-public-page-gate").await;
+        let mut rx = events::subscribe();
+        posts
+            .update(
+                draft.id,
+                vyasa_core::post::UpdatePost {
+                    title: Some("Draft Tweak".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("save draft");
+        let draft_event = next_post_event(&mut rx, draft.id).await;
+        let (draft_urls, draft_all) = run_purge_edge(&db, &posts, &draft_event, &[]).await;
+        assert!(!draft_all);
+        assert!(
+            !draft_urls.contains(&"https://site/plain-blog".to_owned())
+                && !draft_urls.contains(&"https://site/blog".to_owned()),
+            "draft save of unrelated never-public post must not purge template-inherited listing pages: {draft_urls:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn theme_single_template_with_collection_purges_custom_type_without_type_tree() {
+        use vyasa_db::content_models::{PostStatus, PostType};
+
+        let db = vyasa_testkit::TestDb::new().await;
+        let posts = seed_listing_fixture(&db).await;
+        let fallback_ty =
+            PostType::register("book-single-fallback").expect("register fallback custom type");
+        let overridden_ty =
+            PostType::register("book-single-override").expect("register overridden custom type");
+        activate_theme_with_layout(
+            &db,
+            "theme-single-collection",
+            serde_json::json!({
+                "single": [
+                    {"id": "header", "kind": "header"},
+                    {"id": "related-grid", "kind": "collection"},
+                    {"id": "footer", "kind": "footer"}
+                ],
+                "types": {
+                    "book-single-override": [
+                        {"id": "body", "kind": "post-content"}
+                    ]
+                }
+            }),
+        )
+        .await;
+
+        let _fallback_entry = create_typed_post(
+            &posts,
+            fallback_ty,
+            PostStatus::Published,
+            "rust-guide",
+            "Rust Guide",
+            None,
+        )
+        .await;
+        let _overridden_entry = create_typed_post(
+            &posts,
+            overridden_ty,
+            PostStatus::Published,
+            "static-book",
+            "Static Book",
+            None,
+        )
+        .await;
+
+        let (urls, purged_all) = run_purge_edge(&db, &posts, &published(10), &[]).await;
+        assert!(!purged_all);
+        assert!(
+            urls.contains(&"https://site/book-single-fallback/rust-guide".to_owned()),
+            "custom entry with no type tree under listing `single` template must be purged: {urls:?}"
+        );
+        assert!(
+            !urls.contains(&"https://site/book-single-override/static-book".to_owned()),
+            "custom entry whose type tree has no listing must not inherit `single` listing: {urls:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn page_own_non_listing_layout_beats_listing_page_template() {
+        use vyasa_core::block::{Block, BlockDocument, BlockKind};
+        use vyasa_core::post::CreatePost;
+        use vyasa_db::content_models::{PostStatus, PostType};
+
+        let db = vyasa_testkit::TestDb::new().await;
+        let posts = seed_listing_fixture(&db).await;
+        activate_theme_with_layout(
+            &db,
+            "theme-page-override",
+            serde_json::json!({
+                "page": [
+                    {"id": "header", "kind": "header"},
+                    {"id": "feed", "kind": "latest-posts"},
+                    {"id": "footer", "kind": "footer"}
+                ]
+            }),
+        )
+        .await;
+
+        let _plain = create_typed_post(
+            &posts,
+            PostType::Page,
+            PostStatus::Published,
+            "inheriting-page",
+            "Inheriting Page",
+            None,
+        )
+        .await;
+        let _own_static = posts
+            .create(CreatePost {
+                post_type: PostType::Page,
+                status: PostStatus::Published,
+                title: "Custom Static".into(),
+                slug: Some("custom-static".into()),
+                content: BlockDocument::new(vec![Block::new(
+                    BlockKind::Paragraph,
+                    serde_json::json!({"text": "static"}),
+                )]),
+                excerpt: None,
+                author_id: 1,
+                parent_id: None,
+                scheduled_for: None,
+                password: None,
+                term_ids: None,
+                layout: Some(serde_json::json!([{"id": "hero", "kind": "hero"}])),
+                position: None,
+            })
+            .await
+            .expect("create page with own non-listing layout");
+
+        let (urls, purged_all) = run_purge_edge(&db, &posts, &published(10), &[]).await;
+        assert!(!purged_all);
+        assert!(
+            urls.contains(&"https://site/inheriting-page".to_owned()),
+            "page without own layout must inherit listing `page` template: {urls:?}"
+        );
+        assert!(
+            !urls.contains(&"https://site/custom-static".to_owned()),
+            "page with own non-listing layout must override listing `page` template: {urls:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn archive_collection_triggers_zone_fallback_while_flat_latest_posts_stays_targeted() {
+        let db = vyasa_testkit::TestDb::new().await;
+        let posts = seed_listing_fixture(&db).await;
+
+        // Starter-style flat `archive` with only `latest-posts` (suppressed by
+        // `placed_by_template`) stays on targeted URL purges.
+        activate_theme_with_layout(
+            &db,
+            "theme-archive-flat",
+            serde_json::json!({
+                "archive": [
+                    {"id": "header", "kind": "header"},
+                    {"id": "posts", "kind": "latest-posts"},
+                    {"id": "footer", "kind": "footer"}
+                ]
+            }),
+        )
+        .await;
+        let (_urls, flat_all) = run_purge_edge(&db, &posts, &published(10), &[]).await;
+        assert!(
+            !flat_all,
+            "flat archive with only latest-posts must not purge_all"
+        );
+
+        // An `archive` template with a `collection` block renders on dynamic
+        // `/category/*`, `/tag/*`, `/archive/*/*`, `/author/*` routes, so edge
+        // invalidation supplements targeted URLs with `purge_all`.
+        activate_theme_with_layout(
+            &db,
+            "theme-archive-collection",
+            serde_json::json!({
+                "archive": [
+                    {"id": "header", "kind": "header"},
+                    {"id": "featured", "kind": "collection"},
+                    {"id": "footer", "kind": "footer"}
+                ]
+            }),
+        )
+        .await;
+        let (urls, collection_all) = run_purge_edge(&db, &posts, &published(10), &[]).await;
+        assert!(
+            collection_all,
+            "archive template with collection block must trigger zone fallback"
+        );
+        assert!(
+            urls.contains(&"https://site/blog".to_owned()),
+            "targeted listing URLs are still purged alongside zone fallback: {urls:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_rename_during_withdrawal_emits_committed_prior_public_path() {
+        use vyasa_core::post::UpdatePost;
+        use vyasa_db::content_models::PostStatus;
+
+        let db = vyasa_testkit::TestDb::new().await;
+        let posts = seed_listing_fixture(&db).await;
+        let live = create_test_post(&posts, PostStatus::Published, "addr-a").await;
+        let post_id = live.id;
+
+        // Transaction 2 locks the row and renames `addr-a` -> `addr-b` while
+        // keeping `status = 'published'`, without committing yet.
+        let mut tx2 = db.pool().begin().await.expect("begin rename tx");
+        let _: (i64,) = sqlx::query_as("SELECT id FROM posts WHERE id = $1 FOR UPDATE")
+            .bind(post_id)
+            .fetch_one(&mut *tx2)
+            .await
+            .expect("lock post row");
+        sqlx::query("UPDATE posts SET slug = 'addr-b' WHERE id = $1")
+            .bind(post_id)
+            .execute(&mut *tx2)
+            .await
+            .expect("rename slug in uncommitted tx");
+
+        let mut rx = events::subscribe();
+        let posts_bg = posts.clone();
+        // Under READ COMMITTED, `PostService::update` initially reads `addr-a`
+        // via `self.posts.get(id)`, then blocks on `tx2`'s row lock inside
+        // `PostsRepo::update_with_prior`.
+        let withdraw_task = tokio::spawn(async move {
+            posts_bg
+                .update(
+                    post_id,
+                    UpdatePost {
+                        status: Some(PostStatus::Draft),
+                        ..Default::default()
+                    },
+                )
+                .await
+        });
+
+        // Wait until the withdrawal transaction is queued on the row lock.
+        let mut locked = false;
+        for _ in 0..40 {
+            let waiting: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM pg_stat_activity
+                 WHERE wait_event_type = 'Lock'
+                   AND query LIKE '%SELECT status, slug, path FROM posts WHERE id = $1 FOR UPDATE%'",
+            )
+            .fetch_one(db.pool())
+            .await
+            .expect("check lock wait");
+            if waiting > 0 {
+                locked = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(locked, "withdrawal update should block on tx2 row lock");
+
+        // Commit the concurrent rename to `addr-b`; the withdrawal now unblocks
+        // and must capture `addr-b` (not stale `addr-a`) as `prior_public_path`.
+        tx2.commit().await.expect("commit rename tx");
+        withdraw_task
+            .await
+            .expect("join withdraw task")
+            .expect("withdrawal succeeds");
+
+        let withdraw_event = next_post_event(&mut rx, post_id).await;
+        assert_eq!(
+            withdraw_event,
+            events::Event::Updated(events::PostUpdated {
+                post_id,
+                was_public: true,
+                prior_public_path: Some("addr-b".to_owned()),
+            })
+        );
+
+        // Even after a later draft rename to `addr-c`, purging the withdrawal
+        // event evicts `addr-b` (the address that actually served the entry).
+        posts
+            .update(
+                post_id,
+                UpdatePost {
+                    slug: Some("addr-c".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("rename draft to addr-c");
+        let (urls, purged_all) = run_purge_edge(&db, &posts, &withdraw_event, &[]).await;
+        assert!(!purged_all);
+        assert!(
+            urls.contains(&"https://site/post/addr-b".to_owned()),
+            "late withdrawal purge must evict committed live address addr-b: {urls:?}"
         );
     }
 }
