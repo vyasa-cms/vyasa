@@ -79,7 +79,11 @@ mod tests {
 
         handle_event(
             &m,
-            Event::Trashed(vyasa_core::events::PostTrashed { post_id: 7 }),
+            Event::Trashed(vyasa_core::events::PostTrashed {
+                post_id: 7,
+                was_public: true,
+                prior_public_path: None,
+            }),
             &lookup,
         )
         .expect("delete");
@@ -108,7 +112,11 @@ mod tests {
         let gone = |_: i64| None;
         handle_event(
             &m,
-            Event::Updated(vyasa_core::events::PostUpdated { post_id: 3 }),
+            Event::Updated(vyasa_core::events::PostUpdated {
+                post_id: 3,
+                was_public: true,
+                prior_public_path: None,
+            }),
             &gone,
         )
         .expect("remove");

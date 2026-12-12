@@ -48,7 +48,8 @@ pub use menus::{MenuItemPatch, MenuItemRow, MenuRow, MenusRepo, NewMenuItem};
 pub use options::OptionsRepo;
 pub use plugins::{PluginAuditRow, PluginRow, PluginsRepo};
 pub use posts::{
-    BoundQuery, NewPost, PostFilter, PostSort, PostUpdate, PostsRepo, TreeChange, TreeRow,
+    BoundQuery, NewPost, PluginPostPatch, PluginPostPrior, PostFilter, PostSort, PostUpdate,
+    PostsRepo, TreeChange, TreeRow,
 };
 pub use revisions::{NewRevision, RevisionsRepo};
 pub use roles::{NewRole, RoleUpdate, RolesRepo};

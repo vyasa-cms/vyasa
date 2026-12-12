@@ -25,11 +25,19 @@ fn every_plugin_visible_event_maps_to_an_action_and_the_rest_map_to_none() {
             Some((HookPoint::Content, ActionKind::PostPublished)),
         ),
         (
-            Event::Updated(PostUpdated { post_id: 7 }),
+            Event::Updated(PostUpdated {
+                post_id: 7,
+                was_public: false,
+                prior_public_path: None,
+            }),
             Some((HookPoint::Content, ActionKind::PostUpdated)),
         ),
         (
-            Event::Trashed(PostTrashed { post_id: 7 }),
+            Event::Trashed(PostTrashed {
+                post_id: 7,
+                was_public: false,
+                prior_public_path: None,
+            }),
             Some((HookPoint::PageHtml, ActionKind::PostTrashed)),
         ),
         (

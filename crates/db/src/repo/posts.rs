@@ -284,6 +284,30 @@ impl PostsRepo {
         self.list_visible(filter, true, None).await
     }
 
+    /// Lists public live pages whose composed `layout` is populated.
+    ///
+    /// Used by the cache invalidator to find pages whose listing blocks
+    /// (`latest-posts`, `collection`) go stale when another entry changes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::Db`] on database failure.
+    pub async fn published_with_layout(&self) -> Result<Vec<PostRow>, AppError> {
+        sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT {POST_COLUMNS} FROM posts p
+             WHERE p.type = 'page'
+               AND p.status = 'published'
+               AND p.password_hash IS NULL
+               AND p.layout IS NOT NULL
+               AND jsonb_typeof(p.layout) = 'array'
+               AND jsonb_array_length(p.layout) > 0
+             ORDER BY p.id ASC"
+        )))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|err| AppError::db(format!("listing composed pages failed: {err}")))
+    }
+
     /// Lists matching posts, restricted to unprotected published rows and
     /// the supplied author unless `all` is true. Visibility precedes pagination.
     ///
@@ -1402,4 +1426,117 @@ impl PostsRepo {
             .map(|r| r.rows_affected())
             .map_err(|e| AppError::db(format!("clear failed: {e}")))
     }
+
+    /// Whether `post_id` has at least one `published` descendant anywhere
+    /// below it in the `parent_id` tree.
+    ///
+    /// # Errors
+    /// [`AppError::Db`] on failure.
+    pub async fn has_published_descendants(&self, post_id: i64) -> Result<bool, AppError> {
+        sqlx::query_scalar(
+            "WITH RECURSIVE descendants(id, status) AS (
+                 SELECT id, status FROM posts WHERE parent_id = $1
+                 UNION
+                 SELECT p.id, p.status
+                 FROM posts p
+                 INNER JOIN descendants d ON p.parent_id = d.id
+             )
+             SELECT EXISTS (SELECT 1 FROM descendants WHERE status = 'published')",
+        )
+        .bind(post_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| AppError::db(format!("published descendants check failed: {e}")))
+    }
+
+    /// Updates a post owned by `patch.plugin_id` in a single transaction,
+    /// locking the `posts` row (`FOR UPDATE OF p`) so the returned prior
+    /// state reflects the committed row immediately before this write.
+    ///
+    /// Returns `Ok(Some(prior))` when the update committed, or
+    /// `Ok(None)` when the post does not exist or is not owned by
+    /// `patch.plugin_id`.
+    ///
+    /// # Errors
+    /// [`AppError::Db`] on failure.
+    pub async fn update_plugin_owned(
+        &self,
+        patch: &PluginPostPatch<'_>,
+    ) -> Result<Option<PluginPostPrior>, AppError> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| AppError::db(format!("plugin post update begin failed: {e}")))?;
+        let prior: Option<(String, String, Option<String>)> = sqlx::query_as(
+            "SELECT p.status, p.slug, p.path
+             FROM posts p
+             INNER JOIN plugin_posts pp ON pp.post_id = p.id
+             WHERE p.id = $1 AND pp.plugin_id = $2
+             FOR UPDATE OF p",
+        )
+        .bind(patch.post_id)
+        .bind(patch.plugin_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| AppError::db(format!("plugin post ownership lock failed: {e}")))?;
+        let Some((status, slug, prior_path)) = prior else {
+            return Ok(None);
+        };
+        sqlx::query(
+            "UPDATE posts SET
+                title = COALESCE($2, title),
+                content = COALESCE($3, content),
+                excerpt = COALESCE($4, excerpt),
+                status = COALESCE($5, status),
+                published_at = CASE WHEN $5 = 'published' AND published_at IS NULL
+                                    THEN now() ELSE published_at END,
+                updated_at = now()
+             WHERE id = $1",
+        )
+        .bind(patch.post_id)
+        .bind(patch.title)
+        .bind(patch.content)
+        .bind(patch.excerpt)
+        .bind(patch.status)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| AppError::db(format!("plugin post update failed: {e}")))?;
+        tx.commit()
+            .await
+            .map_err(|e| AppError::db(format!("plugin post update commit failed: {e}")))?;
+        Ok(Some(PluginPostPrior {
+            status,
+            slug,
+            path: prior_path,
+        }))
+    }
+}
+
+/// Committed state of a plugin-owned post immediately before an update.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginPostPrior {
+    /// Prior `posts.status`.
+    pub status: String,
+    /// Prior `posts.slug`.
+    pub slug: String,
+    /// Prior hierarchical `posts.path`, when set.
+    pub path: Option<String>,
+}
+
+/// Fields a plugin may update on a post it created.
+#[derive(Debug, Clone)]
+pub struct PluginPostPatch<'a> {
+    /// Post id.
+    pub post_id: i64,
+    /// Owning plugin id (checked against `plugin_posts.plugin_id`).
+    pub plugin_id: i64,
+    /// Replacement title, when set.
+    pub title: Option<&'a str>,
+    /// Replacement block document JSON, when set.
+    pub content: Option<&'a serde_json::Value>,
+    /// Replacement excerpt, when set.
+    pub excerpt: Option<&'a str>,
+    /// Replacement status string (`draft` or `published`), when set.
+    pub status: Option<&'a str>,
 }

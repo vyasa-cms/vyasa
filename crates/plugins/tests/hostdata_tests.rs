@@ -554,3 +554,107 @@ async fn plugin_posts_are_attributed_to_a_confirmed_administrator() {
     assert_eq!(author, "admin");
     env.pool.close().await;
 }
+
+/// A concurrent publish cannot slip between `update_post`'s prior-status read
+/// and its `UPDATE`: the row lock forces `update_post` to see the committed
+/// `published` status and emit `was_public: true`.
+#[tokio::test]
+async fn concurrent_publish_during_update_post_sets_was_public_true() {
+    use vyasa_core::events::{Event, PostUpdated};
+
+    let env = setup(serde_json::json!(["db:write:posts"])).await;
+    let mine = ctx(&env, env.plugin_id);
+    let id_u64 = hostdata::create_post(&mine, post("Race", "draft"))
+        .await
+        .expect("create draft");
+    let post_id = i64::try_from(id_u64).unwrap();
+
+    let mut rx = vyasa_core::events::subscribe();
+
+    let mut publish_tx = env.pool.begin().await.expect("begin tx");
+    sqlx::query("UPDATE posts SET status = 'published', published_at = now() WHERE id = $1")
+        .bind(post_id)
+        .execute(&mut *publish_tx)
+        .await
+        .expect("publish in tx");
+
+    let task_pool = env.pool.clone();
+    let task_broker = Broker::new(
+        vyasa_db::repo::PluginsRepo::new(task_pool.clone()),
+        task_pool.clone(),
+    );
+    let plugin_id = env.plugin_id;
+    let handle = tokio::spawn(async move {
+        let task_ctx = Ctx {
+            broker: &task_broker,
+            pool: &task_pool,
+            plugin_id,
+            task: false,
+        };
+        hostdata::update_post(
+            &task_ctx,
+            id_u64,
+            PostPatch {
+                title: Some(String::from("Overwritten as draft")),
+                body_html: None,
+                excerpt: None,
+                status: Some(String::from("draft")),
+            },
+        )
+        .await
+    });
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let waiting: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+                 SELECT 1 FROM pg_stat_activity
+                 WHERE datname = current_database()
+                   AND wait_event_type = 'Lock'
+                   AND wait_event = 'transactionid'
+             )",
+        )
+        .fetch_one(&env.pool)
+        .await
+        .expect("check pg_stat_activity");
+        if waiting {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for update_post to block on row lock"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    publish_tx.commit().await.expect("commit publish");
+    handle.await.expect("join").expect("update ok");
+
+    let event = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            match rx.recv().await {
+                Ok(Event::Updated(u)) if u.post_id == post_id => return u,
+                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Err(e) => panic!("event channel closed: {e}"),
+            }
+        }
+    })
+    .await
+    .expect("receive event");
+    assert_eq!(
+        event,
+        PostUpdated {
+            post_id,
+            was_public: true,
+            prior_public_path: Some(String::from("race")),
+        }
+    );
+
+    let final_status: String = sqlx::query_scalar("SELECT status FROM posts WHERE id = $1")
+        .bind(post_id)
+        .fetch_one(&env.pool)
+        .await
+        .unwrap();
+    assert_eq!(final_status, "draft");
+    env.pool.close().await;
+}

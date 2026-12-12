@@ -1438,7 +1438,18 @@ pub(super) async fn render_single(
     if protected {
         respond_private(render).await
     } else {
-        Box::pin(respond_cached(state_ref, &headers, key, render)).await
+        // Paginated sub-pages (`?page=N`) are not purged individually at the
+        // edge on post events (targeted purges cover the base page path such
+        // as `/blog`), so omit `s-maxage` while keeping page-1 edge caching.
+        let edge_seconds = params.page.is_some().then_some(0);
+        Box::pin(respond_cached_with_edge(
+            state_ref,
+            &headers,
+            key,
+            edge_seconds,
+            render,
+        ))
+        .await
     }
 }
 
