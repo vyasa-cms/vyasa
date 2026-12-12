@@ -122,6 +122,11 @@ impl<V: Clone + Send + Sync + 'static> BuildOnceCache<V> {
     }
 }
 
+fn clean_excerpt(raw: Option<&str>) -> String {
+    raw.map(|e| crate::public::page_meta::plain_text(e.trim()))
+        .unwrap_or_default()
+}
+
 impl ApiContentQueries {
     /// Builds the facade from repos already present in [`crate::state::AppState`].
     #[must_use]
@@ -373,7 +378,7 @@ impl ApiContentQueries {
                 id: p.id,
                 title: p.title.clone(),
                 url: pattern.path_for(&p),
-                excerpt: p.excerpt.clone().unwrap_or_default(),
+                excerpt: clean_excerpt(p.excerpt.as_deref()),
                 thumb_url: p
                     .meta
                     .get("featured_media_url")
@@ -749,7 +754,7 @@ impl ContentQueries for ApiContentQueries {
                             id: p.id,
                             title: p.title.clone(),
                             url: pattern.path_for(&p),
-                            excerpt: p.excerpt.clone().unwrap_or_default(),
+                            excerpt: clean_excerpt(p.excerpt.as_deref()),
                             thumb_url: None,
                             thumb_focal: None,
                             blurhash: None,
@@ -925,6 +930,20 @@ mod tests {
             builds.load(Ordering::SeqCst),
             2,
             "one stale build, one fresh"
+        );
+    }
+
+    #[test]
+    fn clean_excerpt_preserves_literal_angle_brackets_and_strips_tags() {
+        use super::clean_excerpt;
+
+        assert_eq!(clean_excerpt(Some("latency < 5 ms")), "latency < 5 ms");
+        assert_eq!(clean_excerpt(Some("a < b, 1<2, <")), "a < b, 1<2, <");
+        assert_eq!(
+            clean_excerpt(Some(
+                "Use <code>x</code> and <a href=\"/docs\" title=\"a > b\">link</a>"
+            )),
+            "Use x and link"
         );
     }
 }

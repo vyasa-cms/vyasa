@@ -533,27 +533,10 @@ fn collect_faq(blocks: &[vyasa_core::block::Block], out: &mut Vec<(String, Strin
     }
 }
 
-/// Inline HTML as plain words, for structured data.
+/// Inline HTML as plain words, for structured data and excerpts.
 #[must_use]
 pub fn strip_tags(html: &str) -> String {
-    let mut out = String::with_capacity(html.len());
-    let mut in_tag = false;
-    for c in html.chars() {
-        match c {
-            '<' => in_tag = true,
-            '>' => in_tag = false,
-            _ if !in_tag => out.push(c),
-            _ => {}
-        }
-    }
-    out.replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#x27;", "'")
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
+    vyasa_themes::strip_inline_html(html)
 }
 
 /// Whether a stored status belongs to a live entry.
@@ -670,5 +653,7 @@ mod tests {
     #[test]
     fn strip_tags_keeps_words_only() {
         assert_eq!(strip_tags("a <b>b</b>&amp;c  <br> d"), "a b&c d");
+        assert_eq!(strip_tags("latency < 5 ms"), "latency < 5 ms");
+        assert_eq!(strip_tags("a < b and 1<2 and <"), "a < b and 1<2 and <");
     }
 }
