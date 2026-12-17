@@ -296,6 +296,16 @@ async fn purge_edge(
     .await;
 }
 
+/// Upper bound on targeted listing URLs appended to a single edge purge.
+///
+/// When a site has more matching listing pages than this (for example a theme
+/// `single` template with a "latest posts" sidebar across thousands of posts,
+/// or a custom docs type whose layout embeds a `collection` block), sending
+/// every URL in small CDN batches hits rate limits and backs up the invalidator
+/// task. Past this threshold, the invalidator drops the listing URL list and
+/// falls back to `purge_all`, keeping only the small base entry/feed purge.
+const MAX_TARGETED_LISTING_URLS: usize = 250;
+
 /// Outcome of listing-block discovery for an edge purge.
 enum ListingDiscovery {
     /// Every public URL rendering a listing block was enumerated as a targeted
@@ -418,7 +428,19 @@ async fn discover_listing_pages(
     let candidates = posts
         .published_listing_candidates(&inherited_listing_types, single_template_has_listing)
         .await?;
-    let matched = filter_listing_entries(candidates, theme_layout.as_ref(), plugin_surface).await;
+    let Some(matched) = filter_listing_entries(
+        candidates,
+        theme_layout.as_ref(),
+        plugin_surface,
+        MAX_TARGETED_LISTING_URLS,
+    )
+    .await
+    else {
+        tracing::debug!(
+            "listing page discovery exceeded {MAX_TARGETED_LISTING_URLS} URLs; falling back to purge_all"
+        );
+        return Ok(ListingDiscovery::ZoneFallback(Vec::new()));
+    };
     if non_entry_needs_zone_purge {
         Ok(ListingDiscovery::ZoneFallback(matched))
     } else {
@@ -429,11 +451,16 @@ async fn discover_listing_pages(
 /// Filters candidate entries to those whose resolved section tree (via the
 /// renderer's [`crate::public::routes::resolved_sections_for_entry`]) contains
 /// a listing block.
+///
+/// Returns `None` as soon as the number of matching listing entries exceeds
+/// `limit`, so callers can cut over to `purge_all` instead of sending an
+/// unbounded URL list to the CDN.
 async fn filter_listing_entries(
     candidates: Vec<vyasa_db::content_models::ListingCandidateRow>,
     theme_layout: Option<&vyasa_themes::Layout>,
     plugin_surface: &crate::plugin_surface::PluginSurface,
-) -> Vec<vyasa_db::content_models::ListingCandidateRow> {
+    limit: usize,
+) -> Option<Vec<vyasa_db::content_models::ListingCandidateRow>> {
     let mut matched = Vec::new();
     for entry in candidates {
         let sections = crate::public::routes::resolved_sections_for_entry(
@@ -444,10 +471,13 @@ async fn filter_listing_entries(
         )
         .await;
         if sections_have_listing_block(&sections) {
+            if matched.len() >= limit {
+                return None;
+            }
             matched.push(entry);
         }
     }
-    matched
+    Some(matched)
 }
 
 /// Whether `event` on `post` can affect public composed listing pages.
@@ -585,6 +615,8 @@ async fn purge_entry_edge(
     // (`latest-posts` / `collection` blocks, e.g. `/blog`) are gated on
     // `include_listings`.
     let is_post_event = post_id_of(event).is_some();
+    let listing_overflow = include_listings && listing_pages.len() > MAX_TARGETED_LISTING_URLS;
+    let effective_zone_fallback = zone_fallback || listing_overflow;
     let mut paths: Vec<String> = [
         pattern.path_for(post),
         "/".to_owned(),
@@ -597,7 +629,7 @@ async fn purge_entry_edge(
     .chain(
         listing_pages
             .iter()
-            .filter(|_| include_listings)
+            .filter(|_| include_listings && !listing_overflow)
             .map(|page| pattern.path_for_candidate(page)),
     )
     .collect();
@@ -617,7 +649,7 @@ async fn purge_entry_edge(
     match edge_urls(base_url, &paths) {
         Some(urls) => {
             purger.purge(urls).await;
-            if zone_fallback {
+            if effective_zone_fallback {
                 purger.purge_all().await;
             }
         }
@@ -1071,8 +1103,10 @@ mod tests {
             ],
             None,
             &plugin_surface,
+            MAX_TARGETED_LISTING_URLS,
         )
-        .await;
+        .await
+        .expect("three candidates stay below the targeted listing limit");
 
         // Passing `blog` as both `post` and a composed page checks deduplication.
         purge_entry_edge(
@@ -1102,6 +1136,131 @@ mod tests {
             "{urls:?}"
         );
         assert!(!urls.contains(&"https://site/about".to_owned()), "{urls:?}");
+    }
+
+    #[tokio::test]
+    async fn filter_listing_entries_cuts_over_past_max_targeted_listing_urls() {
+        let now = chrono::Utc::now();
+        let make_candidate =
+            |id: i64, has_listing: bool| vyasa_db::content_models::ListingCandidateRow {
+                id,
+                post_type: vyasa_db::content_models::PostType::Page,
+                slug: format!("p-{id}"),
+                parent_id: None,
+                path: None,
+                layout: Some(if has_listing {
+                    serde_json::json!([{"id": "list", "kind": "latest-posts"}])
+                } else {
+                    serde_json::json!([{"id": "hero", "kind": "hero"}])
+                }),
+                published_at: Some(now),
+                created_at: now,
+            };
+        let plugin_surface = crate::plugin_surface::PluginSurface::new();
+
+        // Non-listing candidates do not count toward the limit; exactly `limit`
+        // listing matches stay targeted.
+        let mut at_limit = vec![make_candidate(1, false), make_candidate(2, false)];
+        let limit_i64 = i64::try_from(MAX_TARGETED_LISTING_URLS).unwrap();
+        at_limit.extend((10..10 + limit_i64).map(|id| make_candidate(id, true)));
+        let kept = filter_listing_entries(
+            at_limit.clone(),
+            None,
+            &plugin_surface,
+            MAX_TARGETED_LISTING_URLS,
+        )
+        .await
+        .expect("at-limit listing entries stay targeted");
+        assert_eq!(kept.len(), MAX_TARGETED_LISTING_URLS);
+
+        // One more matching listing entry crosses the threshold and cuts over.
+        at_limit.push(make_candidate(10_000, true));
+        let overflow =
+            filter_listing_entries(at_limit, None, &plugin_surface, MAX_TARGETED_LISTING_URLS)
+                .await;
+        assert!(
+            overflow.is_none(),
+            "matching entries past MAX_TARGETED_LISTING_URLS must signal zone fallback"
+        );
+    }
+
+    #[tokio::test]
+    async fn purge_entry_edge_cuts_over_to_purge_all_past_listing_url_limit() {
+        let now = chrono::Utc::now();
+        let make_page = |id: i64| vyasa_db::content_models::ListingCandidateRow {
+            id,
+            post_type: vyasa_db::content_models::PostType::Page,
+            slug: format!("listing-{id}"),
+            parent_id: None,
+            path: None,
+            layout: Some(serde_json::json!([{"id": "list", "kind": "latest-posts"}])),
+            published_at: Some(now),
+            created_at: now,
+        };
+        let pattern = vyasa_core::options::PermalinkPattern(
+            vyasa_core::options::PermalinkPattern::DEFAULT.into(),
+        );
+        let cards = crate::social_card::SocialCards::new(1 << 20);
+
+        // Exactly at the limit: targeted listing URLs are sent and purge_all is not.
+        let limit_i64 = i64::try_from(MAX_TARGETED_LISTING_URLS).unwrap();
+        let at_limit: Vec<_> = (1..=limit_i64).map(make_page).collect();
+        let rec_ok = Arc::new(Recording::default());
+        let purger_ok: Arc<dyn Purger> = rec_ok.clone();
+        purge_entry_edge(
+            &purger_ok,
+            &cards,
+            &published(7),
+            &row(7),
+            Some("https://site/"),
+            &pattern,
+            &[],
+            true,
+            &at_limit,
+            false,
+        )
+        .await;
+        assert!(
+            !rec_ok.all.load(std::sync::atomic::Ordering::SeqCst),
+            "at-limit listing purge must not trigger purge_all"
+        );
+        assert!(rec_ok
+            .urls
+            .lock()
+            .unwrap()
+            .contains(&"https://site/listing-1".to_owned()));
+
+        // One past the limit: purge_all runs instead of sending the listing URL list.
+        let mut over_limit = at_limit;
+        over_limit.push(make_page(limit_i64 + 1));
+        let rec_over = Arc::new(Recording::default());
+        let purger_over: Arc<dyn Purger> = rec_over.clone();
+        purge_entry_edge(
+            &purger_over,
+            &cards,
+            &published(7),
+            &row(7),
+            Some("https://site/"),
+            &pattern,
+            &[],
+            true,
+            &over_limit,
+            false,
+        )
+        .await;
+        assert!(
+            rec_over.all.load(std::sync::atomic::Ordering::SeqCst),
+            "overflow past MAX_TARGETED_LISTING_URLS must trigger purge_all"
+        );
+        let sent = rec_over.urls.lock().unwrap().clone();
+        assert!(
+            !sent.iter().any(|u| u.starts_with("https://site/listing-")),
+            "listing URL list must not be sent when cutting over to purge_all: {sent:?}"
+        );
+        assert!(
+            sent.contains(&"https://site/post/hello".to_owned()),
+            "base entry URL remains targeted alongside purge_all: {sent:?}"
+        );
     }
 
     #[tokio::test]
