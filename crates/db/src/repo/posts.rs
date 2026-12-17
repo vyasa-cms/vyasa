@@ -1245,15 +1245,7 @@ pub struct TreeChange {
 }
 
 impl PostsRepo {
-    /// Every non-trashed entry of `post_type`, in reading order.
-    ///
-    /// # Errors
-    /// [`AppError::Db`] on failure.
-    /// [`Self::tree_rows`] executed on an existing transaction.
-    ///
-    /// # Errors
-    /// Every live (not trashed) entry of `post_type`, with the fields the
-    /// tree rules need, read on an existing transaction.
+    /// [`Self::tree_rows`] on an existing transaction.
     ///
     /// # Errors
     /// [`AppError::Db`] on failure.

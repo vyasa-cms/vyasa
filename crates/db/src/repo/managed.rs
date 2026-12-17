@@ -43,6 +43,10 @@ const COLUMNS: &str =
 /// Transaction-scoped PostgreSQL advisory lock serialising `put-entry` and
 /// `delete-entry` calls for one `(plugin_id, ext_key)` across tasks and nodes.
 ///
+/// Exposed via [`ManagedRepo::lock_key`] for integration tests and admin
+/// tooling; runtime plugin operations use [`ManagedRepo::lock_key_in`] on
+/// their own transaction.
+///
 /// The advisory lock is released when [`Self::release`] commits the lock
 /// transaction or when the guard is dropped.
 pub struct ManagedKeyLock {
@@ -93,8 +97,9 @@ impl ManagedRepo {
     }
 
     /// Acquires a transaction-scoped advisory lock for `(plugin_id, key)` on a
-    /// dedicated transaction. Prefer [`Self::lock_key_in`] when performing work
-    /// on the same pool so a 1-connection pool never deadlocks.
+    /// dedicated transaction. Exists for integration tests and admin tooling;
+    /// runtime callers performing work on the same pool must use
+    /// [`Self::lock_key_in`] so a 1-connection pool never deadlocks.
     ///
     /// # Errors
     /// [`AppError::Db`] on failure.
@@ -309,29 +314,6 @@ impl ManagedRepo {
         )
         .bind(post_id)
         .execute(&mut **tx)
-        .await
-        .map_err(|e| AppError::db(format!("managed write failed: {e}")))?;
-        Ok(())
-    }
-
-    /// Records that the owning plugin itself trashed this entry, leaving
-    /// `source_hash` intact so an author who later restores and re-trashes it
-    /// in Admin gets the hash-guarded trash behaviour back. Only marks the row
-    /// while the post is still in `trash`.
-    ///
-    /// # Errors
-    /// [`AppError::Db`] on failure.
-    pub async fn mark_plugin_deleted(&self, post_id: i64) -> Result<(), AppError> {
-        sqlx::query(
-            "UPDATE managed_entries m
-             SET plugin_deleted = TRUE, updated_at = now()
-             FROM posts p
-             WHERE m.post_id = $1
-               AND p.id = m.post_id
-               AND p.status = 'trash'",
-        )
-        .bind(post_id)
-        .execute(&self.pool)
         .await
         .map_err(|e| AppError::db(format!("managed write failed: {e}")))?;
         Ok(())

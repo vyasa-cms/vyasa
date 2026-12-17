@@ -725,7 +725,9 @@ async fn concurrent_put_and_delete_on_same_key_stay_consistent() {
     for _ in 0..40 {
         let waiting: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM pg_stat_activity
-             WHERE wait_event_type = 'Lock'
+             WHERE datname = current_database()
+               AND pid <> pg_backend_pid()
+               AND wait_event_type = 'Lock'
                AND wait_event = 'advisory'
                AND query LIKE '%managed_entry:%'",
         )
