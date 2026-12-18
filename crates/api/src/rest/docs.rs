@@ -149,6 +149,7 @@ use crate::rest::UserResponse;
         crate::rest::patterns::remove,
         crate::rest::export::get,
         crate::rest::export::post,
+        crate::rest::site_audit::get,
         crate::rest::site_health::get,
         crate::rest::updates::get,
         crate::rest::updates::apply,

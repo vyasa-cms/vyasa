@@ -194,6 +194,7 @@ plugin's own route, public, decided by the plugin.
 | POST | /setup/site | public |
 | GET | /setup/status | public |
 | GET | /setup/verify-url | public |
+| GET | /site-audit | manage_options |
 | GET | /site-health | manage_options |
 | POST | /site-health/cleanup | manage_options |
 | GET | /social-cards | manage_options |

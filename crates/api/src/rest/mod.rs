@@ -32,6 +32,7 @@ pub mod roles;
 pub mod search;
 pub mod seo;
 pub mod setup;
+pub mod site_audit;
 pub mod site_health;
 pub mod storage_settings;
 pub mod terms;
@@ -326,6 +327,9 @@ fn ops_routes() -> Guarded {
     use Access::Cap;
     use Capability::{EditOthers, EditPosts, ManageOptions, ManageUsers};
     Guarded::new()
+        .at("/site-audit", |r| {
+            r.get(Cap(ManageOptions), site_audit::get)
+        })
         .at("/site-health", |r| {
             r.get(Cap(ManageOptions), site_health::get)
         })
