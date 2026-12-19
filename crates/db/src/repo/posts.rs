@@ -3,7 +3,7 @@
 use sqlx::PgPool;
 use vyasa_common::AppError;
 
-use crate::content_models::{PostRow, PostStatus, PostType};
+use crate::content_models::{ListingCandidateRow, PostRow, PostStatus, PostType};
 
 const POST_COLUMNS: &str = "id, type AS post_type, status, slug, title, content, layout, excerpt,
                             author_id, parent_id, meta, published_at, scheduled_for,
@@ -282,6 +282,49 @@ impl PostsRepo {
     /// Returns [`AppError::Db`] on database failure.
     pub async fn list(&self, filter: &PostFilter) -> Result<Vec<PostRow>, AppError> {
         self.list_visible(filter, true, None).await
+    }
+
+    /// Lists lightweight projections of public, unprotected entries that can
+    /// render listing blocks (`latest-posts`, `collection`):
+    /// - any non-block entry with a non-empty stored `layout`,
+    /// - any entry whose type is in `inherited_types` (e.g. `"page"` when the
+    ///   theme `page` template resolves a listing block, or custom types whose
+    ///   effective theme/plugin type layout holds a listing block),
+    /// - when `include_single_entries` is true (theme `single` template
+    ///   resolves a listing block in any region), every non-block, non-page
+    ///   entry.
+    ///
+    /// Omits `content`, `excerpt`, `meta` and other heavy columns.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::Db`] on database failure.
+    pub async fn published_listing_candidates(
+        &self,
+        inherited_types: &[String],
+        include_single_entries: bool,
+    ) -> Result<Vec<ListingCandidateRow>, AppError> {
+        sqlx::query_as(
+            "SELECT p.id, p.type AS post_type, p.slug, p.parent_id, p.path,
+                    p.layout, p.published_at, p.created_at
+             FROM posts p
+             WHERE p.status = 'published'
+               AND p.password_hash IS NULL
+               AND p.type <> 'block'
+               AND (
+                   (p.layout IS NOT NULL
+                    AND jsonb_typeof(p.layout) = 'array'
+                    AND jsonb_array_length(p.layout) > 0)
+                   OR p.type = ANY($1)
+                   OR ($2 AND p.type <> 'page')
+               )
+             ORDER BY p.id ASC",
+        )
+        .bind(inherited_types)
+        .bind(include_single_entries)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|err| AppError::db(format!("listing composed candidates failed: {err}")))
     }
 
     /// Lists matching posts, restricted to unprotected published rows and
@@ -587,20 +630,56 @@ impl PostsRepo {
     /// Returns [`AppError::NotFound`] when missing, [`AppError::Conflict`]
     /// for a taken slug or a status that moved, [`AppError::Db`] otherwise.
     pub async fn update(&self, post: &PostUpdate) -> Result<PostRow, AppError> {
+        self.update_with_prior(post, None).await.map(|u| u.row)
+    }
+
+    /// Updates a post (and optionally its hierarchical subtree paths) in one
+    /// transaction, locking the target row (`FOR UPDATE`) first so the returned
+    /// [`PostPrior`] reflects the exact committed status, slug and path
+    /// replaced by this write.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::NotFound`] when missing, [`AppError::Conflict`]
+    /// for a taken slug or a status that moved, [`AppError::Db`] otherwise.
+    pub async fn update_with_prior(
+        &self,
+        post: &PostUpdate,
+        tree: Option<(PostType, &[TreeChange])>,
+    ) -> Result<UpdatedPost, AppError> {
         let mut tx = self
             .pool
             .begin()
             .await
             .map_err(|err| AppError::db(format!("tx begin failed: {err}")))?;
-        let row: Option<PostRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        let prior: Option<(PostStatus, String, Option<String>)> =
+            sqlx::query_as("SELECT status, slug, path FROM posts WHERE id = $1 FOR UPDATE")
+                .bind(post.id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(|err| AppError::db(format!("post lock failed: {err}")))?;
+        let Some((prior_status, prior_slug, prior_path)) = prior else {
+            return Err(AppError::not_found("post", post.id));
+        };
+        if let Some(expected) = post.expect_status {
+            if prior_status != expected {
+                return Err(AppError::conflict(
+                    "the post changed while saving; reload and try again",
+                ));
+            }
+        }
+        if let Some((post_type, changes)) = tree {
+            apply_tree_in(&mut tx, post_type, changes).await?;
+        }
+        let row: PostRow = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "UPDATE posts SET
                 status = COALESCE($2, status),
                 slug = COALESCE($3, slug),
                 title = COALESCE($4, title),
                 content = COALESCE($5, content),
                 excerpt = COALESCE($6, excerpt),
-                parent_id = CASE WHEN $17 THEN $7 ELSE parent_id END,
-                position = COALESCE($18, position),
+                parent_id = CASE WHEN $16 THEN $7 ELSE parent_id END,
+                position = COALESCE($17, position),
                 meta = {META_WITH_FIELDS},
                 scheduled_for = CASE WHEN $13 THEN NULL ELSE COALESCE($9, scheduled_for) END,
                 password_hash = CASE WHEN $14 THEN $10 ELSE password_hash END,
@@ -609,7 +688,7 @@ impl PostsRepo {
                     WHEN $2 = 'published' AND published_at IS NULL THEN now()
                     ELSE published_at END,
                 updated_at = CASE WHEN $11 THEN now() ELSE updated_at END
-             WHERE id = $1 AND ($15::text IS NULL OR status = $15)
+             WHERE id = $1
              RETURNING {POST_COLUMNS}"
         )))
         .bind(post.id)
@@ -626,11 +705,10 @@ impl PostsRepo {
         .bind(&post.layout)
         .bind(post.clear_schedule)
         .bind(post.password_hash.is_some())
-        .bind(post.expect_status.map(PostStatus::as_str))
         .bind(&post.fields)
         .bind(post.parent_id.is_some())
         .bind(post.position)
-        .fetch_optional(&mut *tx)
+        .fetch_one(&mut *tx)
         .await
         .map_err(|err| {
             write_err(
@@ -639,25 +717,20 @@ impl PostsRepo {
                 post.slug.as_deref().unwrap_or("(current)"),
             )
         })?;
-        let Some(row) = row else {
-            let exists: Option<i64> = sqlx::query_scalar("SELECT id FROM posts WHERE id = $1")
-                .bind(post.id)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(|err| AppError::db(format!("post lookup failed: {err}")))?;
-            return Err(if exists.is_some() {
-                AppError::conflict("the post changed while saving; reload and try again")
-            } else {
-                AppError::not_found("post", post.id)
-            });
-        };
         if let Some(ids) = &post.term_ids {
             crate::repo::terms::replace_post_terms(&mut tx, post.id, ids).await?;
         }
         tx.commit()
             .await
             .map_err(|err| AppError::db(format!("tx commit failed: {err}")))?;
-        Ok(row)
+        Ok(UpdatedPost {
+            row,
+            prior: PostPrior {
+                status: prior_status,
+                slug: prior_slug,
+                path: prior_path,
+            },
+        })
     }
 
     /// Deletes a post permanently.
@@ -799,21 +872,21 @@ fn write_err(err: &sqlx::Error, what: &str, slug: &str) -> AppError {
     AppError::db(format!("{what}: {err}"))
 }
 
-/// The new `meta` of [`PostsRepo::update`], with `$8` the given meta and
-/// `$16` the given field values.
+/// The new `meta` of [`PostsRepo::update_with_prior`], with `$8` the given
+/// meta and `$15` the given field values.
 ///
-/// `meta.fields` belongs to the field values alone: with `$16` set they
+/// `meta.fields` belongs to the field values alone: with `$15` set they
 /// replace the stored ones (an empty object removes the key); without it
 /// the stored values are carried over whatever `$8` says, so a meta write
 /// (SEO fields and the like) neither drops them nor smuggles in values
 /// that never went through validation. One statement, so a concurrent
 /// fields write is not undone by a meta write that read the row earlier.
 const META_WITH_FIELDS: &str = "CASE
-        WHEN $16::jsonb IS NOT NULL THEN
+        WHEN $15::jsonb IS NOT NULL THEN
             (CASE WHEN jsonb_typeof(COALESCE($8::jsonb, meta)) = 'object'
                   THEN COALESCE($8::jsonb, meta) ELSE '{}'::jsonb END - 'fields')
-            || CASE WHEN $16::jsonb = '{}'::jsonb THEN '{}'::jsonb
-                    ELSE jsonb_build_object('fields', $16::jsonb) END
+            || CASE WHEN $15::jsonb = '{}'::jsonb THEN '{}'::jsonb
+                    ELSE jsonb_build_object('fields', $15::jsonb) END
         WHEN $8::jsonb IS NOT NULL AND jsonb_typeof($8::jsonb) = 'object' THEN
             ($8::jsonb - 'fields')
             || CASE WHEN jsonb_typeof(meta) = 'object' AND jsonb_typeof(meta->'fields') = 'object'
@@ -1238,24 +1311,7 @@ impl PostsRepo {
         changes: &[TreeChange],
     ) -> Result<(), AppError> {
         let mut tx = self.begin().await?;
-        let ids: Vec<i64> = changes.iter().map(|c| c.id).collect();
-        sqlx::query("UPDATE posts SET path = '~' || id WHERE type = $1 AND id = ANY($2)")
-            .bind(post_type.as_str())
-            .bind(&ids)
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| AppError::db(format!("tree write failed: {e}")))?;
-        for c in changes {
-            sqlx::query("UPDATE posts SET parent_id = $2, position = $3, path = $4 WHERE id = $1 AND type = $5")
-                .bind(c.id)
-                .bind(c.parent_id)
-                .bind(c.position)
-                .bind(&c.path)
-                .bind(post_type.as_str())
-                .execute(&mut *tx)
-                .await
-                .map_err(|e| write_err(&e, "tree write failed", &c.path))?;
-        }
+        apply_tree_in(&mut tx, post_type, changes).await?;
         commit(tx).await
     }
 
@@ -1402,4 +1458,208 @@ impl PostsRepo {
             .map(|r| r.rows_affected())
             .map_err(|e| AppError::db(format!("clear failed: {e}")))
     }
+
+    /// Whether `post_id` has at least one `published` descendant anywhere
+    /// below it in the `parent_id` tree.
+    ///
+    /// # Errors
+    /// [`AppError::Db`] on failure.
+    pub async fn has_published_descendants(&self, post_id: i64) -> Result<bool, AppError> {
+        sqlx::query_scalar(
+            "WITH RECURSIVE descendants(id, status) AS (
+                 SELECT id, status FROM posts WHERE parent_id = $1
+                 UNION
+                 SELECT p.id, p.status
+                 FROM posts p
+                 INNER JOIN descendants d ON p.parent_id = d.id
+             )
+             SELECT EXISTS (SELECT 1 FROM descendants WHERE status = 'published')",
+        )
+        .bind(post_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| AppError::db(format!("published descendants check failed: {e}")))
+    }
+
+    /// Updates a post owned by `patch.plugin_id` in a single transaction,
+    /// locking the `posts` row (`FOR UPDATE OF p`) so the returned prior
+    /// state reflects the committed row immediately before this write.
+    ///
+    /// Returns `Ok(Some(prior))` when the update committed, or
+    /// `Ok(None)` when the post does not exist or is not owned by
+    /// `patch.plugin_id`.
+    ///
+    /// # Errors
+    /// [`AppError::Db`] on failure.
+    pub async fn update_plugin_owned(
+        &self,
+        patch: &PluginPostPatch<'_>,
+    ) -> Result<Option<PluginPostPrior>, AppError> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| AppError::db(format!("plugin post update begin failed: {e}")))?;
+        let prior: Option<LockedPluginPost> = sqlx::query_as(
+            "SELECT p.status, p.slug, p.path, p.title, p.excerpt, p.content
+             FROM posts p
+             INNER JOIN plugin_posts pp ON pp.post_id = p.id
+             WHERE p.id = $1 AND pp.plugin_id = $2
+             FOR UPDATE OF p",
+        )
+        .bind(patch.post_id)
+        .bind(patch.plugin_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| AppError::db(format!("plugin post ownership lock failed: {e}")))?;
+        let Some(LockedPluginPost {
+            status,
+            slug,
+            path: prior_path,
+            title: prior_title,
+            excerpt: prior_excerpt,
+            content: prior_content,
+        }) = prior
+        else {
+            return Ok(None);
+        };
+        let status_changed = patch.status.is_some_and(|s| s != status);
+        let title_changed = patch.title.is_some_and(|t| t != prior_title);
+        let excerpt_changed = patch
+            .excerpt
+            .is_some_and(|e| prior_excerpt.as_deref() != Some(e));
+        let content_changed = patch.content.is_some_and(|c| *c != prior_content);
+        let effective_excerpt = patch.excerpt.or(prior_excerpt.as_deref());
+        let excerpt_empty = effective_excerpt.is_none_or(|e| e.trim().is_empty());
+        // Listing cards render title, URL, publication date, featured image and
+        // excerpt (falling back to body text only when no explicit excerpt is
+        // set). `PluginPostPatch` only writes status, title, excerpt and
+        // content.
+        let listing_changed = status_changed
+            || title_changed
+            || excerpt_changed
+            || (excerpt_empty && content_changed);
+        let any_changed = status_changed || title_changed || excerpt_changed || content_changed;
+        sqlx::query(
+            "UPDATE posts SET
+                title = COALESCE($2, title),
+                content = COALESCE($3, content),
+                excerpt = COALESCE($4, excerpt),
+                status = COALESCE($5, status),
+                published_at = CASE WHEN $5 = 'published' AND published_at IS NULL
+                                    THEN now() ELSE published_at END,
+                updated_at = CASE WHEN $6 THEN now() ELSE updated_at END
+             WHERE id = $1",
+        )
+        .bind(patch.post_id)
+        .bind(patch.title)
+        .bind(patch.content)
+        .bind(patch.excerpt)
+        .bind(patch.status)
+        .bind(any_changed)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| AppError::db(format!("plugin post update failed: {e}")))?;
+        tx.commit()
+            .await
+            .map_err(|e| AppError::db(format!("plugin post update commit failed: {e}")))?;
+        Ok(Some(PluginPostPrior {
+            status,
+            slug,
+            path: prior_path,
+            listing_changed,
+        }))
+    }
+}
+
+/// Committed state of a post immediately before an update.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PostPrior {
+    /// Prior `posts.status`.
+    pub status: PostStatus,
+    /// Prior `posts.slug`.
+    pub slug: String,
+    /// Prior hierarchical `posts.path`, when set.
+    pub path: Option<String>,
+}
+
+/// Result of [`PostsRepo::update_with_prior`]: the written row and the
+/// committed state locked immediately before the update.
+#[derive(Debug, Clone)]
+pub struct UpdatedPost {
+    /// Updated row returned by the `UPDATE`.
+    pub row: PostRow,
+    /// Prior status, slug and path read under `FOR UPDATE` in the same
+    /// transaction before the write.
+    pub prior: PostPrior,
+}
+
+async fn apply_tree_in(
+    tx: &mut sqlx::Transaction<'static, sqlx::Postgres>,
+    post_type: PostType,
+    changes: &[TreeChange],
+) -> Result<(), AppError> {
+    let ids: Vec<i64> = changes.iter().map(|c| c.id).collect();
+    sqlx::query("UPDATE posts SET path = '~' || id WHERE type = $1 AND id = ANY($2)")
+        .bind(post_type.as_str())
+        .bind(&ids)
+        .execute(&mut **tx)
+        .await
+        .map_err(|e| AppError::db(format!("tree write failed: {e}")))?;
+    for c in changes {
+        sqlx::query(
+            "UPDATE posts SET parent_id = $2, position = $3, path = $4 WHERE id = $1 AND type = $5",
+        )
+        .bind(c.id)
+        .bind(c.parent_id)
+        .bind(c.position)
+        .bind(&c.path)
+        .bind(post_type.as_str())
+        .execute(&mut **tx)
+        .await
+        .map_err(|e| write_err(&e, "tree write failed", &c.path))?;
+    }
+    Ok(())
+}
+
+#[derive(sqlx::FromRow)]
+struct LockedPluginPost {
+    status: String,
+    slug: String,
+    path: Option<String>,
+    title: String,
+    excerpt: Option<String>,
+    content: serde_json::Value,
+}
+
+/// Committed state of a plugin-owned post immediately before an update.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginPostPrior {
+    /// Prior `posts.status`.
+    pub status: String,
+    /// Prior `posts.slug`.
+    pub slug: String,
+    /// Prior hierarchical `posts.path`, when set.
+    pub path: Option<String>,
+    /// Whether this patch changed any field visible in listing blocks or
+    /// archive cards (status, title, excerpt, or body when no explicit excerpt
+    /// is set).
+    pub listing_changed: bool,
+}
+
+/// Fields a plugin may update on a post it created.
+#[derive(Debug, Clone)]
+pub struct PluginPostPatch<'a> {
+    /// Post id.
+    pub post_id: i64,
+    /// Owning plugin id (checked against `plugin_posts.plugin_id`).
+    pub plugin_id: i64,
+    /// Replacement title, when set.
+    pub title: Option<&'a str>,
+    /// Replacement block document JSON, when set.
+    pub content: Option<&'a serde_json::Value>,
+    /// Replacement excerpt, when set.
+    pub excerpt: Option<&'a str>,
+    /// Replacement status string (`draft` or `published`), when set.
+    pub status: Option<&'a str>,
 }

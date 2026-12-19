@@ -395,6 +395,56 @@ async fn a_paginated_post_list_on_a_page_reaches_older_posts() {
 }
 
 #[tokio::test]
+async fn a_paginated_listing_withholds_edge_cache_on_subpages() {
+    let db = TestDb::new().await;
+    seed(db.pool()).await;
+    vyasa_db::repo::OptionsRepo::new(db.pool().clone())
+        .set("edge_cache_seconds", &json!(300))
+        .await
+        .expect("set edge_cache_seconds");
+    let server = TestServer::start(common::BIN, &db);
+    let base = server.base();
+    let cookie = login(base);
+    for title in ["First entry", "Second entry", "Third entry"] {
+        let r = http(
+            ureq::post(format!("{base}/api/v1/posts").as_str())
+                .set("Cookie", &cookie)
+                .send_json(json!({
+                    "status": "published",
+                    "title": title,
+                    "content": {"schema_version": 1, "blocks": []},
+                })),
+        );
+        assert_eq!(r.status(), 201, "create {title}");
+    }
+    create_page(
+        base,
+        &cookie,
+        &json!([{ "id": "list", "kind": "latest-posts", "settings": { "count": 2, "paginate": true } }]),
+    );
+
+    let first = http(ureq::get(format!("{base}/launch").as_str()).call());
+    assert_eq!(first.status(), 200);
+    let first_cc = first.header("cache-control").unwrap_or_default().to_owned();
+    assert!(
+        first_cc.contains("s-maxage=300"),
+        "page 1 keeps edge TTL: {first_cc}"
+    );
+
+    let second = http(ureq::get(format!("{base}/launch?page=2").as_str()).call());
+    assert_eq!(second.status(), 200);
+    let second_cc = second
+        .header("cache-control")
+        .unwrap_or_default()
+        .to_owned();
+    assert_eq!(second_cc, "public, max-age=0, must-revalidate");
+    assert!(
+        !second_cc.contains("s-maxage"),
+        "sub-pages must not carry s-maxage: {second_cc}"
+    );
+}
+
+#[tokio::test]
 async fn the_shared_stylesheet_is_linked_and_cached_by_its_hash() {
     let db = TestDb::new().await;
     seed(db.pool()).await;

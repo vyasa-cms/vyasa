@@ -249,7 +249,7 @@ impl PostService {
         if row.status == PostStatus::Published {
             events::emit_published(row.id, row.author_id);
         } else {
-            events::emit_updated(row.id);
+            events::emit_updated(row.id, false, None);
         }
         Ok(row)
     }
@@ -391,6 +391,32 @@ impl PostService {
     /// Returns [`AppError::Db`] on database failure.
     pub async fn list(&self, filter: &PostFilter) -> Result<Vec<PostRow>, AppError> {
         self.posts.list(filter).await
+    }
+
+    /// Lists lightweight projections of public, unprotected entries that can
+    /// render listing blocks (`latest-posts`, `collection`), omitting heavy
+    /// columns (`content`, `excerpt`, `meta`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::Db`] on database failure.
+    pub async fn published_listing_candidates(
+        &self,
+        inherited_types: &[String],
+        include_single_entries: bool,
+    ) -> Result<Vec<vyasa_db::content_models::ListingCandidateRow>, AppError> {
+        self.posts
+            .published_listing_candidates(inherited_types, include_single_entries)
+            .await
+    }
+
+    /// Whether `post_id` has at least one `published` descendant in its tree.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::Db`] on database failure.
+    pub async fn has_published_descendants(&self, post_id: i64) -> Result<bool, AppError> {
+        self.posts.has_published_descendants(post_id).await
     }
 
     /// Counts posts matching a filter.
@@ -563,45 +589,83 @@ impl PostService {
             None => None,
         };
 
-        // One transaction for the fields, password and terms; written only
-        // while the status is still the one the transition was checked
-        // against (the publisher may have moved it since).
-        if let Some(changes) = &tree_changes {
-            self.posts.apply_tree(current.post_type, changes).await?;
-        }
-        let updated = self
+        let excerpt_changed = input
+            .excerpt
+            .as_ref()
+            .is_some_and(|e| current.excerpt.as_deref() != Some(e.as_str()));
+        let effective_excerpt_empty = input
+            .excerpt
+            .as_deref()
+            .or(current.excerpt.as_deref())
+            .is_none_or(|e| e.trim().is_empty());
+        let title_changed = input.title.as_ref().is_some_and(|t| *t != current.title);
+        let password_changed = password_hash.is_some();
+        let meta_changed = input.meta.is_some();
+        let terms_changed = term_ids.is_some();
+        let address_changed = slug.is_some() || tree_changes.is_some();
+
+        // One transaction for the lock, tree rewrite, fields, password and
+        // terms; written only while the status is still the one the transition
+        // was checked against, and capturing the committed prior status/path
+        // under `FOR UPDATE` so a concurrent rename cannot leave a stale path
+        // on the emitted event.
+        let outcome = self
             .posts
-            .update(&PostUpdate {
-                id,
-                status: input.status,
-                slug,
-                title: input.title,
-                content: input.content.map(|c| c.to_json()),
-                excerpt: input.excerpt,
-                parent_id: if hier { None } else { input.parent_id },
-                position: None,
-                meta: input.meta,
-                fields: new_fields.map(serde_json::Value::Object),
-                scheduled_for: input.scheduled_for,
-                clear_schedule: input.clear_schedule,
-                password_hash,
-                term_ids,
-                expect_status: Some(current.status),
-                touch_updated_at: touched,
-                layout: input.layout,
-            })
+            .update_with_prior(
+                &PostUpdate {
+                    id,
+                    status: input.status,
+                    slug,
+                    title: input.title,
+                    content: input.content.map(|c| c.to_json()),
+                    excerpt: input.excerpt,
+                    parent_id: if hier { None } else { input.parent_id },
+                    position: None,
+                    meta: input.meta,
+                    fields: new_fields.map(serde_json::Value::Object),
+                    scheduled_for: input.scheduled_for,
+                    clear_schedule: input.clear_schedule,
+                    password_hash,
+                    term_ids,
+                    expect_status: Some(current.status),
+                    touch_updated_at: touched,
+                    layout: input.layout,
+                },
+                tree_changes
+                    .as_deref()
+                    .map(|changes| (current.post_type, changes)),
+            )
             .await?;
+        let updated = outcome.row;
+        let prior = outcome.prior;
 
         // Exactly one event per save.
+        let was_public = prior.status == PostStatus::Published;
+        let prior_public_path = was_public.then(|| prior.path.unwrap_or(prior.slug));
+        let status_changed = input.status.is_some_and(|s| s != prior.status);
+        let listing_changed = status_changed
+            || password_changed
+            || address_changed
+            || title_changed
+            || excerpt_changed
+            || (effective_excerpt_empty && content_changed)
+            || meta_changed
+            || fields_changed
+            || terms_changed;
         match input.status {
-            Some(PostStatus::Published) if current.status != PostStatus::Published => {
+            Some(PostStatus::Published) if !was_public => {
                 events::emit_published(updated.id, updated.author_id);
             }
-            Some(PostStatus::Trash) if current.status != PostStatus::Trash => {
-                events::emit_trashed(updated.id);
+            Some(PostStatus::Trash) if prior.status != PostStatus::Trash => {
+                events::emit_trashed(updated.id, was_public, prior_public_path);
             }
             Some(_) if leaving_trash => events::emit_restored(updated.id),
-            _ => events::emit_updated(updated.id),
+            _ => events::emit_updated_with_listing(
+                updated.id,
+                was_public,
+                prior_public_path,
+                listing_changed,
+            ),
         }
 
         Ok(updated)
@@ -837,8 +901,12 @@ impl PostService {
             self.posts.apply_tree(post_type, &changes).await?;
         }
         let touched: Vec<i64> = touched.into_iter().collect();
+        let old_paths: std::collections::HashMap<i64, String> = changed_paths
+            .iter()
+            .map(|(id, old, _)| (*id, old.clone()))
+            .collect();
         for id in &touched {
-            events::emit_updated(*id);
+            events::emit_updated(*id, false, old_paths.get(id).cloned());
         }
         Ok(MoveOutcome {
             changed_paths,
