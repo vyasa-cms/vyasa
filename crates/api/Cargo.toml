@@ -83,6 +83,6 @@ ureq = { version = "2", default-features = false, features = ["json", "tls"] }
 zip = { version = "9", default-features = false, features = ["deflate"] }
 tempfile = "3.27.0"
 tar = { version = "0.4", default-features = false }
-zstd = { version = "0.13", default-features = false }
+zstd = { version = "0.14", default-features = false }
 tower = { version = "0.5", features = ["util"] }
 
