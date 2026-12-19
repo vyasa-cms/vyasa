@@ -10,6 +10,6 @@
     "@cloudflare/containers": "^0.3.7"
   },
   "devDependencies": {
-    "wrangler": "^4.40.0"
+    "wrangler": "^4.174.0"
   }
 }
