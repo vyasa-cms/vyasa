@@ -2,7 +2,7 @@
 
 use vyasa_common::{slugify, AppError};
 use vyasa_db::content_models::{PostRow, PostStatus, PostType};
-use vyasa_db::repo::{NewPost, PostFilter, PostUpdate, PostsRepo};
+use vyasa_db::repo::{NewPost, PostFilter, PostUpdate, PostsRepo, TreeSnapshot};
 
 use crate::block::BlockDocument;
 use crate::content::ContentFieldsService;
@@ -527,28 +527,8 @@ impl PostService {
                 .check_required(current.post_type, &effective)
                 .await?;
         }
-        let fields_changed = new_fields.as_ref().is_some_and(|values| {
-            stored_fields.and_then(serde_json::Value::as_object) != Some(values)
-                && !(values.is_empty() && stored_fields.is_none())
-        });
-
-        // updated_at only when content, title, excerpt, slug, layout or
-        // field values changed.
-        let content_changed = input.content.as_ref().is_some_and(|c| {
-            serde_json::to_string(&c.to_json()).map_or(true, |s| {
-                s != serde_json::to_string(&current.content).unwrap_or_default()
-            })
-        });
-        let touched = content_changed
-            || fields_changed
-            || input.title.as_ref().is_some_and(|t| *t != current.title)
-            || input.excerpt.is_some()
-            || slug.is_some()
-            || input
-                .layout
-                .as_ref()
-                .is_some_and(|l| current.layout.as_ref() != Some(l));
-
+        // updated_at and listing_changed are computed inside `update_with_prior`
+        // under `FOR UPDATE` so concurrent edits cannot invert or miss a change.
         // A hierarchical entry that changes slug, parent or position (or
         // comes back from the trash) gets its subtree's paths rewritten.
         // A write that repeats them (a docs sync re-puts every entry with
@@ -589,26 +569,15 @@ impl PostService {
             None => None,
         };
 
-        let excerpt_changed = input
-            .excerpt
-            .as_ref()
-            .is_some_and(|e| current.excerpt.as_deref() != Some(e.as_str()));
-        let effective_excerpt_empty = input
-            .excerpt
-            .as_deref()
-            .or(current.excerpt.as_deref())
-            .is_none_or(|e| e.trim().is_empty());
-        let title_changed = input.title.as_ref().is_some_and(|t| *t != current.title);
         let password_changed = password_hash.is_some();
-        let meta_changed = input.meta.is_some();
+        let meta_supplied = input.meta.is_some();
         let terms_changed = term_ids.is_some();
-        let address_changed = slug.is_some() || tree_changes.is_some();
 
         // One transaction for the lock, tree rewrite, fields, password and
         // terms; written only while the status is still the one the transition
         // was checked against, and capturing the committed prior status/path
-        // under `FOR UPDATE` so a concurrent rename cannot leave a stale path
-        // on the emitted event.
+        // and content fields under `FOR UPDATE` so a concurrent write cannot
+        // leave a stale path or stale `listing_changed` on the emitted event.
         let outcome = self
             .posts
             .update_with_prior(
@@ -628,7 +597,7 @@ impl PostService {
                     password_hash,
                     term_ids,
                     expect_status: Some(current.status),
-                    touch_updated_at: touched,
+                    touch_updated_at: false,
                     layout: input.layout,
                 },
                 tree_changes
@@ -639,19 +608,33 @@ impl PostService {
         let updated = outcome.row;
         let prior = outcome.prior;
 
-        // Exactly one event per save.
+        // Exactly one event for the target entry, plus updates for any
+        // published descendants whose public path changed in the tree write.
         let was_public = prior.status == PostStatus::Published;
-        let prior_public_path = was_public.then(|| prior.path.unwrap_or(prior.slug));
-        let status_changed = input.status.is_some_and(|s| s != prior.status);
+        let prior_public_path =
+            was_public.then(|| prior.path.clone().unwrap_or_else(|| prior.slug.clone()));
+        let status_changed = updated.status != prior.status;
+        let title_changed = updated.title != prior.title;
+        let excerpt_changed = updated.excerpt != prior.excerpt;
+        let content_changed = updated.content != prior.content;
+        let address_changed = updated.slug != prior.slug || updated.path != prior.path;
+        let layout_changed = updated.layout != prior.layout;
+        let fields_changed = updated.meta.get("fields") != prior.meta.get("fields");
+        let meta_changed = meta_supplied && updated.meta != prior.meta;
+        // Including `outcome.updated_at_touched` ensures body-only edits (even
+        // with an explicit excerpt) invalidate `collection` blocks sorted by
+        // `"updated"` while true no-op saves still keep `listing_changed = false`.
         let listing_changed = status_changed
             || password_changed
             || address_changed
             || title_changed
             || excerpt_changed
-            || (effective_excerpt_empty && content_changed)
-            || meta_changed
+            || content_changed
+            || layout_changed
             || fields_changed
-            || terms_changed;
+            || meta_changed
+            || terms_changed
+            || outcome.updated_at_touched;
         match input.status {
             Some(PostStatus::Published) if !was_public => {
                 events::emit_published(updated.id, updated.author_id);
@@ -666,6 +649,19 @@ impl PostService {
                 prior_public_path,
                 listing_changed,
             ),
+        }
+        for tp in outcome.tree_priors {
+            if tp.id != updated.id
+                && tp.status == PostStatus::Published
+                && tp.prior_path.as_deref() != Some(tp.new_path.as_str())
+            {
+                events::emit_updated_with_listing(
+                    tp.id,
+                    true,
+                    Some(tp.prior_path.unwrap_or(tp.slug)),
+                    true,
+                );
+            }
         }
 
         Ok(updated)
@@ -875,43 +871,74 @@ impl PostService {
                 post_type.as_str()
             )));
         }
-        let before = self.hierarchy_nodes(post_type).await?;
-        let after = hierarchy::apply_moves(&before, moves).map_err(AppError::validation)?;
-        let changed_paths = hierarchy::changed_paths(&before, &after);
-        let mut touched: std::collections::BTreeSet<i64> =
-            changed_paths.iter().map(|(id, _, _)| *id).collect();
-        for node in &after {
-            let was = before.iter().find(|b| b.id == node.id);
-            if was.is_some_and(|b| b.parent_id != node.parent_id || b.position != node.position) {
-                touched.insert(node.id);
+        for _ in 0..5 {
+            let before = self.hierarchy_nodes(post_type).await?;
+            let after = hierarchy::apply_moves(&before, moves).map_err(AppError::validation)?;
+            let changed_paths = hierarchy::changed_paths(&before, &after);
+            let mut touched: std::collections::BTreeSet<i64> =
+                changed_paths.iter().map(|(id, _, _)| *id).collect();
+            for node in &after {
+                let was = before.iter().find(|b| b.id == node.id);
+                if was.is_some_and(|b| b.parent_id != node.parent_id || b.position != node.position)
+                {
+                    touched.insert(node.id);
+                }
             }
-        }
-        let mut changes = Vec::with_capacity(touched.len());
-        for node in after.iter().filter(|n| touched.contains(&n.id)) {
-            let path = hierarchy::path_of(&after, node.id)
-                .ok_or_else(|| AppError::internal_msg("a validated tree has no path"))?;
-            changes.push(vyasa_db::repo::TreeChange {
-                id: node.id,
-                parent_id: node.parent_id,
-                position: node.position,
-                path,
+            let mut changes = Vec::with_capacity(touched.len());
+            for node in after.iter().filter(|n| touched.contains(&n.id)) {
+                let path = hierarchy::path_of(&after, node.id)
+                    .ok_or_else(|| AppError::internal_msg("a validated tree has no path"))?;
+                changes.push(vyasa_db::repo::TreeChange {
+                    id: node.id,
+                    parent_id: node.parent_id,
+                    position: node.position,
+                    path,
+                });
+            }
+            let touched: Vec<i64> = touched.into_iter().collect();
+            if changes.is_empty() {
+                return Ok(MoveOutcome {
+                    changed_paths,
+                    touched,
+                });
+            }
+            let expected: Vec<TreeSnapshot> = before
+                .iter()
+                .map(|n| TreeSnapshot {
+                    id: n.id,
+                    parent_id: n.parent_id,
+                    position: n.position,
+                    slug: n.slug.clone(),
+                    path: n.path.clone(),
+                })
+                .collect();
+            let Some(priors) = self
+                .posts
+                .apply_tree_checked(post_type, &expected, &changes)
+                .await?
+            else {
+                continue;
+            };
+            let prior_by_id: std::collections::HashMap<i64, _> =
+                priors.into_iter().map(|p| (p.id, p)).collect();
+            for id in &touched {
+                let (was_public, prior_public_path) = match prior_by_id.get(id) {
+                    Some(p) if p.status == PostStatus::Published => (
+                        true,
+                        Some(p.prior_path.clone().unwrap_or_else(|| p.slug.clone())),
+                    ),
+                    _ => (false, None),
+                };
+                events::emit_updated(*id, was_public, prior_public_path);
+            }
+            return Ok(MoveOutcome {
+                changed_paths,
+                touched,
             });
         }
-        if !changes.is_empty() {
-            self.posts.apply_tree(post_type, &changes).await?;
-        }
-        let touched: Vec<i64> = touched.into_iter().collect();
-        let old_paths: std::collections::HashMap<i64, String> = changed_paths
-            .iter()
-            .map(|(id, old, _)| (*id, old.clone()))
-            .collect();
-        for id in &touched {
-            events::emit_updated(*id, false, old_paths.get(id).cloned());
-        }
-        Ok(MoveOutcome {
-            changed_paths,
-            touched,
-        })
+        Err(AppError::conflict(
+            "the hierarchy changed concurrently while moving entries; retry",
+        ))
     }
 
     /// Recomputes every path of a hierarchical type from its parent links and

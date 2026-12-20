@@ -442,6 +442,30 @@ async fn a_paginated_listing_withholds_edge_cache_on_subpages() {
         !second_cc.contains("s-maxage"),
         "sub-pages must not carry s-maxage: {second_cc}"
     );
+
+    // Home index follows the same rule: `/` keeps edge TTL, while `/?page=2`
+    // and `/?s=...` omit `s-maxage` because base purges only target `/`.
+    let home_one = http(ureq::get(format!("{base}/").as_str()).call());
+    assert_eq!(home_one.status(), 200);
+    let home_one_cc = home_one
+        .header("cache-control")
+        .unwrap_or_default()
+        .to_owned();
+    assert!(
+        home_one_cc.contains("s-maxage=300"),
+        "home page 1 keeps edge TTL: {home_one_cc}"
+    );
+    let home_two = http(ureq::get(format!("{base}/?page=2").as_str()).call());
+    assert_eq!(home_two.status(), 200);
+    let home_two_cc = home_two
+        .header("cache-control")
+        .unwrap_or_default()
+        .to_owned();
+    assert_eq!(home_two_cc, "public, max-age=0, must-revalidate");
+    assert!(
+        !home_two_cc.contains("s-maxage"),
+        "home paginated variants must not carry s-maxage: {home_two_cc}"
+    );
 }
 
 #[tokio::test]

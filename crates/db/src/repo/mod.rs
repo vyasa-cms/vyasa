@@ -49,7 +49,7 @@ pub use options::OptionsRepo;
 pub use plugins::{PluginAuditRow, PluginRow, PluginsRepo};
 pub use posts::{
     BoundQuery, NewPost, PluginPostPatch, PluginPostPrior, PostFilter, PostPrior, PostSort,
-    PostUpdate, PostsRepo, TreeChange, TreeRow, UpdatedPost,
+    PostUpdate, PostsRepo, TreeChange, TreePathPrior, TreeRow, TreeSnapshot, UpdatedPost,
 };
 pub use revisions::{NewRevision, RevisionsRepo};
 pub use roles::{NewRole, RoleUpdate, RolesRepo};

@@ -998,7 +998,11 @@ pub async fn home(
     } else {
         keys::home(&bundle.version)
     };
-    respond_cached(state_ref, &headers, Some(key), async move {
+    // Paginated/search index variants (`/?page=N`, `/?s=...`) are not purged
+    // individually at the edge on post events (base purges target `/`), so
+    // omit `s-maxage` while keeping `/` itself edge-cached.
+    let edge_seconds = (q.page.is_some() || search_term.is_some()).then_some(0);
+    respond_cached_with_edge(state_ref, &headers, Some(key), edge_seconds, async move {
         let per_page = u32::try_from(site.per_page).unwrap_or(10);
         let filter = PostFilter {
             status: Some(PostStatus::Published),

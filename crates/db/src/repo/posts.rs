@@ -668,9 +668,14 @@ impl PostsRepo {
                 ));
             }
         }
-        if let Some((post_type, changes)) = tree {
-            apply_tree_in(&mut tx, post_type, changes).await?;
-        }
+        let prior =
+            read_locked_prior(&mut tx, post.id, prior_status, prior_slug, prior_path).await?;
+        let updated_at_touched = post.touch_updated_at || post_touches_updated_at(post, &prior);
+        let tree_priors = if let Some((post_type, changes)) = tree {
+            apply_tree_in(&mut tx, post_type, changes).await?
+        } else {
+            Vec::new()
+        };
         let row: PostRow = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "UPDATE posts SET
                 status = COALESCE($2, status),
@@ -701,7 +706,7 @@ impl PostsRepo {
         .bind(&post.meta)
         .bind(post.scheduled_for)
         .bind(post.password_hash.as_ref().and_then(Option::as_deref))
-        .bind(post.touch_updated_at)
+        .bind(updated_at_touched)
         .bind(&post.layout)
         .bind(post.clear_schedule)
         .bind(post.password_hash.is_some())
@@ -725,11 +730,9 @@ impl PostsRepo {
             .map_err(|err| AppError::db(format!("tx commit failed: {err}")))?;
         Ok(UpdatedPost {
             row,
-            prior: PostPrior {
-                status: prior_status,
-                slug: prior_slug,
-                path: prior_path,
-            },
+            prior,
+            updated_at_touched,
+            tree_priors,
         })
     }
 
@@ -1197,6 +1200,36 @@ pub struct TreeRow {
     pub author_id: i64,
 }
 
+/// Row state captured immediately before a tree write.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TreePathPrior {
+    /// Post id.
+    pub id: i64,
+    /// Committed status before the write.
+    pub status: PostStatus,
+    /// Committed slug before the write.
+    pub slug: String,
+    /// Committed hierarchical path before the write.
+    pub prior_path: Option<String>,
+    /// Committed new path written by the tree update.
+    pub new_path: String,
+}
+
+/// Tree geometry snapshot used for optimistic concurrency in [`PostsRepo::apply_tree_checked`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TreeSnapshot {
+    /// Post id.
+    pub id: i64,
+    /// Parent row id.
+    pub parent_id: Option<i64>,
+    /// Sibling order.
+    pub position: i32,
+    /// Entry slug.
+    pub slug: String,
+    /// Stored path.
+    pub path: Option<String>,
+}
+
 /// A new place for one entry.
 #[derive(Clone, Debug)]
 pub struct TreeChange {
@@ -1311,8 +1344,59 @@ impl PostsRepo {
         changes: &[TreeChange],
     ) -> Result<(), AppError> {
         let mut tx = self.begin().await?;
-        apply_tree_in(&mut tx, post_type, changes).await?;
+        let _ = apply_tree_in(&mut tx, post_type, changes).await?;
         commit(tx).await
+    }
+
+    /// Locks every non-trashed row of `post_type` (`FOR UPDATE`), checks that the
+    /// committed tree matches `expected`, and applies `changes` in one
+    /// transaction. Returns `Ok(None)` without writing when the tree changed
+    /// since `expected` was read.
+    ///
+    /// # Errors
+    /// [`AppError::Conflict`] for a taken path, [`AppError::Db`] otherwise.
+    pub async fn apply_tree_checked(
+        &self,
+        post_type: PostType,
+        expected: &[TreeSnapshot],
+        changes: &[TreeChange],
+    ) -> Result<Option<Vec<TreePathPrior>>, AppError> {
+        #[derive(sqlx::FromRow)]
+        struct LockedTreeRow {
+            id: i64,
+            parent_id: Option<i64>,
+            position: i32,
+            slug: String,
+            path: Option<String>,
+        }
+        let mut tx = self.begin().await?;
+        let locked: Vec<LockedTreeRow> = sqlx::query_as(
+            "SELECT id, parent_id, position, slug, path
+             FROM posts
+             WHERE type = $1 AND status <> 'trash'
+             ORDER BY id
+             FOR UPDATE",
+        )
+        .bind(post_type.as_str())
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|e| AppError::db(format!("tree lock failed: {e}")))?;
+        let mut expected_sorted = expected.to_vec();
+        expected_sorted.sort_by_key(|row| row.id);
+        let matches = locked.len() == expected_sorted.len()
+            && locked.iter().zip(&expected_sorted).all(|(a, b)| {
+                a.id == b.id
+                    && a.parent_id == b.parent_id
+                    && a.position == b.position
+                    && a.slug == b.slug
+                    && a.path == b.path
+            });
+        if !matches {
+            return Ok(None);
+        }
+        let priors = apply_tree_in(&mut tx, post_type, changes).await?;
+        commit(tx).await?;
+        Ok(Some(priors))
     }
 
     /// The published, unprotected entries of a hierarchical type in
@@ -1529,17 +1613,11 @@ impl PostsRepo {
             .excerpt
             .is_some_and(|e| prior_excerpt.as_deref() != Some(e));
         let content_changed = patch.content.is_some_and(|c| *c != prior_content);
-        let effective_excerpt = patch.excerpt.or(prior_excerpt.as_deref());
-        let excerpt_empty = effective_excerpt.is_none_or(|e| e.trim().is_empty());
-        // Listing cards render title, URL, publication date, featured image and
-        // excerpt (falling back to body text only when no explicit excerpt is
-        // set). `PluginPostPatch` only writes status, title, excerpt and
-        // content.
-        let listing_changed = status_changed
-            || title_changed
-            || excerpt_changed
-            || (excerpt_empty && content_changed);
         let any_changed = status_changed || title_changed || excerpt_changed || content_changed;
+        // Any field change advances `updated_at`, which changes `collection`
+        // blocks sorted by `"updated"`. Only true no-op saves (`!any_changed`)
+        // skip listing invalidation.
+        let listing_changed = any_changed;
         sqlx::query(
             "UPDATE posts SET
                 title = COALESCE($2, title),
@@ -1581,6 +1659,16 @@ pub struct PostPrior {
     pub slug: String,
     /// Prior hierarchical `posts.path`, when set.
     pub path: Option<String>,
+    /// Prior `posts.title`.
+    pub title: String,
+    /// Prior `posts.content`.
+    pub content: serde_json::Value,
+    /// Prior `posts.excerpt`.
+    pub excerpt: Option<String>,
+    /// Prior `posts.layout`.
+    pub layout: Option<serde_json::Value>,
+    /// Prior `posts.meta`.
+    pub meta: serde_json::Value,
 }
 
 /// Result of [`PostsRepo::update_with_prior`]: the written row and the
@@ -1589,17 +1677,110 @@ pub struct PostPrior {
 pub struct UpdatedPost {
     /// Updated row returned by the `UPDATE`.
     pub row: PostRow,
-    /// Prior status, slug and path read under `FOR UPDATE` in the same
-    /// transaction before the write.
+    /// Prior fields read under `FOR UPDATE` in the same transaction before the
+    /// write.
     pub prior: PostPrior,
+    /// Whether `updated_at` was bumped by this write under the row lock.
+    pub updated_at_touched: bool,
+    /// Committed prior status/path pairs for every row touched by `tree`,
+    /// captured under lock before paths were rewritten.
+    pub tree_priors: Vec<TreePathPrior>,
+}
+
+async fn read_locked_prior(
+    tx: &mut sqlx::Transaction<'static, sqlx::Postgres>,
+    id: i64,
+    status: PostStatus,
+    slug: String,
+    path: Option<String>,
+) -> Result<PostPrior, AppError> {
+    let (title, content, excerpt, layout, meta): (
+        String,
+        serde_json::Value,
+        Option<String>,
+        Option<serde_json::Value>,
+        serde_json::Value,
+    ) = sqlx::query_as("SELECT title, content, excerpt, layout, meta FROM posts WHERE id = $1")
+        .bind(id)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(|err| AppError::db(format!("post prior read failed: {err}")))?;
+    Ok(PostPrior {
+        status,
+        slug,
+        path,
+        title,
+        content,
+        excerpt,
+        layout,
+        meta,
+    })
+}
+
+fn post_touches_updated_at(post: &PostUpdate, prior: &PostPrior) -> bool {
+    let title_changed = post.title.as_deref().is_some_and(|t| t != prior.title);
+    let excerpt_changed = post
+        .excerpt
+        .as_deref()
+        .is_some_and(|e| prior.excerpt.as_deref() != Some(e));
+    let content_changed = post.content.as_ref().is_some_and(|c| *c != prior.content);
+    let layout_changed = post
+        .layout
+        .as_ref()
+        .is_some_and(|l| prior.layout.as_ref() != Some(l));
+    let fields_changed = post.fields.as_ref().is_some_and(|f| {
+        prior.meta.get("fields") != Some(f)
+            && !(f.as_object().is_some_and(serde_json::Map::is_empty)
+                && prior.meta.get("fields").is_none())
+    });
+    let slug_changed = post.slug.as_deref().is_some_and(|s| s != prior.slug);
+    title_changed
+        || excerpt_changed
+        || content_changed
+        || layout_changed
+        || fields_changed
+        || slug_changed
 }
 
 async fn apply_tree_in(
     tx: &mut sqlx::Transaction<'static, sqlx::Postgres>,
     post_type: PostType,
     changes: &[TreeChange],
-) -> Result<(), AppError> {
+) -> Result<Vec<TreePathPrior>, AppError> {
+    #[derive(sqlx::FromRow)]
+    struct PriorRow {
+        id: i64,
+        status: PostStatus,
+        slug: String,
+        path: Option<String>,
+    }
     let ids: Vec<i64> = changes.iter().map(|c| c.id).collect();
+    let prior_rows: Vec<PriorRow> = sqlx::query_as(
+        "SELECT id, status, slug, path
+         FROM posts
+         WHERE type = $1 AND id = ANY($2)
+         ORDER BY id
+         FOR UPDATE",
+    )
+    .bind(post_type.as_str())
+    .bind(&ids)
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(|e| AppError::db(format!("tree prior read failed: {e}")))?;
+    let mut prior_by_id: std::collections::HashMap<i64, PriorRow> =
+        prior_rows.into_iter().map(|r| (r.id, r)).collect();
+    let mut priors = Vec::with_capacity(changes.len());
+    for c in changes {
+        if let Some(p) = prior_by_id.remove(&c.id) {
+            priors.push(TreePathPrior {
+                id: p.id,
+                status: p.status,
+                slug: p.slug,
+                prior_path: p.path,
+                new_path: c.path.clone(),
+            });
+        }
+    }
     sqlx::query("UPDATE posts SET path = '~' || id WHERE type = $1 AND id = ANY($2)")
         .bind(post_type.as_str())
         .bind(&ids)
@@ -1619,7 +1800,7 @@ async fn apply_tree_in(
         .await
         .map_err(|e| write_err(&e, "tree write failed", &c.path))?;
     }
-    Ok(())
+    Ok(priors)
 }
 
 #[derive(sqlx::FromRow)]

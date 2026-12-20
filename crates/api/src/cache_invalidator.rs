@@ -528,6 +528,9 @@ async fn affects_public_listing(
     if affects_public_listing_row(event, post, false) {
         return true;
     }
+    if matches!(event, events::Event::Updated(e) if !e.listing_changed) {
+        return false;
+    }
     if !post.post_type.is_hierarchical()
         || !matches!(
             event,
@@ -2775,10 +2778,46 @@ mod tests {
         .expect("create owned post");
         let post_id = i64::try_from(created_id).unwrap();
 
-        // Body-only save when an explicit excerpt exists changes nothing
-        // rendered in listings: must NOT trigger zone fallback or listing fan-out,
-        // while keeping the merge base's targeted URLs (`/post/owned-post`, `/`, feeds).
+        // A no-op plugin save changes neither rendered fields nor `updated_at`:
+        // must NOT trigger zone fallback or listing fan-out, while keeping
+        // the targeted entry URLs (`/post/owned-post`, `/`, feeds).
         let mut rx = events::subscribe();
+        vyasa_plugins::hostdata::update_post(
+            &ctx,
+            created_id,
+            vyasa_plugins::hostdata::PostPatch {
+                title: Some("Owned Post".into()),
+                body_html: None,
+                excerpt: Some("Fixed card summary".into()),
+                status: None,
+            },
+        )
+        .await
+        .expect("no-op plugin save");
+        let noop_event = next_post_event(&mut rx, post_id).await;
+        assert_eq!(
+            noop_event,
+            events::Event::Updated(events::PostUpdated {
+                post_id,
+                was_public: true,
+                prior_public_path: Some("owned-post".to_owned()),
+                listing_changed: false,
+            })
+        );
+        let (noop_urls, noop_all) = run_purge_edge(&db, &posts, &noop_event, &[]).await;
+        assert!(!noop_all, "no-op plugin save must not zone-purge");
+        assert!(
+            noop_urls.contains(&"https://site/post/owned-post".to_owned()),
+            "targeted entry URL must still be purged: {noop_urls:?}"
+        );
+        assert!(
+            !noop_urls.contains(&"https://site/blog".to_owned()),
+            "unrelated listing page must not fan out on no-op save: {noop_urls:?}"
+        );
+
+        // A body-only edit advances `updated_at`, which changes `collection`
+        // blocks sorted by `"updated"`, so even with an explicit excerpt it
+        // sets `listing_changed: true` and invalidates listing pages.
         vyasa_plugins::hostdata::update_post(
             &ctx,
             created_id,
@@ -2798,21 +2837,17 @@ mod tests {
                 post_id,
                 was_public: true,
                 prior_public_path: Some("owned-post".to_owned()),
-                listing_changed: false,
+                listing_changed: true,
             })
         );
         let (body_urls, body_all) = run_purge_edge(&db, &posts, &body_event, &[]).await;
         assert!(
-            !body_all,
-            "plugin body-only save with unchanged excerpt must not zone-purge"
+            body_all,
+            "body-only edit advancing updated_at must trigger archive zone fallback"
         );
         assert!(
-            body_urls.contains(&"https://site/post/owned-post".to_owned()),
-            "targeted entry URL must still be purged: {body_urls:?}"
-        );
-        assert!(
-            !body_urls.contains(&"https://site/blog".to_owned()),
-            "unrelated listing page must not fan out on non-listing-visible save: {body_urls:?}"
+            body_urls.contains(&"https://site/blog".to_owned()),
+            "body-only edit advancing updated_at must purge listing pages: {body_urls:?}"
         );
 
         // Changing the title IS listing-visible and triggers both listing
@@ -2946,6 +2981,332 @@ mod tests {
         assert!(
             urls.contains(&"https://site/post/addr-b".to_owned()),
             "late withdrawal purge must evict committed live address addr-b: {urls:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_title_restore_compares_under_lock_and_sets_listing_changed() {
+        use vyasa_core::post::UpdatePost;
+        use vyasa_db::content_models::PostStatus;
+
+        let db = vyasa_testkit::TestDb::new().await;
+        let posts = seed_listing_fixture(&db).await;
+        let live = create_test_post(&posts, PostStatus::Published, "race-title").await;
+        let post_id = live.id;
+        let initial_title = live.title.clone();
+
+        // Save A reads `initial_title` before tx2 locks and sets "New Title".
+        let mut tx2 = db.pool().begin().await.expect("begin title tx");
+        let _: (i64,) = sqlx::query_as("SELECT id FROM posts WHERE id = $1 FOR UPDATE")
+            .bind(post_id)
+            .fetch_one(&mut *tx2)
+            .await
+            .expect("lock post");
+        sqlx::query("UPDATE posts SET title = 'New Title' WHERE id = $1")
+            .bind(post_id)
+            .execute(&mut *tx2)
+            .await
+            .expect("write intermediate title");
+
+        let mut rx = events::subscribe();
+        let posts_bg = posts.clone();
+        let restore_title = initial_title.clone();
+        let save_a = tokio::spawn(async move {
+            posts_bg
+                .update(
+                    post_id,
+                    UpdatePost {
+                        title: Some(restore_title),
+                        ..Default::default()
+                    },
+                )
+                .await
+        });
+
+        let mut locked = false;
+        for _ in 0..40 {
+            let waiting: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM pg_stat_activity
+                 WHERE wait_event_type = 'Lock'
+                   AND query LIKE '%SELECT status, slug, path FROM posts WHERE id = $1 FOR UPDATE%'",
+            )
+            .fetch_one(db.pool())
+            .await
+            .expect("check lock wait");
+            if waiting > 0 {
+                locked = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(locked, "save A should block on tx2 row lock");
+
+        tx2.commit().await.expect("commit title tx");
+        save_a.await.expect("join save A").expect("save A succeeds");
+
+        let ev = next_post_event(&mut rx, post_id).await;
+        assert_eq!(
+            ev,
+            events::Event::Updated(events::PostUpdated {
+                post_id,
+                was_public: true,
+                prior_public_path: Some("race-title".to_owned()),
+                listing_changed: true,
+            })
+        );
+        let (urls, _) = run_purge_edge(&db, &posts, &ev, &[]).await;
+        assert!(
+            urls.contains(&"https://site/blog".to_owned()),
+            "restoring prior title after concurrent edit must purge listings: {urls:?}"
+        );
+    }
+
+    async fn create_guide_type(db: &vyasa_testkit::TestDb) -> vyasa_db::content_models::PostType {
+        let slug = "guide-inv";
+        let _ = vyasa_db::repo::ContentTypesRepo::new(db.pool().clone())
+            .insert(&vyasa_db::repo::NewContentType {
+                slug,
+                singular: "Guide",
+                plural: "Guides",
+                description: "",
+                public: true,
+                has_archive: true,
+                hierarchical: true,
+            })
+            .await
+            .expect("create hierarchical guide type");
+        if let Some(t) = vyasa_db::content_models::PostType::find_by_base(slug) {
+            vyasa_db::content_models::PostType::set_traits(slug, true, None).expect("traits");
+            t
+        } else {
+            let t = vyasa_db::content_models::PostType::register(slug).expect("register guide");
+            vyasa_db::content_models::PostType::set_traits(slug, true, None).expect("traits");
+            t
+        }
+    }
+
+    async fn create_guide_entry(
+        posts: &vyasa_core::post::PostService,
+        post_type: vyasa_db::content_models::PostType,
+        status: vyasa_db::content_models::PostStatus,
+        slug: &str,
+        parent_id: Option<i64>,
+    ) -> vyasa_db::content_models::PostRow {
+        posts
+            .create(vyasa_core::post::CreatePost {
+                post_type,
+                status,
+                title: slug.to_owned(),
+                slug: Some(slug.to_owned()),
+                content: vyasa_core::block::BlockDocument::new(Vec::new()),
+                excerpt: None,
+                author_id: 1,
+                parent_id,
+                scheduled_for: None,
+                password: None,
+                term_ids: None,
+                layout: None,
+                position: None,
+            })
+            .await
+            .expect("create guide entry")
+    }
+
+    #[tokio::test]
+    async fn noop_hierarchical_parent_update_skips_descendant_zone_purge() {
+        use vyasa_db::content_models::PostStatus;
+
+        let db = vyasa_testkit::TestDb::new().await;
+        let posts = seed_listing_fixture(&db).await;
+        activate_theme_with_layout(
+            &db,
+            "theme-archive-desc-noop",
+            serde_json::json!({
+                "archive": [
+                    {"id": "header", "kind": "header"},
+                    {"id": "posts", "kind": "latest-posts"}
+                ]
+            }),
+        )
+        .await;
+        let guide = create_guide_type(&db).await;
+
+        let parent = create_guide_entry(&posts, guide, PostStatus::Draft, "parent", None).await;
+        let _child = create_guide_entry(
+            &posts,
+            guide,
+            PostStatus::Published,
+            "child",
+            Some(parent.id),
+        )
+        .await;
+
+        let noop = events::Event::Updated(events::PostUpdated {
+            post_id: parent.id,
+            was_public: false,
+            prior_public_path: None,
+            listing_changed: false,
+        });
+        let (urls, purged_all) = run_purge_edge(&db, &posts, &noop, &[]).await;
+        assert!(
+            !purged_all,
+            "listing_changed=false on hierarchical parent must not trigger descendant zone purge: {urls:?}"
+        );
+
+        let real_change = events::Event::Updated(events::PostUpdated {
+            post_id: parent.id,
+            was_public: false,
+            prior_public_path: None,
+            listing_changed: true,
+        });
+        let (_urls2, purged_all2) = run_purge_edge(&db, &posts, &real_change, &[]).await;
+        assert!(
+            purged_all2,
+            "listing_changed=true on non-public parent with published descendant must purge listings"
+        );
+    }
+
+    #[tokio::test]
+    async fn draft_parent_rename_purges_published_descendants_old_public_url() {
+        use vyasa_core::post::UpdatePost;
+        use vyasa_db::content_models::PostStatus;
+
+        let db = vyasa_testkit::TestDb::new().await;
+        let posts = seed_listing_fixture(&db).await;
+        let guide = create_guide_type(&db).await;
+
+        let parent = create_guide_entry(&posts, guide, PostStatus::Draft, "old", None).await;
+        let child = create_guide_entry(
+            &posts,
+            guide,
+            PostStatus::Published,
+            "intro",
+            Some(parent.id),
+        )
+        .await;
+
+        let mut rx = events::subscribe();
+        posts
+            .update(
+                parent.id,
+                UpdatePost {
+                    slug: Some("new".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("rename draft parent");
+
+        let child_event = next_post_event(&mut rx, child.id).await;
+        assert_eq!(
+            child_event,
+            events::Event::Updated(events::PostUpdated {
+                post_id: child.id,
+                was_public: true,
+                prior_public_path: Some("old/intro".to_owned()),
+                listing_changed: true,
+            })
+        );
+        let (urls, purged_all) = run_purge_edge(&db, &posts, &child_event, &[]).await;
+        assert!(!purged_all);
+        assert!(
+            urls.contains(&"https://site/guide-inv/old/intro".to_owned()),
+            "old child URL must be purged on parent rename: {urls:?}"
+        );
+        assert!(
+            urls.contains(&"https://site/guide-inv/new/intro".to_owned()),
+            "new child URL must be purged on parent rename: {urls:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn move_entries_emits_committed_was_public_and_prior_path_under_race() {
+        use vyasa_core::post::hierarchy;
+        use vyasa_db::content_models::PostStatus;
+
+        let db = vyasa_testkit::TestDb::new().await;
+        let posts = seed_listing_fixture(&db).await;
+        let guide = create_guide_type(&db).await;
+
+        let sec_a = create_guide_entry(&posts, guide, PostStatus::Published, "a", None).await;
+        let sec_b = create_guide_entry(&posts, guide, PostStatus::Published, "b", None).await;
+        let sec_c = create_guide_entry(&posts, guide, PostStatus::Published, "c", None).await;
+        let intro = create_guide_entry(
+            &posts,
+            guide,
+            PostStatus::Published,
+            "intro",
+            Some(sec_a.id),
+        )
+        .await;
+
+        // Lock the tree in tx2, move `intro` from `a` -> `b` inside tx2, while
+        // `move_entries` tries to move `intro` to `c` concurrently.
+        let mut tx2 = db.pool().begin().await.expect("begin race tx");
+        let _: Vec<(i64,)> = sqlx::query_as(
+            "SELECT id FROM posts WHERE type = 'guide-inv' AND status <> 'trash' ORDER BY id FOR UPDATE",
+        )
+        .fetch_all(&mut *tx2)
+        .await
+        .expect("lock guide rows");
+        sqlx::query("UPDATE posts SET parent_id = $2, path = 'b/intro' WHERE id = $1")
+            .bind(intro.id)
+            .bind(sec_b.id)
+            .execute(&mut *tx2)
+            .await
+            .expect("concurrent move a -> b");
+
+        let mut rx = events::subscribe();
+        let posts_bg = posts.clone();
+        let guide_bg = guide;
+        let target_c = sec_c.id;
+        let intro_id = intro.id;
+        let move_task = tokio::spawn(async move {
+            posts_bg
+                .move_entries(
+                    guide_bg,
+                    &[hierarchy::Move {
+                        id: intro_id,
+                        parent_id: Some(target_c),
+                        position: 0,
+                    }],
+                )
+                .await
+        });
+
+        let mut locked = false;
+        for _ in 0..40 {
+            let waiting: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM pg_stat_activity
+                 WHERE wait_event_type = 'Lock'
+                   AND query LIKE '%FROM posts%WHERE type = $1 AND status <> %FOR UPDATE%'",
+            )
+            .fetch_one(db.pool())
+            .await
+            .expect("check lock wait");
+            if waiting > 0 {
+                locked = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(locked, "move_entries should block on tx2 tree lock");
+
+        tx2.commit().await.expect("commit a -> b move");
+        move_task
+            .await
+            .expect("join move_entries")
+            .expect("move_entries replans and succeeds");
+
+        let intro_ev = next_post_event(&mut rx, intro.id).await;
+        assert_eq!(
+            intro_ev,
+            events::Event::Updated(events::PostUpdated {
+                post_id: intro.id,
+                was_public: true,
+                prior_public_path: Some("b/intro".to_owned()),
+                listing_changed: true,
+            })
         );
     }
 }
