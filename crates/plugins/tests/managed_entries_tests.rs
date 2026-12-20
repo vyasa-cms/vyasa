@@ -1071,3 +1071,349 @@ async fn restore_with_invalid_slug_keeps_plugin_deleted_and_retry_fails_the_same
             .plugin_deleted
     );
 }
+
+#[tokio::test]
+async fn restoring_trashed_entry_to_draft_with_new_content_emits_both_restored_and_updated() {
+    use vyasa_core::events::{self, Event};
+
+    let e = setup().await;
+    let c = ctx(&e, e.plugin);
+    let created = hostdata::put_entry(&c, entry("draft-restore.md", None, "V1", "h1"))
+        .await
+        .unwrap();
+    let post_id = i64::try_from(created.id).unwrap();
+    hostdata::delete_entry(&c, "draft-restore.md".into())
+        .await
+        .unwrap();
+
+    let mut rx = events::subscribe();
+    let mut restored_draft = entry("draft-restore.md", None, "V2", "h2");
+    restored_draft.status = "draft".into();
+    restored_draft.blocks_json =
+        r#"[{"kind":"paragraph","attrs":{"text":"rewritten"},"children":[]}]"#.into();
+    let out = hostdata::put_entry(&c, restored_draft).await.unwrap();
+    assert_eq!(out.outcome, "updated");
+    assert_eq!(status_of(&e.pool, created.id).await, "draft");
+
+    let mut seen_restored = false;
+    let mut seen_updated = false;
+    for _ in 0..8 {
+        if let Ok(Ok(ev)) = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv()).await
+        {
+            match ev {
+                Event::Restored(r) if r.post_id == post_id => seen_restored = true,
+                Event::Updated(u) if u.post_id == post_id => seen_updated = true,
+                _ => {}
+            }
+            if seen_restored && seen_updated {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+    assert!(seen_restored, "expected Event::Restored for post {post_id}");
+    assert!(seen_updated, "expected Event::Updated for post {post_id}");
+}
+
+#[tokio::test]
+async fn admin_restore_and_retrash_during_put_window_keeps_author_trash() {
+    let e = setup().await;
+    let c = ctx(&e, e.plugin);
+    let posts = vyasa_db::repo::PostsRepo::new(e.pool.clone());
+    let managed = vyasa_db::repo::ManagedRepo::new(e.pool.clone());
+
+    let created = hostdata::put_entry(&c, entry("window.md", None, "Title", "h1"))
+        .await
+        .unwrap();
+    let post_id = i64::try_from(created.id).unwrap();
+    hostdata::delete_entry(&c, "window.md".into())
+        .await
+        .unwrap();
+
+    // Hold a row lock on the post and clear `plugin_deleted` while keeping
+    // status = 'trash' (simulating an Admin restore + re-trash between the
+    // put pre-read/lock_key_in and `PostsRepo::get_for_update_in`).
+    let mut tx2 = e.pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM posts WHERE id = $1 FOR UPDATE")
+        .bind(post_id)
+        .fetch_one(&mut *tx2)
+        .await
+        .unwrap();
+
+    let bg_pool = e.pool.clone();
+    let bg_broker = Broker::new(
+        vyasa_db::repo::PluginsRepo::new(bg_pool.clone()),
+        bg_pool.clone(),
+    );
+    let plugin_id = e.plugin;
+    let put_task = tokio::spawn(async move {
+        let bg_ctx = Ctx {
+            broker: &bg_broker,
+            pool: &bg_pool,
+            plugin_id,
+            task: true,
+        };
+        hostdata::put_entry(&bg_ctx, entry("window.md", None, "Title", "h1")).await
+    });
+
+    let mut waiting = false;
+    for _ in 0..40 {
+        let locked: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+                 SELECT 1 FROM pg_stat_activity
+                 WHERE datname = current_database()
+                   AND wait_event_type = 'Lock'
+                   AND query LIKE '%FROM posts WHERE id = $1 FOR UPDATE%'
+             )",
+        )
+        .fetch_one(&e.pool)
+        .await
+        .unwrap();
+        if locked {
+            waiting = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(waiting, "put_entry must block on post lock");
+
+    sqlx::query("UPDATE managed_entries SET plugin_deleted = FALSE WHERE post_id = $1")
+        .bind(post_id)
+        .execute(&mut *tx2)
+        .await
+        .unwrap();
+    tx2.commit().await.unwrap();
+
+    let res = put_task.await.unwrap().unwrap();
+    assert_eq!(
+        res.outcome, "unchanged",
+        "re-reading plugin_deleted after post lock must keep author trash"
+    );
+    assert_eq!(status_of(&e.pool, created.id).await, "trash");
+    assert!(
+        !managed
+            .find(e.plugin, "window.md")
+            .await
+            .unwrap()
+            .unwrap()
+            .plugin_deleted
+    );
+    let _ = posts;
+}
+
+#[tokio::test]
+async fn author_detach_during_put_window_prevents_overwrite() {
+    let e = setup().await;
+    let c = ctx(&e, e.plugin);
+
+    let created = hostdata::put_entry(&c, entry("detach-race.md", None, "Original", "h1"))
+        .await
+        .unwrap();
+    let post_id = i64::try_from(created.id).unwrap();
+
+    let mut tx2 = e.pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM posts WHERE id = $1 FOR UPDATE")
+        .bind(post_id)
+        .fetch_one(&mut *tx2)
+        .await
+        .unwrap();
+
+    let bg_pool = e.pool.clone();
+    let bg_broker = Broker::new(
+        vyasa_db::repo::PluginsRepo::new(bg_pool.clone()),
+        bg_pool.clone(),
+    );
+    let plugin_id = e.plugin;
+    let put_task = tokio::spawn(async move {
+        let bg_ctx = Ctx {
+            broker: &bg_broker,
+            pool: &bg_pool,
+            plugin_id,
+            task: true,
+        };
+        hostdata::put_entry(&bg_ctx, entry("detach-race.md", None, "Overwritten", "h2")).await
+    });
+
+    let mut waiting = false;
+    for _ in 0..40 {
+        let locked: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+                 SELECT 1 FROM pg_stat_activity
+                 WHERE datname = current_database()
+                   AND wait_event_type = 'Lock'
+                   AND query LIKE '%FROM posts WHERE id = $1 FOR UPDATE%'
+             )",
+        )
+        .fetch_one(&e.pool)
+        .await
+        .unwrap();
+        if locked {
+            waiting = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(waiting, "put_entry must block on post lock");
+
+    sqlx::query("UPDATE managed_entries SET detached = TRUE WHERE post_id = $1")
+        .bind(post_id)
+        .execute(&mut *tx2)
+        .await
+        .unwrap();
+    tx2.commit().await.unwrap();
+
+    let res = put_task.await.unwrap().unwrap();
+    assert_eq!(res.outcome, "detached");
+    let title: String = sqlx::query_scalar("SELECT title FROM posts WHERE id = $1")
+        .bind(post_id)
+        .fetch_one(&e.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        title, "Original",
+        "detached entry must not be overwritten by concurrent put"
+    );
+}
+
+#[tokio::test]
+async fn concurrent_hash_mismatch_publish_still_enforces_required_fields() {
+    use vyasa_db::repo::{ContentFieldsRepo, NewContentField};
+
+    let e = setup().await;
+    let c = ctx(&e, e.plugin);
+    ContentFieldsRepo::new(e.pool.clone())
+        .insert(&NewContentField {
+            type_slug: "managed-doc",
+            key: "summary",
+            label: "Summary",
+            help: "",
+            kind: "text",
+            required: true,
+            options: serde_json::json!({}),
+        })
+        .await
+        .unwrap();
+
+    // Start with a valid Draft entry carrying the required `summary` field and hash `h1`.
+    let mut initial = entry("req.md", None, "Req", "h1");
+    initial.status = "draft".into();
+    initial.fields_json = r#"{"summary":"present"}"#.into();
+    let created = hostdata::put_entry(&c, initial).await.unwrap();
+    let post_id = i64::try_from(created.id).unwrap();
+
+    // Process A tries same-hash repair Draft -> Published with `fields_json = "{}"`,
+    // which pre-checks OK because `stored` has `summary`. Hold post lock while
+    // updating the row to a new hash `h2` without `summary`.
+    let mut tx2 = e.pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM posts WHERE id = $1 FOR UPDATE")
+        .bind(post_id)
+        .fetch_one(&mut *tx2)
+        .await
+        .unwrap();
+
+    let bg_pool = e.pool.clone();
+    let bg_broker = Broker::new(
+        vyasa_db::repo::PluginsRepo::new(bg_pool.clone()),
+        bg_pool.clone(),
+    );
+    let plugin_id = e.plugin;
+    let publish_task = tokio::spawn(async move {
+        let bg_ctx = Ctx {
+            broker: &bg_broker,
+            pool: &bg_pool,
+            plugin_id,
+            task: true,
+        };
+        let mut publish_req = entry("req.md", None, "Req", "h1");
+        publish_req.status = "published".into();
+        publish_req.fields_json = "{}".into();
+        hostdata::put_entry(&bg_ctx, publish_req).await
+    });
+
+    let mut waiting = false;
+    for _ in 0..40 {
+        let locked: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+                 SELECT 1 FROM pg_stat_activity
+                 WHERE datname = current_database()
+                   AND wait_event_type = 'Lock'
+                   AND query LIKE '%FROM posts WHERE id = $1 FOR UPDATE%'
+             )",
+        )
+        .fetch_one(&e.pool)
+        .await
+        .unwrap();
+        if locked {
+            waiting = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(waiting, "publish_task must block on post lock");
+
+    sqlx::query("UPDATE posts SET meta = '{}'::jsonb WHERE id = $1")
+        .bind(post_id)
+        .execute(&mut *tx2)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE managed_entries SET source_hash = 'h2' WHERE post_id = $1")
+        .bind(post_id)
+        .execute(&mut *tx2)
+        .await
+        .unwrap();
+    tx2.commit().await.unwrap();
+
+    let err = publish_task.await.unwrap().unwrap_err();
+    assert!(
+        err.contains("Summary is required"),
+        "expected required-field refusal on hash mismatch publish, got: {err}"
+    );
+    assert_eq!(
+        status_of(&e.pool, created.id).await,
+        "draft",
+        "missing required field must prevent publishing"
+    );
+}
+
+#[tokio::test]
+async fn list_managed_marks_plugin_deleted_entries_distinct_from_live_and_author_trashed() {
+    use vyasa_core::post::PostService;
+    use vyasa_db::repo::PostsRepo;
+
+    let e = setup().await;
+    let c = ctx(&e, e.plugin);
+    let posts = PostService::new(PostsRepo::new(e.pool.clone()));
+
+    hostdata::put_entry(&c, entry("live.md", None, "Live", "h-live"))
+        .await
+        .unwrap();
+    let author = hostdata::put_entry(&c, entry("author.md", None, "Author", "h-author"))
+        .await
+        .unwrap();
+    posts
+        .trash(i64::try_from(author.id).unwrap())
+        .await
+        .unwrap();
+    hostdata::put_entry(&c, entry("pruned.md", None, "Pruned", "h-pruned"))
+        .await
+        .unwrap();
+    hostdata::delete_entry(&c, "pruned.md".into())
+        .await
+        .unwrap();
+
+    let listed = hostdata::list_managed(&c, "managed-doc".into())
+        .await
+        .unwrap();
+    let by_key: std::collections::BTreeMap<String, String> =
+        listed.into_iter().map(|m| (m.key, m.source_hash)).collect();
+    assert_eq!(by_key.get("live.md").map(String::as_str), Some("h-live"));
+    assert_eq!(
+        by_key.get("author.md").map(String::as_str),
+        Some("h-author")
+    );
+    assert_eq!(
+        by_key.get("pruned.md").map(String::as_str),
+        Some("plugin-deleted:h-pruned")
+    );
+}

@@ -34,6 +34,12 @@ pub enum DeferredPostEvent {
         /// Entry id.
         id: i64,
     },
+    /// Entry left trash to draft while also rewriting content/fields, so both
+    /// restoration and update listeners receive the change after commit.
+    RestoredAndUpdated {
+        /// Entry id.
+        id: i64,
+    },
     /// Entry updated in place (or created as non-published).
     Updated {
         /// Entry id.
@@ -48,6 +54,10 @@ impl DeferredPostEvent {
             Self::Published { id, author_id } => events::emit_published(id, author_id),
             Self::Trashed { id } => events::emit_trashed(id),
             Self::Restored { id } => events::emit_restored(id),
+            Self::RestoredAndUpdated { id } => {
+                events::emit_restored(id);
+                events::emit_updated(id);
+            }
             Self::Updated { id } => events::emit_updated(id),
         }
     }
@@ -593,7 +603,13 @@ impl PostService {
             Some(PostStatus::Trash) if current.status != PostStatus::Trash => {
                 DeferredPostEvent::Trashed { id: updated.id }
             }
-            Some(_) if leaving_trash => DeferredPostEvent::Restored { id: updated.id },
+            Some(_) if leaving_trash => {
+                if touched {
+                    DeferredPostEvent::RestoredAndUpdated { id: updated.id }
+                } else {
+                    DeferredPostEvent::Restored { id: updated.id }
+                }
+            }
             _ => DeferredPostEvent::Updated { id: updated.id },
         };
         Ok((updated, event))

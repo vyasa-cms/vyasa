@@ -725,7 +725,7 @@ pub async fn put_entry(ctx: &Ctx<'_>, input: EntryInput) -> Result<PutResult, St
         .find(ctx.plugin_id, &input.key)
         .await
         .map_err(|_| db_err("put-entry"))?;
-    let validated_fields = if let Some(row) = &pre_existing {
+    if let Some(row) = &pre_existing {
         let id = u64::try_from(row.post_id).map_err(|_| db_err("put-entry"))?;
         if row.detached {
             return Ok(PutResult {
@@ -761,7 +761,6 @@ pub async fn put_entry(ctx: &Ctx<'_>, input: EntryInput) -> Result<PutResult, St
                     .await
                     .map_err(|e| e.to_string())?;
             }
-            None
         } else {
             if let Some(parent_key) = &input.parent_key {
                 if managed
@@ -788,7 +787,6 @@ pub async fn put_entry(ctx: &Ctx<'_>, input: EntryInput) -> Result<PutResult, St
                     .await
                     .map_err(|e| e.to_string())?;
             }
-            Some(merged)
         }
     } else {
         if let Some(parent_key) = &input.parent_key {
@@ -815,8 +813,7 @@ pub async fn put_entry(ctx: &Ctx<'_>, input: EntryInput) -> Result<PutResult, St
                 .await
                 .map_err(|e| e.to_string())?;
         }
-        Some(checked)
-    };
+    }
 
     // Charge write quota and write audit row while no transaction is held.
     ctx.allow_write(
@@ -851,6 +848,20 @@ pub async fn put_entry(ctx: &Ctx<'_>, input: EntryInput) -> Result<PutResult, St
         let current = PostsRepo::get_for_update_in(&mut tx, row.post_id)
             .await
             .map_err(|e| e.to_string())?;
+        // Admin status/detach edits do not take the key lock. Re-read and lock
+        // `managed_entries` after locking the post (preserving Admin's
+        // post-then-managed lock order).
+        let row = ManagedRepo::find_for_update_in(&mut tx, ctx.plugin_id, &input.key)
+            .await
+            .map_err(|_| db_err("put-entry"))?
+            .ok_or_else(|| db_err("put-entry"))?;
+        if row.detached {
+            tx.commit().await.map_err(|_| db_err("put-entry"))?;
+            return Ok(PutResult {
+                id: u64::try_from(row.post_id).map_err(|_| db_err("put-entry"))?,
+                outcome: String::from("detached"),
+            });
+        }
         if !row.plugin_deleted && row.source_hash == input.source_hash {
             let repairable = matches!(current.status, PostStatus::Draft | PostStatus::Published)
                 && matches!(status, PostStatus::Draft | PostStatus::Published);
@@ -860,6 +871,17 @@ pub async fn put_entry(ctx: &Ctx<'_>, input: EntryInput) -> Result<PutResult, St
                     id: u64::try_from(row.post_id).map_err(|_| db_err("put-entry"))?,
                     outcome: String::from("unchanged"),
                 });
+            }
+            if status == PostStatus::Published && current.status != PostStatus::Published {
+                let stored = current
+                    .meta
+                    .get("fields")
+                    .and_then(serde_json::Value::as_object)
+                    .cloned()
+                    .unwrap_or_default();
+                ContentFieldsService::check_required_in(&mut tx, current.post_type, &stored)
+                    .await
+                    .map_err(|e| e.to_string())?;
             }
             let (_, ev) = PostService::update_managed_in(
                 &mut tx,
@@ -885,6 +907,28 @@ pub async fn put_entry(ctx: &Ctx<'_>, input: EntryInput) -> Result<PutResult, St
                         .post_id,
                 ),
             };
+            let stored_fields = current.meta.get("fields");
+            let checked = ContentFieldsService::validate_values_in(
+                &mut tx,
+                current.post_type,
+                &fields_value,
+                stored_fields,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+            let merged = ContentFieldsService::keep_orphans_in(
+                &mut tx,
+                current.post_type,
+                checked,
+                stored_fields,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+            if status == PostStatus::Published {
+                ContentFieldsService::check_required_in(&mut tx, current.post_type, &merged)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            }
             let mut meta = current.meta.as_object().cloned().unwrap_or_default();
             apply_seo(&mut meta, &seo);
             let (_, ev) = PostService::update_managed_in(
@@ -902,7 +946,7 @@ pub async fn put_entry(ctx: &Ctx<'_>, input: EntryInput) -> Result<PutResult, St
                     position: hierarchical.then_some(input.position),
                     ..UpdatePost::default()
                 },
-                validated_fields,
+                Some(merged),
                 true,
             )
             .await
@@ -930,10 +974,22 @@ pub async fn put_entry(ctx: &Ctx<'_>, input: EntryInput) -> Result<PutResult, St
                     .post_id,
             ),
         };
+        let checked = if fields.is_empty() {
+            serde_json::Map::new()
+        } else {
+            ContentFieldsService::validate_values_in(&mut tx, post_type, &fields_value, None)
+                .await
+                .map_err(|e| e.to_string())?
+        };
+        if status == PostStatus::Published {
+            ContentFieldsService::check_required_in(&mut tx, post_type, &checked)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
         let author_id = attribution_author(&mut *tx).await?;
         let mut meta_map = serde_json::Map::new();
-        if let Some(vals) = validated_fields.filter(|v| !v.is_empty()) {
-            meta_map.insert(String::from("fields"), serde_json::Value::Object(vals));
+        if !checked.is_empty() {
+            meta_map.insert(String::from("fields"), serde_json::Value::Object(checked));
         }
         apply_seo(&mut meta_map, &seo);
         let (created, ev) = PostService::create_managed_in(
@@ -994,10 +1050,18 @@ pub async fn list_managed(ctx: &Ctx<'_>, post_type: String) -> Result<Vec<Manage
     Ok(rows
         .into_iter()
         .filter_map(|r| {
+            let source_hash = if r.plugin_deleted {
+                // Distinguish plugin-deleted entries from live and author-trashed
+                // rows without breaking the `host.wit` record ABI or using an
+                // empty sentinel, so returning docs groups are re-submitted.
+                format!("plugin-deleted:{}", r.source_hash)
+            } else {
+                r.source_hash
+            };
             Some(ManagedEntry {
                 id: u64::try_from(r.post_id).ok()?,
                 key: r.ext_key,
-                source_hash: r.source_hash,
+                source_hash,
             })
         })
         .collect())
@@ -1070,7 +1134,11 @@ pub async fn delete_entry(ctx: &Ctx<'_>, key: String) -> Result<(), String> {
     let current = PostsRepo::get_for_update_in(&mut tx, row.post_id)
         .await
         .map_err(|e| e.to_string())?;
-    if current.status == PostStatus::Trash {
+    let row = ManagedRepo::find_for_update_in(&mut tx, ctx.plugin_id, &key)
+        .await
+        .map_err(|_| db_err("delete-entry"))?
+        .ok_or_else(|| db_err("delete-entry"))?;
+    if row.detached || current.status == PostStatus::Trash {
         tx.commit().await.map_err(|_| db_err("delete-entry"))?;
         return Ok(());
     }

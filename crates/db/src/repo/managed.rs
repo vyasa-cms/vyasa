@@ -132,6 +132,28 @@ impl ManagedRepo {
         .map_err(|e| AppError::db(format!("managed lookup failed: {e}")))
     }
 
+    /// Locks (`FOR UPDATE`) and reads the row for a plugin's key on an existing
+    /// transaction. Callers locking both a post and its managed row must lock
+    /// the post first (`PostsRepo::get_for_update_in`) to preserve Admin's
+    /// post-then-managed lock order.
+    ///
+    /// # Errors
+    /// [`AppError::Db`] on failure.
+    pub async fn find_for_update_in(
+        tx: &mut sqlx::Transaction<'static, sqlx::Postgres>,
+        plugin_id: i64,
+        key: &str,
+    ) -> Result<Option<ManagedRow>, AppError> {
+        sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT {COLUMNS} FROM managed_entries WHERE plugin_id = $1 AND ext_key = $2 FOR UPDATE"
+        )))
+        .bind(plugin_id)
+        .bind(key)
+        .fetch_optional(&mut **tx)
+        .await
+        .map_err(|e| AppError::db(format!("managed lock failed: {e}")))
+    }
+
     /// The row for a plugin's key.
     ///
     /// # Errors
