@@ -42,7 +42,7 @@ pub use docs_bundles::{
     Activation, ActivationGate, ChannelSettings, DocsBundleRow, DocsBundlesRepo, DocsChannelRow,
     ImportLock, NewDocsBundle,
 };
-pub use managed::{ManagedInfoRow, ManagedKeyLock, ManagedRepo, ManagedRow};
+pub use managed::{ManagedInfoRow, ManagedKeyLock, ManagedPostSnapshot, ManagedRepo, ManagedRow};
 pub use media::{MediaFilter, MediaRepo, MediaStats, NewMedia};
 pub use menus::{MenuItemPatch, MenuItemRow, MenuRow, MenusRepo, NewMenuItem};
 pub use options::OptionsRepo;

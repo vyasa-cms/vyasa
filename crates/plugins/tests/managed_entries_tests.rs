@@ -1377,7 +1377,7 @@ async fn concurrent_hash_mismatch_publish_still_enforces_required_fields() {
 }
 
 #[tokio::test]
-async fn list_managed_marks_plugin_deleted_entries_distinct_from_live_and_author_trashed() {
+async fn list_managed_omits_plugin_deleted_entries_while_preserving_opaque_hashes() {
     use vyasa_core::post::PostService;
     use vyasa_db::repo::PostsRepo;
 
@@ -1388,6 +1388,12 @@ async fn list_managed_marks_plugin_deleted_entries_distinct_from_live_and_author
     hostdata::put_entry(&c, entry("live.md", None, "Live", "h-live"))
         .await
         .unwrap();
+    hostdata::put_entry(
+        &c,
+        entry("opaque.md", None, "Opaque", "plugin-deleted:custom-hash"),
+    )
+    .await
+    .unwrap();
     let author = hostdata::put_entry(&c, entry("author.md", None, "Author", "h-author"))
         .await
         .unwrap();
@@ -1409,11 +1415,110 @@ async fn list_managed_marks_plugin_deleted_entries_distinct_from_live_and_author
         listed.into_iter().map(|m| (m.key, m.source_hash)).collect();
     assert_eq!(by_key.get("live.md").map(String::as_str), Some("h-live"));
     assert_eq!(
+        by_key.get("opaque.md").map(String::as_str),
+        Some("plugin-deleted:custom-hash"),
+        "opaque hashes resembling a prefix must be preserved verbatim"
+    );
+    assert_eq!(
         by_key.get("author.md").map(String::as_str),
         Some("h-author")
     );
     assert_eq!(
-        by_key.get("pruned.md").map(String::as_str),
+        by_key.get("pruned.md"),
+        None,
+        "plugin-deleted entry must be omitted from list_managed so equality-skipping callers re-submit it"
+    );
+
+    // A returning entry whose new hash literally equals `plugin-deleted:h-pruned`
+    // is still restored and then listed with its exact opaque hash.
+    let res = hostdata::put_entry(
+        &c,
+        entry(
+            "pruned.md",
+            None,
+            "Pruned Restored",
+            "plugin-deleted:h-pruned",
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(res.outcome, "updated");
+    assert_eq!(status_of(&e.pool, res.id).await, "published");
+    let listed_after = hostdata::list_managed(&c, "managed-doc".into())
+        .await
+        .unwrap();
+    let after_by_key: std::collections::BTreeMap<String, String> = listed_after
+        .into_iter()
+        .map(|m| (m.key, m.source_hash))
+        .collect();
+    assert_eq!(
+        after_by_key.get("pruned.md").map(String::as_str),
         Some("plugin-deleted:h-pruned")
     );
+}
+
+#[tokio::test]
+async fn find_with_post_reads_plugin_deleted_and_status_from_one_snapshot() {
+    use vyasa_db::content_models::PostStatus;
+    use vyasa_db::repo::{ManagedRepo, PostUpdate, PostsRepo};
+
+    let e = setup().await;
+    let c = ctx(&e, e.plugin);
+    let created = hostdata::put_entry(&c, entry("snap.md", None, "Snap", "h1"))
+        .await
+        .unwrap();
+    let post_id = i64::try_from(created.id).unwrap();
+    let managed = ManagedRepo::new(e.pool.clone());
+
+    // Simulate a concurrent `delete-entry` transaction that has written both
+    // `posts.status = 'trash'` and `plugin_deleted = TRUE` but not committed yet.
+    let mut del_tx = e.pool.begin().await.unwrap();
+    PostsRepo::update_in(
+        &mut del_tx,
+        &PostUpdate {
+            id: post_id,
+            status: Some(PostStatus::Trash),
+            slug: None,
+            title: None,
+            content: None,
+            excerpt: None,
+            parent_id: None,
+            position: None,
+            meta: None,
+            fields: None,
+            clear_schedule: false,
+            scheduled_for: None,
+            password_hash: None,
+            term_ids: None,
+            expect_status: None,
+            touch_updated_at: false,
+            layout: None,
+        },
+        false,
+    )
+    .await
+    .unwrap();
+    ManagedRepo::mark_plugin_deleted_in(&mut del_tx, post_id)
+        .await
+        .unwrap();
+
+    // Before commit, `find_with_post` sees a single consistent snapshot of both
+    // tables (`plugin_deleted = false` with `Published`), never a mixed view.
+    let before = managed
+        .find_with_post(e.plugin, "snap.md")
+        .await
+        .unwrap()
+        .expect("snapshot exists");
+    assert!(!before.managed.plugin_deleted);
+    assert_eq!(before.post_status, PostStatus::Published);
+
+    del_tx.commit().await.unwrap();
+
+    let after = managed
+        .find_with_post(e.plugin, "snap.md")
+        .await
+        .unwrap()
+        .expect("snapshot exists after commit");
+    assert!(after.managed.plugin_deleted);
+    assert_eq!(after.post_status, PostStatus::Trash);
 }

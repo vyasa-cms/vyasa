@@ -1,5 +1,6 @@
 //! Managed entries: posts a plugin keeps in step with an outside source.
 
+use crate::content_models::{PostStatus, PostType};
 use sqlx::PgPool;
 use vyasa_common::AppError;
 
@@ -37,8 +38,25 @@ pub struct ManagedInfoRow {
     pub detached: bool,
 }
 
+/// An entry's managed row combined with its post's status, type, and meta
+/// read from a single consistent database snapshot.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct ManagedPostSnapshot {
+    /// The managed bookkeeping row.
+    #[sqlx(flatten)]
+    pub managed: ManagedRow,
+    /// Current `posts.status`.
+    pub post_status: PostStatus,
+    /// Current `posts.type`.
+    pub post_type: PostType,
+    /// Current `posts.meta`.
+    pub post_meta: serde_json::Value,
+}
+
 const COLUMNS: &str =
     "post_id, plugin_id, ext_key, source_hash, edit_url, detached, plugin_deleted";
+const QUALIFIED_COLUMNS: &str =
+    "m.post_id, m.plugin_id, m.ext_key, m.source_hash, m.edit_url, m.detached, m.plugin_deleted";
 
 /// Transaction-scoped PostgreSQL advisory lock serialising `put-entry` and
 /// `delete-entry` calls for one `(plugin_id, ext_key)` across tasks and nodes.
@@ -169,6 +187,28 @@ impl ManagedRepo {
         .map_err(|e| AppError::db(format!("managed lookup failed: {e}")))
     }
 
+    /// The row for a plugin's key, joined to its post so callers inspect
+    /// `plugin_deleted` and `posts.status` from one consistent snapshot.
+    ///
+    /// # Errors
+    /// [`AppError::Db`] on failure.
+    pub async fn find_with_post(
+        &self,
+        plugin_id: i64,
+        key: &str,
+    ) -> Result<Option<ManagedPostSnapshot>, AppError> {
+        sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT {QUALIFIED_COLUMNS}, p.status AS post_status, p.type AS post_type, p.meta AS post_meta
+             FROM managed_entries m JOIN posts p ON p.id = m.post_id
+             WHERE m.plugin_id = $1 AND m.ext_key = $2"
+        )))
+        .bind(plugin_id)
+        .bind(key)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| AppError::db(format!("managed lookup failed: {e}")))
+    }
+
     /// The managed state of an entry, when it has one.
     ///
     /// # Errors
@@ -201,8 +241,8 @@ impl ManagedRepo {
         .map_err(|e| AppError::db(format!("managed lookup failed: {e}")))
     }
 
-    /// Every entry of `post_type` a plugin manages and has not been
-    /// detached from.
+    /// Every entry of `post_type` a plugin manages that has not been detached
+    /// by an author or deleted by the plugin via `delete-entry`.
     ///
     /// # Errors
     /// [`AppError::Db`] on failure.
@@ -210,7 +250,7 @@ impl ManagedRepo {
         sqlx::query_as(
             "SELECT m.post_id, m.plugin_id, m.ext_key, m.source_hash, m.edit_url, m.detached, m.plugin_deleted
              FROM managed_entries m JOIN posts p ON p.id = m.post_id
-             WHERE m.plugin_id = $1 AND p.type = $2 AND NOT m.detached
+             WHERE m.plugin_id = $1 AND p.type = $2 AND NOT m.detached AND NOT m.plugin_deleted
              ORDER BY m.ext_key",
         )
         .bind(plugin_id)

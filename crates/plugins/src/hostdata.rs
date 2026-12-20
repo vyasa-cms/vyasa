@@ -715,17 +715,18 @@ pub async fn put_entry(ctx: &Ctx<'_>, input: EntryInput) -> Result<PutResult, St
     let _local = acquire_local_key_lock(ctx.plugin_id, &input.key).await;
 
     // Pre-check on `ctx.pool` (while no transaction is open, so `max_connections=1`
-    // stays free) to short-circuit no-ops before charging write quota and to
-    // validate custom field definitions via `ContentFieldsService`.
+    // stays free) from a single joined query so `plugin_deleted` and
+    // `posts.status` are read from one consistent snapshot before charging
+    // write quota, and to validate custom field definitions via `ContentFieldsService`.
     let managed = ManagedRepo::new(ctx.pool.clone());
-    let posts_repo = PostsRepo::new(ctx.pool.clone());
     let fields_svc = ContentFieldsService::new(ctx.pool.clone());
     let fields_value = serde_json::Value::Object(fields.clone());
     let pre_existing = managed
-        .find(ctx.plugin_id, &input.key)
+        .find_with_post(ctx.plugin_id, &input.key)
         .await
         .map_err(|_| db_err("put-entry"))?;
-    if let Some(row) = &pre_existing {
+    if let Some(snap) = &pre_existing {
+        let row = &snap.managed;
         let id = u64::try_from(row.post_id).map_err(|_| db_err("put-entry"))?;
         if row.detached {
             return Ok(PutResult {
@@ -733,31 +734,27 @@ pub async fn put_entry(ctx: &Ctx<'_>, input: EntryInput) -> Result<PutResult, St
                 outcome: String::from("detached"),
             });
         }
-        let pre_post = posts_repo
-            .get(row.post_id)
-            .await
-            .map_err(|e| e.to_string())?;
         if !row.plugin_deleted && row.source_hash == input.source_hash {
             // The hash says the content is current, not the status: an entry left in draft (or moved
             // between draft and published) is repaired in place. Scheduled, private and trashed entries
             // are answered `unchanged`: an author's choice, or a removal, until the source changes.
-            let repairable = matches!(pre_post.status, PostStatus::Draft | PostStatus::Published)
+            let repairable = matches!(snap.post_status, PostStatus::Draft | PostStatus::Published)
                 && matches!(status, PostStatus::Draft | PostStatus::Published);
-            if !repairable || pre_post.status == status {
+            if !repairable || snap.post_status == status {
                 return Ok(PutResult {
                     id,
                     outcome: String::from("unchanged"),
                 });
             }
-            if status == PostStatus::Published && pre_post.status != PostStatus::Published {
-                let stored = pre_post
-                    .meta
+            if status == PostStatus::Published && snap.post_status != PostStatus::Published {
+                let stored = snap
+                    .post_meta
                     .get("fields")
                     .and_then(serde_json::Value::as_object)
                     .cloned()
                     .unwrap_or_default();
                 fields_svc
-                    .check_required(pre_post.post_type, &stored)
+                    .check_required(snap.post_type, &stored)
                     .await
                     .map_err(|e| e.to_string())?;
             }
@@ -772,18 +769,18 @@ pub async fn put_entry(ctx: &Ctx<'_>, input: EntryInput) -> Result<PutResult, St
                     return Err(format!("parent {parent_key:?} has not been written yet"));
                 }
             }
-            let stored_fields = pre_post.meta.get("fields");
+            let stored_fields = snap.post_meta.get("fields");
             let checked = fields_svc
-                .validate_values(pre_post.post_type, &fields_value, stored_fields)
+                .validate_values(snap.post_type, &fields_value, stored_fields)
                 .await
                 .map_err(|e| e.to_string())?;
             let merged = fields_svc
-                .keep_orphans(pre_post.post_type, checked, stored_fields)
+                .keep_orphans(snap.post_type, checked, stored_fields)
                 .await
                 .map_err(|e| e.to_string())?;
             if status == PostStatus::Published {
                 fields_svc
-                    .check_required(pre_post.post_type, &merged)
+                    .check_required(snap.post_type, &merged)
                     .await
                     .map_err(|e| e.to_string())?;
             }
@@ -1037,7 +1034,9 @@ pub async fn put_entry(ctx: &Ctx<'_>, input: EntryInput) -> Result<PutResult, St
 }
 
 /// Every entry of `post_type` this plugin manages (and has not lost to an
-/// author), with the hash it last wrote.
+/// Every active entry of `post_type` this plugin manages (not those detached by
+/// an author or deleted by the plugin via `delete-entry`), with the exact
+/// `source_hash` it last wrote.
 ///
 /// # Errors
 /// `capability-denied` without `entries:sync`, or a storage message.
@@ -1050,18 +1049,10 @@ pub async fn list_managed(ctx: &Ctx<'_>, post_type: String) -> Result<Vec<Manage
     Ok(rows
         .into_iter()
         .filter_map(|r| {
-            let source_hash = if r.plugin_deleted {
-                // Distinguish plugin-deleted entries from live and author-trashed
-                // rows without breaking the `host.wit` record ABI or using an
-                // empty sentinel, so returning docs groups are re-submitted.
-                format!("plugin-deleted:{}", r.source_hash)
-            } else {
-                r.source_hash
-            };
             Some(ManagedEntry {
                 id: u64::try_from(r.post_id).ok()?,
                 key: r.ext_key,
-                source_hash,
+                source_hash: r.source_hash,
             })
         })
         .collect())
@@ -1089,22 +1080,14 @@ pub async fn delete_entry(ctx: &Ctx<'_>, key: String) -> Result<(), String> {
     // rows and `ctx.allow_write` never runs while a transaction holds a
     // connection from a 1-connection pool.
     let managed = ManagedRepo::new(ctx.pool.clone());
-    let posts_repo = PostsRepo::new(ctx.pool.clone());
-    let Some(pre_row) = managed
-        .find(ctx.plugin_id, &key)
+    let Some(pre) = managed
+        .find_with_post(ctx.plugin_id, &key)
         .await
         .map_err(|_| db_err("delete-entry"))?
     else {
         return Ok(());
     };
-    if pre_row.detached {
-        return Ok(());
-    }
-    let pre_post = posts_repo
-        .get(pre_row.post_id)
-        .await
-        .map_err(|e| e.to_string())?;
-    if pre_post.status == PostStatus::Trash {
+    if pre.managed.detached || pre.post_status == PostStatus::Trash {
         // Nothing to write: a prune that resumes after a stop deletes the
         // same keys again, and must not spend the write quota or add an
         // audit row for pages already in the trash.
