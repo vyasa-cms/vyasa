@@ -45,7 +45,7 @@ unicode-normalization = "0.1"
 unicode-bidi = "0.3"
 unicode-general-category = "1.1.0"
 tar = { version = "0.4", default-features = false }
-zstd = { version = "0.13", default-features = false }
+zstd = { version = "0.14", default-features = false }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # syncfs: one write-back of an unpacked docs bundle, in the background after its rename (already in the tree through tempfile).
