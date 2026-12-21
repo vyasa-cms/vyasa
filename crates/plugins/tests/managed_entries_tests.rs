@@ -1095,21 +1095,24 @@ async fn restoring_trashed_entry_to_draft_with_new_content_emits_both_restored_a
     assert_eq!(out.outcome, "updated");
     assert_eq!(status_of(&e.pool, created.id).await, "draft");
 
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
     let mut seen_restored = false;
     let mut seen_updated = false;
-    for _ in 0..8 {
-        if let Ok(Ok(ev)) = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv()).await
-        {
-            match ev {
+    while !(seen_restored && seen_updated) {
+        let Some(remaining) = deadline.checked_duration_since(tokio::time::Instant::now()) else {
+            break;
+        };
+        if remaining.is_zero() {
+            break;
+        }
+        match tokio::time::timeout(remaining, rx.recv()).await {
+            Ok(Ok(ev)) => match ev {
                 Event::Restored(r) if r.post_id == post_id => seen_restored = true,
                 Event::Updated(u) if u.post_id == post_id => seen_updated = true,
                 _ => {}
-            }
-            if seen_restored && seen_updated {
-                break;
-            }
-        } else {
-            break;
+            },
+            Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => continue,
+            Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) | Err(_) => break,
         }
     }
     assert!(seen_restored, "expected Event::Restored for post {post_id}");
@@ -1521,4 +1524,60 @@ async fn find_with_post_reads_plugin_deleted_and_status_from_one_snapshot() {
         .expect("snapshot exists after commit");
     assert!(after.managed.plugin_deleted);
     assert_eq!(after.post_status, PostStatus::Trash);
+}
+
+#[tokio::test]
+async fn restoring_trashed_entry_allows_self_reference_but_rejects_other_trashed_entry() {
+    use vyasa_db::repo::{ContentFieldsRepo, NewContentField};
+
+    let e = setup().await;
+    let c = ctx(&e, e.plugin);
+    ContentFieldsRepo::new(e.pool.clone())
+        .insert(&NewContentField {
+            type_slug: "managed-doc",
+            key: "related",
+            label: "Related",
+            help: "",
+            kind: "entry",
+            required: false,
+            options: serde_json::json!({}),
+        })
+        .await
+        .unwrap();
+
+    let a = hostdata::put_entry(&c, entry("a.md", None, "A", "h1"))
+        .await
+        .unwrap();
+    let b = hostdata::put_entry(&c, entry("b.md", None, "B", "h1"))
+        .await
+        .unwrap();
+    let a_id = i64::try_from(a.id).unwrap();
+    let b_id = i64::try_from(b.id).unwrap();
+
+    hostdata::delete_entry(&c, "a.md".into()).await.unwrap();
+    hostdata::delete_entry(&c, "b.md".into()).await.unwrap();
+
+    // Restoring A with a new hash and a changed entry-reference field pointing at
+    // an unrelated trashed entry B must still fail.
+    let mut bad_restore = entry("a.md", None, "A", "h2");
+    bad_restore.fields_json = format!(r#"{{"related":{b_id}}}"#);
+    let err = hostdata::put_entry(&c, bad_restore).await.unwrap_err();
+    assert!(err.contains("is in the trash"), "got: {err}");
+    assert_eq!(status_of(&e.pool, a.id).await, "trash");
+
+    // Restoring A with a self-reference to A itself must succeed and restore A.
+    let mut self_restore = entry("a.md", None, "A", "h2");
+    self_restore.status = "draft".into();
+    self_restore.fields_json = format!(r#"{{"related":{a_id}}}"#);
+    let res = hostdata::put_entry(&c, self_restore).await.unwrap();
+    assert_eq!(res.outcome, "updated");
+    assert_eq!(status_of(&e.pool, a.id).await, "draft");
+
+    let stored_related: i64 =
+        sqlx::query_scalar("SELECT (meta->'fields'->>'related')::bigint FROM posts WHERE id = $1")
+            .bind(a_id)
+            .fetch_one(&e.pool)
+            .await
+            .unwrap();
+    assert_eq!(stored_related, a_id);
 }

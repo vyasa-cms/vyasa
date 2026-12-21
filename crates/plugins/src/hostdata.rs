@@ -770,8 +770,14 @@ pub async fn put_entry(ctx: &Ctx<'_>, input: EntryInput) -> Result<PutResult, St
                 }
             }
             let stored_fields = snap.post_meta.get("fields");
+            let restoring_id = (snap.post_status == PostStatus::Trash).then_some(row.post_id);
             let checked = fields_svc
-                .validate_values(snap.post_type, &fields_value, stored_fields)
+                .validate_values_restoring(
+                    snap.post_type,
+                    &fields_value,
+                    stored_fields,
+                    restoring_id,
+                )
                 .await
                 .map_err(|e| e.to_string())?;
             let merged = fields_svc
@@ -905,11 +911,13 @@ pub async fn put_entry(ctx: &Ctx<'_>, input: EntryInput) -> Result<PutResult, St
                 ),
             };
             let stored_fields = current.meta.get("fields");
-            let checked = ContentFieldsService::validate_values_in(
+            let restoring_id = (current.status == PostStatus::Trash).then_some(row.post_id);
+            let checked = ContentFieldsService::validate_values_in_restoring(
                 &mut tx,
                 current.post_type,
                 &fields_value,
                 stored_fields,
+                restoring_id,
             )
             .await
             .map_err(|e| e.to_string())?;

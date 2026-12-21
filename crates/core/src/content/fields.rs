@@ -988,6 +988,25 @@ impl ContentFieldsService {
         raw: &Value,
         stored: Option<&Value>,
     ) -> Result<Map<String, Value>, AppError> {
+        self.validate_values_restoring(post_type, raw, stored, None)
+            .await
+    }
+
+    /// Like [`Self::validate_values`], treating `restoring_post_id` as live
+    /// instead of trashed when an in-flight restore moves that entry out of the
+    /// trash alongside the field update.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::Validation`] listing every problem, each as
+    /// `fields.<key>: <message>`, separated by `; `.
+    pub async fn validate_values_restoring(
+        &self,
+        post_type: PostType,
+        raw: &Value,
+        stored: Option<&Value>,
+        restoring_post_id: Option<i64>,
+    ) -> Result<Map<String, Value>, AppError> {
         let Some(input) = raw.as_object() else {
             return Err(AppError::validation(
                 "fields must be a JSON object keyed by field key",
@@ -997,37 +1016,21 @@ impl ContentFieldsService {
             return Ok(Map::new());
         }
         let defs = self.definitions(post_type).await?;
-        let by_key: BTreeMap<&str, &FieldDef> = defs.iter().map(|d| (d.key.as_str(), d)).collect();
-        let stored = stored.and_then(Value::as_object);
-        let mut out = Map::new();
-        let mut errors = Vec::new();
-        for (key, value) in input {
-            let Some(def) = by_key.get(key.as_str()) else {
-                errors.push(format!(
-                    "fields.{key}: {} has no such field",
-                    post_type.as_str()
-                ));
-                continue;
-            };
-            match def.check(value) {
-                Err(message) => errors.push(format!("fields.{key}: {message}")),
-                Ok(None) => {}
-                Ok(Some(value)) => {
-                    let unchanged = stored.and_then(|s| s.get(key)) == Some(&value);
-                    if !unchanged {
-                        if let Some(message) = self.missing_reference(def, &value).await? {
-                            errors.push(format!("fields.{key}: {message}"));
-                            continue;
-                        }
-                    }
-                    out.insert(key.clone(), value);
-                }
+        let mut prepared = prepare_field_values(post_type, &defs, input, stored);
+        for (def, key, value) in prepared.ref_checks {
+            if let Some(message) = self
+                .missing_reference(def, &value, restoring_post_id)
+                .await?
+            {
+                prepared.errors.push(format!("fields.{key}: {message}"));
+            } else {
+                prepared.out.insert(key, value);
             }
         }
-        if errors.is_empty() {
-            Ok(out)
+        if prepared.errors.is_empty() {
+            Ok(prepared.out)
         } else {
-            Err(AppError::validation(errors.join("; ")))
+            Err(AppError::validation(prepared.errors.join("; ")))
         }
     }
 
@@ -1044,6 +1047,22 @@ impl ContentFieldsService {
         raw: &Value,
         stored: Option<&Value>,
     ) -> Result<Map<String, Value>, AppError> {
+        Self::validate_values_in_restoring(tx, post_type, raw, stored, None).await
+    }
+
+    /// [`Self::validate_values_restoring`] on an existing transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::Validation`] listing every problem, each as
+    /// `fields.<key>: <message>`, separated by `; `.
+    pub async fn validate_values_in_restoring(
+        tx: &mut sqlx::Transaction<'static, sqlx::Postgres>,
+        post_type: PostType,
+        raw: &Value,
+        stored: Option<&Value>,
+        restoring_post_id: Option<i64>,
+    ) -> Result<Map<String, Value>, AppError> {
         let Some(input) = raw.as_object() else {
             return Err(AppError::validation(
                 "fields must be a JSON object keyed by field key",
@@ -1053,37 +1072,20 @@ impl ContentFieldsService {
             return Ok(Map::new());
         }
         let defs = Self::definitions_in(tx, post_type).await?;
-        let by_key: BTreeMap<&str, &FieldDef> = defs.iter().map(|d| (d.key.as_str(), d)).collect();
-        let stored = stored.and_then(Value::as_object);
-        let mut out = Map::new();
-        let mut errors = Vec::new();
-        for (key, value) in input {
-            let Some(def) = by_key.get(key.as_str()) else {
-                errors.push(format!(
-                    "fields.{key}: {} has no such field",
-                    post_type.as_str()
-                ));
-                continue;
-            };
-            match def.check(value) {
-                Err(message) => errors.push(format!("fields.{key}: {message}")),
-                Ok(None) => {}
-                Ok(Some(value)) => {
-                    let unchanged = stored.and_then(|s| s.get(key)) == Some(&value);
-                    if !unchanged {
-                        if let Some(message) = Self::missing_reference_in(tx, def, &value).await? {
-                            errors.push(format!("fields.{key}: {message}"));
-                            continue;
-                        }
-                    }
-                    out.insert(key.clone(), value);
-                }
+        let mut prepared = prepare_field_values(post_type, &defs, input, stored);
+        for (def, key, value) in prepared.ref_checks {
+            if let Some(message) =
+                Self::missing_reference_in(tx, def, &value, restoring_post_id).await?
+            {
+                prepared.errors.push(format!("fields.{key}: {message}"));
+            } else {
+                prepared.out.insert(key, value);
             }
         }
-        if errors.is_empty() {
-            Ok(out)
+        if prepared.errors.is_empty() {
+            Ok(prepared.out)
         } else {
-            Err(AppError::validation(errors.join("; ")))
+            Err(AppError::validation(prepared.errors.join("; ")))
         }
     }
 
@@ -1133,6 +1135,7 @@ impl ContentFieldsService {
         &self,
         def: &FieldDef,
         value: &Value,
+        restoring_post_id: Option<i64>,
     ) -> Result<Option<String>, AppError> {
         let Ok(id) = parse_id(value) else {
             return Ok(None);
@@ -1140,7 +1143,12 @@ impl ContentFieldsService {
         match &def.rules {
             Rules::Media => Ok(media_reference_error(self.media.trash_state(id).await?, id)),
             Rules::Entry { entry_type } => match self.posts.get(id).await {
-                Ok(row) => Ok(entry_reference_error(entry_type.as_deref(), &row, id)),
+                Ok(row) => Ok(entry_reference_error(
+                    entry_type.as_deref(),
+                    &row,
+                    id,
+                    restoring_post_id,
+                )),
                 Err(AppError::NotFound { .. }) => Ok(Some(format!("there is no entry {id}"))),
                 Err(e) => Err(e),
             },
@@ -1152,6 +1160,7 @@ impl ContentFieldsService {
         tx: &mut sqlx::Transaction<'static, sqlx::Postgres>,
         def: &FieldDef,
         value: &Value,
+        restoring_post_id: Option<i64>,
     ) -> Result<Option<String>, AppError> {
         let Ok(id) = parse_id(value) else {
             return Ok(None);
@@ -1162,7 +1171,12 @@ impl ContentFieldsService {
                 id,
             )),
             Rules::Entry { entry_type } => match PostsRepo::get_in(tx, id).await {
-                Ok(row) => Ok(entry_reference_error(entry_type.as_deref(), &row, id)),
+                Ok(row) => Ok(entry_reference_error(
+                    entry_type.as_deref(),
+                    &row,
+                    id,
+                    restoring_post_id,
+                )),
                 Err(AppError::NotFound { .. }) => Ok(Some(format!("there is no entry {id}"))),
                 Err(e) => Err(e),
             },
@@ -1237,7 +1251,7 @@ impl ContentFieldsService {
                 Ok(None) => {}
                 Ok(Some(value)) => {
                     let unchanged = current.and_then(|c| c.get(key)) == Some(&value);
-                    if !unchanged && self.missing_reference(def, &value).await?.is_some() {
+                    if !unchanged && self.missing_reference(def, &value, None).await?.is_some() {
                         dropped.push(key.clone());
                     } else {
                         kept.insert(key.clone(), value);
@@ -1297,12 +1311,58 @@ fn media_reference_error(state: Option<bool>, id: i64) -> Option<String> {
     }
 }
 
+struct PreparedFields<'a> {
+    out: Map<String, Value>,
+    ref_checks: Vec<(&'a FieldDef, String, Value)>,
+    errors: Vec<String>,
+}
+
+fn prepare_field_values<'a>(
+    post_type: PostType,
+    defs: &'a [FieldDef],
+    input: &Map<String, Value>,
+    stored: Option<&Value>,
+) -> PreparedFields<'a> {
+    let by_key: BTreeMap<&str, &FieldDef> = defs.iter().map(|d| (d.key.as_str(), d)).collect();
+    let stored = stored.and_then(Value::as_object);
+    let mut out = Map::new();
+    let mut ref_checks = Vec::new();
+    let mut errors = Vec::new();
+    for (key, value) in input {
+        let Some(def) = by_key.get(key.as_str()) else {
+            errors.push(format!(
+                "fields.{key}: {} has no such field",
+                post_type.as_str()
+            ));
+            continue;
+        };
+        match def.check(value) {
+            Err(message) => errors.push(format!("fields.{key}: {message}")),
+            Ok(None) => {}
+            Ok(Some(value)) => {
+                let unchanged = stored.and_then(|s| s.get(key)) == Some(&value);
+                if unchanged {
+                    out.insert(key.clone(), value);
+                } else {
+                    ref_checks.push((*def, key.clone(), value));
+                }
+            }
+        }
+    }
+    PreparedFields {
+        out,
+        ref_checks,
+        errors,
+    }
+}
+
 fn entry_reference_error(
     entry_type: Option<&str>,
     row: &vyasa_db::content_models::PostRow,
     id: i64,
+    restoring_post_id: Option<i64>,
 ) -> Option<String> {
-    if row.status == PostStatus::Trash {
+    if row.status == PostStatus::Trash && restoring_post_id != Some(id) {
         Some(format!("entry {id} is in the trash"))
     } else if row.post_type == PostType::Block {
         Some(format!("{id} is a reusable block, not an entry"))
