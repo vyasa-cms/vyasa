@@ -164,3 +164,42 @@ fn a_request_no_run_could_answer_is_refused() {
     long.request = "x".repeat(MAX_REQUEST_CHARS + 1);
     assert!(long.validate().is_err());
 }
+
+#[tokio::test]
+async fn a_scripted_run_recovers_from_a_refused_edit() {
+    use crate::agent::tests::{NullSink, Scripted};
+
+    let request = request(
+        json!([para("See <a href=\"/a\">this</a> now."), para("two")]),
+        0,
+        1,
+    );
+    let step = |text: &str| {
+        json!({
+            "thought": "edit",
+            "tool": "replace_span",
+            "input": {"blocks": [para(text)], "summary": "Plainer."},
+            "reply": "",
+        })
+        .to_string()
+    };
+    let lost = step("See this.");
+    let kept = step("See <a href=\"/a\">this</a>.");
+    let done = json!({"thought": "done", "tool": "done", "input": {}, "reply": "Made it plainer."})
+        .to_string();
+    for harness in [Harness::Vyasa, Harness::Sarathi] {
+        let provider = Scripted::new(&[&lost, &kept, &done]);
+        let out = run(harness, &provider, None, &NullSink, "scripted", &request)
+            .await
+            .expect("runs");
+        assert_eq!((out.total_ops, out.valid_ops), (2, 1));
+        assert_eq!(out.agent.reply, "Made it plainer.");
+        let WritingOutcome::Changed { blocks: now, .. } = out.outcome else {
+            panic!("no change recorded");
+        };
+        assert_eq!(
+            now,
+            blocks(json!([para("See <a href=\"/a\">this</a>."), para("two")]))
+        );
+    }
+}
