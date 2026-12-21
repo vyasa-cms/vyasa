@@ -167,6 +167,11 @@ tools: inspect/edit/menus/edit_menu/look/content) and the page composer
 (`page-designer`, tools: inspect/edit/look). Both show their steps in
 the UI — the work, not just the answer.
 
+Both follow the `ai_harness` option, read per request: `vyasa` (the
+default) is the loop above, `sarathi` runs the same toolbox on Sarathi
+(`vyasa_ai::harness::run` is the one entry point). The response and the
+steps a surface shows are the same from either.
+
 **Menus (phase 58).** Navigation is part of the studio agent's design
 surface: `menus` lists every menu with its links, `edit_menu` stages a
 whole-menu rewrite (validated by the same `vyasa_core::menu` rules the
