@@ -232,6 +232,17 @@ pub fn sanitize_comment_html(html: &str) -> String {
         .to_string()
 }
 
+/// A rich-text field as a reader gets it, normalised by the same allowlist the
+/// renderer uses: `raw` for the raw-HTML block, otherwise the inline one.
+#[must_use]
+pub fn shown_html(html: &str, raw: bool) -> String {
+    if raw {
+        sanitize_raw_html(html)
+    } else {
+        sanitize_inline_html(html)
+    }
+}
+
 /// Ammonia allowlist for inline rich text inside paragraph/quote/caption.
 ///
 /// The tag set is `vyasa_core::block::INLINE_TAGS` so the editor, the

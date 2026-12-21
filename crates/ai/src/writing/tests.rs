@@ -1,0 +1,166 @@
+use serde_json::{json, Value};
+use vyasa_core::block::{Block, BlockDocument};
+
+use super::*;
+
+fn blocks(value: Value) -> Vec<Block> {
+    let mut document = json!({"schema_version": 1});
+    document["blocks"] = value;
+    BlockDocument::from_json(document)
+        .expect("test blocks")
+        .blocks
+}
+
+fn para(text: &str) -> Value {
+    json!({"kind": "paragraph", "attrs": {"text": text}})
+}
+
+fn request(post: Value, start: usize, len: usize) -> WritingRequest {
+    WritingRequest {
+        site_name: "Kitchen Notes".into(),
+        site_description: String::new(),
+        style_guide: None,
+        post_title: "Bread".into(),
+        blocks: blocks(post),
+        kind: if len == 0 {
+            WritingKind::Continue
+        } else {
+            WritingKind::Rewrite
+        },
+        span: Span { start, len },
+        request: "Make it plainer.".into(),
+    }
+}
+
+async fn replace(toolbox: &mut WritingToolbox<'_>, new: Value) -> Result<String, String> {
+    toolbox
+        .call(
+            "replace_span",
+            &json!({"blocks": new, "summary": "Plainer."}),
+        )
+        .await
+}
+
+#[tokio::test]
+async fn a_writing_run_changes_only_the_span() {
+    let request = request(json!([para("one"), para("two"), para("three")]), 1, 1);
+    let mut toolbox = WritingToolbox::new(&request);
+    replace(&mut toolbox, json!([para("2a"), para("2b")]))
+        .await
+        .expect("accepted");
+    let WritingOutcome::Changed { blocks: now, .. } = toolbox.outcome else {
+        panic!("no change recorded");
+    };
+    assert_eq!(
+        now,
+        blocks(json!([para("one"), para("2a"), para("2b"), para("three")]))
+    );
+}
+
+#[tokio::test]
+async fn a_lost_link_is_refused_and_named() {
+    let cases = [
+        (
+            para("See <a href=\"/a?x=1&amp;y=2\">this</a>."),
+            "/a?x=1&y=2",
+        ),
+        (para("See <a href='/gone'>this</a>."), "/gone"),
+        (
+            json!({"kind": "image", "attrs": {"mediaId": 7}}),
+            "/api/v1/media/7/raw",
+        ),
+        (
+            json!({"kind": "code", "attrs": {"code": "cargo run"}}),
+            "cargo run",
+        ),
+        (
+            json!({"kind": "button", "attrs": {"label": "Go", "href": "/go"}}),
+            "/go",
+        ),
+        (
+            json!({"kind": "form", "attrs": {"form_slug": "contact"}}),
+            "contact",
+        ),
+        (
+            json!({"kind": "list", "children": [para("<a href=\"/item\">x</a>")]}),
+            "/item",
+        ),
+    ];
+    for (block, named) in cases {
+        let request = request(json!([block]), 0, 1);
+        let mut toolbox = WritingToolbox::new(&request);
+        let refused = replace(&mut toolbox, json!([para("shorter")]))
+            .await
+            .expect_err(named);
+        assert!(refused.contains(named), "{named}: {refused}");
+        assert_eq!(toolbox.outcome, WritingOutcome::Nothing);
+    }
+}
+
+#[tokio::test]
+async fn an_emptied_link_counts_as_lost() {
+    let request = request(json!([para("<a href=\"/a\">here</a>")]), 0, 1);
+    let mut toolbox = WritingToolbox::new(&request);
+    let refused = replace(&mut toolbox, json!([para("here<a href=\"/a\"> </a>")])).await;
+    assert!(refused.is_err());
+}
+
+#[tokio::test]
+async fn a_new_address_is_refused() {
+    let mut request = request(
+        json!([para("plain"), para("<a href=\"/about\">us</a>")]),
+        0,
+        1,
+    );
+    request.request = "Link to /menu, please.".into();
+    let mut toolbox = WritingToolbox::new(&request);
+    for bad in ["https://elsewhere.example/", "/men", "/menu/x"] {
+        let text = format!("<a href=\"{bad}\">x</a>");
+        let refused = replace(&mut toolbox, json!([para(&text)])).await;
+        assert!(refused.expect_err(bad).contains(bad));
+    }
+    for good in ["/menu", "/about"] {
+        let text = format!("<a href=\"{good}\">x</a>");
+        replace(&mut toolbox, json!([para(&text)]))
+            .await
+            .expect(good);
+    }
+    assert_eq!((toolbox.total_ops, toolbox.valid_ops), (5, 2));
+}
+
+#[tokio::test]
+async fn an_invalid_or_unchanged_edit_is_refused() {
+    let request = request(json!([para("one")]), 0, 1);
+    let mut toolbox = WritingToolbox::new(&request);
+    for bad in [
+        json!([]),
+        json!([para("one")]),
+        json!([{"kind": "nonsense"}]),
+        json!([{"kind": "heading", "attrs": {"text": "x", "level": 1}}]),
+    ] {
+        assert!(replace(&mut toolbox, bad.clone()).await.is_err(), "{bad}");
+    }
+}
+
+#[tokio::test]
+async fn a_long_post_is_read_in_pages() {
+    let long = "word ".repeat(600);
+    let request = request(json!([para(&long), para(&long), para(&long)]), 0, 1);
+    let mut toolbox = WritingToolbox::new(&request);
+    let page = toolbox.call("read_post", &json!({})).await.expect("read");
+    assert!(page.ends_with("More from index 1."), "{}", page.len());
+}
+
+#[test]
+fn a_request_no_run_could_answer_is_refused() {
+    let post = json!([para("one")]);
+    assert!(request(post.clone(), 0, 1).validate().is_ok());
+    assert!(request(post.clone(), 1, 0).validate().is_ok());
+    assert!(request(post.clone(), 1, 1).validate().is_err());
+    let mut wrong = request(post.clone(), 0, 1);
+    wrong.kind = WritingKind::Draft;
+    assert!(wrong.validate().is_err());
+    let mut long = request(post, 0, 1);
+    long.request = "x".repeat(MAX_REQUEST_CHARS + 1);
+    assert!(long.validate().is_err());
+}
