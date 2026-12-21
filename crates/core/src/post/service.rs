@@ -438,122 +438,12 @@ impl PostService {
     /// as `fields.<key>: …`), [`AppError::NotFound`] when missing.
     #[allow(clippy::too_many_lines)]
     pub async fn update(&self, id: i64, input: UpdatePost) -> Result<PostRow, AppError> {
-        let current = self.posts.get(id).await?;
         if let Some(content) = &input.content {
             content.validate()?;
         }
         if input.meta.as_ref().is_some_and(|m| !m.is_object()) {
             return Err(AppError::validation("meta must be a JSON object"));
         }
-        if let Some(status) = input.status {
-            post_status::ensure_transition(current.status, status)?;
-            // A cleared schedule does not count as "already has a date".
-            let has_date = input.scheduled_for.is_some()
-                || (!input.clear_schedule && current.scheduled_for.is_some());
-            if status == PostStatus::Scheduled && !has_date {
-                return Err(AppError::validation("scheduled posts need scheduled_for"));
-            }
-        }
-        let mut slug = None;
-        if let Some(requested) = &input.slug {
-            let candidate = slugify(requested);
-            if candidate.is_empty() {
-                return Err(AppError::validation("slug must not be empty"));
-            }
-            if candidate != current.slug {
-                slug = Some(candidate);
-            }
-        }
-        // Leaving the trash reclaims the slug, which another post may have
-        // taken in the meantime (trashed posts are outside the unique
-        // index). The index would refuse it too; checking first names it.
-        let leaving_trash = current.status == PostStatus::Trash
-            && input.status.is_some_and(|s| s != PostStatus::Trash);
-        let hier = current.post_type.is_hierarchical();
-        if !hier && input.position.is_some() {
-            return Err(AppError::validation("this type is not hierarchical"));
-        }
-        let wanted_slug = slug.as_deref().unwrap_or(&current.slug);
-        if !hier
-            && (slug.is_some() || leaving_trash)
-            && self
-                .posts
-                .slug_taken(current.post_type, wanted_slug, Some(id))
-                .await?
-        {
-            return Err(AppError::conflict(if slug.is_some() {
-                format!("slug {wanted_slug:?} is already in use")
-            } else {
-                format!("slug {wanted_slug:?} was taken by another post while this one was trashed")
-            }));
-        }
-        // Field values are written only through `fields`. A `fields` key
-        // inside `meta` is ignored (the repository keeps the stored
-        // values): editors echo the whole meta on every save, and an echo
-        // must neither fail on values gone stale nor overwrite newer ones.
-        // Required is checked on the way into published or scheduled, and
-        // whenever the values of an entry that is (or stays) published or
-        // scheduled are written.
-        let stored_fields = current.meta.get("fields");
-        // `fields` replaces the values of the defined fields; what a
-        // deleted field left behind stays until its clean-up.
-        let new_fields = match &input.fields {
-            Some(raw) => {
-                let checked = self
-                    .fields
-                    .validate_values(current.post_type, raw, stored_fields)
-                    .await?;
-                Some(
-                    self.fields
-                        .keep_orphans(current.post_type, checked, stored_fields)
-                        .await?,
-                )
-            }
-            None => None,
-        };
-        let resulting = input.status.unwrap_or(current.status);
-        let entering = input
-            .status
-            .is_some_and(|s| s != current.status && publishes(s));
-        if publishes(resulting) && (entering || new_fields.is_some()) {
-            let effective = match &new_fields {
-                Some(values) => values.clone(),
-                None => stored_fields
-                    .and_then(serde_json::Value::as_object)
-                    .cloned()
-                    .unwrap_or_default(),
-            };
-            self.fields
-                .check_required(current.post_type, &effective)
-                .await?;
-        }
-        // updated_at and listing_changed are computed inside `update_with_prior`
-        // under `FOR UPDATE` so concurrent edits cannot invert or miss a change.
-        // A hierarchical entry that changes slug, parent or position (or
-        // comes back from the trash) gets its subtree's paths rewritten.
-        // A write that repeats them (a docs sync re-puts every entry with
-        // its parent and position) moves nothing: the whole-tree read and
-        // check are skipped, which made each such write cost the type's
-        // entire tree.
-        let places = leaving_trash
-            || slug.is_some()
-            || input.parent_id.is_some()
-            || input.position.is_some();
-        let moves = leaving_trash
-            || current.path.is_none()
-            || slug.as_deref().is_some_and(|s| s != current.slug)
-            || input.parent_id.is_some_and(|p| p != current.parent_id)
-            || input.position.is_some_and(|p| p != current.position);
-        let tree_changes = if hier && places && moves {
-            Some(
-                self.subtree_changes(&current, slug.as_deref(), input.parent_id, input.position)
-                    .await?,
-            )
-        } else {
-            None
-        };
-
-        // Everything that can be refused is checked before the write.
         let password_hash = match input.password {
             None => None,
             Some(pwd) if pwd.is_empty() => Some(None), // clear
@@ -568,103 +458,204 @@ impl PostService {
             Some(ids) => Some(self.checked_term_ids(ids).await?),
             None => None,
         };
-
+        let content_json = input.content.map(|c| c.to_json());
         let password_changed = password_hash.is_some();
         let meta_supplied = input.meta.is_some();
         let terms_changed = term_ids.is_some();
 
-        // One transaction for the lock, tree rewrite, fields, password and
-        // terms; written only while the status is still the one the transition
-        // was checked against, and capturing the committed prior status/path
-        // and content fields under `FOR UPDATE` so a concurrent write cannot
-        // leave a stale path or stale `listing_changed` on the emitted event.
-        let outcome = self
-            .posts
-            .update_with_prior(
-                &PostUpdate {
-                    id,
-                    status: input.status,
-                    slug,
-                    title: input.title,
-                    content: input.content.map(|c| c.to_json()),
-                    excerpt: input.excerpt,
-                    parent_id: if hier { None } else { input.parent_id },
-                    position: None,
-                    meta: input.meta,
-                    fields: new_fields.map(serde_json::Value::Object),
-                    scheduled_for: input.scheduled_for,
-                    clear_schedule: input.clear_schedule,
-                    password_hash,
-                    term_ids,
-                    expect_status: Some(current.status),
-                    touch_updated_at: false,
-                    layout: input.layout,
-                },
-                tree_changes
-                    .as_deref()
-                    .map(|changes| (current.post_type, changes)),
-            )
-            .await?;
-        let updated = outcome.row;
-        let prior = outcome.prior;
-
-        // Exactly one event for the target entry, plus updates for any
-        // published descendants whose public path changed in the tree write.
-        let was_public = prior.status == PostStatus::Published;
-        let prior_public_path =
-            was_public.then(|| prior.path.clone().unwrap_or_else(|| prior.slug.clone()));
-        let status_changed = updated.status != prior.status;
-        let title_changed = updated.title != prior.title;
-        let excerpt_changed = updated.excerpt != prior.excerpt;
-        let content_changed = updated.content != prior.content;
-        let address_changed = updated.slug != prior.slug || updated.path != prior.path;
-        let layout_changed = updated.layout != prior.layout;
-        let fields_changed = updated.meta.get("fields") != prior.meta.get("fields");
-        let meta_changed = meta_supplied && updated.meta != prior.meta;
-        // Including `outcome.updated_at_touched` ensures body-only edits (even
-        // with an explicit excerpt) invalidate `collection` blocks sorted by
-        // `"updated"` while true no-op saves still keep `listing_changed = false`.
-        let listing_changed = status_changed
-            || password_changed
-            || address_changed
-            || title_changed
-            || excerpt_changed
-            || content_changed
-            || layout_changed
-            || fields_changed
-            || meta_changed
-            || terms_changed
-            || outcome.updated_at_touched;
-        match input.status {
-            Some(PostStatus::Published) if !was_public => {
-                events::emit_published(updated.id, updated.author_id);
+        for _ in 0..5 {
+            let current = self.posts.get(id).await?;
+            if let Some(status) = input.status {
+                post_status::ensure_transition(current.status, status)?;
+                // A cleared schedule does not count as "already has a date".
+                let has_date = input.scheduled_for.is_some()
+                    || (!input.clear_schedule && current.scheduled_for.is_some());
+                if status == PostStatus::Scheduled && !has_date {
+                    return Err(AppError::validation("scheduled posts need scheduled_for"));
+                }
             }
-            Some(PostStatus::Trash) if prior.status != PostStatus::Trash => {
-                events::emit_trashed(updated.id, was_public, prior_public_path);
+            let mut slug = None;
+            if let Some(requested) = &input.slug {
+                let candidate = slugify(requested);
+                if candidate.is_empty() {
+                    return Err(AppError::validation("slug must not be empty"));
+                }
+                if candidate != current.slug {
+                    slug = Some(candidate);
+                }
             }
-            Some(_) if leaving_trash => events::emit_restored(updated.id),
-            _ => events::emit_updated_with_listing(
-                updated.id,
-                was_public,
-                prior_public_path,
-                listing_changed,
-            ),
-        }
-        for tp in outcome.tree_priors {
-            if tp.id != updated.id
-                && tp.status == PostStatus::Published
-                && tp.prior_path.as_deref() != Some(tp.new_path.as_str())
+            let leaving_trash = current.status == PostStatus::Trash
+                && input.status.is_some_and(|s| s != PostStatus::Trash);
+            let hier = current.post_type.is_hierarchical();
+            if !hier && input.position.is_some() {
+                return Err(AppError::validation("this type is not hierarchical"));
+            }
+            let wanted_slug = slug.as_deref().unwrap_or(&current.slug);
+            if !hier
+                && (slug.is_some() || leaving_trash)
+                && self
+                    .posts
+                    .slug_taken(current.post_type, wanted_slug, Some(id))
+                    .await?
             {
-                events::emit_updated_with_listing(
-                    tp.id,
-                    true,
-                    Some(tp.prior_path.unwrap_or(tp.slug)),
-                    true,
-                );
+                return Err(AppError::conflict(if slug.is_some() {
+                    format!("slug {wanted_slug:?} is already in use")
+                } else {
+                    format!(
+                        "slug {wanted_slug:?} was taken by another post while this one was trashed"
+                    )
+                }));
             }
-        }
+            let stored_fields = current.meta.get("fields");
+            let new_fields = match &input.fields {
+                Some(raw) => {
+                    let checked = self
+                        .fields
+                        .validate_values(current.post_type, raw, stored_fields)
+                        .await?;
+                    Some(
+                        self.fields
+                            .keep_orphans(current.post_type, checked, stored_fields)
+                            .await?,
+                    )
+                }
+                None => None,
+            };
+            let resulting = input.status.unwrap_or(current.status);
+            let entering = input
+                .status
+                .is_some_and(|s| s != current.status && publishes(s));
+            if publishes(resulting) && (entering || new_fields.is_some()) {
+                let effective = match &new_fields {
+                    Some(values) => values.clone(),
+                    None => stored_fields
+                        .and_then(serde_json::Value::as_object)
+                        .cloned()
+                        .unwrap_or_default(),
+                };
+                self.fields
+                    .check_required(current.post_type, &effective)
+                    .await?;
+            }
+            let places = leaving_trash
+                || slug.is_some()
+                || input.parent_id.is_some()
+                || input.position.is_some();
+            let moves = leaving_trash
+                || current.path.is_none()
+                || slug.as_deref().is_some_and(|s| s != current.slug)
+                || input.parent_id.is_some_and(|p| p != current.parent_id)
+                || input.position.is_some_and(|p| p != current.position);
+            let tree_plan = if hier && places && moves {
+                Some(
+                    self.subtree_changes(
+                        &current,
+                        slug.as_deref(),
+                        input.parent_id,
+                        input.position,
+                    )
+                    .await?,
+                )
+            } else {
+                None
+            };
 
-        Ok(updated)
+            let post_update = PostUpdate {
+                id,
+                status: input.status,
+                slug,
+                title: input.title.clone(),
+                content: content_json.clone(),
+                excerpt: input.excerpt.clone(),
+                parent_id: if hier { None } else { input.parent_id },
+                position: None,
+                meta: input.meta.clone(),
+                fields: new_fields.map(serde_json::Value::Object),
+                scheduled_for: input.scheduled_for,
+                clear_schedule: input.clear_schedule,
+                password_hash: password_hash.clone(),
+                term_ids: term_ids.clone(),
+                expect_status: Some(current.status),
+                touch_updated_at: false,
+                layout: input.layout.clone(),
+            };
+            let outcome = match tree_plan {
+                Some((expected, changes)) => {
+                    let Some(outcome) = self
+                        .posts
+                        .update_with_prior_checked(
+                            &post_update,
+                            current.post_type,
+                            &expected,
+                            &changes,
+                        )
+                        .await?
+                    else {
+                        continue;
+                    };
+                    outcome
+                }
+                None => self.posts.update_with_prior(&post_update).await?,
+            };
+            let updated = outcome.row;
+            let prior = outcome.prior;
+
+            let was_public = prior.status == PostStatus::Published;
+            let prior_public_path =
+                was_public.then(|| prior.path.clone().unwrap_or_else(|| prior.slug.clone()));
+            let status_changed = updated.status != prior.status;
+            let title_changed = updated.title != prior.title;
+            let excerpt_changed = updated.excerpt != prior.excerpt;
+            let content_changed = updated.content != prior.content;
+            let address_changed = updated.slug != prior.slug || updated.path != prior.path;
+            let layout_changed = updated.layout != prior.layout;
+            let fields_changed = updated.meta.get("fields") != prior.meta.get("fields");
+            let meta_changed = meta_supplied && updated.meta != prior.meta;
+            let listing_changed = status_changed
+                || password_changed
+                || address_changed
+                || title_changed
+                || excerpt_changed
+                || content_changed
+                || layout_changed
+                || fields_changed
+                || meta_changed
+                || terms_changed
+                || outcome.updated_at_touched;
+            match input.status {
+                Some(PostStatus::Published) if !was_public => {
+                    events::emit_published(updated.id, updated.author_id);
+                }
+                Some(PostStatus::Trash) if prior.status != PostStatus::Trash => {
+                    events::emit_trashed(updated.id, was_public, prior_public_path);
+                }
+                Some(_) if leaving_trash => events::emit_restored(updated.id),
+                _ => events::emit_updated_with_listing(
+                    updated.id,
+                    was_public,
+                    prior_public_path,
+                    listing_changed,
+                ),
+            }
+            for tp in outcome.tree_priors {
+                if tp.id != updated.id
+                    && tp.status == PostStatus::Published
+                    && tp.prior_path.as_deref() != Some(tp.new_path.as_str())
+                {
+                    events::emit_updated_with_listing(
+                        tp.id,
+                        true,
+                        Some(tp.prior_path.unwrap_or(tp.slug)),
+                        true,
+                    );
+                }
+            }
+
+            return Ok(updated);
+        }
+        Err(AppError::conflict(
+            "the hierarchy changed concurrently while saving; retry",
+        ))
     }
 
     /// Moves a post to trash (slug released for reuse).
@@ -977,8 +968,18 @@ impl PostService {
         new_slug: Option<&str>,
         new_parent: Option<Option<i64>>,
         new_position: Option<i32>,
-    ) -> Result<Vec<vyasa_db::repo::TreeChange>, AppError> {
+    ) -> Result<(Vec<TreeSnapshot>, Vec<vyasa_db::repo::TreeChange>), AppError> {
         let mut nodes = self.hierarchy_nodes(current.post_type).await?;
+        let expected: Vec<TreeSnapshot> = nodes
+            .iter()
+            .map(|n| TreeSnapshot {
+                id: n.id,
+                parent_id: n.parent_id,
+                position: n.position,
+                slug: n.slug.clone(),
+                path: n.path.clone(),
+            })
+            .collect();
         // Not in the tree: coming back from the trash.
         let joining = !nodes.iter().any(|n| n.id == current.id);
         if joining {
@@ -1022,12 +1023,15 @@ impl PostService {
                 current.path.clone(),
                 nodes.iter().find(|n| n.id == current.id),
             ) {
-                return Ok(vec![vyasa_db::repo::TreeChange {
-                    id: current.id,
-                    parent_id: node.parent_id,
-                    position: node.position,
-                    path,
-                }]);
+                return Ok((
+                    expected,
+                    vec![vyasa_db::repo::TreeChange {
+                        id: current.id,
+                        parent_id: node.parent_id,
+                        position: node.position,
+                        path,
+                    }],
+                ));
             }
         }
         let mut changes = Vec::new();
@@ -1044,7 +1048,7 @@ impl PostService {
                 path,
             });
         }
-        Ok(changes)
+        Ok((expected, changes))
     }
 }
 

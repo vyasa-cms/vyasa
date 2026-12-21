@@ -38,28 +38,45 @@ pub fn spawn(state: &AppState) {
     let mut rx = events::subscribe();
 
     tokio::spawn(async move {
-        while let Some(event) =
+        while let Some(first) =
             recv_or_recover_lag(&mut rx, queries.as_ref(), cache.as_ref(), &purger).await
         {
-            let linked = match post_id_of(&event) {
-                Some(id) => linked_entries(&repo, id).await,
-                None => Some(Vec::new()),
-            };
-            if let Some(cache) = &cache {
-                purge(
-                    cache,
-                    &themes,
-                    &posts,
-                    &event,
-                    queries.as_ref(),
-                    linked.as_deref(),
-                )
-                .await;
+            let mut batch = vec![first];
+            let mut lagged = false;
+            while batch.len() < 256 {
+                match rx.try_recv() {
+                    Ok(ev) => batch.push(ev),
+                    Err(tokio::sync::broadcast::error::TryRecvError::Lagged(n)) => {
+                        tracing::warn!("cache invalidator lagged {n} events; purging everything");
+                        lagged = true;
+                        break;
+                    }
+                    Err(_) => break,
+                }
+            }
+            let mut edge_inputs = Vec::with_capacity(batch.len());
+            for event in &batch {
+                let linked = match post_id_of(event) {
+                    Some(id) => linked_entries(&repo, id).await,
+                    None => Some(Vec::new()),
+                };
+                if let Some(cache) = &cache {
+                    purge(
+                        cache,
+                        &themes,
+                        &posts,
+                        event,
+                        queries.as_ref(),
+                        linked.as_deref(),
+                    )
+                    .await;
+                }
+                edge_inputs.push((event, linked.unwrap_or_default()));
             }
             // The edge holds its own copy, so the same event has to reach
             // it — otherwise turning on `edge_cache_seconds` would mean a
             // correction sits behind a stale page until the TTL expires.
-            // Read per event, not once: the site address is an option an
+            // Read per batch, not once: the site address is an option an
             // operator can change while the process runs.
             let base_url = options.site_url().await.ok();
             let pattern = options.permalink_pattern().await.unwrap_or_else(|_| {
@@ -67,7 +84,7 @@ pub fn spawn(state: &AppState) {
                     vyasa_core::options::PermalinkPattern::DEFAULT.into(),
                 )
             });
-            purge_edge(
+            purge_edge_batch(
                 &purger,
                 &posts,
                 &themes,
@@ -75,14 +92,28 @@ pub fn spawn(state: &AppState) {
                 &plugin_surface,
                 docs_bundles_enabled,
                 &cards,
-                &event,
+                &edge_inputs,
                 base_url.as_deref(),
                 &pattern,
-                linked.as_deref().unwrap_or_default(),
             )
             .await;
+            if lagged {
+                recover_lag(queries.as_ref(), cache.as_ref(), &purger).await;
+            }
         }
     });
+}
+
+async fn recover_lag(
+    queries: &dyn vyasa_themes::ContentQueries,
+    cache: Option<&Arc<RenderCache>>,
+    purger: &Arc<dyn Purger>,
+) {
+    queries.forget_trees();
+    if let Some(cache) = cache {
+        cache.invalidate_theme();
+    }
+    purger.purge_all().await;
 }
 
 /// Waits for the next domain event from `rx`, recovering from any channel lag
@@ -104,11 +135,7 @@ async fn recv_or_recover_lag(
             // everything costs a re-render; guessing costs correctness.
             Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
                 tracing::warn!("cache invalidator lagged {n} events; purging everything");
-                queries.forget_trees();
-                if let Some(cache) = cache {
-                    cache.invalidate_theme();
-                }
-                purger.purge_all().await;
+                recover_lag(queries, cache, purger).await;
             }
             Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
         }
@@ -222,6 +249,7 @@ async fn purge(
 /// A post event purges the entry itself plus the listings that show it,
 /// because an edit changes a card's title and excerpt as surely as it
 /// changes the page.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 async fn purge_edge(
     purger: &Arc<dyn Purger>,
@@ -236,37 +264,104 @@ async fn purge_edge(
     pattern: &vyasa_core::options::PermalinkPattern,
     linked: &[vyasa_db::content_models::PostRow],
 ) {
-    let post_id = match event {
-        events::Event::Published(e) => e.post_id,
-        events::Event::Updated(e) => e.post_id,
-        events::Event::Trashed(e) => e.post_id,
-        events::Event::Restored(e) => e.post_id,
-        events::Event::Deleted(e) => e.post_id,
-        events::Event::CommentAdded(e) | events::Event::CommentApproved(e) => e.post_id,
-        // An option change can alter every page, and there is no list of
-        // which; the edge gets the same blunt answer the render cache does.
-        events::Event::OptionChanged(_) | events::Event::MenuChanged => {
-            purger.purge_all().await;
-            return;
-        }
-    };
-    let Ok(post) = posts.get(post_id).await else {
-        // The row is gone (a hard delete), so its URL cannot be derived.
-        // Everything is the only safe answer.
-        purger.purge_all().await;
-        return;
-    };
-    let include_listings = affects_public_listing(posts, event, &post).await;
-    let (listing_pages, zone_fallback) = if include_listings {
-        match discover_listing_pages(
+    let inputs = [(event, linked.to_vec())];
+    purge_edge_batch(
+        purger,
+        posts,
+        themes,
+        theme_bundle,
+        plugin_surface,
+        docs_bundles_enabled,
+        cards,
+        &inputs,
+        base_url,
+        pattern,
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn purge_edge_batch(
+    purger: &Arc<dyn Purger>,
+    posts: &vyasa_core::post::PostService,
+    themes: &vyasa_db::repo::themes::ThemesRepo,
+    theme_bundle: &crate::public::routes::BundleCache,
+    plugin_surface: &crate::plugin_surface::PluginSurface,
+    docs_bundles_enabled: bool,
+    cards: &crate::social_card::SocialCards,
+    batch: &[(&events::Event, Vec<vyasa_db::content_models::PostRow>)],
+    base_url: Option<&str>,
+    pattern: &vyasa_core::options::PermalinkPattern,
+) {
+    purge_edge_batch_with_discovery(purger, posts, cards, batch, base_url, pattern, || {
+        discover_listing_pages(
             posts,
             themes,
             theme_bundle,
             plugin_surface,
             docs_bundles_enabled,
         )
-        .await
-        {
+    })
+    .await;
+}
+
+async fn purge_edge_batch_with_discovery<F, Fut>(
+    purger: &Arc<dyn Purger>,
+    posts: &vyasa_core::post::PostService,
+    cards: &crate::social_card::SocialCards,
+    batch: &[(&events::Event, Vec<vyasa_db::content_models::PostRow>)],
+    base_url: Option<&str>,
+    pattern: &vyasa_core::options::PermalinkPattern,
+    discover: F,
+) where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<ListingDiscovery, vyasa_common::AppError>>,
+{
+    struct ResolvedEvent<'a> {
+        event: &'a events::Event,
+        post: vyasa_db::content_models::PostRow,
+        linked: &'a [vyasa_db::content_models::PostRow],
+    }
+
+    let mut resolved = Vec::with_capacity(batch.len());
+    let mut need_zone_fallback = false;
+    let mut any_include_listings = false;
+
+    for (event, linked) in batch {
+        let post_id = match event {
+            events::Event::Published(e) => e.post_id,
+            events::Event::Updated(e) => e.post_id,
+            events::Event::Trashed(e) => e.post_id,
+            events::Event::Restored(e) => e.post_id,
+            events::Event::Deleted(e) => e.post_id,
+            events::Event::CommentAdded(e) | events::Event::CommentApproved(e) => e.post_id,
+            // An option change can alter every page, and there is no list of
+            // which; the edge gets the same blunt answer the render cache does.
+            events::Event::OptionChanged(_) | events::Event::MenuChanged => {
+                need_zone_fallback = true;
+                continue;
+            }
+        };
+        let Ok(post) = posts.get(post_id).await else {
+            // The row is gone (a hard delete), so its URL cannot be derived.
+            // Everything is the only safe answer.
+            need_zone_fallback = true;
+            continue;
+        };
+        if affects_public_listing(posts, event, &post).await {
+            any_include_listings = true;
+        }
+        resolved.push(ResolvedEvent {
+            event,
+            post,
+            linked,
+        });
+    }
+
+    // Coalesce listing discovery to at most once per burst (for example a parent
+    // rename emitting N child update events), rather than running per event.
+    let (listing_pages, discovery_zone_fallback) = if any_include_listings {
+        match discover().await {
             Ok(ListingDiscovery::Entries(pages)) => (pages, false),
             Ok(ListingDiscovery::ZoneFallback(pages)) => (pages, true),
             Err(err) => {
@@ -281,19 +376,98 @@ async fn purge_edge(
     } else {
         (Vec::new(), false)
     };
-    purge_entry_edge(
-        purger,
-        cards,
-        event,
-        &post,
-        base_url,
-        pattern,
-        linked,
-        include_listings,
-        &listing_pages,
-        zone_fallback,
+
+    let listing_overflow = any_include_listings && listing_pages.len() > MAX_TARGETED_LISTING_URLS;
+    let effective_zone_fallback = need_zone_fallback || discovery_zone_fallback || listing_overflow;
+
+    let mut paths = Vec::new();
+    for item in &resolved {
+        let is_post_event = post_id_of(item.event).is_some();
+        paths.extend([
+            pattern.path_for(&item.post),
+            "/".to_owned(),
+            "/feed.xml".to_owned(),
+            "/atom.xml".to_owned(),
+        ]);
+        paths.extend(prior_public_url_path(item.event, &item.post, pattern));
+        paths.extend(item.linked.iter().map(|row| pattern.path_for(row)));
+        if is_post_event {
+            paths.extend(cards.take_urls(item.post.id, item.post.post_type));
+        }
+    }
+    if any_include_listings && !listing_overflow {
+        paths.extend(
+            listing_pages
+                .iter()
+                .map(|page| pattern.path_for_candidate(page)),
+        );
+    }
+    send_edge_purge(purger, base_url, paths, effective_zone_fallback).await;
+}
+
+async fn send_edge_purge(
+    purger: &Arc<dyn Purger>,
+    base_url: Option<&str>,
+    mut paths: Vec<String>,
+    effective_zone_fallback: bool,
+) {
+    let mut seen = std::collections::HashSet::with_capacity(paths.len());
+    paths.retain(|p| seen.insert(p.clone()));
+
+    if paths.is_empty() {
+        if effective_zone_fallback {
+            purger.purge_all().await;
+        }
+        return;
+    }
+    match edge_urls(base_url, &paths) {
+        Some(urls) => {
+            purger.purge(urls).await;
+            if effective_zone_fallback {
+                purger.purge_all().await;
+            }
+        }
+        None => purger.purge_all().await,
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+async fn purge_entry_edge(
+    purger: &Arc<dyn Purger>,
+    cards: &crate::social_card::SocialCards,
+    event: &events::Event,
+    post: &vyasa_db::content_models::PostRow,
+    base_url: Option<&str>,
+    pattern: &vyasa_core::options::PermalinkPattern,
+    linked: &[vyasa_db::content_models::PostRow],
+    include_listings: bool,
+    listing_pages: &[vyasa_db::content_models::ListingCandidateRow],
+    zone_fallback: bool,
+) {
+    let is_post_event = post_id_of(event).is_some();
+    let listing_overflow = include_listings && listing_pages.len() > MAX_TARGETED_LISTING_URLS;
+    let effective_zone_fallback = zone_fallback || listing_overflow;
+    let mut paths: Vec<String> = [
+        pattern.path_for(post),
+        "/".to_owned(),
+        "/feed.xml".to_owned(),
+        "/atom.xml".to_owned(),
+    ]
+    .into_iter()
+    .chain(prior_public_url_path(event, post, pattern))
+    .chain(linked.iter().map(|row| pattern.path_for(row)))
+    .chain(
+        listing_pages
+            .iter()
+            .filter(|_| include_listings && !listing_overflow)
+            .map(|page| pattern.path_for_candidate(page)),
     )
-    .await;
+    .collect();
+    if is_post_event {
+        paths.extend(cards.take_urls(post.id, post.post_type));
+    }
+    send_edge_purge(purger, base_url, paths, effective_zone_fallback).await;
 }
 
 /// Upper bound on targeted listing URLs appended to a single edge purge.
@@ -593,71 +767,6 @@ fn sections_have_listing_block(sections: &[vyasa_themes::Section]) -> bool {
 #[cfg(test)]
 fn has_listing_block(layout: Option<&serde_json::Value>) -> bool {
     sections_have_listing_block(&vyasa_themes::page_sections(layout))
-}
-
-/// [`purge_edge`] for an event about `post`, once its row and resolved listing
-/// pages are loaded (`zone_fallback` supplements the targeted URL purge with
-/// `purge_all` when discovery failed or an unenumerable template renders a
-/// listing block).
-#[allow(clippy::too_many_arguments)]
-async fn purge_entry_edge(
-    purger: &Arc<dyn Purger>,
-    cards: &crate::social_card::SocialCards,
-    event: &events::Event,
-    post: &vyasa_db::content_models::PostRow,
-    base_url: Option<&str>,
-    pattern: &vyasa_core::options::PermalinkPattern,
-    linked: &[vyasa_db::content_models::PostRow],
-    include_listings: bool,
-    listing_pages: &[vyasa_db::content_models::ListingCandidateRow],
-    zone_fallback: bool,
-) {
-    // Base purges (entry URL, prior public URL if renamed/withdrawn, front
-    // page, feeds, linked entries, and recorded social cards for post events)
-    // always run as before. Only composed listing page discovery and eviction
-    // (`latest-posts` / `collection` blocks, e.g. `/blog`) are gated on
-    // `include_listings`.
-    let is_post_event = post_id_of(event).is_some();
-    let listing_overflow = include_listings && listing_pages.len() > MAX_TARGETED_LISTING_URLS;
-    let effective_zone_fallback = zone_fallback || listing_overflow;
-    let mut paths: Vec<String> = [
-        pattern.path_for(post),
-        "/".to_owned(),
-        "/feed.xml".to_owned(),
-        "/atom.xml".to_owned(),
-    ]
-    .into_iter()
-    .chain(prior_public_url_path(event, post, pattern))
-    .chain(linked.iter().map(|row| pattern.path_for(row)))
-    .chain(
-        listing_pages
-            .iter()
-            .filter(|_| include_listings && !listing_overflow)
-            .map(|page| pattern.path_for_candidate(page)),
-    )
-    .collect();
-    // The entry's served social cards (all of its type's, for a tree: a
-    // child's label is its top ancestor's title). A comment changes no card.
-    if is_post_event {
-        paths.extend(cards.take_urls(post.id, post.post_type));
-    }
-    let mut seen = std::collections::HashSet::with_capacity(paths.len());
-    paths.retain(|p| seen.insert(p.clone()));
-    // Cloudflare's purge takes absolute URLs and answers a path with a
-    // 4xx. These were sent as paths, so every targeted purge was refused —
-    // silently, since a refusal is only logged — and a correction sat
-    // behind the stale edge copy until the TTL ran out. With no site URL
-    // configured there is nothing to make them absolute with, and the
-    // blunt purge is the only honest one.
-    match edge_urls(base_url, &paths) {
-        Some(urls) => {
-            purger.purge(urls).await;
-            if effective_zone_fallback {
-                purger.purge_all().await;
-            }
-        }
-        None => purger.purge_all().await,
-    }
 }
 
 /// The absolute URLs to purge, or `None` when they cannot be formed.
@@ -2931,7 +3040,9 @@ mod tests {
         for _ in 0..40 {
             let waiting: i64 = sqlx::query_scalar(
                 "SELECT COUNT(*) FROM pg_stat_activity
-                 WHERE wait_event_type = 'Lock'
+                 WHERE datname = current_database()
+                   AND pid <> pg_backend_pid()
+                   AND wait_event_type = 'Lock'
                    AND query LIKE '%SELECT status, slug, path FROM posts WHERE id = $1 FOR UPDATE%'",
             )
             .fetch_one(db.pool())
@@ -3027,7 +3138,9 @@ mod tests {
         for _ in 0..40 {
             let waiting: i64 = sqlx::query_scalar(
                 "SELECT COUNT(*) FROM pg_stat_activity
-                 WHERE wait_event_type = 'Lock'
+                 WHERE datname = current_database()
+                   AND pid <> pg_backend_pid()
+                   AND wait_event_type = 'Lock'
                    AND query LIKE '%SELECT status, slug, path FROM posts WHERE id = $1 FOR UPDATE%'",
             )
             .fetch_one(db.pool())
@@ -3278,7 +3391,9 @@ mod tests {
         for _ in 0..40 {
             let waiting: i64 = sqlx::query_scalar(
                 "SELECT COUNT(*) FROM pg_stat_activity
-                 WHERE wait_event_type = 'Lock'
+                 WHERE datname = current_database()
+                   AND pid <> pg_backend_pid()
+                   AND wait_event_type = 'Lock'
                    AND query LIKE '%FROM posts%WHERE type = $1 AND status <> %FOR UPDATE%'",
             )
             .fetch_one(db.pool())
@@ -3308,5 +3423,93 @@ mod tests {
                 listing_changed: true,
             })
         );
+    }
+
+    #[tokio::test]
+    async fn purge_edge_batch_coalesces_listing_discovery_on_parent_rename() {
+        use vyasa_db::content_models::PostStatus;
+
+        let db = vyasa_testkit::TestDb::new().await;
+        let posts = seed_listing_fixture(&db).await;
+        let pool = db.pool().clone();
+        let guide = vyasa_db::content_models::PostType::register("guide-coalesce").unwrap();
+        vyasa_db::content_models::PostType::set_traits("guide-coalesce", true, None).unwrap();
+
+        let parent = create_guide_entry(&posts, guide, PostStatus::Published, "docs", None).await;
+        let mut children = Vec::new();
+        for i in 1..=5 {
+            children.push(
+                create_guide_entry(
+                    &posts,
+                    guide,
+                    PostStatus::Published,
+                    &format!("c{i}"),
+                    Some(parent.id),
+                )
+                .await,
+            );
+        }
+
+        let themes = vyasa_db::repo::themes::ThemesRepo::new(pool);
+        let bundle = crate::public::routes::BundleCache::default();
+        let plugin_surface = Arc::new(crate::plugin_surface::PluginSurface::default());
+        let cards = crate::social_card::SocialCards::new(1 << 20);
+        let pattern = vyasa_core::options::PermalinkPattern(
+            vyasa_core::options::PermalinkPattern::DEFAULT.into(),
+        );
+        let rec = Arc::new(Recording::default());
+        let purger: Arc<dyn Purger> = rec.clone();
+
+        let mut events = vec![events::Event::Updated(events::PostUpdated {
+            post_id: parent.id,
+            was_public: true,
+            prior_public_path: Some("old-docs".to_owned()),
+            listing_changed: true,
+        })];
+        for (idx, child) in children.iter().enumerate() {
+            events.push(events::Event::Updated(events::PostUpdated {
+                post_id: child.id,
+                was_public: true,
+                prior_public_path: Some(format!("old-docs/c{}", idx + 1)),
+                listing_changed: true,
+            }));
+        }
+        let batch: Vec<(&events::Event, Vec<vyasa_db::content_models::PostRow>)> =
+            events.iter().map(|e| (e, Vec::new())).collect();
+
+        let discover_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&discover_calls);
+        purge_edge_batch_with_discovery(
+            &purger,
+            &posts,
+            &cards,
+            &batch,
+            Some("https://example.test"),
+            &pattern,
+            || async {
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                discover_listing_pages(&posts, &themes, &bundle, &plugin_surface, false).await
+            },
+        )
+        .await;
+
+        assert_eq!(
+            discover_calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "parent + 5 descendant updates in one batch must run listing discovery once"
+        );
+        let urls = rec.urls.lock().unwrap();
+        assert!(
+            urls.contains(&"https://example.test/blog".to_owned()),
+            "{urls:?}"
+        );
+        assert!(
+            urls.contains(&"https://example.test/library".to_owned()),
+            "{urls:?}"
+        );
+        assert!(urls.contains(&"https://example.test/guide-coalesce/docs".to_owned()));
+        assert!(urls.contains(&"https://example.test/guide-coalesce/old-docs".to_owned()));
+        assert!(urls.contains(&"https://example.test/guide-coalesce/docs/c5".to_owned()));
+        assert!(urls.contains(&"https://example.test/guide-coalesce/old-docs/c5".to_owned()));
     }
 }

@@ -248,31 +248,28 @@ impl RevisionService {
             .await?;
         let outcome = self
             .posts
-            .update_with_prior(
-                &PostUpdate {
-                    id: post_id,
-                    status: None,
-                    slug: None,
-                    title: Some(rev.title.clone()),
-                    content: Some(rev.content.clone()),
-                    excerpt: None,
-                    parent_id: None,
-                    position: None,
-                    meta: None,
-                    fields,
-                    scheduled_for: None,
-                    clear_schedule: false,
-                    password_hash: None,
-                    term_ids: None,
-                    expect_status: None,
-                    touch_updated_at: true,
-                    // A revision predating page composition has no layout of
-                    // its own; restoring it must not silently keep the
-                    // arrangement the author is reverting away from.
-                    layout: Some(rev.layout.clone().unwrap_or_else(|| serde_json::json!([]))),
-                },
-                None,
-            )
+            .update_with_prior(&PostUpdate {
+                id: post_id,
+                status: None,
+                slug: None,
+                title: Some(rev.title.clone()),
+                content: Some(rev.content.clone()),
+                excerpt: None,
+                parent_id: None,
+                position: None,
+                meta: None,
+                fields,
+                scheduled_for: None,
+                clear_schedule: false,
+                password_hash: None,
+                term_ids: None,
+                expect_status: None,
+                touch_updated_at: true,
+                // A revision predating page composition has no layout of
+                // its own; restoring it must not silently keep the
+                // arrangement the author is reverting away from.
+                layout: Some(rev.layout.clone().unwrap_or_else(|| serde_json::json!([]))),
+            })
             .await?;
         let updated = outcome.row;
         let prior = outcome.prior;

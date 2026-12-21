@@ -4,7 +4,7 @@
 
 use vyasa_common::AppError;
 use vyasa_db::content_models::{PostStatus, PostType};
-use vyasa_db::repo::posts::TreeChange;
+use vyasa_db::repo::posts::{PostUpdate, TreeChange, TreeSnapshot};
 use vyasa_db::repo::{NewPost, PostsRepo};
 use vyasa_testkit::TestDb;
 
@@ -372,4 +372,220 @@ async fn a_loop_stops_at_the_depth_limit() {
         .await
         .unwrap();
     assert_eq!(repo.tree_depth(ty, 50, 9).await.unwrap(), Some(9));
+}
+
+#[tokio::test]
+async fn update_with_prior_checked_rejects_stale_tree_snapshot() {
+    let db = TestDb::new().await;
+    seed_author(db.pool()).await;
+    let repo = PostsRepo::new(db.pool().clone());
+    let ty = guide();
+    repo.insert_with_unique_slug(&new(70, "docs", None, Some(""), ty), None)
+        .await
+        .unwrap();
+    repo.insert_with_unique_slug(&new(71, "intro", Some(70), Some("docs/"), ty), None)
+        .await
+        .unwrap();
+
+    // Capture expected snapshot before a concurrent tree edit adds a child.
+    let expected: Vec<TreeSnapshot> = repo
+        .tree_rows(ty)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| TreeSnapshot {
+            id: r.id,
+            parent_id: r.parent_id,
+            position: r.position,
+            slug: r.slug,
+            path: r.path,
+        })
+        .collect();
+
+    repo.insert_with_unique_slug(&new(72, "late-child", Some(70), Some("docs/"), ty), None)
+        .await
+        .unwrap();
+
+    let outcome = repo
+        .update_with_prior_checked(
+            &PostUpdate {
+                id: 70,
+                status: None,
+                slug: Some("guides".to_owned()),
+                title: None,
+                content: None,
+                excerpt: None,
+                parent_id: None,
+                position: None,
+                meta: None,
+                fields: None,
+                scheduled_for: None,
+                clear_schedule: false,
+                password_hash: None,
+                term_ids: None,
+                expect_status: Some(PostStatus::Published),
+                touch_updated_at: false,
+                layout: None,
+            },
+            ty,
+            &expected,
+            &[
+                TreeChange {
+                    id: 70,
+                    parent_id: None,
+                    position: 0,
+                    path: "guides".to_owned(),
+                },
+                TreeChange {
+                    id: 71,
+                    parent_id: Some(70),
+                    position: 0,
+                    path: "guides/intro".to_owned(),
+                },
+            ],
+        )
+        .await
+        .unwrap();
+
+    assert!(
+        outcome.is_none(),
+        "stale expected snapshot must return None without writing"
+    );
+    assert_eq!(repo.get(70).await.unwrap().path.as_deref(), Some("docs"));
+    assert_eq!(
+        repo.get(72).await.unwrap().path.as_deref(),
+        Some("docs/late-child")
+    );
+}
+
+#[tokio::test]
+async fn concurrent_rename_and_move_do_not_deadlock() {
+    let db = TestDb::new().await;
+    seed_author(db.pool()).await;
+    let repo = PostsRepo::new(db.pool().clone());
+    let ty = guide();
+    repo.insert_with_unique_slug(&new(80, "a", None, Some(""), ty), None)
+        .await
+        .unwrap();
+    repo.insert_with_unique_slug(&new(81, "b", None, Some(""), ty), None)
+        .await
+        .unwrap();
+
+    let expected: Vec<TreeSnapshot> = repo
+        .tree_rows(ty)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| TreeSnapshot {
+            id: r.id,
+            parent_id: r.parent_id,
+            position: r.position,
+            slug: r.slug,
+            path: r.path,
+        })
+        .collect();
+
+    let r1 = repo.clone();
+    let e1 = expected.clone();
+    let rename_task = tokio::spawn(async move {
+        r1.update_with_prior_checked(
+            &PostUpdate {
+                id: 81,
+                status: None,
+                slug: Some("b-renamed".to_owned()),
+                title: None,
+                content: None,
+                excerpt: None,
+                parent_id: None,
+                position: None,
+                meta: None,
+                fields: None,
+                scheduled_for: None,
+                clear_schedule: false,
+                password_hash: None,
+                term_ids: None,
+                expect_status: Some(PostStatus::Published),
+                touch_updated_at: false,
+                layout: None,
+            },
+            ty,
+            &e1,
+            &[TreeChange {
+                id: 81,
+                parent_id: None,
+                position: 0,
+                path: "b-renamed".to_owned(),
+            }],
+        )
+        .await
+    });
+
+    let r2 = repo.clone();
+    let move_task = tokio::spawn(async move {
+        r2.apply_tree_checked(
+            ty,
+            &expected,
+            &[TreeChange {
+                id: 80,
+                parent_id: None,
+                position: 5,
+                path: "a".to_owned(),
+            }],
+        )
+        .await
+    });
+
+    let (res1, res2) = tokio::join!(rename_task, move_task);
+    let r1_ok = res1.unwrap().expect("rename must not deadlock");
+    let r2_ok = res2.unwrap().expect("move must not deadlock");
+    assert!(
+        r1_ok.is_some() || r2_ok.is_some(),
+        "at least one concurrent operation must commit cleanly"
+    );
+}
+
+#[tokio::test]
+async fn insert_with_unique_slug_re_reads_renamed_parent_under_tree_lock() {
+    let db = TestDb::new().await;
+    seed_author(db.pool()).await;
+    let repo = PostsRepo::new(db.pool().clone());
+    let ty = guide();
+    repo.insert_with_unique_slug(&new(90, "guides", None, Some(""), ty), None)
+        .await
+        .unwrap();
+
+    // Parent is renamed from `guides` -> `docs` before child insert completes,
+    // even though the child NewPost carries the pre-rename `guides/` prefix.
+    let expected: Vec<TreeSnapshot> = repo
+        .tree_rows(ty)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| TreeSnapshot {
+            id: r.id,
+            parent_id: r.parent_id,
+            position: r.position,
+            slug: r.slug,
+            path: r.path,
+        })
+        .collect();
+    repo.apply_tree_checked(
+        ty,
+        &expected,
+        &[TreeChange {
+            id: 90,
+            parent_id: None,
+            position: 0,
+            path: "docs".to_owned(),
+        }],
+    )
+    .await
+    .unwrap()
+    .expect("parent rename");
+
+    let child = repo
+        .insert_with_unique_slug(&new(91, "intro", Some(90), Some("guides/"), ty), None)
+        .await
+        .unwrap();
+    assert_eq!(child.path.as_deref(), Some("docs/intro"));
 }
