@@ -29,6 +29,8 @@ const requirements: Record<string, Requirement> = {
   // GET /media accepts upload_media or edit_posts; uploading/editing still needs upload_media.
   media: { anyOf: ["upload_media", "edit_posts"] },
   comments: ["moderate_comments"], forms: ["edit_others"],
+  // GET /proposals takes edit_posts and lists only what the caller may write.
+  proposals: ["edit_posts"],
   // GET /analytics/summary, /audience/submissions and /audience/subscribers all take edit_others;
   // deleting a submission or subscriber needs manage_options.
   audience: ["edit_others"],
@@ -121,10 +123,11 @@ export const CAPABILITIES: Record<string, CapabilityInfo> = {
       "AI writing assist, SEO tools and link checks",
       "locking a post while editing it, and its revision history",
       "patterns (reusable content blocks) and the list of content types",
+      "reviewing proposed changes to what they can edit",
       "reordering the entries of a hierarchical content type (the tree)",
       "browsing the media library to insert something (not uploading)",
     ],
-    areas: ["ai", "content-types", "embeds", "media", "patterns", "post-types", "posts"],
+    areas: ["ai", "content-types", "embeds", "media", "patterns", "post-types", "posts", "proposals"],
   },
   publish_posts: {
     label: "Publish their own work",

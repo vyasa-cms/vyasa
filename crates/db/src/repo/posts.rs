@@ -1,5 +1,6 @@
 //! Posts repository.
 
+use crate::repo::content_proposals::{self, ProposalGuard};
 use sqlx::PgPool;
 use vyasa_common::AppError;
 
@@ -587,11 +588,41 @@ impl PostsRepo {
     /// Returns [`AppError::NotFound`] when missing, [`AppError::Conflict`]
     /// for a taken slug or a status that moved, [`AppError::Db`] otherwise.
     pub async fn update(&self, post: &PostUpdate) -> Result<PostRow, AppError> {
+        self.update_guarded(post, None).await
+    }
+
+    /// [`PostsRepo::update`], which also accepts the proposal of `guard`
+    /// when one is given: in one transaction, and only while the post
+    /// still matches the proposal's base.
+    ///
+    /// # Errors
+    ///
+    /// As [`PostsRepo::update`], and [`AppError::Conflict`] when the post
+    /// moved or the proposal was already decided.
+    pub async fn update_guarded(
+        &self,
+        post: &PostUpdate,
+        guard: Option<&ProposalGuard>,
+    ) -> Result<PostRow, AppError> {
         let mut tx = self
             .pool
             .begin()
             .await
             .map_err(|err| AppError::db(format!("tx begin failed: {err}")))?;
+        if let Some(guard) = guard {
+            content_proposals::claim(&mut tx, guard).await?;
+            let current: PostRow = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+                "SELECT {POST_COLUMNS} FROM posts WHERE id = $1 FOR UPDATE"
+            )))
+            .bind(post.id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|err| AppError::db(format!("post lock failed: {err}")))?
+            .ok_or_else(|| AppError::not_found("post", post.id))?;
+            if content_proposals::post_base(&current) != guard.base {
+                return Err(content_proposals::moved_base());
+            }
+        }
         let row: Option<PostRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "UPDATE posts SET
                 status = COALESCE($2, status),

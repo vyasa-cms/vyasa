@@ -176,6 +176,11 @@ plugin's own route, public, decided by the plugin.
 | POST | /privacy/erase | manage_users |
 | GET | /privacy/export | manage_users |
 | POST | /privacy/policy-page | manage_options |
+| GET | /proposals | edit_posts |
+| POST | /proposals | edit_posts |
+| GET | /proposals/{id} | edit_posts |
+| POST | /proposals/{id}/accept | edit_posts |
+| POST | /proposals/{id}/reject | edit_posts |
 | GET | /redirects | manage_options |
 | POST | /redirects | manage_options |
 | DELETE | /redirects/{*from} | manage_options |

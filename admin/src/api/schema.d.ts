@@ -2558,6 +2558,95 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/proposals": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * `GET /api/v1/proposals` — the review queue, newest first.
+         * @description # Errors
+         *     422 for an unknown status.
+         */
+        get: operations["list"];
+        put?: never;
+        /**
+         * `POST /api/v1/proposals` — propose a change. Writes no content.
+         * @description # Errors
+         *     403/404 for the target; 422 for a change it cannot take.
+         */
+        post: operations["create"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/proposals/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * `GET /api/v1/proposals/{id}` — a proposal beside its target.
+         * @description # Errors
+         *     403/404.
+         */
+        get: operations["get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/proposals/{id}/accept": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * `POST /api/v1/proposals/{id}/accept` — write the change as the caller.
+         * @description # Errors
+         *     403/404; 409 when the target moved or the proposal was already decided.
+         */
+        post: operations["accept"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/proposals/{id}/reject": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * `POST /api/v1/proposals/{id}/reject` — keep it, with the reason.
+         * @description # Errors
+         *     403/404; 409 when already decided; 422 without a reason.
+         */
+        post: operations["reject"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/redirects": {
         parameters: {
             query?: never;
@@ -4600,6 +4689,29 @@ export interface components {
             /** @description Content type (`post`, `page`, `block`). Defaults to `post`. */
             type?: string | null;
         };
+        /** @description Body of `POST /api/v1/proposals`. */
+        CreateProposalRequest: {
+            /**
+             * @description The `current_base` the change was worked out from; the target as it
+             *     is now when absent.
+             */
+            base?: string | null;
+            /** @description The change. */
+            change: unknown;
+            /** @description What it changes, in words. */
+            summary: string;
+            /**
+             * Format: int64
+             * @description Post or term id.
+             */
+            target_id?: number | null;
+            /** @description Option key. */
+            target_key?: string | null;
+            /** @description `post`, `term` or `option`. */
+            target_kind: string;
+            /** @description `writing`, `seo`, `audit`, `docs_sync` or `analytics`. */
+            task_kind: string;
+        };
         /** @description A new custom role. */
         CreateRoleRequest: {
             /** @description Capability names; each must be one the caller holds. May be empty. */
@@ -5651,6 +5763,67 @@ export interface components {
             /** @description Version being installed. */
             target: string;
         };
+        /** @description A proposal beside what its target holds now. */
+        ProposalDetail: {
+            /** @description The target's values now; null when the target is gone. */
+            current: unknown;
+            /**
+             * @description The target changed since the proposal was made: it cannot be
+             *     accepted.
+             */
+            moved: boolean;
+            /** @description The proposal. */
+            proposal: components["schemas"]["ProposalResponse"];
+        };
+        /** @description A page of the queue. */
+        ProposalList: {
+            /**
+             * Format: int64
+             * @description Pass as `before` for the next page; null at the end.
+             */
+            next?: number | null;
+            /** @description The proposals the caller may decide. */
+            proposals: components["schemas"]["ProposalResponse"][];
+        };
+        /** @description One proposal. */
+        ProposalResponse: {
+            /** @description The target's fingerprint the change was made from. */
+            base: string;
+            /** @description The change. */
+            change: unknown;
+            /**
+             * Format: date-time
+             * @description When it was made.
+             */
+            created_at: string;
+            /**
+             * Format: date-time
+             * @description When it was accepted or rejected.
+             */
+            decided_at?: string | null;
+            /**
+             * Format: int64
+             * @description Proposal id.
+             */
+            id: number;
+            /** @description Why it was rejected. */
+            reject_reason?: string | null;
+            /** @description `pending`, `accepted` or `rejected`. */
+            status: string;
+            /** @description What it changes, in words. */
+            summary: string;
+            /**
+             * Format: int64
+             * @description Post or term id.
+             */
+            target_id?: number | null;
+            /** @description Option key. */
+            target_key?: string | null;
+            /** @description `post`, `term` or `option`. */
+            target_kind: string;
+            /** @description `writing`, `seo`, `audit`, `docs_sync` or `analytics`. */
+            task_kind: string;
+        };
         /** @description Provider settings body. */
         ProviderBody: {
             /** @description New API key; omit to keep the stored one, send "" to clear it. */
@@ -5728,6 +5901,11 @@ export interface components {
             enabled: boolean;
             /** @description The shortest password accepted. */
             password_min_length: number;
+        };
+        /** @description Body of `POST /api/v1/proposals/{id}/reject`. */
+        RejectProposalRequest: {
+            /** @description Why. */
+            reason: string;
         };
         /** @description One release. */
         Release: {
@@ -11902,6 +12080,245 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
+                };
+            };
+        };
+    };
+    list: {
+        parameters: {
+            query?: {
+                /** @description pending, accepted or rejected */
+                status?: string;
+                /** @description Only proposals older than this id */
+                before?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description A page of proposals */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProposalList"];
+                };
+            };
+            /** @description Unknown status */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+        };
+    };
+    create: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateProposalRequest"];
+            };
+        };
+        responses: {
+            /** @description The pending proposal */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProposalResponse"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Target not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Invalid change */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+        };
+    };
+    get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Proposal id */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The proposal */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProposalDetail"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+        };
+    };
+    accept: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Proposal id */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The accepted proposal */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProposalDetail"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Moved base or already decided */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+        };
+    };
+    reject: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Proposal id */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RejectProposalRequest"];
+            };
+        };
+        responses: {
+            /** @description The rejected proposal */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProposalResponse"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Already decided */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description No reason given */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
                 };
             };
         };
