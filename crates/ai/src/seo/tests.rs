@@ -237,3 +237,40 @@ async fn no_change_carries_its_reason() {
         }
     );
 }
+
+#[tokio::test]
+async fn a_scripted_run_recovers_from_a_refused_link() {
+    use crate::agent::tests::{NullSink, Scripted};
+
+    let request = request(json!([para("Feed your starter daily.")]));
+    let step = |post_id: u32| {
+        json!({
+            "thought": "link",
+            "tool": "add_link",
+            "input": {"block": 0, "words": "starter", "post_id": post_id},
+            "reply": "",
+        })
+        .to_string()
+    };
+    let unlisted = step(9);
+    let listed = step(2);
+    let done = json!({"thought": "done", "tool": "done", "input": {}, "reply": "Linked one post."})
+        .to_string();
+    for harness in [Harness::Vyasa, Harness::Sarathi] {
+        let provider = Scripted::new(&[&unlisted, &listed, &done]);
+        let out = run(harness, &provider, None, &NullSink, "scripted", &request)
+            .await
+            .expect("runs");
+        assert_eq!((out.total_ops, out.valid_ops), (2, 1));
+        assert_eq!(out.agent.reply, "Linked one post.");
+        let SeoOutcome::Changed { blocks: now, .. } = out.outcome else {
+            panic!("no repair recorded");
+        };
+        assert_eq!(
+            now,
+            blocks(json!([para(
+                "Feed your <a href=\"/post/2?a=1&amp;b=2\">starter</a> daily."
+            )]))
+        );
+    }
+}
