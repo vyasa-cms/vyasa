@@ -170,6 +170,63 @@ pub async fn robots(State(state): State<AppState>, headers: HeaderMap) -> Respon
     )
 }
 
+const LLMS_PAGE_SIZE: u32 = 500;
+const LLMS_MAX_ENTRIES: usize = 5_000;
+
+/// Loads advertised entries ordered `page`, `post`, then public custom types
+/// in pages of [`LLMS_PAGE_SIZE`] up to [`LLMS_MAX_ENTRIES`]. Returns
+/// `(rows, truncated)` so `/llms.txt` and `/llms-full.txt` never drop pages
+/// or posts behind a large docs tree.
+async fn llms_entries(
+    state: &AppState,
+    base: &str,
+    pattern: &vyasa_core::options::PermalinkPattern,
+) -> Option<(Vec<vyasa_db::content_models::PostRow>, bool)> {
+    let public_custom = crate::policy::PublicTypes::load(&state.plugin_surface, &state.pool).await;
+    let mut custom: Vec<String> = public_custom.slugs();
+    custom.sort();
+
+    let mut types: Vec<PostType> = vec![PostType::Page, PostType::Post];
+    for slug in custom {
+        if let Ok(pt) = PostType::parse(&slug) {
+            if !types.contains(&pt) && public_custom.opens(pt) {
+                types.push(pt);
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    for post_type in types {
+        let mut offset = 0u32;
+        loop {
+            let filter = PostFilter {
+                status: Some(PostStatus::Published),
+                post_type: Some(post_type),
+                limit: LLMS_PAGE_SIZE,
+                offset,
+                ..PostFilter::default()
+            };
+            let rows = state.posts.list(&filter).await.ok()?;
+            let batch_len = rows.len();
+            for p in rows {
+                let path = pattern.path_for(&p);
+                if !advertised(&p, base, &path) {
+                    continue;
+                }
+                if out.len() >= LLMS_MAX_ENTRIES {
+                    return Some((out, true));
+                }
+                out.push(p);
+            }
+            if batch_len < LLMS_PAGE_SIZE as usize {
+                break;
+            }
+            offset = offset.saturating_add(LLMS_PAGE_SIZE);
+        }
+    }
+    Some((out, false))
+}
+
 /// `GET /llms.txt` — the site's index for AI answer engines.
 ///
 /// The format (llmstxt.org) is deliberately plain markdown: a name, a
@@ -182,12 +239,7 @@ pub async fn llms_txt(State(state): State<AppState>, headers: HeaderMap) -> Resp
     let pattern = crate::permalinks::pattern(&state).await;
     let base = base_url(&state, &headers).await;
     let identity = state.options_service.site_identity().await.ok();
-    let filter = PostFilter {
-        status: Some(PostStatus::Published),
-        limit: 500,
-        ..PostFilter::default()
-    };
-    let Ok(rows) = state.posts.list(&filter).await else {
+    let Some((rows, truncated)) = llms_entries(&state, &base, &pattern).await else {
         return internal();
     };
     let mut out = String::new();
@@ -207,21 +259,12 @@ pub async fn llms_txt(State(state): State<AppState>, headers: HeaderMap) -> Resp
     out.push_str(
         "Every link below serves clean markdown; drop the .md suffix for the themed page.\n",
     );
-    // Grouped by type, pages first — a reader (human or model) scanning
-    // this file wants the site's shape, not a flat pile.
+    // Grouped by type, pages first, then posts, then public custom types.
     let mut sections: std::collections::BTreeMap<&'static str, Vec<String>> =
         std::collections::BTreeMap::new();
-    let public_custom = crate::policy::PublicTypes::load(&state.plugin_surface, &state.pool).await;
     let mut defs = crate::entry_fields::Definitions::default();
-    for p in rows.iter().filter(|p| public_custom.opens(p.post_type)) {
-        // Protected entries are password-gated on the HTML route and 404
-        // on the mirror; advertising them here would be a leak. An entry
-        // that asks search engines to skip it is not offered to models
-        // either, nor one whose canonical is another page.
+    for p in &rows {
         let path = pattern.path_for(p);
-        if !advertised(p, &base, &path) {
-            continue;
-        }
         let excerpt = p.excerpt.as_deref().unwrap_or("").trim().to_owned();
         let mut line = if excerpt.is_empty() {
             format!("- [{}]({base}{path}.md)", p.title)
@@ -238,8 +281,8 @@ pub async fn llms_txt(State(state): State<AppState>, headers: HeaderMap) -> Resp
         }
         sections.entry(p.post_type.as_str()).or_default().push(line);
     }
-    for (kind, lines) in &sections {
-        let heading = match *kind {
+    let write_section = |out: &mut String, kind: &str, lines: &[String]| {
+        let heading = match kind {
             "page" => "Pages".to_owned(),
             "post" => "Posts".to_owned(),
             other => {
@@ -250,6 +293,20 @@ pub async fn llms_txt(State(state): State<AppState>, headers: HeaderMap) -> Resp
             }
         };
         let _ = write!(out, "\n## {heading}\n\n{}\n", lines.join("\n"));
+    };
+    for first in ["page", "post"] {
+        if let Some(lines) = sections.remove(first) {
+            write_section(&mut out, first, &lines);
+        }
+    }
+    for (kind, lines) in &sections {
+        write_section(&mut out, kind, lines);
+    }
+    if truncated {
+        let _ = writeln!(
+            out,
+            "\nTruncated at {LLMS_MAX_ENTRIES} entries; see {base}/sitemap.xml for the full list."
+        );
     }
     crate::public::cacheable::cacheable(
         &headers,
@@ -269,12 +326,7 @@ pub async fn llms_full_txt(State(state): State<AppState>, headers: HeaderMap) ->
     let pattern = crate::permalinks::pattern(&state).await;
     let base = base_url(&state, &headers).await;
     let identity = state.options_service.site_identity().await.ok();
-    let filter = PostFilter {
-        status: Some(PostStatus::Published),
-        limit: 500,
-        ..PostFilter::default()
-    };
-    let Ok(rows) = state.posts.list(&filter).await else {
+    let Some((rows, truncated)) = llms_entries(&state, &base, &pattern).await else {
         return internal();
     };
     let title = identity
@@ -290,12 +342,8 @@ pub async fn llms_full_txt(State(state): State<AppState>, headers: HeaderMap) ->
     {
         let _ = write!(out, "\n> {tagline}\n");
     }
-    let public_custom = crate::policy::PublicTypes::load(&state.plugin_surface, &state.pool).await;
-    for p in rows.iter().filter(|p| public_custom.opens(p.post_type)) {
+    for p in &rows {
         let path = pattern.path_for(p);
-        if !advertised(p, &base, &path) {
-            continue;
-        }
         let doc: vyasa_core::BlockDocument = serde_json::from_value(p.content.clone())
             .unwrap_or_else(|_| vyasa_core::BlockDocument::new(Vec::new()));
         let body = vyasa_themes::blocks_to_markdown(&doc.blocks);
@@ -305,6 +353,12 @@ pub async fn llms_full_txt(State(state): State<AppState>, headers: HeaderMap) ->
             p.title,
             path,
             body.trim()
+        );
+    }
+    if truncated {
+        let _ = writeln!(
+            out,
+            "\n---\n\nTruncated at {LLMS_MAX_ENTRIES} entries; see {base}/sitemap.xml for the full list."
         );
     }
     crate::public::cacheable::cacheable(

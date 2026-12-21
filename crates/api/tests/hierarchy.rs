@@ -974,3 +974,101 @@ async fn a_noindex_entry_is_not_listed_in_the_llms_files() {
         );
     }
 }
+
+#[tokio::test]
+async fn llms_files_list_pages_and_posts_first_and_page_past_500_docs() {
+    let (db, server, a) = site().await;
+    let base = server.base();
+    let author_id: i64 = sqlx::query_scalar("SELECT id FROM users LIMIT 1")
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+
+    for i in 1..=3 {
+        let (status, v) = call(
+            "POST",
+            base,
+            &a,
+            "/api/v1/posts",
+            Some(json!({
+                "type": "page",
+                "title": format!("Site Page {i}"),
+                "status": "published",
+                "content": doc(&format!("page body {i}"))
+            })),
+        );
+        assert_eq!(status, 201, "create page {i}: {v}");
+    }
+    for i in 1..=2 {
+        let (status, v) = call(
+            "POST",
+            base,
+            &a,
+            "/api/v1/posts",
+            Some(json!({
+                "type": "post",
+                "title": format!("News Post {i}"),
+                "status": "published",
+                "content": doc(&format!("post body {i}"))
+            })),
+        );
+        assert_eq!(status, 201, "create post {i}: {v}");
+    }
+
+    // Insert 600 published `guide` entries (above the old 500-row cap) cleanly.
+    let ids: Vec<i64> = (0..600).map(|_| vyasa_common::next_id_i64()).collect();
+    let titles: Vec<String> = (1..=600).map(|i| format!("Doc Entry {i:03}")).collect();
+    let slugs: Vec<String> = (1..=600).map(|i| format!("doc-entry-{i:03}")).collect();
+    let contents: Vec<serde_json::Value> = (1..=600)
+        .map(|i| doc(&format!("doc body {i:03}")))
+        .collect();
+    sqlx::query(
+        "INSERT INTO posts (id, type, status, title, slug, content, author_id, published_at)
+         SELECT id, 'guide', 'published', title, slug, content, $5, now()
+         FROM UNNEST($1::bigint[], $2::text[], $3::text[], $4::jsonb[]) AS t(id, title, slug, content)",
+    )
+    .bind(&ids)
+    .bind(&titles)
+    .bind(&slugs)
+    .bind(&contents)
+    .bind(author_id)
+    .execute(db.pool())
+    .await
+    .unwrap();
+
+    let (status, llms) = get_public(base, "/llms.txt");
+    assert_eq!(status, 200);
+    let pages_pos = llms
+        .find("## Pages")
+        .expect("## Pages missing from /llms.txt");
+    let posts_pos = llms
+        .find("## Posts")
+        .expect("## Posts missing from /llms.txt");
+    let guides_pos = llms
+        .find("## Guides")
+        .expect("## Guides missing from /llms.txt");
+    assert!(pages_pos < posts_pos && posts_pos < guides_pos, "{llms}");
+    for i in 1..=3 {
+        assert!(
+            llms.contains(&format!("Site Page {i}")),
+            "missing Site Page {i}"
+        );
+    }
+    for i in 1..=2 {
+        assert!(
+            llms.contains(&format!("News Post {i}")),
+            "missing News Post {i}"
+        );
+    }
+    for i in 1..=600 {
+        assert!(
+            llms.contains(&format!("/guide/doc-entry-{i:03}.md")),
+            "missing doc-entry-{i:03} from /llms.txt"
+        );
+    }
+
+    let (full_status, full) = get_public(base, "/llms-full.txt");
+    assert_eq!(full_status, 200);
+    assert!(full.contains("Site Page 1") && full.contains("News Post 1"));
+    assert!(full.contains("Doc Entry 001") && full.contains("Doc Entry 600"));
+}
