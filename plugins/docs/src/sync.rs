@@ -854,18 +854,23 @@ pub fn run<E: Env>(
 }
 
 fn sync<E: Env>(cx: &mut Ctx<E>, hint: Option<&str>) -> Result<(), Stop> {
-    // 1. Which commits? One conditional request per branch or tag in use
-    // (the main one, plus any a version is read from): unchanged costs nothing.
-    let mut refs: Vec<String> = vec![cx.cfg.branch.clone()];
-    for r in cx
-        .cfg
-        .version_refs
-        .values()
-        .chain(cx.cfg.sections.iter().filter_map(|s| s.git_ref.as_ref()))
-    {
-        if !refs.contains(r) {
-            refs.push(r.clone());
+    // 1. Which commits? One conditional request per (repo, ref) in use
+    // (the main one, plus any branch/tag/repository a version or section is
+    // read from): unchanged costs nothing.
+    let mut refs: Vec<(Repo, String)> = vec![(cx.cfg.repo.clone(), cx.cfg.branch.clone())];
+    let mut push_ref = |repo: Repo, git_ref: String| {
+        let pair = (repo, git_ref);
+        if !refs.contains(&pair) {
+            refs.push(pair);
         }
+    };
+    for r in cx.cfg.version_refs.values() {
+        push_ref(cx.cfg.repo.clone(), r.clone());
+    }
+    for s in &cx.cfg.sections {
+        let repo = s.repo.clone().unwrap_or_else(|| cx.cfg.repo.clone());
+        let git_ref = s.git_ref.clone().unwrap_or_else(|| cx.cfg.branch.clone());
+        push_ref(repo, git_ref);
     }
     // Done means done by this importer: after an upgrade that
     // changes what pages are made of, the same commit syncs again.
@@ -873,7 +878,7 @@ fn sync<E: Env>(cx: &mut Ctx<E>, hint: Option<&str>) -> Result<(), Stop> {
         && cx.env.kv_get("sync/format")?.as_deref() == Some(RUN_FORMAT);
     let mut heads: Vec<String> = Vec::new();
     let mut all_unchanged = true;
-    for (i, r) in refs.iter().enumerate() {
+    for (i, (repo, r)) in refs.iter().enumerate() {
         let (etag_key, head_key) = if i == 0 {
             ("sync/commit-etag".to_owned(), "sync/head/0".to_owned())
         } else {
@@ -887,8 +892,8 @@ fn sync<E: Env>(cx: &mut Ctx<E>, hint: Option<&str>) -> Result<(), Stop> {
             _ => {
                 let url = format!(
                     "https://api.github.com/repos/{}/{}/commits/{}",
-                    cx.cfg.repo.owner,
-                    cx.cfg.repo.name,
+                    repo.owner,
+                    repo.name,
                     github::encode_path(r)
                 );
                 // A finished sync asks with the etag of the commit it
@@ -958,9 +963,9 @@ fn sync<E: Env>(cx: &mut Ctx<E>, hint: Option<&str>) -> Result<(), Stop> {
     if new_commit {
         cx.env.kv_set("sync/commit", &combined)?;
     }
-    let commit_of = |r: &str| -> String {
+    let commit_of = |repo: &Repo, r: &str| -> String {
         refs.iter()
-            .position(|x| x == r)
+            .position(|(rr, x)| rr == repo && x == r)
             .map_or_else(|| commit.clone(), |i| heads[i].clone())
     };
 
@@ -968,6 +973,7 @@ fn sync<E: Env>(cx: &mut Ctx<E>, hint: Option<&str>) -> Result<(), Stop> {
     let mut trees: Vec<TreeSpec> = Vec::new();
     if lists_main_tree(cx.cfg) {
         trees.push(TreeSpec {
+            repo: cx.cfg.repo.clone(),
             label: cx.cfg.latest_version.clone(),
             folder: cx.cfg.folder.clone(),
             tag: "main".to_owned(),
@@ -983,26 +989,29 @@ fn sync<E: Env>(cx: &mut Ctx<E>, hint: Option<&str>) -> Result<(), Stop> {
             .cloned()
             .unwrap_or_else(|| cx.cfg.branch.clone());
         trees.push(TreeSpec {
+            repo: cx.cfg.repo.clone(),
             label: label.clone(),
             folder: folder.clone(),
             tag: format!("v:{label}"),
-            git_ref: git_ref.clone(),
-            commit: commit_of(&git_ref),
+            commit: commit_of(&cx.cfg.repo, &git_ref),
+            git_ref,
         });
     }
     for sec in &cx.cfg.sections {
+        let repo = sec.repo.clone().unwrap_or_else(|| cx.cfg.repo.clone());
         let git_ref = sec.git_ref.clone().unwrap_or_else(|| cx.cfg.branch.clone());
         trees.push(TreeSpec {
             label: sec.slug.clone(),
             folder: sec.folder.clone(),
             tag: format!("s:{}", sec.slug),
-            commit: commit_of(&git_ref),
+            commit: commit_of(&repo, &git_ref),
+            repo,
             git_ref,
         });
     }
     let mut files: Vec<SrcFile> = Vec::new();
     for t in &trees {
-        let listing = list_folder(cx, &t.commit, &t.folder)?;
+        let listing = list_folder(cx, &t.repo, &t.commit, &t.folder)?;
         for e in github::doc_files(&listing, MAX_PAGE_BYTES) {
             files.push(SrcFile {
                 tree: t.clone(),
@@ -1038,7 +1047,7 @@ fn sync<E: Env>(cx: &mut Ctx<E>, hint: Option<&str>) -> Result<(), Stop> {
                 c.clone()
             } else {
                 let url = github::raw_url(
-                    &cx.cfg.repo,
+                    &f.tree.repo,
                     &f.tree.commit,
                     &join_repo_path(&f.tree.folder, &f.path),
                 );
@@ -1231,7 +1240,7 @@ fn sync<E: Env>(cx: &mut Ctx<E>, hint: Option<&str>) -> Result<(), Stop> {
             // The entry, and what to write instead when the host refuses it.
             let (entry, fallback) = match &pe.source {
                 Source::Page(f) => {
-                    let url = github::raw_url(&cx.cfg.repo, &f.tree.commit, &name);
+                    let url = github::raw_url(&f.tree.repo, &f.tree.commit, &name);
                     let body = match bodies.remove(&f.sha) {
                         Some(b) => b,
                         None => cx.get(&url, "text/plain", None)?.body,
@@ -1258,7 +1267,7 @@ fn sync<E: Env>(cx: &mut Ctx<E>, hint: Option<&str>) -> Result<(), Stop> {
                                 Some(b) => b.clone(),
                                 None => {
                                     let url = github::raw_url(
-                                        &cx.cfg.repo,
+                                        &f.tree.repo,
                                         &f.tree.commit,
                                         &join_repo_path(&f.tree.folder, &f.path),
                                     );
@@ -1419,6 +1428,7 @@ fn sync<E: Env>(cx: &mut Ctx<E>, hint: Option<&str>) -> Result<(), Stop> {
 
 #[derive(Clone)]
 struct TreeSpec {
+    repo: Repo,
     label: String,
     folder: Vec<String>,
     tag: String,
@@ -1522,7 +1532,7 @@ impl Scan {
 }
 
 enum Source {
-    Page(SrcFile),
+    Page(Box<SrcFile>),
     Generated,
 }
 
@@ -1717,7 +1727,7 @@ fn make_plan(
         warnings.extend(w);
         for pl in planned {
             let source = match pages.iter().find(|(f, _)| file_key(f) == pl.key) {
-                Some((f, _)) => Source::Page((*f).clone()),
+                Some((f, _)) => Source::Page(Box::new((*f).clone())),
                 None => Source::Generated,
             };
             if let Source::Page(f) = &source {
@@ -1792,6 +1802,7 @@ fn hex(bytes: &[u8]) -> String {
 
 fn list_folder<E: Env>(
     cx: &mut Ctx<E>,
+    repo: &Repo,
     commit: &str,
     folder: &[String],
 ) -> Result<github::Tree, Stop> {
@@ -1803,7 +1814,7 @@ fn list_folder<E: Env>(
     }
     let mut tree_ref = commit.to_owned();
     for seg in folder {
-        let url = github::tree_url(&cx.cfg.repo, &tree_ref, false);
+        let url = github::tree_url(repo, &tree_ref, false);
         let t = github::parse_tree(&cx.get(&url, "application/vnd.github+json", None)?.body)?;
         let Some(next) = t.entries.iter().find(|e| e.is_dir && e.path == *seg) else {
             return Err(Stop::Fail(format!(
@@ -1813,7 +1824,7 @@ fn list_folder<E: Env>(
         };
         tree_ref.clone_from(&next.sha);
     }
-    let url = github::tree_url(&cx.cfg.repo, &tree_ref, true);
+    let url = github::tree_url(repo, &tree_ref, true);
     let t = github::parse_tree(&cx.get(&url, "application/vnd.github+json", None)?.body)?;
     if t.truncated {
         return Err(Stop::Fail("the folder is too large for GitHub to list in one answer; point the importer at a smaller folder".to_owned()));
@@ -1978,8 +1989,8 @@ fn build_page_entry(
             .rsplit_once('/')
             .map_or(String::new(), |(d, _)| d.to_owned()),
         known,
-        blob_base: github::blob_base(&cfg.repo, commit),
-        raw_base: github::raw_base(&cfg.repo, commit),
+        blob_base: github::blob_base(&f.tree.repo, commit),
+        raw_base: github::raw_base(&f.tree.repo, commit),
     };
     let converted = blocks::convert(split.body, &links);
     let scan = infos.get(&file_key(f));
@@ -1987,7 +1998,7 @@ fn build_page_entry(
         .and_then(|s| s.updated.clone())
         .unwrap_or_else(|| today.to_owned());
     let edit = github::edit_url(
-        &cfg.repo,
+        &f.tree.repo,
         &f.tree.git_ref,
         &join_repo_path(&f.tree.folder, &f.path),
     );
@@ -2089,7 +2100,7 @@ fn overview_of<'a>(pe: &PlannedEntry, p: &'a FullPlan) -> Option<(&'a PlannedEnt
                 && !f.path.contains('/')
                 && plan::is_index(&f.path) =>
         {
-            Some((c, f))
+            Some((c, f.as_ref()))
         }
         _ => None,
     })
@@ -2244,6 +2255,8 @@ mod tests {
     #[derive(Default)]
     struct Fake {
         commits: BTreeMap<String, Files>, // commit -> files (full repo paths)
+        other_commits: BTreeMap<String, Files>,
+        other_refs: BTreeMap<String, String>,
         head: String,
         /// Other branches and tags: ref -> commit. Anything else is `head`.
         refs: BTreeMap<String, String>,
@@ -2328,7 +2341,10 @@ mod tests {
 
     impl Fake {
         fn tree_json(&self, commit: &str, tree_ref: &str, recursive: bool) -> Option<String> {
-            let files = self.commits.get(commit)?;
+            let files = self
+                .commits
+                .get(commit)
+                .or_else(|| self.other_commits.get(commit))?;
             // tree_ref is the commit sha or "dir:<prefix>" synthesised below.
             let prefix = tree_ref.strip_prefix("dir:").unwrap_or("");
             let mut entries = Vec::new();
@@ -2393,53 +2409,74 @@ mod tests {
                     body: String::new(),
                 });
             }
-            if url.contains("/commits/") {
-                let inm = headers
-                    .iter()
-                    .find(|(k, _)| *k == "if-none-match")
-                    .map(|(_, v)| v.clone());
-                let r = url.rsplit('/').next().unwrap_or("");
-                let head = f.refs.get(r).unwrap_or(&f.head).clone();
-                let etag = format!("\"{head}\"");
-                if inm.as_deref() == Some(etag.as_str()) {
+            if let Some(rest) = url.strip_prefix("https://api.github.com/repos/") {
+                if let Some((repo_key, after)) = rest.split_once("/commits/") {
+                    let inm = headers
+                        .iter()
+                        .find(|(k, _)| *k == "if-none-match")
+                        .map(|(_, v)| v.clone());
+                    let r = after;
+                    let head = if repo_key == "o/r" {
+                        f.refs.get(r).unwrap_or(&f.head).clone()
+                    } else {
+                        f.other_refs
+                            .get(&format!("{repo_key}@{r}"))
+                            .cloned()
+                            .ok_or_else(|| format!("unknown ref {repo_key}@{r}"))?
+                    };
+                    let etag = format!("\"{head}\"");
+                    if inm.as_deref() == Some(etag.as_str()) {
+                        return Ok(Reply {
+                            status: 304,
+                            etag: None,
+                            body: String::new(),
+                        });
+                    }
                     return Ok(Reply {
-                        status: 304,
-                        etag: None,
-                        body: String::new(),
+                        status: 200,
+                        etag: Some(etag),
+                        body: head,
                     });
                 }
-                return Ok(Reply {
-                    status: 200,
-                    etag: Some(etag),
-                    body: head,
-                });
-            }
-            if let Some(rest) = url.strip_prefix("https://api.github.com/repos/o/r/git/trees/") {
-                let (r, recursive) = rest
-                    .strip_suffix("?recursive=1")
-                    .map_or((rest, false), |r| (r, true));
-                let tree_ref = r.replace("%3A", ":");
-                if f.commits.contains_key(&tree_ref) {
-                    f.walking.clone_from(&tree_ref);
+                if let Some((repo_key, rest)) = rest.split_once("/git/trees/") {
+                    let (r, recursive) = rest
+                        .strip_suffix("?recursive=1")
+                        .map_or((rest, false), |r| (r, true));
+                    let tree_ref = r.replace("%3A", ":");
+                    if f.commits.contains_key(&tree_ref) || f.other_commits.contains_key(&tree_ref)
+                    {
+                        f.walking.clone_from(&tree_ref);
+                    }
+                    let commit = if f.walking.is_empty() {
+                        f.head.clone()
+                    } else {
+                        f.walking.clone()
+                    };
+                    let valid_repo = repo_key == "o/r"
+                        || f.other_commits.contains_key(&commit);
+                    let body = valid_repo
+                        .then(|| f.tree_json(&commit, &tree_ref, recursive))
+                        .flatten()
+                        .ok_or("no such tree")?;
+                    return Ok(Reply {
+                        status: 200,
+                        etag: None,
+                        body,
+                    });
                 }
-                let commit = if f.walking.is_empty() {
-                    f.head.clone()
-                } else {
-                    f.walking.clone()
-                };
-                let body = f
-                    .tree_json(&commit, &tree_ref, recursive)
-                    .ok_or("no such tree")?;
-                return Ok(Reply {
-                    status: 200,
-                    etag: None,
-                    body,
-                });
             }
-            if let Some(rest) = url.strip_prefix("https://raw.githubusercontent.com/o/r/") {
-                let (commit, path) = rest.split_once('/').ok_or("bad raw url")?;
-                let path = path.replace("%20", " ");
-                return match f.commits.get(commit).and_then(|fs| fs.get(&path)) {
+            if let Some(rest) = url.strip_prefix("https://raw.githubusercontent.com/") {
+                let mut parts = rest.splitn(4, '/');
+                let owner = parts.next().unwrap_or("");
+                let name = parts.next().unwrap_or("");
+                let commit = parts.next().unwrap_or("");
+                let path = parts.next().ok_or("bad raw url")?.replace("%20", " ");
+                let files = if owner == "o" && name == "r" {
+                    f.commits.get(commit)
+                } else {
+                    f.other_commits.get(commit)
+                };
+                return match files.and_then(|fs| fs.get(&path)) {
                     Some(c) => Ok(Reply {
                         status: 200,
                         etag: None,
@@ -3418,6 +3455,7 @@ mod tests {
             title: "Engine".into(),
             folder: vec!["docs".into()],
             git_ref: None,
+            repo: None,
         }];
         let pages = |f: &RefCell<Fake>| -> (usize, usize) {
             let fk = f.borrow();
@@ -3481,12 +3519,14 @@ mod tests {
                 title: "Engine 0.2".into(),
                 folder: vec!["docs".into()],
                 git_ref: None,
+                repo: None,
             },
             crate::settings::SectionDef {
                 slug: "engine/next".into(),
                 title: "Engine next".into(),
                 folder: vec!["docs".into()],
                 git_ref: None,
+                repo: None,
             },
         ];
         let reads = |f: &RefCell<Fake>| f.borrow().kv_reads.replace(0);
@@ -3581,6 +3621,7 @@ mod tests {
             title: slug.into(),
             folder: vec!["docs".into()],
             git_ref: git_ref.map(Into::into),
+            repo: None,
         })
         .collect();
         (f, c)
@@ -4247,6 +4288,7 @@ mod tests {
             title: "API reference".into(),
             folder: vec!["api".into()],
             git_ref: None,
+            repo: None,
         }];
         let b = budget(&f);
         assert!(run(&mut Wrap(&f), &c, None, b).unwrap().finished);
@@ -4273,6 +4315,7 @@ mod tests {
             title: "Engine 0.2".into(),
             folder: vec!["api".into()],
             git_ref: None,
+            repo: None,
         }];
         let b = budget(&f);
         assert!(run(&mut Wrap(&f), &c, None, b).unwrap().finished);
@@ -4352,8 +4395,92 @@ mod tests {
             title: "Engine 0.2".into(),
             folder: vec!["api".into()],
             git_ref: None,
+            repo: None,
         }];
         (f, c)
+    }
+
+    #[test]
+    fn a_section_with_its_own_repo_fetches_its_tree_and_raw_files_from_that_repo() {
+        const PLAT_SHA: &str = "3333333333333333333333333333333333333333";
+        let mut plat_files = Files::new();
+        plat_files.insert(
+            "docs/index.md".into(),
+            "# Platform 0.1\n\nOverview with ![diagram](img/arch.png) and [spec](files/spec.txt).\n".into(),
+        );
+        plat_files.insert(
+            "docs/setup.md".into(),
+            "# Setup\n\nInstall platform.\n".into(),
+        );
+
+        let f = fake_with(repo_one());
+        {
+            let mut fk = f.borrow_mut();
+            fk.other_commits.insert(PLAT_SHA.to_owned(), plat_files);
+            fk.other_refs
+                .insert("other/plat@v0.1.0".to_owned(), PLAT_SHA.to_owned());
+        }
+        let mut c = cfg();
+        c.sections = vec![crate::settings::SectionDef {
+            slug: "platform/0.1".into(),
+            title: "Platform 0.1".into(),
+            folder: vec!["docs".into()],
+            git_ref: Some("v0.1.0".into()),
+            repo: Some(Repo {
+                owner: "other".into(),
+                name: "plat".into(),
+            }),
+        }];
+        let b = budget(&f);
+        let report = run(&mut Wrap(&f), &c, None, b).unwrap();
+        assert!(report.finished, "{report:?}");
+
+        let fk = f.borrow();
+        assert!(fk.entries.contains_key("main:intro.md"));
+        assert!(fk.entries.contains_key("s:platform/0.1:setup.md"));
+        let main_intro = &fk.entries["main:intro.md"].0;
+        let plat_setup = &fk.entries["s:platform/0.1:setup.md"].0;
+        let plat_index = &fk.entries["@section/platform/0.1"].0;
+        assert!(
+            main_intro
+                .edit_url
+                .contains("https://github.com/o/r/edit/main/"),
+            "{}",
+            main_intro.edit_url
+        );
+        assert!(
+            plat_setup
+                .edit_url
+                .contains("https://github.com/other/plat/edit/v0.1.0/docs/setup.md"),
+            "{}",
+            plat_setup.edit_url
+        );
+        assert!(
+            plat_index
+                .blocks_json
+                .contains("https://raw.githubusercontent.com/other/plat/"),
+            "{}",
+            plat_index.blocks_json
+        );
+        assert!(
+            plat_index
+                .blocks_json
+                .contains("https://github.com/other/plat/blob/"),
+            "{}",
+            plat_index.blocks_json
+        );
+        assert!(fk
+            .requests
+            .iter()
+            .any(|u| u.starts_with("https://api.github.com/repos/other/plat/commits/v0.1.0")));
+        assert!(fk
+            .requests
+            .iter()
+            .any(|u| u.starts_with("https://api.github.com/repos/other/plat/git/trees/")));
+        assert!(fk
+            .requests
+            .iter()
+            .any(|u| u.starts_with("https://raw.githubusercontent.com/other/plat/")));
     }
 
     #[test]
