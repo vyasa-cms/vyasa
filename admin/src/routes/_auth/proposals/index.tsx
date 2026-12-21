@@ -72,9 +72,9 @@ export function ProposalsPage() {
         <button
           type="button"
           onClick={() => setOpen(p)}
-          className="min-w-0 truncate text-left hover:underline"
+          className="block w-full min-w-0 text-left"
         >
-          {p.summary}
+          <span className="block truncate hover:underline">{p.summary}</span>
         </button>
       ),
     },
