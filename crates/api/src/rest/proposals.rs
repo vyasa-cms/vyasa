@@ -140,6 +140,8 @@ fn service(state: &AppState) -> ProposalService {
 
 /// Whether `principal` may write `target` directly.
 async fn may_write(state: &AppState, principal: &Principal, target: &Target) -> ApiResult<()> {
+    // The routes' declared floor; each target then asks for its own rights.
+    principal.ensure(Capability::EditPosts)?;
     match target {
         Target::Post(id) => {
             policy::post_for_edit(state, principal, *id).await?;
