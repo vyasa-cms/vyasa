@@ -7,6 +7,10 @@ follows [semantic versioning](https://semver.org) as described in
 
 ## [Unreleased]
 
+### Added
+- Proposals: a suggested change to a post, page, term or setting is stored for review and written only when a person accepts it. New admin page **Proposals** and `/api/v1/proposals` routes. An accept is refused when the target changed after the proposal was made; a rejection keeps the proposal and its reason. Nothing creates proposals on its own yet.
+- `ai-eval replay DIR` replays recorded writing, SEO, audit, docs sync and analytics briefs offline.
+
 ### Fixed
 - Search and derived excerpts: `blocks_to_text` now strips inline HTML tags (`<code>`, `<em>`, links) and decodes entities from block text rather than leaving raw tags in fallback excerpts, and `search.html` renders `post.excerpt` consistently with `index.html` and `archive.html` instead of double-escaping it when a hit falls back to the excerpt (for example a title-only match).
 
