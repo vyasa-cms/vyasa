@@ -12,17 +12,13 @@
 
 mod common;
 
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use common::stub::{answer, load, stub, vyasa_step, MODEL};
 use serde_json::{json, Value};
 use sqlx::PgPool;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
 use vyasa_db::{models::Role, repo::NewUser, repo::UsersRepo};
 use vyasa_testkit::{TestDb, TestServer};
-
-type Script = Arc<Mutex<std::vec::IntoIter<String>>>;
 
 fn http(r: Result<ureq::Response, ureq::Error>) -> ureq::Response {
     match r {
@@ -84,92 +80,6 @@ fn send(method: &str, base: &str, cookie: &str, path: &str, body: Value) -> ureq
     )
 }
 
-/// A Messages API stub: each call gets the next answer of the current
-/// script; every request body is kept, in order. `count_tokens` answers
-/// without using up the script.
-async fn stub() -> (String, Script, Arc<Mutex<Vec<Value>>>) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    let script: Script = Arc::new(Mutex::new(Vec::new().into_iter()));
-    let bodies = Arc::new(Mutex::new(Vec::new()));
-    let (answers, seen) = (script.clone(), bodies.clone());
-    tokio::spawn(async move {
-        while let Ok((mut sock, _)) = listener.accept().await {
-            let (answers, seen) = (answers.clone(), seen.clone());
-            tokio::spawn(async move {
-                let mut buf = Vec::new();
-                let mut tmp = [0u8; 16_384];
-                let (path, body) = loop {
-                    let k = sock.read(&mut tmp).await.unwrap();
-                    if k == 0 {
-                        return;
-                    }
-                    buf.extend_from_slice(&tmp[..k]);
-                    let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
-                        continue;
-                    };
-                    let head = String::from_utf8_lossy(&buf[..end]).to_ascii_lowercase();
-                    let len: usize = head
-                        .lines()
-                        .find_map(|l| l.strip_prefix("content-length: "))
-                        .map_or(0, |v| v.trim().parse().unwrap());
-                    if buf.len() >= end + 4 + len {
-                        let path = head.split(' ').nth(1).unwrap().to_owned();
-                        let body = buf[end + 4..end + 4 + len].to_vec();
-                        break (path, body);
-                    }
-                };
-                let (status, answer) = if path.ends_with("/count_tokens") {
-                    ("200 OK", r#"{"input_tokens":100}"#.to_owned())
-                } else {
-                    seen.lock()
-                        .unwrap()
-                        .push(serde_json::from_slice(&body).unwrap_or(Value::Null));
-                    match answers.lock().unwrap().next() {
-                        Some(a) => ("200 OK", a),
-                        // Over-calling shows up as a failed run, not a hang.
-                        None => (
-                            "400 Bad Request",
-                            r#"{"type":"error","error":{"type":"invalid_request_error","message":"unscripted call"}}"#
-                                .to_owned(),
-                        ),
-                    }
-                };
-                let resp = format!(
-                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{answer}",
-                    answer.len()
-                );
-                let _ = sock.write_all(resp.as_bytes()).await;
-            });
-        }
-    });
-    (url, script, bodies)
-}
-
-/// A Messages answer: optional text, then tool calls `(id, name, input)`.
-fn answer(text: Option<&str>, calls: &[(&str, &str, Value)]) -> String {
-    let mut content: Vec<Value> = text
-        .map(|t| json!({"type": "text", "text": t}))
-        .into_iter()
-        .collect();
-    for (id, name, input) in calls {
-        content.push(json!({"type": "tool_use", "id": id, "name": name, "input": input}));
-    }
-    let stop = if calls.is_empty() {
-        "end_turn"
-    } else {
-        "tool_use"
-    };
-    json!({
-        "id": "msg_01", "type": "message", "role": "assistant", "model": MODEL,
-        "content": content, "stop_reason": stop,
-        "usage": {"input_tokens": 12, "output_tokens": 5}
-    })
-    .to_string()
-}
-
-const MODEL: &str = "claude-haiku-4-5";
-
 fn plan_call(id: &str) -> (&str, &'static str, Value) {
     (
         id,
@@ -188,22 +98,6 @@ fn edit_call(id: &str) -> (&str, &'static str, Value) {
 
 fn look_call(id: &str) -> (&str, &'static str, Value) {
     (id, "look", json!({"path": "/"}))
-}
-
-/// One step of Vyasa's own loop: its forced `emit_result` with a step.
-fn vyasa_step(tool: &str, input: &Value, reply: &str) -> String {
-    answer(
-        None,
-        &[(
-            "t1",
-            "emit_result",
-            json!({"thought": "step", "tool": tool, "input": input, "reply": reply}),
-        )],
-    )
-}
-
-fn load(script: &Script, answers: Vec<String>) {
-    *script.lock().unwrap() = answers.into_iter();
 }
 
 /// Asks the draft's assistant and waits for the job to settle; returns the

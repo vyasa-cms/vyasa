@@ -23,7 +23,7 @@ use vyasa_ai::AiUsageSink;
 use vyasa_core::proposal::{check_shape, Target, TaskKind};
 
 /// The address a replay gives the caller; nothing is sent to it.
-const REPLAY_BASE: &str = "http://127.0.0.1:9/v1";
+pub(crate) const REPLAY_BASE: &str = "http://127.0.0.1:9/v1";
 /// Steps a task may take.
 const MAX_STEPS: usize = 6;
 
@@ -179,19 +179,19 @@ async fn run<W: WrapCaller>(
     })
 }
 
-type Slot<T> = Arc<Mutex<Option<T>>>;
+pub(crate) type Slot<T> = Arc<Mutex<Option<T>>>;
 
-fn lock<T>(slot: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock<T>(slot: &Mutex<T>) -> MutexGuard<'_, T> {
     slot.lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// Puts a recording around the caller and leaves the cassette in `out`
 /// when the run is done with it.
-struct Record {
-    model: String,
-    recorded_on: String,
-    out: Slot<Cassette>,
+pub(crate) struct Record {
+    pub(crate) model: String,
+    pub(crate) recorded_on: String,
+    pub(crate) out: Slot<Cassette>,
 }
 
 impl WrapCaller for Record {
@@ -212,9 +212,9 @@ impl WrapCaller for Record {
 }
 
 /// Answers from `cassette` and leaves the number of unused calls in `out`.
-struct Replay {
-    cassette: Cassette,
-    out: Slot<usize>,
+pub(crate) struct Replay {
+    pub(crate) cassette: Cassette,
+    pub(crate) out: Slot<usize>,
 }
 
 impl WrapCaller for Replay {
@@ -233,7 +233,7 @@ impl WrapCaller for Replay {
 type Take<C, T> = Box<dyn Fn(&C) -> T + Send + Sync>;
 
 /// A caller the run owns; what the caller knows is read when it is dropped.
-struct Kept<C, T> {
+pub(crate) struct Kept<C, T> {
     inner: C,
     take: Take<C, T>,
     out: Slot<T>,

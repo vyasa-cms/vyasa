@@ -14,7 +14,8 @@ use vyasa_common::AppError;
 use vyasa_core::block::{Block, BlockDocument, SCHEMA_VERSION};
 
 use crate::agent::{AgentOutcome, AgentSpec, ToolDef, Toolbox};
-use crate::harness::{self, sarathi::SarathiModel, Harness};
+use crate::harness::sarathi::{self, SarathiModel, WrapCaller};
+use crate::harness::{self, Harness};
 use crate::provider::LlmProvider;
 use crate::usage::AiUsageSink;
 
@@ -443,14 +444,7 @@ pub async fn run<P: LlmProvider>(
 ) -> Result<WritingRun, AppError> {
     request.validate()?;
     let task = request.task();
-    let spec = AgentSpec {
-        purpose: PURPOSE,
-        model,
-        system: SYSTEM,
-        task: &task,
-        max_steps: MAX_STEPS,
-        attachments: Vec::new(),
-    };
+    let spec = spec(model, &task);
     let mut toolbox = WritingToolbox::new(request);
     let agent = harness::run(harness, provider, sarathi, sink, &spec, &mut toolbox).await?;
     Ok(WritingRun {
@@ -459,4 +453,39 @@ pub async fn run<P: LlmProvider>(
         valid_ops: toolbox.valid_ops,
         agent,
     })
+}
+
+/// [`run`] on Sarathi with `wrap` around the model caller, for an evaluation
+/// that records, replays or observes the calls. The same prompt and tools.
+///
+/// # Errors
+/// As [`run`].
+pub async fn run_wrapped<W: WrapCaller>(
+    model: &SarathiModel,
+    wrap: W,
+    sink: &dyn AiUsageSink,
+    request: &WritingRequest,
+) -> Result<WritingRun, AppError> {
+    request.validate()?;
+    let task = request.task();
+    let spec = spec(&model.model, &task);
+    let mut toolbox = WritingToolbox::new(request);
+    let agent = sarathi::run_wrapped(model, wrap, sink, &spec, &mut toolbox).await?;
+    Ok(WritingRun {
+        outcome: toolbox.outcome,
+        total_ops: toolbox.total_ops,
+        valid_ops: toolbox.valid_ops,
+        agent,
+    })
+}
+
+fn spec<'a>(model: &'a str, task: &'a str) -> AgentSpec<'a> {
+    AgentSpec {
+        purpose: PURPOSE,
+        model,
+        system: SYSTEM,
+        task,
+        max_steps: MAX_STEPS,
+        attachments: Vec::new(),
+    }
 }
