@@ -118,6 +118,29 @@ export type PaginatedPosts = Omit<
 > & { items: PostResponse[] };
 export type CommentResponse = IdAsString<components["schemas"]["CommentResponse"]>;
 export type MediaResponse = IdAsString<components["schemas"]["MediaResponse"]>;
+/** A text the assistant wrote and the blocks it comes from, counted from 1. */
+export interface SourcedText {
+  text: string;
+  blocks: number[];
+}
+
+/** What an answer-engine run wrote, and the parts it left out and why. */
+export interface AnswerEngineResult {
+  answer: SourcedText | null;
+  questions: { question: string; answer: string; block: number }[];
+  entry_text: SourcedText | null;
+  left: string[];
+}
+
+/** Where a request to the post's assistant stands. */
+export interface AssistantRequest {
+  id: string;
+  status: "queued" | "running" | "done" | "failed";
+  proposal_id: string | null;
+  note: string | null;
+  result: AnswerEngineResult | null;
+}
+
 export type ProposalResponse = IdAsString<components["schemas"]["ProposalResponse"]>;
 export type ProposalDetail = Omit<components["schemas"]["ProposalDetail"], "proposal"> & {
   proposal: ProposalResponse;
@@ -1510,6 +1533,18 @@ export const api = {
   },
   markSubmissionsRead(ids: string[]): Promise<{ read: number }> {
     return request("/api/v1/forms/submissions/read", { method: "POST", body: JSON.stringify({ ids: ids.map(Number) }) });
+  },
+
+  /* -------------------------------------------------------- assistant */
+  /** The post's fingerprint, sent back with a request. 404 when the assistant is off. */
+  assistantPost(postId: string): Promise<{ read_hash: string }> {
+    return request(`/api/v1/posts/${postId}/assistant`);
+  },
+  askAnswerEngines(postId: string, body: { read_hash: string; text?: string }): Promise<{ id: string }> {
+    return request(`/api/v1/posts/${postId}/assistant/aeo`, { method: "POST", body: JSON.stringify(body) });
+  },
+  assistantRequest(postId: string, id: string): Promise<AssistantRequest> {
+    return request(`/api/v1/posts/${postId}/assistant/requests/${id}`);
   },
 
   /* -------------------------------------------------------- proposals */

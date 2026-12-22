@@ -7,7 +7,7 @@ use sqlx::PgPool;
 use vyasa_common::AppError;
 
 const COLUMNS: &str = "id, post_id, task_kind, input, read_hash, status, proposal_id, note,
-     created_by, created_at, finished_at";
+     result, created_by, created_at, finished_at";
 
 /// Minutes after which an unfinished request counts as abandoned. A run is a
 /// few model calls with their own time limits, so it ends well before this.
@@ -32,6 +32,9 @@ pub struct AssistantRequestRow {
     pub proposal_id: Option<i64>,
     /// Why nothing was proposed, or why the run failed.
     pub note: Option<String>,
+    /// What the run wrote and where each part comes from, for the person who
+    /// reviews it. Only tasks that name their sources store it.
+    pub result: Option<Value>,
     /// Who asked.
     pub created_by: Option<i64>,
     /// When it was asked.
@@ -186,6 +189,20 @@ impl AssistantRequestsRepo {
             .execute(&self.pool)
             .await
             .map_err(|err| AppError::db(format!("assistant request update failed: {err}")))?;
+        Ok(())
+    }
+
+    /// Stores what a run wrote, with its sources.
+    ///
+    /// # Errors
+    /// Returns [`AppError::Db`] on database failure.
+    pub async fn set_result(&self, id: i64, result: &Value) -> Result<(), AppError> {
+        sqlx::query("UPDATE assistant_requests SET result = $2 WHERE id = $1")
+            .bind(id)
+            .bind(result)
+            .execute(&self.pool)
+            .await
+            .map_err(|err| AppError::db(format!("assistant result not stored: {err}")))?;
         Ok(())
     }
 

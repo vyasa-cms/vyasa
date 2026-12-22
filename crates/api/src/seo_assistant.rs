@@ -237,7 +237,9 @@ pub async fn ask(
 
     let stored = serde_json::to_value(&input)
         .map_err(|e| AppError::internal_msg(format!("search request not stored: {e}")))?;
-    let row = AssistantRequestsRepo::new(state.pool.clone())
+    let repo = AssistantRequestsRepo::new(state.pool.clone());
+    repo.end_abandoned(post.id).await?;
+    let row = repo
         .create(&NewAssistantRequest {
             post_id: post.id,
             task_kind: TaskKind::Seo.as_str(),
@@ -245,10 +247,17 @@ pub async fn ask(
             read_hash,
             created_by: Some(asked_by),
         })
-        .await?;
-    vyasa_jobs::queue::enqueue(&state.pool, JOB_KIND, json!({ "request_id": row.id }), None)
-        .await
-        .map_err(|e| AppError::internal_msg(format!("could not queue the request: {e}")))?;
+        .await?
+        .ok_or_else(|| {
+            AppError::conflict("a request about this post is still running; wait for it")
+        })?;
+    let payload = json!({ "request_id": row.id });
+    if let Err(err) = vyasa_jobs::queue::enqueue(&state.pool, JOB_KIND, payload, None).await {
+        // Nothing would ever run it, and it would hold the post's one place.
+        repo.finish(row.id, true, None, Some("could not be queued; ask again"))
+            .await?;
+        return Err(err);
+    }
     state.publisher_notify.notify_one();
     Ok(row.id)
 }
@@ -260,17 +269,10 @@ pub async fn ask(
 /// Only when the request itself cannot be read or written.
 pub async fn run(state: &AppState, request_id: i64) -> Result<(), AppError> {
     let repo = AssistantRequestsRepo::new(state.pool.clone());
+    // Delivered again while it runs, or after it ended: left alone. A run that
+    // was cut off is ended by `end_abandoned`.
     let Some(row) = repo.start(request_id).await? else {
-        // Delivered again: ends a run that was cut off, and leaves a
-        // finished one alone.
-        return repo
-            .finish(
-                request_id,
-                true,
-                None,
-                Some("the run was interrupted; ask again"),
-            )
-            .await;
+        return Ok(());
     };
     match run_started(state, &row).await {
         Ok(done) => {
@@ -299,6 +301,7 @@ fn with_search_fields(meta: &Value, title: Option<String>, description: Option<S
 
 async fn run_started(state: &AppState, row: &AssistantRequestRow) -> Result<Done, AppError> {
     let post = state.posts.get(row.post_id).await?;
+    crate::writing_assistant::still_may_edit(state, &post, row.created_by).await?;
     if post_base(&post) != row.read_hash {
         return Err(AppError::conflict(MOVED));
     }

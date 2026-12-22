@@ -140,7 +140,10 @@ pub async fn run(state: &AppState, request_id: i64) -> Result<(), AppError> {
 }
 
 /// The right to edit the post can be withdrawn while a request waits.
-async fn still_may_edit(
+///
+/// # Errors
+/// [`AppError::Forbidden`] when the person may no longer edit it.
+pub(crate) async fn still_may_edit(
     state: &AppState,
     post: &PostRow,
     asked_by: Option<i64>,

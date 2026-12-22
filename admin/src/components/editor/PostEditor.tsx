@@ -2005,6 +2005,7 @@ export function PostEditor({ mode }: { mode: Mode }) {
                     postId={postId}
                     isLive={isLive}
                     path={publicPath}
+                    unsaved={dirty}
                   />
                 </div>
               ) : null}
