@@ -95,13 +95,12 @@ pub async fn export(state: &AppState, email: &str) -> Result<PersonalData, AppEr
             serde_json::json!({ "id": id, "form": form, "name": name, "message": message, "data": data, "created_at": at })
         })
         .collect();
-    let news: Vec<(i64, String, chrono::DateTime<chrono::Utc>)> = sqlx::query_as(
-        "SELECT id, status, created_at FROM newsletter_subscribers WHERE lower(email) = $1",
-    )
-    .bind(&email)
-    .fetch_all(pool)
-    .await
-    .unwrap_or_default();
+    let news: Vec<(i64, String, chrono::DateTime<chrono::Utc>)> =
+        sqlx::query_as("SELECT id, status, created_at FROM subscribers WHERE lower(email) = $1")
+            .bind(&email)
+            .fetch_all(pool)
+            .await
+            .map_err(|e| AppError::db(format!("privacy subscriptions: {e}")))?;
     out.subscriptions = news
         .into_iter()
         .map(|(id, status, at)| serde_json::json!({ "id": id, "status": status, "created_at": at }))
@@ -145,12 +144,12 @@ pub async fn erase(state: &AppState, email: &str) -> Result<Erasure, AppError> {
         .await
         .map_err(|e| AppError::db(format!("privacy submissions: {e}")))?
         .rows_affected();
-    let subscriptions_deleted =
-        sqlx::query("DELETE FROM newsletter_subscribers WHERE lower(email) = $1")
-            .bind(&email)
-            .execute(pool)
-            .await
-            .map_or(0, |r| r.rows_affected());
+    let subscriptions_deleted = sqlx::query("DELETE FROM subscribers WHERE lower(email) = $1")
+        .bind(&email)
+        .execute(pool)
+        .await
+        .map_err(|e| AppError::db(format!("privacy subscriptions: {e}")))?
+        .rows_affected();
     let (account_deleted, note) = match vyasa_db::repo::UsersRepo::new(pool.clone())
         .get_by_email(&email)
         .await
