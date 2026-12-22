@@ -8,7 +8,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sqlx::PgPool;
-use vyasa_common::AppError;
+use vyasa_common::{slugify, AppError};
+use vyasa_db::content_models::PostRow;
 use vyasa_db::repo::content_proposals::{moved_base, option_base, post_base, term_base};
 use vyasa_db::repo::{
     ContentProposalRow, ContentProposalsRepo, NewContentProposal, OptionsRepo, PostsRepo,
@@ -16,13 +17,33 @@ use vyasa_db::repo::{
 };
 
 use crate::block::BlockDocument;
-use crate::options::OptionsService;
+use crate::options::{OptionsService, FULL_ADMINISTRATOR_OPTION_KEYS};
 use crate::post::{PostService, UpdatePost};
 use crate::taxonomy::TermService;
 
 /// Options written by more than a plain store (redirects, address and
 /// CSS rewriting): a proposal does not change them.
 const NOT_PROPOSABLE: &[&str] = &["permalink_pattern", "site_url", "custom_css"];
+
+/// A proposal is never the way to change where mail goes, who may register,
+/// or a secret: those values would also sit in the proposal's row.
+fn proposable_option(key: &str) -> bool {
+    !NOT_PROPOSABLE.contains(&key) && !FULL_ADMINISTRATOR_OPTION_KEYS.contains(&key)
+}
+
+/// A name or title a change sets must not be blank, a slug must leave
+/// something after it is made one: the write would refuse it at accept.
+fn named(name: Option<(&str, &str)>, slug: Option<&str>) -> Result<(), AppError> {
+    if let Some((what, value)) = name {
+        if value.trim().is_empty() {
+            return Err(AppError::validation(format!("{what} must not be empty")));
+        }
+    }
+    if slug.is_some_and(|slug| slugify(slug).is_empty()) {
+        return Err(AppError::validation("slug must not be empty"));
+    }
+    Ok(())
+}
 
 /// The longest summary or rejection reason kept.
 const MAX_TEXT: usize = 2000;
@@ -152,14 +173,25 @@ pub fn check_shape(target: &Target, change: &Value) -> Result<Value, AppError> {
     let stored = match target {
         Target::Post(_) => {
             let change: PostChange = parse(change)?;
+            named(
+                change.title.as_deref().map(|title| ("title", title)),
+                change.slug.as_deref(),
+            )?;
             if let Some(content) = &change.content {
                 BlockDocument::from_json(content.clone())?.validate()?;
             }
             serde_json::to_value(change)
         }
-        Target::Term(_) => serde_json::to_value(parse::<TermChange>(change)?),
+        Target::Term(_) => {
+            let change: TermChange = parse(change)?;
+            named(
+                change.name.as_deref().map(|name| ("term name", name)),
+                change.slug.as_deref(),
+            )?;
+            serde_json::to_value(change)
+        }
         Target::Option(key) => {
-            if NOT_PROPOSABLE.contains(&key.as_str()) {
+            if !proposable_option(key) {
                 return Err(AppError::validation(format!(
                     "a proposal does not change the option {key:?}"
                 )));
@@ -367,7 +399,13 @@ impl ProposalService {
     /// # Errors
     /// [`AppError::Conflict`] when the target moved since the base or the
     /// proposal was already decided; otherwise as the target's own update.
-    pub async fn accept(&self, row: &ContentProposalRow, by: i64) -> Result<(), AppError> {
+    ///
+    /// Returns the post as this write committed it, for a post target.
+    pub async fn accept(
+        &self,
+        row: &ContentProposalRow,
+        by: i64,
+    ) -> Result<Option<PostRow>, AppError> {
         if row.status != "pending" {
             return Err(AppError::conflict("this proposal was already decided"));
         }
@@ -395,7 +433,9 @@ impl ProposalService {
                     fields: change.fields,
                     ..UpdatePost::default()
                 };
-                self.posts.update_for_proposal(id, input, &guard).await?;
+                return Ok(Some(
+                    self.posts.update_for_proposal(id, input, &guard).await?,
+                ));
             }
             Target::Term(id) => {
                 let change: TermChange = parse(&row.proposal)?;
@@ -416,6 +456,6 @@ impl ProposalService {
                     .await?;
             }
         }
-        Ok(())
+        Ok(None)
     }
 }

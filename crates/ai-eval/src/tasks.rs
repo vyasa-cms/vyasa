@@ -301,6 +301,21 @@ pub async fn record(
     model: &SarathiModel,
     recorded_on: &str,
 ) -> Result<(TaskRun, Cassette), String> {
+    let replayed = messages_model(&model.model, &model.base_url, &model.api_key);
+    if (
+        model.provider,
+        model.max_tokens,
+        model.native_tools,
+        model.prompt_cache,
+    ) != (
+        replayed.provider,
+        replayed.max_tokens,
+        replayed.native_tools,
+        replayed.prompt_cache,
+    ) || !matches!(model.wire, Wire::Anthropic)
+    {
+        return Err("a cassette replays only the settings of `messages_model`".to_owned());
+    }
     let out: Slot<Cassette> = Arc::default();
     let wrap = Record {
         model: model.model.clone(),

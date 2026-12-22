@@ -287,6 +287,13 @@ async fn a_change_the_target_cannot_take_is_refused() {
             json!({"value": "https://example.com"}),
         ),
         (option_target("no_such_option"), json!({"value": 1})),
+        (option_target("smtp_password"), json!({"value": "secret"})),
+        (
+            option_target("registration_enabled"),
+            json!({"value": true}),
+        ),
+        (post_target(post), json!({"title": "  "})),
+        (post_target(post), json!({"slug": "!!!"})),
     ] {
         let mut body = json!({"task_kind": "seo", "summary": "s", "change": change});
         body.as_object_mut()
@@ -299,4 +306,42 @@ async fn a_change_the_target_cannot_take_is_refused() {
     let (status, _) = site.decide(id, "reject", json!({"reason": "  "}));
     assert!((400..500).contains(&status));
     assert_eq!(site.status_of(id), "pending");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_accepted_option_is_audited_like_a_direct_write() {
+    let site = Site::start().await;
+    let id = site.propose(option_target("site_title"), json!({"value": "Accepted"}));
+    let written = "SELECT count(*) FROM audit_log WHERE action = 'options.write'";
+    let before: i64 = sqlx::query_scalar(written)
+        .fetch_one(site.db.pool())
+        .await
+        .expect("audit rows");
+    assert_eq!(site.accept(id), 200);
+    // The audit record is written in the background.
+    for _ in 0..100 {
+        let now: i64 = sqlx::query_scalar(written)
+            .fetch_one(site.db.pool())
+            .await
+            .expect("audit rows");
+        if now > before {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("accepting an option left no audit record");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_editor_can_still_reject_the_proposal_of_a_deleted_post() {
+    let site = Site::start().await;
+    let post = site.post("Gone soon");
+    let id = site.propose(post_target(post), json!({"title": "Proposed"}));
+    sqlx::query("DELETE FROM posts WHERE id = $1")
+        .bind(post)
+        .execute(site.db.pool())
+        .await
+        .expect("delete");
+    let (status, rejected) = site.decide(id, "reject", json!({"reason": "Post is gone"}));
+    assert_eq!(status, 200, "{rejected}");
 }

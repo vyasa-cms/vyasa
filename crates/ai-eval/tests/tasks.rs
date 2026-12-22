@@ -121,6 +121,10 @@ async fn a_recorded_run_replays_from_the_committed_cassette() {
 
 #[test]
 fn every_cassette_replays_and_a_changed_brief_does_not() {
+    // The other test is rewriting the files this one reads.
+    if std::env::var_os("UPDATE_CASSETTES").is_some() {
+        return;
+    }
     let mut out = Vec::new();
     replay_all(&dir(), &mut out).unwrap();
     assert_eq!(out.iter().filter(|&&b| b == b'\n').count(), 5);

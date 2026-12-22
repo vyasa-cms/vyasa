@@ -2570,14 +2570,14 @@ export interface paths {
          * @description # Errors
          *     422 for an unknown status.
          */
-        get: operations["list"];
+        get: operations["proposal_list"];
         put?: never;
         /**
          * `POST /api/v1/proposals` — propose a change. Writes no content.
          * @description # Errors
          *     403/404 for the target; 422 for a change it cannot take.
          */
-        post: operations["create"];
+        post: operations["proposal_create"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2596,7 +2596,7 @@ export interface paths {
          * @description # Errors
          *     403/404.
          */
-        get: operations["get"];
+        get: operations["proposal_get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -2619,7 +2619,7 @@ export interface paths {
          * @description # Errors
          *     403/404; 409 when the target moved or the proposal was already decided.
          */
-        post: operations["accept"];
+        post: operations["proposal_accept"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2640,7 +2640,7 @@ export interface paths {
          * @description # Errors
          *     403/404; 409 when already decided; 422 without a reason.
          */
-        post: operations["reject"];
+        post: operations["proposal_reject"];
         delete?: never;
         options?: never;
         head?: never;
@@ -12084,7 +12084,7 @@ export interface operations {
             };
         };
     };
-    list: {
+    proposal_list: {
         parameters: {
             query?: {
                 /** @description pending, accepted or rejected */
@@ -12118,7 +12118,7 @@ export interface operations {
             };
         };
     };
-    create: {
+    proposal_create: {
         parameters: {
             query?: never;
             header?: never;
@@ -12169,7 +12169,7 @@ export interface operations {
             };
         };
     };
-    get: {
+    proposal_get: {
         parameters: {
             query?: never;
             header?: never;
@@ -12210,7 +12210,7 @@ export interface operations {
             };
         };
     };
-    accept: {
+    proposal_accept: {
         parameters: {
             query?: never;
             header?: never;
@@ -12260,7 +12260,7 @@ export interface operations {
             };
         };
     };
-    reject: {
+    proposal_reject: {
         parameters: {
             query?: never;
             header?: never;

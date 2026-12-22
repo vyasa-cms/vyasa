@@ -117,15 +117,15 @@ export function ProposalsPage() {
       />
 
       <div
-        role="tablist"
+        role="group"
         aria-label="Proposal status"
         className="scrollbar-thin -mx-3 flex gap-1 overflow-x-auto px-3 sm:mx-0 sm:px-0"
       >
         {TABS.map((tab) => (
           <button
             key={tab.value}
-            role="tab"
-            aria-selected={status === tab.value}
+            type="button"
+            aria-pressed={status === tab.value}
             onClick={() => {
               setStatus(tab.value);
               setCursors([undefined]);
@@ -199,6 +199,9 @@ export function ProposalsPage() {
           onClose={() => setOpen(null)}
           onDecided={() => {
             setOpen(null);
+            // An accepted change must not be overwritten by an editor that
+            // opens on what it had cached before.
+            queryClient.removeQueries({ queryKey: ["post"] });
             void queryClient.invalidateQueries({ queryKey: ["proposals"] });
           }}
         />

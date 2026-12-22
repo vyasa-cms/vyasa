@@ -113,7 +113,7 @@ pub fn term_base(term: &TermRow) -> String {
 /// Fingerprint of an option's stored value; `None` when it is not stored.
 #[must_use]
 pub fn option_base(value: Option<&Value>) -> String {
-    fingerprint(&json!([value]))
+    fingerprint(&json!([value.is_some(), value]))
 }
 
 /// Marks the pending proposal accepted, in the transaction that writes it.
@@ -240,5 +240,18 @@ impl ContentProposalsRepo {
         .await
         .map_err(|err| AppError::db(format!("proposal reject failed: {err}")))?
         .ok_or_else(|| AppError::conflict("this proposal was already decided"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::option_base;
+
+    #[test]
+    fn an_absent_option_differs_from_a_stored_null() {
+        assert_ne!(
+            option_base(None),
+            option_base(Some(&serde_json::Value::Null))
+        );
     }
 }

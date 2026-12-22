@@ -11,7 +11,6 @@ use serde_json::Value;
 
 use vyasa_common::AppError;
 use vyasa_core::proposal::{ProposalService, Propose, Target, TaskKind};
-use vyasa_core::user::Capability;
 use vyasa_db::repo::ContentProposalRow;
 
 use crate::error::{ApiError, ApiErrorBody, ApiResult};
@@ -138,23 +137,6 @@ fn service(state: &AppState) -> ProposalService {
     )
 }
 
-/// Whether `principal` may write `target` directly.
-async fn may_write(state: &AppState, principal: &Principal, target: &Target) -> ApiResult<()> {
-    // The routes' declared floor; each target then asks for its own rights.
-    principal.ensure(Capability::EditPosts)?;
-    match target {
-        Target::Post(id) => {
-            policy::post_for_edit(state, principal, *id).await?;
-        }
-        Target::Term(_) => principal.ensure(Capability::ManageCategories)?,
-        Target::Option(key) => {
-            principal.ensure(Capability::ManageOptions)?;
-            policy::option_write(principal, [key.as_str()])?;
-        }
-    }
-    Ok(())
-}
-
 /// The proposal `id` and its target, if the caller may write the target.
 async fn for_decision(
     state: &AppState,
@@ -163,7 +145,7 @@ async fn for_decision(
 ) -> ApiResult<(ContentProposalRow, Target)> {
     let row = service(state).repo().get(id).await?;
     let target = Target::of(&row)?;
-    may_write(state, principal, &target).await?;
+    policy::proposal_target(state, principal, &target).await?;
     Ok((row, target))
 }
 
@@ -185,7 +167,7 @@ async fn detail(state: &AppState, row: ContentProposalRow) -> ApiResult<Json<Pro
 /// # Errors
 /// 422 for an unknown status.
 #[utoipa::path(
-    get, path = "/api/v1/proposals", tag = "proposals",
+    get, path = "/api/v1/proposals", operation_id = "proposal_list", tag = "proposals",
     security(("session_cookie" = []), ("api_key" = [])),
     params(
         ("status" = Option<String>, Query, description = "pending, accepted or rejected"),
@@ -214,7 +196,7 @@ pub async fn list(
         .flatten();
     let mut proposals = Vec::with_capacity(rows.len());
     for row in rows {
-        match may_write(&state, &principal, &Target::of(&row)?).await {
+        match policy::proposal_target(&state, &principal, &Target::of(&row)?).await {
             Ok(()) => proposals.push(row.into()),
             Err(ApiError(AppError::Forbidden { .. } | AppError::NotFound { .. })) => {}
             Err(err) => return Err(err),
@@ -228,7 +210,7 @@ pub async fn list(
 /// # Errors
 /// 403/404.
 #[utoipa::path(
-    get, path = "/api/v1/proposals/{id}", tag = "proposals",
+    get, path = "/api/v1/proposals/{id}", operation_id = "proposal_get", tag = "proposals",
     security(("session_cookie" = []), ("api_key" = [])),
     params(("id" = i64, Path, description = "Proposal id")),
     responses(
@@ -251,7 +233,7 @@ pub async fn get(
 /// # Errors
 /// 403/404 for the target; 422 for a change it cannot take.
 #[utoipa::path(
-    post, path = "/api/v1/proposals", tag = "proposals",
+    post, path = "/api/v1/proposals", operation_id = "proposal_create", tag = "proposals",
     security(("session_cookie" = []), ("api_key" = [])),
     request_body = CreateProposalRequest,
     responses(
@@ -280,7 +262,7 @@ pub async fn create(
         .into_iter()
         .find(|task| task.as_str() == body.task_kind)
         .ok_or_else(|| AppError::validation("unknown task kind"))?;
-    may_write(&state, &principal, &target).await?;
+    policy::proposal_target(&state, &principal, &target).await?;
     let row = service(&state)
         .propose(
             Propose {
@@ -301,7 +283,7 @@ pub async fn create(
 /// # Errors
 /// 403/404; 409 when the target moved or the proposal was already decided.
 #[utoipa::path(
-    post, path = "/api/v1/proposals/{id}/accept", tag = "proposals",
+    post, path = "/api/v1/proposals/{id}/accept", operation_id = "proposal_accept", tag = "proposals",
     security(("session_cookie" = []), ("api_key" = [])),
     params(("id" = i64, Path, description = "Proposal id")),
     responses(
@@ -322,11 +304,16 @@ pub async fn accept(
     if let Target::Post(post_id) = target {
         super::posts::refuse_managed(&state, &[post_id]).await?;
         let before = state.posts.get(post_id).await?;
-        service.accept(&row, by).await?;
-        let after = state.posts.get(post_id).await?;
-        crate::post_workflow::after_save(&state, by, Some(&before), &after).await;
+        // The row this write committed, not a later read: another save may
+        // already have followed it.
+        if let Some(after) = service.accept(&row, by).await? {
+            crate::post_workflow::after_save(&state, by, Some(&before), &after).await;
+        }
     } else {
         service.accept(&row, by).await?;
+        if let Target::Option(key) = &target {
+            super::options::after_write(&state, &principal, key);
+        }
     }
     let row = service.repo().get(id).await?;
     detail(&state, row).await
@@ -337,7 +324,7 @@ pub async fn accept(
 /// # Errors
 /// 403/404; 409 when already decided; 422 without a reason.
 #[utoipa::path(
-    post, path = "/api/v1/proposals/{id}/reject", tag = "proposals",
+    post, path = "/api/v1/proposals/{id}/reject", operation_id = "proposal_reject", tag = "proposals",
     security(("session_cookie" = []), ("api_key" = [])),
     params(("id" = i64, Path, description = "Proposal id")),
     request_body = RejectProposalRequest,
