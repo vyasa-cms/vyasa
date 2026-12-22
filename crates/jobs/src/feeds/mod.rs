@@ -85,12 +85,16 @@ impl FeedKind {
         match self {
             Self::Feed => host != ARXIV_API,
             Self::Arxiv => {
-                url.scheme() == "https" && host == ARXIV_API && url.path() == "/api/query"
+                url.scheme() == "https"
+                    && host == ARXIV_API
+                    && url.port().is_none()
+                    && url.path() == "/api/query"
             }
             Self::GithubReleases => {
                 let parts: Vec<_> = url.path().split('/').collect();
                 url.scheme() == "https"
                     && host == "github.com"
+                    && url.port().is_none()
                     && matches!(parts[..], ["", owner, repo, "releases.atom"]
                         if !owner.is_empty() && !repo.is_empty())
             }

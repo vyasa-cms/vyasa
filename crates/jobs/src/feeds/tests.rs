@@ -272,23 +272,72 @@ async fn arxiv_is_asked_one_query_at_a_time() {
     let second = repo.claim_due().await.expect("claim").expect("due");
     assert_eq!(second.kind, "arxiv");
     assert_ne!(second.id, first.id);
+}
 
-    // An overtaken claim stores nothing.
+#[tokio::test]
+async fn an_overtaken_claim_stores_nothing() {
+    let db = TestDb::new().await;
+    let pool = db.pool().clone();
+    let repo = NewsroomFeedsRepo::new(pool.clone());
+    watch(&repo, 1, "feed", "https://example.com/feed.xml").await;
+    let late = repo.claim_due().await.expect("claim").expect("due");
+    make_due(&pool).await;
+    let current = repo.claim_due().await.expect("claim").expect("due");
+    assert_eq!(late.id, current.id);
+
+    let item = NewFeedSuggestion {
+        id: 1,
+        canonical_url: "https://example.com/one".to_owned(),
+        canonical_url_hash: "0".repeat(64),
+        title: "One".to_owned(),
+        summary: String::new(),
+        author: String::new(),
+        published_at: None,
+    };
+    let items = [item];
+    let store = |claim| repo.record_items(claim, Some("\"new\""), None, &items);
+    assert_eq!(store(&late).await.expect("late"), 0);
+    repo.record_failure(&late, "late").await.expect("late");
+    repo.record_unchanged(&late).await.expect("late");
+    let row = repo.source(1).await.expect("read").expect("source");
+    assert_eq!(row, current);
     assert_eq!(
-        repo.record_items(&first, None, None, &[])
-            .await
-            .expect("late"),
-        0
+        repo.suggestions("suggested", 10).await.expect("list"),
+        vec![]
     );
-    let row = repo.source(first.id).await.expect("read").expect("source");
-    assert_eq!(
-        row.finished_at,
-        repo.source(first.id)
-            .await
-            .expect("read")
-            .expect("source")
-            .finished_at
+
+    assert_eq!(store(&current).await.expect("in time"), 1);
+}
+
+#[tokio::test]
+async fn callers_at_the_same_time_get_different_sources() {
+    let db = TestDb::new().await;
+    let repo = NewsroomFeedsRepo::new(db.pool().clone());
+    for id in 1..=2 {
+        let url = format!("https://example.com/{id}.xml");
+        watch(&repo, id, "feed", &url).await;
+        let url = format!("https://export.arxiv.org/api/query?start={id}");
+        watch(&repo, id + 2, "arxiv", &url).await;
+    }
+    let (a, b, c, d) = tokio::join!(
+        repo.claim_due(),
+        repo.claim_due(),
+        repo.claim_due(),
+        repo.claim_due()
     );
+    let claimed: Vec<_> = [a, b, c, d]
+        .into_iter()
+        .filter_map(|claim| claim.expect("claim"))
+        .collect();
+    // Both feeds once, and one of the two arXiv queries.
+    let mut feeds: Vec<_> = claimed
+        .iter()
+        .filter(|source| source.kind == "feed")
+        .map(|source| source.id)
+        .collect();
+    feeds.sort_unstable();
+    assert_eq!(feeds, [1, 2]);
+    assert_eq!(claimed.len(), 3);
 }
 
 #[tokio::test]
@@ -312,6 +361,12 @@ async fn a_source_is_checked_before_it_is_watched() {
             60,
         ),
         (FeedKind::Arxiv, "x", "https://example.com/api/query", 60),
+        (
+            FeedKind::Arxiv,
+            "x",
+            "https://export.arxiv.org:8443/api/query?a=1",
+            60,
+        ),
         (
             FeedKind::Arxiv,
             "x",

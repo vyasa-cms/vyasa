@@ -12,7 +12,8 @@ use crate::net_guard;
 
 /// Older entries are not news: a feed's archive stays out of the queue.
 const MAX_AGE: TimeDelta = TimeDelta::days(30);
-/// Most entries taken from one answer, newest first.
+/// Most entries taken from one answer, newest first. The rest are left out for
+/// good: this bounds what one feed can put before the moderators.
 const MAX_ITEMS: usize = 100;
 
 /// Column limits of `newsroom_feed_suggestions`, in characters.
@@ -302,10 +303,33 @@ mod tests {
                 "{body:?}"
             );
         }
-        let deep = rss(&format!(
-            "<item><title>x</title><description>{}</description></item>",
-            "<a>".repeat(500_000)
-        ));
-        let _ = suggestions(FeedKind::Feed, &address, deep.as_bytes(), now());
+        // A stack overflow would end the whole process, and this test with it.
+        // The stack is the one tokio gives its blocking threads.
+        let atom = |inner: String| {
+            format!("<feed xmlns=\"http://www.w3.org/2005/Atom\"><entry>{inner}</entry></feed>")
+        };
+        let deep = [
+            rss(&format!(
+                "<item><title>x</title><description>{}</description></item>",
+                "<a>".repeat(500_000)
+            )),
+            rss(&"<item>".repeat(300_000)),
+            atom("<entry>".repeat(250_000)),
+            atom(format!(
+                "<content type=\"xhtml\">{}</content>",
+                "<div>".repeat(350_000)
+            )),
+            format!("{{\"version\":{}", "[".repeat(1_900_000)),
+        ];
+        std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(move || {
+                for body in deep {
+                    let _ = suggestions(FeedKind::Feed, &address, body.as_bytes(), now());
+                }
+            })
+            .expect("thread")
+            .join()
+            .expect("no panic");
     }
 }
