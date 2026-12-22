@@ -9,6 +9,7 @@ use vyasa_common::AppError;
 use vyasa_core::ai_models::ModelKind;
 use vyasa_core::block::{Block, BlockDocument, SCHEMA_VERSION};
 use vyasa_core::proposal::{ProposalService, Propose, Target, TaskKind};
+use vyasa_core::user::{can, Capability};
 use vyasa_db::content_models::PostRow;
 use vyasa_db::repo::content_proposals::post_base;
 use vyasa_db::repo::{AssistantRequestRow, AssistantRequestsRepo, NewAssistantRequest};
@@ -68,8 +69,8 @@ async fn request_for(
 /// without a model is refused here, so the person hears it at once.
 ///
 /// # Errors
-/// [`AppError::Conflict`] when the post is not the one the person read, and
-/// [`AppError::Validation`] for a request no run could answer or a site with
+/// [`AppError::Conflict`] when the post is not the one the person read or a
+/// request about it is still running, and [`AppError::Validation`] for a request no run could answer or a site with
 /// no usable model.
 pub async fn ask(
     state: &AppState,
@@ -88,7 +89,9 @@ pub async fn ask(
     request_for(state, post, input).await?.validate()?;
     ai_registry::chain(state, ModelKind::Text).await?;
 
-    let row = AssistantRequestsRepo::new(state.pool.clone())
+    let repo = AssistantRequestsRepo::new(state.pool.clone());
+    repo.end_abandoned(post.id).await?;
+    let row = repo
         .create(&NewAssistantRequest {
             post_id: post.id,
             task_kind: TaskKind::Writing.as_str(),
@@ -96,10 +99,17 @@ pub async fn ask(
             read_hash,
             created_by: Some(asked_by),
         })
-        .await?;
-    vyasa_jobs::queue::enqueue(&state.pool, JOB_KIND, json!({ "request_id": row.id }), None)
-        .await
-        .map_err(|e| AppError::internal_msg(format!("could not queue the request: {e}")))?;
+        .await?
+        .ok_or_else(|| {
+            AppError::conflict("a request about this post is still running; wait for it")
+        })?;
+    let payload = json!({ "request_id": row.id });
+    if let Err(err) = vyasa_jobs::queue::enqueue(&state.pool, JOB_KIND, payload, None).await {
+        // Nothing would ever run it, and it would hold the post's one place.
+        repo.finish(row.id, true, None, Some("could not be queued; ask again"))
+            .await?;
+        return Err(err);
+    }
     state.publisher_notify.notify_one();
     Ok(row.id)
 }
@@ -111,17 +121,10 @@ pub async fn ask(
 /// Only when the request itself cannot be read or written.
 pub async fn run(state: &AppState, request_id: i64) -> Result<(), AppError> {
     let repo = AssistantRequestsRepo::new(state.pool.clone());
+    // Delivered again while it runs, or after it ended: left alone. A run that
+    // was cut off is ended by `end_abandoned`.
     let Some(row) = repo.start(request_id).await? else {
-        // Delivered again: ends a run that was cut off, and leaves a
-        // finished one alone.
-        return repo
-            .finish(
-                request_id,
-                true,
-                None,
-                Some("the run was interrupted; ask again"),
-            )
-            .await;
+        return Ok(());
     };
     match run_started(state, &row).await {
         Ok(done) => {
@@ -136,8 +139,25 @@ pub async fn run(state: &AppState, request_id: i64) -> Result<(), AppError> {
     }
 }
 
+/// The right to edit the post can be withdrawn while a request waits.
+async fn still_may_edit(
+    state: &AppState,
+    post: &PostRow,
+    asked_by: Option<i64>,
+) -> Result<(), AppError> {
+    let refused = || AppError::forbidden("you can no longer edit this post");
+    let user = state.users.get(asked_by.ok_or_else(refused)?).await?;
+    let own = post.author_id == user.id;
+    if can(&user, Capability::EditPosts) && (own || can(&user, Capability::EditOthers)) {
+        Ok(())
+    } else {
+        Err(refused())
+    }
+}
+
 async fn run_started(state: &AppState, row: &AssistantRequestRow) -> Result<Done, AppError> {
     let post = state.posts.get(row.post_id).await?;
+    still_may_edit(state, &post, row.created_by).await?;
     if post_base(&post) != row.read_hash {
         return Err(AppError::conflict(MOVED));
     }

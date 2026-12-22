@@ -10932,6 +10932,14 @@ export interface operations {
                     "application/json": components["schemas"]["AssistantQueuedResponse"];
                 };
             };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
             403: {
                 headers: {
                     [name: string]: unknown;
