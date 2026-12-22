@@ -276,6 +276,25 @@ impl SocialCards {
         paths
     }
 
+    /// A card for text that belongs to no entry: the same cache and the
+    /// same limit on renders as the public route. Pass the pair that
+    /// [`vyasa_core::social_card::CardTheme::fit`] returned.
+    ///
+    /// # Errors
+    /// When the render fails; the cause is logged.
+    pub(crate) async fn draft_png(
+        self: &Arc<Self>,
+        source: Arc<CardSource>,
+        title: String,
+        label: String,
+    ) -> Result<Bytes, ()> {
+        let key = source
+            .theme
+            .key(&source.theme_name, source.theme_version, &title, &label);
+        self.png(&key, move || source.theme.render(&title, &label))
+            .await
+    }
+
     /// The PNG for `key`: cached, joined to a render in flight, or a new
     /// render by `render`. The render runs in a task of its own, so a
     /// dropped request neither cancels it nor frees its permit early.

@@ -230,6 +230,35 @@ fn expand_alt(pattern: &str, title: &str, label: &str, site: &str) -> Option<Str
     Some(out)
 }
 
+/// Why [`CardTheme::fit`] refused a title and label.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Misfit {
+    /// The title is empty once cleaned.
+    EmptyTitle,
+    /// A character the card cannot draw with this font.
+    Unsupported,
+    /// The title would be cut, or a word of it broken.
+    TitleTooLong,
+    /// The label would be cut.
+    LabelTooLong,
+    /// A label was given and the layout has no label box.
+    NoLabelBox,
+}
+
+impl std::fmt::Display for Misfit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::EmptyTitle => "the title is empty",
+            Self::Unsupported => "the card's font cannot draw a character in the text",
+            Self::TitleTooLong => "the title does not fit on the card: shorten it",
+            Self::LabelTooLong => "the subtitle does not fit on the card: shorten it",
+            Self::NoLabelBox => "this theme's card has no subtitle line",
+        })
+    }
+}
+
+impl std::error::Error for Misfit {}
+
 /// A validated layout with its files loaded: what a render needs, built
 /// once per theme version.
 pub struct CardTheme {
@@ -335,6 +364,46 @@ impl CardTheme {
     #[must_use]
     pub fn title_lines(&self, title: &str, label: &str) -> Option<Vec<String>> {
         self.lay_out(title, label).map(|p| p.title)
+    }
+
+    /// Cleans a title and label and checks that the card draws both in
+    /// full. Returns the cleaned pair to pass to [`Self::render`]. An
+    /// empty label means none.
+    ///
+    /// [`Self::render`] on its own cuts long text with "…", which is right
+    /// for a page's card but not for text written for the card.
+    ///
+    /// # Errors
+    /// The first [`Misfit`] found.
+    pub fn fit(&self, title: &str, label: &str) -> Result<(String, String), Misfit> {
+        let title = clean(title, usize::MAX);
+        let label = clean(label, usize::MAX);
+        if title.is_empty() {
+            return Err(Misfit::EmptyTitle);
+        }
+        if !label.is_empty() && self.layout.label.is_none() {
+            return Err(Misfit::NoLabelBox);
+        }
+        if !text::supported(&self.font, &title) || !text::supported(&self.font, &label) {
+            return Err(Misfit::Unsupported);
+        }
+        if title.chars().count() > MAX_TITLE_CHARS {
+            return Err(Misfit::TitleTooLong);
+        }
+        if label.chars().count() > MAX_LABEL_CHARS {
+            return Err(Misfit::LabelTooLong);
+        }
+        // `None` means a cut is needed and the font has no ellipsis for it;
+        // laying the title out alone says which of the two needed it.
+        match layout::place(&self.font, &self.layout, &title, &label) {
+            Some(p) if p.title_cut => Err(Misfit::TitleTooLong),
+            Some(p) if p.label_cut => Err(Misfit::LabelTooLong),
+            Some(_) => Ok((title, label)),
+            None => match layout::place(&self.font, &self.layout, &title, "") {
+                Some(p) if !p.title_cut => Err(Misfit::LabelTooLong),
+                _ => Err(Misfit::TitleTooLong),
+            },
+        }
     }
 
     fn lay_out(&self, title: &str, label: &str) -> Option<layout::Placed> {

@@ -532,6 +532,28 @@ async fn a_non_public_type_gets_no_card_and_an_unknown_type_is_a_notice() {
     assert_eq!(status["available"], true, "{status}");
     assert_eq!(status["unknown_post_types"], json!(["nosuch"]), "{status}");
 
+    // A draft card from text alone, and a refusal instead of a cut.
+    let draft = |title: &str| {
+        http(
+            ureq::post(&format!("{base}/api/v1/social-cards/draft"))
+                .set("Cookie", &cookie)
+                .send_json(json!({ "title": title })),
+        )
+    };
+    let drawn = draft("Release notes");
+    assert_eq!(drawn.status(), 200);
+    assert_eq!(drawn.content_type(), "image/png");
+    assert!(body(drawn).starts_with(b"\x89PNG"));
+    let long = draft(&"streaming ".repeat(19));
+    assert_eq!(long.status(), 400);
+    let long: serde_json::Value = long.into_json().unwrap();
+    assert!(
+        long["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("does not fit")),
+        "{long}"
+    );
+
     // In scope, but not publicly openable: no card.
     assert_eq!(
         get(base, &format!("/_card/{NOTE}-0000000000000000.png")).status(),

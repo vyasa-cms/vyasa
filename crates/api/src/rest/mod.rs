@@ -924,6 +924,9 @@ fn ai_routes() -> Guarded {
         .at("/social-cards", |r| {
             r.get(Cap(ManageOptions), seo::social_card_status)
         })
+        .at("/social-cards/draft", |r| {
+            r.post(Cap(EditPosts), seo::draft_social_card)
+        })
         .at("/redirects", |r| {
             r.get(Cap(ManageOptions), seo::list_redirects)
                 .post(Cap(ManageOptions), seo::add_redirect)

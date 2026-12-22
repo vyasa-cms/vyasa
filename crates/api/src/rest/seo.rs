@@ -2,7 +2,8 @@
 //! outbound link checks.
 
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{header, StatusCode};
+use axum::response::IntoResponse;
 use axum::Json;
 use serde::Deserialize;
 use vyasa_common::AppError;
@@ -180,6 +181,51 @@ mod redirect_path_tests {
         }
         assert!(!is_site_path(&format!("/{}", "a".repeat(500))));
     }
+}
+
+/// The text of a card to draw.
+#[derive(Deserialize, utoipa::ToSchema)]
+pub struct SocialCardDraft {
+    /// The large text.
+    pub title: String,
+    /// The small line above the title.
+    #[serde(default)]
+    pub subtitle: String,
+}
+
+/// `POST /api/v1/social-cards/draft` — a PNG of the active theme's card
+/// with the given text, to look at or save. Nothing is stored against an
+/// entry or published. Text the card would cut is refused. It does not
+/// need the `social_cards` option, which only governs pages' own cards.
+#[utoipa::path(post, path = "/api/v1/social-cards/draft", tag = "seo",
+    security(("session_cookie" = [])),
+    request_body = SocialCardDraft,
+    responses(
+        (status = 200, description = "The card", content_type = "image/png", body = Vec<u8>),
+        (status = 400, description = "The text does not fit, or the theme has no usable card layout", body = crate::error::ApiErrorBody)))]
+pub async fn draft_social_card(
+    State(state): State<AppState>,
+    Json(draft): Json<SocialCardDraft>,
+) -> ApiResult<impl IntoResponse> {
+    let source = match crate::public::routes::active_card(&state).await? {
+        Some(Ok(source)) => source,
+        Some(Err(e)) => return Err(ApiError(AppError::validation(e))),
+        None => {
+            return Err(ApiError(AppError::validation(
+                "the active theme has no social card layout",
+            )))
+        }
+    };
+    let (title, label) = source
+        .theme
+        .fit(&draft.title, &draft.subtitle)
+        .map_err(|e| ApiError(AppError::validation(e.to_string())))?;
+    let png = state
+        .social_cards
+        .draft_png(source, title, label)
+        .await
+        .map_err(|()| ApiError(AppError::internal_msg("the card could not be drawn")))?;
+    Ok(([(header::CONTENT_TYPE, "image/png")], png))
 }
 
 /// Whether the active theme can draw social cards, for the settings page.
