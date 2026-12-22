@@ -874,6 +874,44 @@ impl PostService {
         self.update_guarded(id, input, Some(guard)).await
     }
 
+    /// Checks field values a proposal would set on `current` as the update
+    /// that accepts it will.
+    ///
+    /// # Errors
+    ///
+    /// [`AppError::Validation`] for values the post cannot take.
+    pub async fn check_proposed_fields(
+        &self,
+        current: &PostRow,
+        raw: &serde_json::Value,
+    ) -> Result<(), AppError> {
+        let values = self.new_field_values(current, raw).await?;
+        if publishes(current.status) {
+            self.fields
+                .check_required(current.post_type, &values)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// The values `fields: raw` would store on `current`: it replaces the
+    /// values of the defined fields; what a deleted field left behind stays
+    /// until its clean-up.
+    async fn new_field_values(
+        &self,
+        current: &PostRow,
+        raw: &serde_json::Value,
+    ) -> Result<serde_json::Map<String, serde_json::Value>, AppError> {
+        let stored = current.meta.get("fields");
+        let checked = self
+            .fields
+            .validate_values(current.post_type, raw, stored)
+            .await?;
+        self.fields
+            .keep_orphans(current.post_type, checked, stored)
+            .await
+    }
+
     #[allow(clippy::too_many_lines)]
     async fn update_guarded(
         &self,
@@ -916,6 +954,14 @@ impl PostService {
         if !hier && input.position.is_some() {
             return Err(AppError::validation("this type is not hierarchical"));
         }
+        // A tree's paths are rewritten outside the write's transaction, so
+        // a refused accept would leave them moved. The type may have become
+        // hierarchical since the proposal was made.
+        if guard.is_some() && hier && slug.is_some() {
+            return Err(AppError::validation(
+                "a proposal does not change the address of a page in a tree",
+            ));
+        }
         let wanted_slug = slug.as_deref().unwrap_or(&current.slug);
         if !hier
             && (slug.is_some() || leaving_trash)
@@ -938,20 +984,8 @@ impl PostService {
         // whenever the values of an entry that is (or stays) published or
         // scheduled are written.
         let stored_fields = current.meta.get("fields");
-        // `fields` replaces the values of the defined fields; what a
-        // deleted field left behind stays until its clean-up.
         let new_fields = match &input.fields {
-            Some(raw) => {
-                let checked = self
-                    .fields
-                    .validate_values(current.post_type, raw, stored_fields)
-                    .await?;
-                Some(
-                    self.fields
-                        .keep_orphans(current.post_type, checked, stored_fields)
-                        .await?,
-                )
-            }
+            Some(raw) => Some(self.new_field_values(&current, raw).await?),
             None => None,
         };
         let resulting = input.status.unwrap_or(current.status);

@@ -20,7 +20,7 @@ use serde_json::{json, Value};
 use vyasa_ai::agent::{AgentSpec, AgentStep, ToolDef, Toolbox};
 use vyasa_ai::harness::sarathi::{run_wrapped, SarathiModel, Wire, WrapCaller};
 use vyasa_ai::AiUsageSink;
-use vyasa_core::proposal::{check_shape, Target, TaskKind};
+use vyasa_core::proposal::{check_shape, check_summary, Target, TaskKind};
 
 /// The address a replay gives the caller; nothing is sent to it.
 const REPLAY_BASE: &str = "http://127.0.0.1:9/v1";
@@ -132,7 +132,8 @@ impl Toolbox for TaskToolbox {
                 .map_err(|e| e.to_string())
                 .and_then(|p| {
                     let change = check_shape(&self.target, &p.change).map_err(|e| e.to_string())?;
-                    self.proposal = Some(Proposed { change, ..p });
+                    let summary = check_summary(&p.summary).map_err(|e| e.to_string())?;
+                    self.proposal = Some(Proposed { summary, change });
                     Ok("Proposed. Nothing is written until a person accepts it.".to_owned())
                 }),
             other => Err(format!("no tool named {other:?}")),
