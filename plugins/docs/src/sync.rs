@@ -877,14 +877,6 @@ fn sync<E: Env>(cx: &mut Ctx<E>, hint: Option<&str>) -> Result<(), Stop> {
     let done = cx.env.kv_get("sync/complete")?.as_deref() == Some("1")
         && cx.env.kv_get("sync/format")?.as_deref() == Some(RUN_FORMAT);
     let has_section_repo = cx.cfg.sections.iter().any(|s| s.repo.is_some());
-    let parsed_hint = hint.and_then(|h| {
-        let mut lines = h.splitn(3, '\n');
-        match (lines.next(), lines.next(), lines.next()) {
-            (Some(hr), Some(href), Some(sha)) if sha.len() >= 40 => Some((Some((hr, href)), sha)),
-            _ if !has_section_repo && h.len() >= 40 => Some((None, h)),
-            _ => None,
-        }
-    });
     let mut heads: Vec<String> = Vec::new();
     let mut all_unchanged = true;
     for (i, (repo, r)) in refs.iter().enumerate() {
@@ -893,21 +885,12 @@ fn sync<E: Env>(cx: &mut Ctx<E>, hint: Option<&str>) -> Result<(), Stop> {
         } else {
             (format!("sync/commit-etag/{i}"), format!("sync/head/{i}"))
         };
-        let hint_sha = parsed_hint.and_then(|(scope, sha)| match scope {
-            Some((hr, href)) => {
-                let target_name = format!("{}/{}", repo.owner, repo.name);
-                (hr.eq_ignore_ascii_case(&target_name) && href == format!("refs/heads/{r}"))
-                    .then_some(sha)
-            }
-            None if i == 0 => Some(sha),
-            None => None,
-        });
-        let sha = match hint_sha {
-            Some(h) => {
+        let sha = match hint {
+            Some(h) if i == 0 && !has_section_repo && h.len() >= 40 => {
                 all_unchanged = false;
                 h.to_owned()
             }
-            None => {
+            _ => {
                 let url = format!(
                     "https://api.github.com/repos/{}/{}/commits/{}",
                     repo.owner,
@@ -4554,16 +4537,16 @@ mod tests {
         ];
         let outcome = crate::routes::handle("POST", "webhook", &headers, &push_body, &settings);
         assert_eq!(outcome.status, 202);
+        assert_eq!(outcome.pending.as_deref(), Some("refresh"));
         let mut pending = outcome.pending;
-        assert!(pending.is_some());
 
-        // `other/plat@main` intentionally absent from `other_refs`: sync must
-        // resolve the section commit from the hint rather than treating
-        // PLAT_NEW_SHA as the main repository's commit (which has only COMMIT).
         let f = fake_with(repo_one());
-        f.borrow_mut()
-            .other_commits
-            .insert(PLAT_NEW_SHA.to_owned(), plat_files);
+        {
+            let mut fk = f.borrow_mut();
+            fk.other_refs
+                .insert("other/plat@main".to_owned(), PLAT_NEW_SHA.to_owned());
+            fk.other_commits.insert(PLAT_NEW_SHA.to_owned(), plat_files);
+        }
         let c = settings.sync_config().unwrap();
         let b = budget(&f);
         let report = run(&mut Wrap(&f), &c, pending.as_deref(), b).unwrap();
@@ -4583,6 +4566,71 @@ mod tests {
             fk.entries["s:plat:start.md"].0.edit_url,
             "https://github.com/other/plat/edit/main/docs/start.md"
         );
+    }
+
+    #[test]
+    fn unreadable_section_repository_stops_sync_without_changing_pages() {
+        const PLAT_SHA: &str = "7777777777777777777777777777777777777777";
+        let mut plat_files = Files::new();
+        plat_files.insert("docs/index.md".into(), "# Platform\n\nHome.\n".into());
+        plat_files.insert("docs/start.md".into(), "# Start\n\nBody.\n".into());
+
+        let f = fake_with(repo_one());
+        {
+            let mut fk = f.borrow_mut();
+            fk.other_refs
+                .insert("other/plat@main".to_owned(), PLAT_SHA.to_owned());
+            fk.other_commits.insert(PLAT_SHA.to_owned(), plat_files);
+        }
+        let mut c = cfg();
+        c.sections = vec![crate::settings::SectionDef {
+            slug: "plat".into(),
+            title: "Platform".into(),
+            folder: vec!["docs".into()],
+            git_ref: None,
+            repo: Some(Repo {
+                owner: "other".into(),
+                name: "plat".into(),
+            }),
+        }];
+
+        // Initial run populates all entries cleanly and caches commit ETags.
+        let b = budget(&f);
+        let initial = run(&mut Wrap(&f), &c, None, b).unwrap();
+        assert!(initial.finished, "{initial:?}");
+        let snapshot_before: BTreeMap<String, String> = f
+            .borrow()
+            .entries
+            .iter()
+            .map(|(k, (e, h))| (k.clone(), format!("{h}:{}", e.title)))
+            .collect();
+
+        // Update the main repo so a real change exists, queue a refresh, and
+        // make the section repository unreadable.
+        const MAIN_V2: &str = "8888888888888888888888888888888888888888";
+        {
+            let mut fk = f.borrow_mut();
+            let mut next_main = repo_one();
+            next_main.insert("docs/new.md".into(), "# New Main Page\n".into());
+            fk.commits.insert(MAIN_V2.to_owned(), next_main);
+            fk.head = MAIN_V2.to_owned();
+            fk.other_refs.remove("other/plat@main");
+        }
+        let b = budget(&f);
+        let res = run(&mut Wrap(&f), &c, Some("refresh"), b);
+        assert!(
+            res.is_err(),
+            "expected failure when section repo unreadable"
+        );
+
+        let snapshot_after: BTreeMap<String, String> = f
+            .borrow()
+            .entries
+            .iter()
+            .map(|(k, (e, h))| (k.clone(), format!("{h}:{}", e.title)))
+            .collect();
+        assert_eq!(snapshot_after, snapshot_before);
+        assert!(!f.borrow().entries.contains_key("main:new.md"));
     }
 
     #[test]

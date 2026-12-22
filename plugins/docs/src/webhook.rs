@@ -93,10 +93,13 @@ struct PushBody<'a> {
 pub struct Target<'a> {
     /// Repository `owner/name` (when `None`, matches payloads that omit `repository`).
     pub repo: Option<&'a str>,
-    /// Branch whose pushes carry a direct commit hint.
+    /// Branch or tag configured for this target.
     pub branch: &'a str,
     /// Additional branches or tags that queue a plain refresh.
     pub others: &'a [String],
+    /// When true, pushes to `refs/heads/{branch}` carry a direct commit SHA hint;
+    /// when false, matching pushes to `branch` (head or tag) queue `refresh`.
+    pub direct_hint: bool,
 }
 
 /// Interprets a verified delivery against the configured main repository.
@@ -106,12 +109,13 @@ pub fn interpret(event: &str, body: &str, branch: &str, others: &[String]) -> De
         repo: None,
         branch,
         others,
+        direct_hint: true,
     };
     interpret_targets(event, body, &[target]).0
 }
 
 /// Interprets a verified delivery across configured repositories and refs,
-/// returning the delivery plus an optional qualified hint (`owner/name\nref\nsha`).
+/// returning the delivery plus the value to store in `sync/pending`.
 #[must_use]
 pub fn interpret_targets(
     event: &str,
@@ -138,7 +142,6 @@ pub fn interpret_targets(
                     && sha.chars().all(|c| c.is_ascii_hexdigit())
                     && !sha.chars().all(|c| c == '0')
             });
-            let multi_repo = targets.iter().filter_map(|t| t.repo).count() > 1;
             let named =
                 |r: &str| pushed == format!("refs/heads/{r}") || pushed == format!("refs/tags/{r}");
 
@@ -153,37 +156,34 @@ pub fn interpret_targets(
                 return (Delivery::Ignored, None);
             }
 
-            let mut matched_branch: Option<Option<&str>> = None;
-            let mut matched_other = false;
+            let mut matched_direct = false;
+            let mut matched_refresh = false;
             for t in &matched {
-                if pushed == format!("refs/heads/{}", t.branch) {
-                    matched_branch = Some(t.repo);
-                    break;
-                }
-                if t.others.iter().any(|r| named(r)) {
-                    matched_other = true;
+                if t.direct_hint {
+                    if pushed == format!("refs/heads/{}", t.branch) {
+                        matched_direct = true;
+                        break;
+                    }
+                    if t.others.iter().any(|r| named(r)) {
+                        matched_refresh = true;
+                    }
+                } else if named(t.branch) || t.others.iter().any(|r| named(r)) {
+                    matched_refresh = true;
                 }
             }
 
-            if let Some(target_repo) = matched_branch {
-                if let Some(sha) = sha_opt {
-                    if pushed_repo.is_none() && multi_repo {
-                        return (Delivery::Refresh, Some("refresh".to_owned()));
-                    }
-                    let hint = match pushed_repo.or(target_repo) {
-                        Some(r) if pushed_repo.is_some() => format!("{r}\n{pushed}\n{sha}"),
-                        _ => sha.to_owned(),
-                    };
-                    return (
+            if matched_direct {
+                return match sha_opt {
+                    Some(sha) => (
                         Delivery::Push {
                             sha: sha.to_owned(),
                         },
-                        Some(hint),
-                    );
-                }
-                return (Delivery::Ignored, None);
+                        Some(sha.to_owned()),
+                    ),
+                    None => (Delivery::Ignored, None),
+                };
             }
-            if matched_other {
+            if matched_refresh {
                 return (Delivery::Refresh, Some("refresh".to_owned()));
             }
             (Delivery::Ignored, None)

@@ -164,9 +164,10 @@ docs-v3`; the next sync moves the pages.
 A section is a separate folder served under `/docs/<slug>/` with its own
 sidebar, a breadcrumb that starts at the section title, and a search box
 limited to it (`doc-section:<slug>`). Sections are single-version. Removing a
-line trashes the section's pages on the next sync. If any configured
-repository (including a section's own repository) cannot be read, the sync
-stops before updating the site so healthy sections are not changed or removed.
+line trashes the section's pages on the next sync. If a repository's commit or
+file list cannot be read, the sync stops before changing anything on the site;
+a failure later while loading a page stops the run part way and the next run
+carries on.
 
 ## Limits
 
