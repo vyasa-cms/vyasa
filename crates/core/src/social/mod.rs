@@ -88,6 +88,20 @@ impl Drafts {
         }
         .trim()
     }
+
+    /// Replaces the text of one part.
+    pub fn set(&mut self, part: Part, text: &str) {
+        let slot = match part {
+            Part::X => &mut self.x,
+            Part::LinkedIn => &mut self.linkedin,
+            Part::Subject => &mut self.newsletter.subject,
+            Part::Preview => &mut self.newsletter.preview,
+            Part::Summary => &mut self.newsletter.summary,
+            Part::CardTitle => &mut self.card.title,
+            Part::CardLabel => &mut self.card.label,
+        };
+        text.trim().clone_into(slot);
+    }
 }
 
 /// One text of a set.
