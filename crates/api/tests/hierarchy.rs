@@ -1148,3 +1148,57 @@ async fn llms_files_truncate_honestly_at_scan_cap_and_skip_password_rows_in_sql(
         );
     }
 }
+
+#[tokio::test]
+async fn llms_files_sql_password_filter_skips_locked_rows_before_scan_cap() {
+    let (db, server, _a) = site().await;
+    let base = server.base();
+    let author_id: i64 = sqlx::query_scalar("SELECT id FROM users LIMIT 1")
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+
+    // Insert 4,000 visible guides with an older `published_at` and 6,100
+    // password-locked guides with a newer `published_at` (10,100 total > 10,000
+    // scan cap). Because SQL excludes password-protected rows before applying
+    // LIMIT/OFFSET, all 4,000 visible guides (including the oldest one) are
+    // returned with no truncation.
+    sqlx::query(
+        "INSERT INTO posts (id, type, status, title, slug, content, meta, author_id, published_at)
+         SELECT $1 + g, 'guide', 'published', 'Visible Guide ' || g, 'visible-guide-' || g,
+                '{}'::jsonb, '{}'::jsonb, $2, now() - interval '1 day' - (g * interval '1 second')
+         FROM generate_series(1, 4000) AS g",
+    )
+    .bind(vyasa_common::next_id_i64())
+    .bind(author_id)
+    .execute(db.pool())
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "INSERT INTO posts (id, type, status, title, slug, content, password_hash, author_id, published_at)
+         SELECT $1 + g, 'guide', 'published', 'Locked Guide ' || g, 'locked-guide-' || g,
+                '{}'::jsonb, 'locked', $2, now() - (g * interval '1 millisecond')
+         FROM generate_series(1, 6100) AS g",
+    )
+    .bind(vyasa_common::next_id_i64())
+    .bind(author_id)
+    .execute(db.pool())
+    .await
+    .unwrap();
+
+    for endpoint in ["/llms.txt", "/llms-full.txt"] {
+        let (status, body) = get_public(base, endpoint);
+        assert_eq!(status, 200, "{endpoint}");
+        assert!(
+            body.contains("Visible Guide 4000"),
+            "{endpoint} must list the oldest visible guide: tail={}",
+            &body[body.len().saturating_sub(400)..]
+        );
+        assert!(!body.contains("Locked Guide"), "{endpoint}");
+        assert!(
+            !body.contains("Truncated after"),
+            "{endpoint} must not truncate when only 4000 visible rows exist"
+        );
+    }
+}

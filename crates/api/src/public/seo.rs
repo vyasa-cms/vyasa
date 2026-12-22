@@ -174,6 +174,13 @@ const LLMS_PAGE_SIZE: u32 = 500;
 const LLMS_MAX_ENTRIES: usize = 5_000;
 const LLMS_MAX_SCANNED: usize = 10_000;
 
+fn retain_public_types(
+    rows: &mut Vec<vyasa_db::content_models::PostRow>,
+    public_types: &crate::policy::PublicTypes,
+) {
+    rows.retain(|p| public_types.opens(p.post_type));
+}
+
 /// Loads advertised entries ordered `page`, `post`, then public custom types
 /// in pages of [`LLMS_PAGE_SIZE`] inside one `REPEATABLE READ, READ ONLY`
 /// transaction so batches cannot shift, skip, or repeat rows mid-request.
@@ -205,10 +212,12 @@ async fn llms_entries(
     'types: for post_type in types {
         let mut offset = 0u32;
         loop {
+            let want = LLMS_MAX_SCANNED.saturating_sub(scanned).saturating_add(1);
+            let limit = LLMS_PAGE_SIZE.min(u32::try_from(want).unwrap_or(u32::MAX));
             let filter = PostFilter {
                 status: Some(PostStatus::Published),
                 post_type: Some(post_type),
-                limit: LLMS_PAGE_SIZE,
+                limit,
                 offset,
                 ..PostFilter::default()
             };
@@ -233,13 +242,16 @@ async fn llms_entries(
                 }
                 out.push(p);
             }
-            if batch_len < LLMS_PAGE_SIZE as usize {
+            if batch_len < limit as usize {
                 break;
             }
-            offset = offset.saturating_add(LLMS_PAGE_SIZE);
+            let step = u32::try_from(batch_len).unwrap_or(u32::MAX);
+            offset = offset.saturating_add(step);
         }
     }
     tx.commit().await.ok()?;
+    let now_public = crate::policy::PublicTypes::load(&state.plugin_surface, &state.pool).await;
+    retain_public_types(&mut out, &now_public);
     Some((out, truncated))
 }
 
@@ -448,5 +460,55 @@ mod tests {
         assert!(!out(&json!({"seo_canonical": "example.com/a"})));
         assert!(!out(&json!({"seo_canonical_path": "docs/a"})));
         assert!(!out(&json!({"seo_canonical_path": "//evil.test/a"})));
+    }
+
+    fn row_with_type(
+        id: i64,
+        post_type: vyasa_db::content_models::PostType,
+    ) -> vyasa_db::content_models::PostRow {
+        let now = chrono::Utc::now();
+        vyasa_db::content_models::PostRow {
+            id,
+            post_type,
+            status: vyasa_db::content_models::PostStatus::Published,
+            slug: format!("s-{id}"),
+            title: format!("T-{id}"),
+            content: json!({}),
+            layout: None,
+            excerpt: None,
+            author_id: 1,
+            parent_id: None,
+            meta: json!({}),
+            published_at: Some(now),
+            scheduled_for: None,
+            sticky: false,
+            lang: String::new(),
+            translation_group: None,
+            position: 0,
+            path: None,
+            password_hash: None,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    #[test]
+    fn retain_public_types_keeps_builtin_and_open_types_and_drops_closed_custom_types() {
+        use vyasa_db::content_models::PostType;
+
+        let open_ty = PostType::register("llms-open-custom").expect("register open type");
+        let closed_ty = PostType::register("llms-closed-custom").expect("register closed type");
+        let now_public = crate::policy::PublicTypes::from_slugs([open_ty.as_str().to_owned()]);
+
+        let mut rows = vec![
+            row_with_type(1, PostType::Page),
+            row_with_type(2, PostType::Post),
+            row_with_type(3, PostType::Block),
+            row_with_type(4, open_ty),
+            row_with_type(5, closed_ty),
+        ];
+        super::retain_public_types(&mut rows, &now_public);
+        let kept: Vec<i64> = rows.into_iter().map(|r| r.id).collect();
+        assert_eq!(kept, vec![1, 2, 4]);
     }
 }
