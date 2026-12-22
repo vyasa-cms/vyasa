@@ -434,8 +434,9 @@ pub async fn signals(
 }
 
 /// `Article` plus a richer type when the author chose one, built from
-/// the blocks: FAQ from details blocks, HowTo from the first ordered
-/// list, Product from the price fields.
+/// the blocks: HowTo from the first ordered list, Product from the price
+/// fields. Questions are not here: they join the page's one `FAQPage`
+/// (see [`faq_pairs`]).
 #[must_use]
 pub fn structured_data(post: &PostRow, url: &str) -> Option<serde_json::Value> {
     let kind = post
@@ -447,21 +448,6 @@ pub fn structured_data(post: &PostRow, url: &str) -> Option<serde_json::Value> {
         strip_tags(v.and_then(serde_json::Value::as_str).unwrap_or(""))
     };
     match kind {
-        "faq" => {
-            let mut qa = Vec::new();
-            collect_faq(&doc.blocks, &mut qa);
-            if qa.is_empty() {
-                return None;
-            }
-            Some(serde_json::json!({
-                "@context": "https://schema.org",
-                "@type": "FAQPage",
-                "mainEntity": qa.iter().map(|(q, a)| serde_json::json!({
-                    "@type": "Question", "name": q,
-                    "acceptedAnswer": {"@type": "Answer", "text": a}
-                })).collect::<Vec<_>>()
-            }))
-        }
         "howto" => {
             let list = doc.blocks.iter().find(|b| {
                 b.kind == vyasa_core::block::BlockKind::List
@@ -510,13 +496,43 @@ pub fn structured_data(post: &PostRow, url: &str) -> Option<serde_json::Value> {
     }
 }
 
-/// Question/answer pairs from Details blocks, for FAQ structured data.
-fn collect_faq(blocks: &[vyasa_core::block::Block], out: &mut Vec<(String, String)>) {
+/// The entry's questions and answers for the page's `FAQPage`: every FAQ
+/// group (a `group` with the role `faq`), and every details block when the
+/// author chose the FAQ schema type. A details block is otherwise only
+/// something to unfold. Blocks outside their time window are left out, as
+/// they are on the page.
+#[must_use]
+pub fn faq_pairs(post: &PostRow) -> Vec<(String, String)> {
+    let Ok(doc) = serde_json::from_value::<vyasa_core::BlockDocument>(post.content.clone()) else {
+        return Vec::new();
+    };
+    let whole_post = post
+        .meta
+        .get("schema_type")
+        .and_then(serde_json::Value::as_str)
+        == Some("faq");
+    let mut out = Vec::new();
+    collect_faq(&doc.blocks, whole_post, chrono::Utc::now(), &mut out);
+    out
+}
+
+/// Walks `blocks` for [`faq_pairs`]; `in_faq` says whether a details block
+/// here is a question.
+fn collect_faq(
+    blocks: &[vyasa_core::block::Block],
+    in_faq: bool,
+    now: chrono::DateTime<chrono::Utc>,
+    out: &mut Vec<(String, String)>,
+) {
+    use vyasa_core::block::BlockKind;
     let text = |v: Option<&serde_json::Value>| {
         strip_tags(v.and_then(serde_json::Value::as_str).unwrap_or(""))
     };
     for b in blocks {
-        if b.kind == vyasa_core::block::BlockKind::Details {
+        if b.kind == BlockKind::Timed && !vyasa_themes::timed_is_open(&b.attrs, now) {
+            continue;
+        }
+        if in_faq && b.kind == BlockKind::Details {
             let q = text(b.attrs.get("summary"));
             let a = b
                 .children
@@ -529,7 +545,9 @@ fn collect_faq(blocks: &[vyasa_core::block::Block], out: &mut Vec<(String, Strin
                 out.push((q, a));
             }
         }
-        collect_faq(&b.children, out);
+        let faq_group = b.kind == BlockKind::Group
+            && b.attrs.get("role").and_then(serde_json::Value::as_str) == Some("faq");
+        collect_faq(&b.children, in_faq || faq_group, now, out);
     }
 }
 
@@ -613,12 +631,12 @@ mod tests {
             ]}),
             serde_json::json!({"schema_type": "faq"}),
         );
-        let doc = structured_data(&faq, "https://s.example/post/hello").expect("faq");
-        assert_eq!(doc["@type"], "FAQPage");
         assert_eq!(
-            doc["mainEntity"][0]["acceptedAnswer"]["text"],
-            "Because so."
+            faq_pairs(&faq),
+            [("Why?".to_owned(), "Because so.".to_owned())]
         );
+        // The page writes the questions once; the head must not do it too.
+        assert!(structured_data(&faq, "u").is_none());
 
         let howto = post(
             serde_json::json!({"schema_version": 1, "blocks": [
@@ -643,11 +661,76 @@ mod tests {
             serde_json::json!({"schema_type": "faq"}),
         );
         assert!(structured_data(&empty, "u").is_none());
+        assert!(faq_pairs(&empty).is_empty());
         let plain = post(
             serde_json::json!({"schema_version": 1, "blocks": []}),
             serde_json::json!({}),
         );
         assert!(structured_data(&plain, "u").is_none());
+    }
+
+    fn details(q: &str, a: &str) -> serde_json::Value {
+        serde_json::json!({"kind": "details", "attrs": {"summary": q}, "children": [
+            {"kind": "paragraph", "attrs": {"text": a}}]})
+    }
+
+    fn asked(blocks: &serde_json::Value, meta: serde_json::Value) -> Vec<String> {
+        let post = post(
+            serde_json::json!({"schema_version": 1, "blocks": blocks}),
+            meta,
+        );
+        faq_pairs(&post).into_iter().map(|(q, _)| q).collect()
+    }
+
+    #[test]
+    fn a_details_block_outside_a_faq_is_no_question() {
+        let blocks = serde_json::json!([
+            details("Spoiler", "The butler."),
+            {"kind": "group", "attrs": {"role": "faq"}, "children": [details("Why?", "So.")]},
+            {"kind": "group", "attrs": {}, "children": [details("Aside", "More.")]},
+        ]);
+        assert_eq!(asked(&blocks, serde_json::json!({})), ["Why?"]);
+        // The author's choice of the FAQ type covers the whole post.
+        assert_eq!(
+            asked(&blocks, serde_json::json!({"schema_type": "faq"})),
+            ["Spoiler", "Why?", "Aside"]
+        );
+    }
+
+    #[test]
+    fn a_how_to_post_keeps_its_steps_beside_the_faq() {
+        let post = post(
+            serde_json::json!({"schema_version": 1, "blocks": [
+                {"kind": "list", "attrs": {"ordered": true}, "children": [
+                    {"kind": "paragraph", "attrs": {"text": "First"}}]},
+                {"kind": "group", "attrs": {"role": "faq"}, "children": [details("Why?", "So.")]}
+            ]}),
+            serde_json::json!({"schema_type": "howto"}),
+        );
+        let doc = structured_data(&post, "u").expect("howto");
+        assert_eq!(doc["@type"], "HowTo");
+        assert_eq!(doc["step"][0]["text"], "First");
+        assert_eq!(faq_pairs(&post), [("Why?".to_owned(), "So.".to_owned())]);
+    }
+
+    #[test]
+    fn a_question_outside_its_time_window_is_not_told() {
+        let timed = |attrs: serde_json::Value, q: &str| {
+            serde_json::json!({"kind": "timed", "attrs": attrs, "children": [
+                {"kind": "group", "attrs": {"role": "faq"}, "children": [details(q, "So.")]}]})
+        };
+        let blocks = serde_json::json!([
+            timed(
+                serde_json::json!({"from": "2999-01-01T00:00:00Z"}),
+                "Later?"
+            ),
+            timed(
+                serde_json::json!({"until": "2000-01-01T00:00:00Z"}),
+                "Gone?"
+            ),
+            timed(serde_json::json!({"from": "2000-01-01T00:00:00Z"}), "Now?"),
+        ]);
+        assert_eq!(asked(&blocks, serde_json::json!({})), ["Now?"]);
     }
 
     #[test]

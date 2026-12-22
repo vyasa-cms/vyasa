@@ -54,8 +54,8 @@ pub use renderer::{
     shown_html, strip_inline_html,
 };
 pub use renderer::{
-    render_block, render_blocks, render_blocks_with_media, timed_boundary_within, toc_from_blocks,
-    toc_from_blocks as toc_of, RenderError,
+    render_block, render_blocks, render_blocks_with_media, timed_boundary_within, timed_is_open,
+    toc_from_blocks, toc_from_blocks as toc_of, RenderError,
 };
 pub use scope::{validate_scope, ColorRef, StyleScope};
 pub use sections::{composes, render_tree, sections_css, ResolvedSections};

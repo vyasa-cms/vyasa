@@ -2,6 +2,7 @@
 //! media rules, comments, and domain events.
 //! Pure and testable; must not depend on HTTP or GraphQL layers.
 
+pub mod aeo;
 pub mod ai_models;
 pub mod block;
 pub mod comment;

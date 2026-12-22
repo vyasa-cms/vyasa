@@ -453,6 +453,8 @@ pub async fn compose(
     let vocabulary = crate::rest::content_types::vocabulary_with_sources(&state).await?;
     let provider = crate::ai_registry::text(&state).await?;
     let sink = crate::ai_registry::sink(&state).await;
+    let (harness, sarathi) =
+        crate::theme_assistant::pick_harness(&state, vyasa_core::ai_models::ModelKind::Text).await;
     let live_registry = crate::plugin_sections::registry_with_plugins(&state).await;
     let system = vyasa_ai::page_designer::system_prompt(&vocabulary);
     let task = vyasa_ai::page_designer::user_prompt(
@@ -480,8 +482,10 @@ pub async fn compose(
             content: content_for_eyes,
         }),
     );
-    let outcome = vyasa_ai::agent::run_agent(
+    let outcome = vyasa_ai::harness::run(
+        harness,
         provider.as_ref(),
+        sarathi.as_ref(),
         &sink,
         &vyasa_ai::agent::AgentSpec {
             purpose: "page-designer",
