@@ -255,6 +255,12 @@ async fn llms_entries(
     Some((out, truncated))
 }
 
+/// Where a cut llms file sends its reader next. The sitemap stops at a fixed
+/// number of entries too, so the note does not call it complete.
+fn sitemap_note(base: &str) -> String {
+    format!("More addresses may be in the sitemap, which has a limit too: {base}/sitemap.xml")
+}
+
 /// `GET /llms.txt` — the site's index for AI answer engines.
 ///
 /// The format (llmstxt.org) is deliberately plain markdown: a name, a
@@ -333,8 +339,9 @@ pub async fn llms_txt(State(state): State<AppState>, headers: HeaderMap) -> Resp
     if truncated {
         let _ = writeln!(
             out,
-            "\nTruncated after {} entries (max {LLMS_MAX_ENTRIES} listed, {LLMS_MAX_SCANNED} scanned).",
-            rows.len()
+            "\nTruncated after {} entries (max {LLMS_MAX_ENTRIES} listed, {LLMS_MAX_SCANNED} scanned). {}",
+            rows.len(),
+            sitemap_note(&base)
         );
     }
     crate::public::cacheable::cacheable(
@@ -387,8 +394,9 @@ pub async fn llms_full_txt(State(state): State<AppState>, headers: HeaderMap) ->
     if truncated {
         let _ = writeln!(
             out,
-            "\n---\n\nTruncated after {} entries (max {LLMS_MAX_ENTRIES} listed, {LLMS_MAX_SCANNED} scanned).",
-            rows.len()
+            "\n---\n\nTruncated after {} entries (max {LLMS_MAX_ENTRIES} listed, {LLMS_MAX_SCANNED} scanned). {}",
+            rows.len(),
+            sitemap_note(&base)
         );
     }
     crate::public::cacheable::cacheable(

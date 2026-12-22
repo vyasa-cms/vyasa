@@ -1146,6 +1146,10 @@ async fn llms_files_truncate_honestly_at_scan_cap_and_skip_password_rows_in_sql(
             !body.contains("full list"),
             "{endpoint} must not promise full sitemap: {body}"
         );
+        assert!(
+            body.contains("/sitemap.xml"),
+            "{endpoint} must point a cut reader at the sitemap: {body}"
+        );
     }
 }
 
