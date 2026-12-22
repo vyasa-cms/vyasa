@@ -102,6 +102,9 @@ describe("post password changes", () => {
       const [value, setValue] = React.useState<ChromeValue>({
   slug: "",
   excerpt: "",
+  newsletter_subject: "",
+  newsletter_preview: "",
+  newsletter_summary: "",
   seo_title: "",
   seo_description: "",
   status: "private",
@@ -137,6 +140,10 @@ describe("post password changes", () => {
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     render(<QueryClientProvider client={client}><Sidebar /></QueryClientProvider>);
     expect(screen.getByLabelText("Password")).toHaveValue("");
+    // A new entry's first save sends no meta: no fields to lose text in.
+    await user.click(screen.getByRole("button", { name: /^Newsletter/ }));
+    expect(screen.queryByLabelText("Email summary")).toBeNull();
+    expect(screen.getByText(/Save the draft first/)).toBeInTheDocument();
     expect(current!.password).toBeUndefined();
     await user.click(screen.getByRole("button", { name: "Remove password" }));
     expect(current!.password).toBe("");

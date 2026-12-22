@@ -16,6 +16,7 @@ follows [semantic versioning](https://semver.org) as described in
 - `ai-eval replay DIR` replays recorded writing, SEO, answer-engine, audit, docs sync and analytics briefs offline.
 - An entry can have its own text for `llms.txt` (SEO panel, "AI answer engines"). It replaces the excerpt there and nowhere else; without one the excerpt is used as before.
 - A group block with the role `faq` marks its Details blocks as the entry's questions and answers.
+- Newsletter: an entry can carry its own email subject (up to 60 characters), preview line (110) and summary (1,200), written in the editor's Newsletter section after the first save and stored in `meta` (`newsletter_subject`, `newsletter_preview`, `newsletter_summary`). Each one left empty falls back as before: the subject to the site name and title, the summary to the excerpt, and no preview line. An entry's meta is public with the entry, and so are these texts.
 
 ### Changed
 - A page has at most one `FAQPage` in its structured data. The entry's questions and the questions of the FAQ sections on the page go into it together; before, each FAQ section wrote its own next to the entry's.
