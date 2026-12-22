@@ -20,6 +20,7 @@ pub const KINDS: &[&str] = &[
     "ai_read_aloud",
     crate::theme_assistant::JOB_KIND,
     crate::writing_assistant::JOB_KIND,
+    crate::seo_assistant::JOB_KIND,
 ];
 
 /// Queues a job and wakes the workers.

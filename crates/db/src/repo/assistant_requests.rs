@@ -174,4 +174,37 @@ impl AssistantRequestsRepo {
         .map_err(|err| AppError::db(format!("assistant request update failed: {err}")))?;
         Ok(())
     }
+
+    /// Replaces what a request was stored with, to record what its run did.
+    ///
+    /// # Errors
+    /// Returns [`AppError::Db`] on database failure.
+    pub async fn set_input(&self, id: i64, input: &Value) -> Result<(), AppError> {
+        sqlx::query("UPDATE assistant_requests SET input = $2 WHERE id = $1")
+            .bind(id)
+            .bind(input)
+            .execute(&self.pool)
+            .await
+            .map_err(|err| AppError::db(format!("assistant request update failed: {err}")))?;
+        Ok(())
+    }
+
+    /// The requests of one task about one post.
+    ///
+    /// # Errors
+    /// Returns [`AppError::Db`] on database failure.
+    pub async fn for_post(
+        &self,
+        post_id: i64,
+        task_kind: &str,
+    ) -> Result<Vec<AssistantRequestRow>, AppError> {
+        sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT {COLUMNS} FROM assistant_requests WHERE post_id = $1 AND task_kind = $2"
+        )))
+        .bind(post_id)
+        .bind(task_kind)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|err| AppError::db(format!("assistant request list failed: {err}")))
+    }
 }

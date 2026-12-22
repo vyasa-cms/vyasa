@@ -64,16 +64,22 @@ pub(super) fn places(html: &str, words: &str) -> Result<Vec<Range<usize>>, Unlin
     }
 }
 
-/// `html` with a link to `address` round the bytes in `place`.
-pub(super) fn wrap(html: &str, place: Range<usize>, address: &str) -> String {
+/// The opening tag of a link to `address`, as [`wrap`] writes it.
+pub(super) fn opening_tag(address: &str) -> String {
     let address = address
         .replace('&', "&amp;")
         .replace('"', "&quot;")
         .replace('<', "&lt;")
         .replace('>', "&gt;");
+    format!("<a href=\"{address}\">")
+}
+
+/// `html` with a link to `address` round the bytes in `place`.
+pub(super) fn wrap(html: &str, place: Range<usize>, address: &str) -> String {
     format!(
-        "{}<a href=\"{address}\">{}</a>{}",
+        "{}{}{}</a>{}",
         &html[..place.start],
+        opening_tag(address),
         &html[place.clone()],
         &html[place.end..]
     )

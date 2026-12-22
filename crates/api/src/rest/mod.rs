@@ -193,6 +193,9 @@ fn post_routes() -> Guarded {
         .at("/posts/{id}/assistant/writing", |r| {
             r.post(Cap(EditPosts), assistant::writing)
         })
+        .at("/posts/{id}/assistant/seo", |r| {
+            r.post(Cap(EditPosts), assistant::seo)
+        })
         .at("/posts/{id}/assistant/requests/{request_id}", |r| {
             r.get(Cap(EditPosts), assistant::request)
         })

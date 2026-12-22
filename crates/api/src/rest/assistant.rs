@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use vyasa_ai::writing::{Span, WritingKind};
 use vyasa_common::AppError;
+use vyasa_core::user::Capability;
 use vyasa_db::content_models::PostRow;
 use vyasa_db::repo::content_proposals::post_base;
 use vyasa_db::repo::AssistantRequestsRepo;
@@ -18,6 +19,7 @@ use vyasa_db::repo::AssistantRequestsRepo;
 use crate::error::{ApiError, ApiErrorBody, ApiResult};
 use crate::middleware::Principal;
 use crate::policy;
+use crate::seo_assistant::{self, SeoInput};
 use crate::state::AppState;
 use crate::writing_assistant::{self, WritingInput};
 
@@ -43,6 +45,17 @@ pub struct WritingAskRequest {
     pub span: Span,
     /// The post's fingerprint when you read it.
     pub read_hash: String,
+}
+
+/// A request for search repairs.
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SeoAskRequest {
+    /// The post's fingerprint when you read it.
+    pub read_hash: String,
+    /// Anything to keep in mind (up to 2000 characters).
+    #[serde(default)]
+    pub text: Option<String>,
 }
 
 /// The request that was queued.
@@ -129,6 +142,35 @@ pub async fn writing(
     };
     let id =
         writing_assistant::ask(&state, &post, input, &body.read_hash, principal.user().id).await?;
+    Ok((StatusCode::ACCEPTED, Json(AssistantQueuedResponse { id })))
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/v1/posts/{id}/assistant/seo",
+    tag = "assistant",
+    security(("session_cookie" = []), ("api_key" = [])),
+    params(("id" = i64, Path, description = "Post id")),
+    request_body = SeoAskRequest,
+    responses(
+        (status = 202, body = AssistantQueuedResponse),
+        (status = 403, body = ApiErrorBody),
+        (status = 404, body = ApiErrorBody),
+        (status = 409, body = ApiErrorBody),
+        (status = 422, body = ApiErrorBody),
+    )
+)]
+/// Asks for search repairs to a post: titles, descriptions and links.
+pub async fn seo(
+    State(state): State<AppState>,
+    principal: Principal,
+    Path(id): Path<i64>,
+    Json(body): Json<SeoAskRequest>,
+) -> ApiResult<(StatusCode, Json<AssistantQueuedResponse>)> {
+    let post = askable(&state, &principal, id).await?;
+    crate::rest::posts::refuse_managed(&state, &[id]).await?;
+    let input = SeoInput::new(body.text, principal.ensure(Capability::EditOthers).is_ok());
+    let id = seo_assistant::ask(&state, &post, input, &body.read_hash, principal.user().id).await?;
     Ok((StatusCode::ACCEPTED, Json(AssistantQueuedResponse { id })))
 }
 

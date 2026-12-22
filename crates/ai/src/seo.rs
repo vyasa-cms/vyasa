@@ -289,6 +289,13 @@ fn is_file_name(alt: &str, url: Option<&str>) -> bool {
     [url, name, stem].iter().any(|n| alt == folded(n))
 }
 
+/// The opening tag a run writes for a link to `address`, so that a caller can
+/// find the links a run added.
+#[must_use]
+pub fn link_opening_tag(address: &str) -> String {
+    links::opening_tag(address)
+}
+
 /// How a run ended.
 #[derive(Clone, Debug, PartialEq)]
 pub enum SeoOutcome {
@@ -300,6 +307,8 @@ pub enum SeoOutcome {
         search_description: Option<String>,
         /// The blocks, with alt text, heading levels and links repaired.
         blocks: Vec<Block>,
+        /// The posts the new links point to.
+        linked: Vec<i64>,
         /// One line per repair.
         repairs: Vec<String>,
     },
@@ -343,7 +352,7 @@ pub struct SeoToolbox<'a> {
     search_description: Option<String>,
     repairs: BTreeMap<Repaired, String>,
     reason: Option<String>,
-    links: usize,
+    linked: Vec<i64>,
     total_ops: usize,
     valid_ops: usize,
 }
@@ -359,7 +368,7 @@ impl<'a> SeoToolbox<'a> {
             search_description: None,
             repairs: BTreeMap::new(),
             reason: None,
-            links: 0,
+            linked: Vec::new(),
             total_ops: 0,
             valid_ops: 0,
         }
@@ -570,9 +579,9 @@ impl<'a> SeoToolbox<'a> {
         let (field, place) = places.swap_remove(chosen);
         let linked = links::wrap(strings[field].as_str(), place, &target.address);
         *strings[field] = linked;
-        self.links += 1;
+        self.linked.push(id);
         self.repairs.insert(
-            Repaired::Link(self.links),
+            Repaired::Link(self.linked.len()),
             format!("Link from \"{words}\" to \"{}\"", target.title),
         );
         Ok("Linked.".into())
@@ -623,6 +632,7 @@ impl<'a> SeoToolbox<'a> {
             search_title: self.search_title,
             search_description: self.search_description,
             blocks: self.blocks,
+            linked: self.linked,
             repairs: self.repairs.into_values().collect(),
         }
     }
