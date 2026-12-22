@@ -16,7 +16,7 @@ use vyasa_themes::{
     PageContext, Section, SiteMeta, TemplateType, TokenSet,
 };
 
-const STARTERS: [(&str, &str, &str); 5] = [
+const STARTERS: [(&str, &str, &str); 6] = [
     (
         "technology",
         include_str!("../../../themes-starter/technology/layout.json"),
@@ -41,6 +41,11 @@ const STARTERS: [(&str, &str, &str); 5] = [
         "storefront-lite",
         include_str!("../../../themes-starter/storefront-lite/layout.json"),
         include_str!("../../../themes-starter/storefront-lite/tokens.json"),
+    ),
+    (
+        "ai-society",
+        include_str!("../../../themes-starter/ai-society/layout.json"),
+        include_str!("../../../themes-starter/ai-society/tokens.json"),
     ),
 ];
 
