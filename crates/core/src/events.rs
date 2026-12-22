@@ -38,7 +38,10 @@ pub struct PostUpdated {
     /// Whether the update changed any field rendered, filtered, or ordered by
     /// listing blocks/templates (status/visibility, slug/path, title, excerpt,
     /// body when no explicit excerpt is set, publication date, featured image
-    /// or custom fields in `meta`, or terms). Defaults to `true` when absent.
+    /// or custom fields in `meta`, or terms). Descendant path-rewrite events
+    /// emitted during a parent rename or move set this to `false` so only one
+    /// event in the operation triggers listing-page discovery. Defaults to
+    /// `true` when absent.
     #[serde(default = "default_listing_changed")]
     pub listing_changed: bool,
 }

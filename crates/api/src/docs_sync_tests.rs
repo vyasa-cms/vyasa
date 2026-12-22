@@ -516,6 +516,73 @@ async fn a_bad_repository_url_fails_the_task_with_a_message_and_leaves_the_plugi
     );
 }
 
+#[tokio::test]
+async fn a_pruned_docs_group_that_returns_with_identical_content_is_restored() {
+    let s = site().await;
+    // Keep a top-level page in `docs-v1` so pruning `docs-v1/guides/install.md`
+    // removes the `v1/guides` group without removing the `docs-v1` folder itself.
+    s.github
+        .commits
+        .lock()
+        .unwrap()
+        .get_mut(SHA1)
+        .unwrap()
+        .insert(
+            "docs-v1/index.md".into(),
+            "---\ntitle: V1 Welcome\n---\nV1.\n".into(),
+        );
+    run_sync(&s).await;
+    let initial = paths(&s).await;
+    assert_eq!(initial["v1/guides"].1, "published", "{initial:?}");
+    assert_eq!(initial["v1/guides/install"].1, "published", "{initial:?}");
+
+    // Prune `docs-v1/guides/install.md` in SHA2 (drops both `v1/guides` and `v1/guides/install`).
+    let sha1_files = s.github.commits.lock().unwrap()[SHA1].clone();
+    {
+        let mut commits = s.github.commits.lock().unwrap();
+        let mut files = sha1_files.clone();
+        files.remove("docs-v1/guides/install.md");
+        commits.insert(SHA2.to_owned(), files);
+    }
+    *s.github.head.lock().unwrap() = SHA2.to_owned();
+    sqlx::query("INSERT INTO plugin_kv (plugin_id, key, value) VALUES ($1, 'sync/pending', $2) ON CONFLICT (plugin_id, key) DO UPDATE SET value = $2")
+        .bind(s.plugin_id)
+        .bind(SHA2)
+        .execute(&s.state.pool)
+        .await
+        .unwrap();
+    run_sync(&s).await;
+    let pruned = paths(&s).await;
+    assert_eq!(pruned["v1/guides"].1, "trash", "{pruned:?}");
+    assert_eq!(pruned["v1/guides/install"].1, "trash", "{pruned:?}");
+
+    // Restore exact SHA1 files in SHA3: same content hash must still bring the
+    // plugin-deleted group and page back out of the trash via list-managed + put-entry.
+    let sha3 = "3333333333333333333333333333333333333333";
+    s.github
+        .commits
+        .lock()
+        .unwrap()
+        .insert(sha3.to_owned(), sha1_files);
+    *s.github.head.lock().unwrap() = sha3.to_owned();
+    sqlx::query("INSERT INTO plugin_kv (plugin_id, key, value) VALUES ($1, 'sync/pending', $2) ON CONFLICT (plugin_id, key) DO UPDATE SET value = $2")
+        .bind(s.plugin_id)
+        .bind(sha3)
+        .execute(&s.state.pool)
+        .await
+        .unwrap();
+    run_sync(&s).await;
+    let restored = paths(&s).await;
+    assert_eq!(
+        restored["v1/guides"].1, "published",
+        "returning pruned docs group must leave trash: {restored:?}"
+    );
+    assert_eq!(
+        restored["v1/guides/install"].1, "published",
+        "returning pruned docs page must leave trash: {restored:?}"
+    );
+}
+
 /// The real component on the host's ordinary limits (2 s, 1e9 fuel), as a
 /// page render calls it: every docs section of a deep page on a site of three
 /// versions of about a thousand pages each, the tree as the host sends it

@@ -3394,7 +3394,7 @@ mod tests {
                 post_id: child.id,
                 was_public: true,
                 prior_public_path: Some("old/intro".to_owned()),
-                listing_changed: true,
+                listing_changed: false,
             })
         );
         let (urls, purged_all) = run_purge_edge(&db, &posts, &child_event, &[]).await;
@@ -3588,6 +3588,110 @@ mod tests {
         assert!(urls.contains(&"https://example.test/guide-coalesce/old-docs".to_owned()));
         assert!(urls.contains(&"https://example.test/guide-coalesce/docs/c5".to_owned()));
         assert!(urls.contains(&"https://example.test/guide-coalesce/old-docs/c5".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn purge_edge_across_batches_runs_listing_discovery_once_and_purges_all_children() {
+        use vyasa_db::content_models::PostStatus;
+
+        let db = vyasa_testkit::TestDb::new().await;
+        let posts = seed_listing_fixture(&db).await;
+        let pool = db.pool().clone();
+        let guide = vyasa_db::content_models::PostType::register("guide-multibatch").unwrap();
+        vyasa_db::content_models::PostType::set_traits("guide-multibatch", true, None).unwrap();
+
+        let parent = create_guide_entry(&posts, guide, PostStatus::Published, "docs", None).await;
+        let mut children = Vec::new();
+        for i in 1..=5 {
+            children.push(
+                create_guide_entry(
+                    &posts,
+                    guide,
+                    PostStatus::Published,
+                    &format!("c{i}"),
+                    Some(parent.id),
+                )
+                .await,
+            );
+        }
+
+        let themes = vyasa_db::repo::themes::ThemesRepo::new(pool);
+        let bundle = crate::public::routes::BundleCache::default();
+        let plugin_surface = Arc::new(crate::plugin_surface::PluginSurface::default());
+        let cards = crate::social_card::SocialCards::new(1 << 20);
+        let pattern = vyasa_core::options::PermalinkPattern(
+            vyasa_core::options::PermalinkPattern::DEFAULT.into(),
+        );
+        let rec = Arc::new(Recording::default());
+        let purger: Arc<dyn Purger> = rec.clone();
+
+        let parent_ev = events::Event::Updated(events::PostUpdated {
+            post_id: parent.id,
+            was_public: true,
+            prior_public_path: Some("old-docs".to_owned()),
+            listing_changed: true,
+        });
+        let child_evs: Vec<events::Event> = children
+            .iter()
+            .enumerate()
+            .map(|(idx, child)| {
+                events::Event::Updated(events::PostUpdated {
+                    post_id: child.id,
+                    was_public: true,
+                    prior_public_path: Some(format!("old-docs/c{}", idx + 1)),
+                    listing_changed: false,
+                })
+            })
+            .collect();
+
+        // Split the single parent rename across three invalidator batches sharing
+        // one discovery counter.
+        let batch1: Vec<(&events::Event, Vec<vyasa_db::content_models::PostRow>)> =
+            vec![(&parent_ev, Vec::new()), (&child_evs[0], Vec::new())];
+        let batch2: Vec<(&events::Event, Vec<vyasa_db::content_models::PostRow>)> =
+            vec![(&child_evs[1], Vec::new()), (&child_evs[2], Vec::new())];
+        let batch3: Vec<(&events::Event, Vec<vyasa_db::content_models::PostRow>)> =
+            vec![(&child_evs[3], Vec::new()), (&child_evs[4], Vec::new())];
+
+        let discover_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        for batch in [&batch1, &batch2, &batch3] {
+            let counter = Arc::clone(&discover_calls);
+            purge_edge_batch_with_discovery(
+                &purger,
+                &posts,
+                &cards,
+                batch,
+                Some("https://example.test"),
+                &pattern,
+                || async {
+                    counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    discover_listing_pages(&posts, &themes, &bundle, &plugin_surface, false).await
+                },
+            )
+            .await;
+        }
+
+        assert_eq!(
+            discover_calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "descendant events with listing_changed=false must not re-run listing discovery in later batches"
+        );
+        let urls = rec.urls.lock().unwrap();
+        assert!(urls.contains(&"https://example.test/blog".to_owned()));
+        assert!(urls.contains(&"https://example.test/guide-multibatch/docs".to_owned()));
+        assert!(urls.contains(&"https://example.test/guide-multibatch/old-docs".to_owned()));
+        for i in 1..=5 {
+            assert!(
+                urls.contains(&format!("https://example.test/guide-multibatch/docs/c{i}")),
+                "missing new URL for c{i}: {urls:?}"
+            );
+            assert!(
+                urls.contains(&format!(
+                    "https://example.test/guide-multibatch/old-docs/c{i}"
+                )),
+                "missing prior URL for c{i}: {urls:?}"
+            );
+        }
     }
 
     #[tokio::test]
