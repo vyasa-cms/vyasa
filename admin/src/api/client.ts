@@ -132,13 +132,26 @@ export interface AnswerEngineResult {
   left: string[];
 }
 
+/** The texts a social run wrote. One it left out is empty and named in `left`. */
+export interface SocialResult {
+  drafts: {
+    x: string;
+    linkedin: string;
+    newsletter: { subject: string; preview: string; summary: string };
+    card: { title: string; label: string };
+  };
+  left: { part: string; why: string }[];
+  /** The address the texts carry. */
+  address: string;
+}
+
 /** Where a request to the post's assistant stands. */
-export interface AssistantRequest {
+export interface AssistantRequest<Result = AnswerEngineResult> {
   id: string;
   status: "queued" | "running" | "done" | "failed";
   proposal_id: string | null;
   note: string | null;
-  result: AnswerEngineResult | null;
+  result: Result | null;
 }
 
 export type ProposalResponse = IdAsString<components["schemas"]["ProposalResponse"]>;
@@ -1543,7 +1556,11 @@ export const api = {
   askAnswerEngines(postId: string, body: { read_hash: string; text?: string }): Promise<{ id: string }> {
     return request(`/api/v1/posts/${postId}/assistant/aeo`, { method: "POST", body: JSON.stringify(body) });
   },
-  assistantRequest(postId: string, id: string): Promise<AssistantRequest> {
+  /** Drafts the texts that announce the post. The post is not written. */
+  askSocial(postId: string, body: { read_hash: string; text?: string }): Promise<{ id: string }> {
+    return request(`/api/v1/posts/${postId}/assistant/social`, { method: "POST", body: JSON.stringify(body) });
+  },
+  assistantRequest<Result = AnswerEngineResult>(postId: string, id: string): Promise<AssistantRequest<Result>> {
     return request(`/api/v1/posts/${postId}/assistant/requests/${id}`);
   },
 

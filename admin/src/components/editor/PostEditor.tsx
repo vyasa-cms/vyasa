@@ -764,6 +764,13 @@ export function PostEditor({ mode }: { mode: Mode }) {
     [blocks],
   );
 
+  // What texts about the entry are written from. Not the metadata: using a
+  // drafted text changes that, and must not make the drafts look outdated.
+  const about = React.useMemo(
+    () => JSON.stringify([title, publicPath, chrome.parent_id, docForSave]),
+    [title, publicPath, chrome.parent_id, docForSave],
+  );
+
   // The post's metadata with the sidebar's SEO fields folded in; other
   // keys (featured image, plugin data) are preserved.
   const metaForSave = (c: ChromeValue = chrome) => {
@@ -1887,6 +1894,8 @@ export function PostEditor({ mode }: { mode: Mode }) {
               document={docForSave}
               postId={postId}
               hierarchical={hierarchical}
+              about={about}
+              unsaved={dirty}
             />
 
             {outline.length >= 2 ? (
