@@ -10,6 +10,9 @@ follows [semantic versioning](https://semver.org) as described in
 ### Added
 - `POST /api/v1/social-cards/draft` draws the active theme's social card from a title and an optional subtitle and returns the PNG. It refuses text the card would cut, and publishes nothing.
 
+### Changed
+- The page composer follows the `ai_harness` option (Settings > AI "Agent harness"), as Theme Studio does: with `sarathi` it runs on Sarathi, calling the registry's primary text model with native tool use, and must `look` at the rendered page after its last edit before it may finish. A site that already set the option to `sarathi` for Theme Studio switches its page composer too. The default, `vyasa`, is unchanged, and so is the response.
+
 ### Fixed
 - Plugins: `delete-entry` marks the managed entry explicitly as plugin-deleted (separate from `source_hash`, and cleared on any Admin status change), and `put-entry`/`delete-entry` serialize per `(plugin, key)` with a transaction-scoped advisory lock. A key the plugin deleted and later puts again with the same hash (including an empty hash) comes back out of the trash, while an entry an author trashed (or restored and re-trashed) in Admin stays in the trash until its source changes.
 - Search and derived excerpts: `blocks_to_text` now strips inline HTML tags (`<code>`, `<em>`, links) and decodes entities from block text rather than leaving raw tags in fallback excerpts, and `search.html` renders `post.excerpt` consistently with `index.html` and `archive.html` instead of double-escaping it when a hit falls back to the excerpt (for example a title-only match).
