@@ -928,10 +928,11 @@ pub(super) async fn respond_cached_with_edge(
             return etag_response(headers, &page, &cache_control);
         }
     }
-    match render.await {
+    let (rendered, changes_soon) = crate::public::cacheable::noting_timed_text(render).await;
+    match rendered {
         Ok(html) => {
             let page = CachedPage::new(html);
-            if let Some(key) = key {
+            if let Some(key) = key.filter(|_| !changes_soon) {
                 cache_svc.insert(&key, page.clone());
             }
             html_response(&page, &cache_control)
@@ -1274,7 +1275,7 @@ pub(super) async fn render_single(
     // An entry with a timed block about to open or close is rendered
     // fresh, or the cached page would show the old state until its TTL.
     let near_boundary = serde_json::from_value::<vyasa_core::BlockDocument>(post.content.clone())
-        .is_ok_and(|d| vyasa_themes::timed_boundary_within(&d.blocks, 3600));
+        .is_ok_and(|d| crate::public::cacheable::timed_block_changes_soon(&d.blocks));
     // A later page of a paginated listing is not the entry's cached page.
     let cacheable = params.comment.is_none()
         && params.reply_to.is_none()
@@ -1641,6 +1642,10 @@ async fn markdown_of(state: &AppState, post: PostRow, headers: &HeaderMap) -> R 
     if !matches!(post.status, PostStatus::Published) || post.password_hash.is_some() {
         return missing(state).await;
     }
+    // Read before the text is made, so a block that opens meanwhile shortens the lifetime.
+    let boundary = serde_json::from_value::<vyasa_core::BlockDocument>(post.content.clone())
+        .ok()
+        .and_then(|d| vyasa_themes::next_timed_boundary(&d.blocks));
     let body = entry_markdown(state, &post).await;
     let origin = crate::feeds::origin_from_headers(headers);
     let site = page_meta::SiteContext::load(state, &origin).await;
@@ -1663,7 +1668,7 @@ async fn markdown_of(state: &AppState, post: PostRow, headers: &HeaderMap) -> R 
     crate::public::cacheable::cacheable(
         headers,
         "text/markdown; charset=utf-8",
-        crate::public::cacheable::FEED_MAX_AGE,
+        crate::public::cacheable::max_age_until(crate::public::cacheable::FEED_MAX_AGE, boundary),
         md,
     )
 }

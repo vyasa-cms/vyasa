@@ -50,8 +50,8 @@ pub use renderer::blocks::RESOLVED_ATTR as PLUGIN_BLOCK_RESOLVED_ATTR;
 pub use renderer::embed::{resolve_embed as resolve_embed_url, EmbedOutcome};
 pub use renderer::markdown::blocks_to_markdown;
 pub use renderer::{
-    blocks_open_now, render_block, render_blocks, render_blocks_with_media, timed_boundary_within,
-    toc_from_blocks, toc_from_blocks as toc_of, RenderError,
+    blocks_open_now, next_timed_boundary, render_block, render_blocks, render_blocks_with_media,
+    timed_boundary_within, toc_from_blocks, toc_from_blocks as toc_of, RenderError,
 };
 pub use renderer::{
     blocks_to_text, first_image, sanitize_comment_html, sanitize_docs_html, sanitize_plugin_html,

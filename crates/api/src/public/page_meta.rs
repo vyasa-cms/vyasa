@@ -169,6 +169,7 @@ pub fn excerpt_for(post: &PostRow) -> String {
         Ok(doc) => doc,
         Err(_) => return String::new(),
     };
+    crate::public::cacheable::note_timed_text(&doc.blocks);
     let text = vyasa_themes::blocks_to_text(&vyasa_themes::blocks_open_now(&doc.blocks));
     truncate_words(&text, EXCERPT_CHARS)
 }

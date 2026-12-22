@@ -77,7 +77,9 @@ pub struct Found {
 /// Something a search did not cover.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Missing {
-    /// Posts, pages and custom types: their index is absent or failed.
+    /// Posts, pages and custom types: their index is absent, failed, or is
+    /// still empty on a site that has entries to find. An index that is only
+    /// partly filled is not noticed.
     Entries,
     /// The docs of every product: the versions could not be loaded.
     AllDocs,
@@ -196,6 +198,14 @@ async fn entries(
             return Ok(Vec::new());
         }
     };
+    // A new server fills its index in the background after it starts.
+    if proposed.is_empty()
+        && index.doc_count() == 0
+        && crate::search_indexer::searchable_count(state).await? > 0
+    {
+        missing.push(Missing::Entries);
+        return Ok(Vec::new());
+    }
     let mut out = Vec::new();
     for (id, _) in proposed {
         if out.len() == limit {
@@ -302,22 +312,26 @@ fn search_targets(
     for t in targets {
         let unpacked = docs.cache.is_unpacked(&t.bundle_id);
         let searched = if unpacked {
-            search_version(docs, &t.version, &t.bundle_id, query, limit)
+            // Twice as many as asked for: some are dropped below.
+            search_version(docs, &t.version, &t.bundle_id, query, limit * 2)
         } else {
             Err(NotSearched::Failed)
         };
-        let pages = docs.cache.index(&t.bundle_id);
-        match (searched, pages) {
-            (Ok(hits), Ok(pages)) => lists.push(
+        match (searched, docs.cache.index(&t.bundle_id)) {
+            (Ok(hits), Ok(_)) => lists.push(
                 hits.into_iter()
-                    .filter(|h| pages.has_page(&h.hit.path))
+                    .filter(|h| offers_docs_page(docs, &t.bundle_id, &h.hit.path))
+                    .take(limit)
                     .map(|h| docs_found(&t.product, h))
                     .collect(),
             ),
             (searched, _) => {
                 let mut building = false;
                 if matches!(searched, Err(NotSearched::NotBuilt)) {
-                    building = docs.search.state(&t.bundle_id) != IndexState::Failed;
+                    building = matches!(
+                        docs.search.state(&t.bundle_id),
+                        IndexState::Missing | IndexState::Building
+                    );
                     build_in_background(docs, t.bundle_id);
                 }
                 missing.push(Missing::Docs {
@@ -329,6 +343,24 @@ fn search_targets(
         }
     }
     (lists, missing)
+}
+
+/// Whether the bundle has this page and its author did not ask search engines
+/// to leave it out. A page that cannot be read is not offered.
+fn offers_docs_page(docs: &DocsBundles, bundle_id: &str, path: &str) -> bool {
+    match docs.cache.lookup(bundle_id, path) {
+        Ok(Lookup::Page(page)) => {
+            page.meta
+                .get("noindex")
+                .and_then(serde_json::Value::as_bool)
+                != Some(true)
+        }
+        Ok(_) => false,
+        Err(e) => {
+            tracing::warn!(error = %e, bundle_id, path, "a docs page that was found cannot be read");
+            false
+        }
+    }
 }
 
 fn docs_found(product: &str, found: Hit) -> Found {
@@ -402,8 +434,11 @@ async fn read_docs(
     let url = address(product, version, path);
     let (docs, id, path) = (Arc::clone(docs), bundle_id.to_owned(), path.to_owned());
     tokio::task::spawn_blocking(move || {
-        let Lookup::Page(page) = docs.cache.lookup(&id, &path)? else {
-            return Ok(None);
+        let page = match docs.cache.lookup(&id, &path) {
+            Ok(Lookup::Page(page)) => page,
+            // Not found: the bundle is not on this server's disk (yet).
+            Ok(_) | Err(AppError::NotFound { .. }) => return Ok(None),
+            Err(e) => return Err(e),
         };
         let title = page.meta.get("title").and_then(serde_json::Value::as_str);
         Ok(Some(PageText {

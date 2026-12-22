@@ -113,15 +113,29 @@ fn after_close<'a>(s: &'a str, name: &str) -> &'a str {
     &s[at + tag_end(&s[at..])..]
 }
 
+/// The white space a line of code starts with, also when a highlighter put
+/// it inside tags.
+fn indent_of(line: &str) -> String {
+    let mut indent = String::new();
+    let mut rest = line;
+    loop {
+        let body = rest.trim_start();
+        indent.push_str(&rest[..rest.len() - body.len()]);
+        let is_tag = body.starts_with('<')
+            && body[1..].starts_with(|c: char| c == '/' || c.is_ascii_alphabetic());
+        if !is_tag {
+            return indent;
+        }
+        rest = &body[tag_end(body)..];
+    }
+}
+
 fn finish(out: &mut Vec<String>, block: &mut String, pre: bool) {
     let text = if pre {
         // Line by line, so that folding white space leaves the lines; the indent is put back.
         block
             .lines()
-            .map(|line| {
-                let indent = line.len() - line.trim_start().len();
-                format!("{}{}", &line[..indent], strip_inline_html(line).trim())
-            })
+            .map(|line| format!("{}{}", indent_of(line), strip_inline_html(line).trim()))
             .collect::<Vec<_>>()
             .join("\n")
             .trim_matches('\n')
@@ -155,6 +169,12 @@ mod tests {
     fn code_keeps_its_lines_and_indent() {
         let html = "<pre><code><span class=\"k\">fn</span> a() {\n    b(\"&lt;x&gt;\")\n}\n</code></pre><p>after</p>";
         assert_eq!(of_html(html), "fn a() {\n    b(\"<x>\")\n}\n\nafter");
+    }
+
+    #[test]
+    fn an_indent_inside_highlighter_tags_is_kept() {
+        let html = "<pre><code>a:\n<span class=\"w\">    </span><span>b:</span>\n<span>  <i>    c</i></span> d\n&lt; e</code></pre>";
+        assert_eq!(of_html(html), "a:\n    b:\n      c d\n< e");
     }
 
     #[test]

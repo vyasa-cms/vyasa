@@ -291,6 +291,7 @@ pub async fn llms_full_txt(State(state): State<AppState>, headers: HeaderMap) ->
         let _ = write!(out, "\n> {tagline}\n");
     }
     let public_custom = crate::policy::PublicTypes::load(&state.plugin_surface, &state.pool).await;
+    let mut boundary = None;
     for p in rows.iter().filter(|p| public_custom.opens(p.post_type)) {
         let path = pattern.path_for(p);
         if !advertised(p, &base, &path) {
@@ -298,6 +299,11 @@ pub async fn llms_full_txt(State(state): State<AppState>, headers: HeaderMap) ->
         }
         let doc: vyasa_core::BlockDocument = serde_json::from_value(p.content.clone())
             .unwrap_or_else(|_| vyasa_core::BlockDocument::new(Vec::new()));
+        // Read before the text is made, so a block that opens meanwhile shortens the lifetime.
+        boundary = boundary
+            .into_iter()
+            .chain(vyasa_themes::next_timed_boundary(&doc.blocks))
+            .min();
         let body = vyasa_themes::blocks_to_markdown(&doc.blocks);
         let _ = write!(
             out,
@@ -310,7 +316,10 @@ pub async fn llms_full_txt(State(state): State<AppState>, headers: HeaderMap) ->
     crate::public::cacheable::cacheable(
         &headers,
         "text/plain; charset=utf-8",
-        crate::public::cacheable::CRAWLER_MAX_AGE,
+        crate::public::cacheable::max_age_until(
+            crate::public::cacheable::CRAWLER_MAX_AGE,
+            boundary,
+        ),
         out,
     )
 }

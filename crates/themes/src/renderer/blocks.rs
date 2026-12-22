@@ -149,26 +149,35 @@ fn render_blocks_in(blocks: &[Block], ctx: &DocContext<'_>) -> Result<String, Re
 #[must_use]
 pub fn timed_boundary_within(blocks: &[Block], secs: i64) -> bool {
     let now = chrono::Utc::now();
-    timed_boundary_between(blocks, now, now + chrono::Duration::seconds(secs))
+    next_boundary_after(blocks, now).is_some_and(|d| d <= now + chrono::Duration::seconds(secs))
 }
 
-fn timed_boundary_between(
+/// When a timed block in `blocks`, at any depth, next opens or closes: until
+/// then what they show stays the same.
+#[must_use]
+pub fn next_timed_boundary(blocks: &[Block]) -> Option<chrono::DateTime<chrono::Utc>> {
+    next_boundary_after(blocks, chrono::Utc::now())
+}
+
+fn next_boundary_after(
     blocks: &[Block],
     now: chrono::DateTime<chrono::Utc>,
-    soon: chrono::DateTime<chrono::Utc>,
-) -> bool {
-    blocks.iter().any(|b| {
-        let near = b.kind == BlockKind::Timed
-            && ["from", "until"].iter().any(|key| {
-                b.attrs
-                    .get(*key)
-                    .and_then(serde_json::Value::as_str)
-                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-                    .map(|d| d.with_timezone(&chrono::Utc))
-                    .is_some_and(|d| d > now && d <= soon)
-            });
-        near || timed_boundary_between(&b.children, now, soon)
-    })
+) -> Option<chrono::DateTime<chrono::Utc>> {
+    let own = |b: &Block| {
+        ["from", "until"]
+            .iter()
+            .filter(|_| b.kind == BlockKind::Timed)
+            .filter_map(|key| b.attrs.get(*key)?.as_str())
+            .filter_map(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+            .map(|d| d.with_timezone(&chrono::Utc))
+            .filter(|d| *d > now)
+            .min()
+    };
+    blocks
+        .iter()
+        .flat_map(|b| [own(b), next_boundary_after(&b.children, now)])
+        .flatten()
+        .min()
 }
 
 /// `blocks` without the timed blocks, at any depth, that are outside their

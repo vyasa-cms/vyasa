@@ -160,11 +160,13 @@ impl Site {
         let line = |id: &str, url: &str, title: &str| {
             json!({"id": id, "url": url, "title": title, "headings": [], "body": word}).to_string()
         };
-        // As many lines as pages, or the corpus is refused; the second names a page the bundle does not have.
+        // As many lines as pages, or the corpus is refused; the second names a page the bundle does not have, the
+        // third one that asks not to be found.
         let corpus = format!(
-            "{}\n{}\n",
+            "{}\n{}\n{}\n",
             line("", &url, "Engine"),
-            line("gone", &format!("{url}/gone"), "Gone")
+            line("gone", &format!("{url}/gone"), "Gone"),
+            line("unlisted", &format!("{url}/unlisted"), "Unlisted")
         );
         let html = format!("<h2>Start</h2><p>Say <b>{word}</b> now.</p>");
         let (id, bytes) = bundle(
@@ -174,6 +176,11 @@ impl Site {
                 ("pages/_root.json", r#"{"title":"Engine"}"#),
                 ("pages/guide.html", "<p>A page without a line.</p>"),
                 ("pages/guide.json", r#"{"title":"Guide"}"#),
+                ("pages/unlisted.html", "<p>Open by its address.</p>"),
+                (
+                    "pages/unlisted.json",
+                    r#"{"title":"Unlisted","noindex":true}"#,
+                ),
                 ("search/docs.jsonl", corpus.as_str()),
             ],
         );
@@ -582,4 +589,66 @@ async fn the_search_route_answers_as_before() {
     assert_eq!(hits(&all), ["100", "106", "107"]);
     let empty = ask(None, "").await.ok().expect("answer").0;
     assert_eq!(empty, json!({"query": "", "hits": []}));
+}
+
+#[tokio::test]
+async fn a_docs_page_marked_noindex_is_not_found_but_can_be_read() {
+    let site = site().await;
+    let id = site.docs_version("0-3", "sameword", Some(true)).await;
+    site.build(&id);
+    let found = site.find("sameword").await;
+    assert_eq!(found.missing, []);
+    let pages: Vec<_> = found.pages.iter().map(|p| p.page.clone()).collect();
+    assert_eq!(pages, [docs_page("0-3")]);
+
+    let unlisted = PageRef::Docs {
+        product: "engine".to_owned(),
+        version: "0-3".to_owned(),
+        path: "unlisted".to_owned(),
+    };
+    let page = read(&site.state, &unlisted).await.expect("read");
+    assert_eq!(page.expect("open").text, "Open by its address.");
+}
+
+#[tokio::test]
+async fn a_docs_version_that_is_not_on_disk_is_not_there_to_read() {
+    let site = site().await;
+    let id = site.docs_version("0-3", "sameword", Some(true)).await;
+    assert!(read(&site.state, &docs_page("0-3"))
+        .await
+        .expect("read")
+        .is_some());
+    // As on a server that has not unpacked it: no folder, and nothing remembered of one.
+    let cache = &site.docs().cache;
+    std::fs::remove_dir_all(cache.dir().join(&id)).expect("removed");
+    cache.recheck(&id);
+    assert!(!cache.is_unpacked(&id), "the bundle is gone");
+    assert_eq!(
+        read(&site.state, &docs_page("0-3")).await.expect("read"),
+        None
+    );
+}
+
+#[tokio::test]
+async fn an_entry_index_that_is_still_empty_is_reported() {
+    let site = site().await;
+    assert_eq!(site.find("openword").await.missing, []);
+
+    // An entry that search leaves out does not make the index look unfilled.
+    let posts = PostsRepo::new(site.db.pool().clone());
+    let mut unlisted = entry(100, "openword");
+    unlisted.meta = json!({"seo_noindex": true});
+    posts.insert(&unlisted).await.expect("entry stored");
+    assert_eq!(site.find("openword").await.missing, []);
+
+    let listed = entry(101, "openword");
+    posts.insert(&listed).await.expect("entry stored");
+    let found = site.find("openword").await;
+    assert_eq!(found.pages, []);
+    assert_eq!(found.missing, [Missing::Entries]);
+
+    site.index(&listed, "openword");
+    let found = site.find("openword").await;
+    assert_eq!(ids(&found), [101]);
+    assert_eq!(found.missing, []);
 }

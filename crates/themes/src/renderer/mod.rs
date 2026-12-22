@@ -11,8 +11,8 @@ pub mod markdown;
 mod plugin_html;
 
 pub use blocks::{
-    blocks_open_now, render_block, render_blocks, render_blocks_with_media, timed_boundary_within,
-    toc_from_blocks, RenderError,
+    blocks_open_now, next_timed_boundary, render_block, render_blocks, render_blocks_with_media,
+    timed_boundary_within, toc_from_blocks, RenderError,
 };
 pub use plugin_html::{fill_child_slots, sanitize_docs_html, sanitize_plugin_html};
 

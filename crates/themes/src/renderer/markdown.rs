@@ -344,6 +344,25 @@ mod tests {
     }
 
     #[test]
+    fn the_next_boundary_is_the_earliest_one_ahead_at_any_depth() {
+        use crate::renderer::blocks::next_timed_boundary;
+        let hours_left = |blocks: &[Block]| {
+            next_timed_boundary(blocks).map(|d| {
+                let secs = (d - chrono::Utc::now()).num_seconds();
+                (secs + 1800) / 3600
+            })
+        };
+        assert_eq!(hours_left(&[]), None);
+        assert_eq!(hours_left(&[timed(Some(-90), Some(-30), vec![])]), None);
+        let inner = timed(None, Some(20), vec![]);
+        let outer = timed(Some(-10), Some(60), vec![inner]);
+        assert_eq!(
+            hours_left(&[timed(Some(40), None, vec![]), outer]),
+            Some(20)
+        );
+    }
+
+    #[test]
     fn a_closed_timed_block_leaves_no_item_in_a_list() {
         let item = |t: &str| block("paragraph", &serde_json::json!({"text": t}));
         let none = serde_json::json!({});
