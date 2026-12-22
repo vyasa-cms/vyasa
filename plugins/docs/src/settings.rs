@@ -295,8 +295,8 @@ pub fn parse_sections(text: &str) -> Result<Vec<SectionDef>, String> {
         let (folder, repo) = match after_title.split_once('|') {
             Some((f, r)) => {
                 let raw = r.trim();
-                let parsed = github::parse_repo(raw)
-                    .map_err(|e| format!("Sections: `{line}`: {e}"))?;
+                let parsed =
+                    github::parse_repo(raw).map_err(|e| format!("Sections: `{line}`: {e}"))?;
                 (f, Some(parsed))
             }
             None => (after_title, None),
@@ -435,7 +435,10 @@ mod tests {
         );
         let bad_repo = "plat = Platform | docs | https://example.com/o/r";
         let err = parse_sections(bad_repo).unwrap_err();
-        assert!(err.starts_with("Sections:") && err.contains(bad_repo), "{err}");
+        assert!(
+            err.starts_with("Sections:") && err.contains(bad_repo),
+            "{err}"
+        );
         let empty_repo = "plat = Platform | docs | ";
         let err = parse_sections(empty_repo).unwrap_err();
         assert!(

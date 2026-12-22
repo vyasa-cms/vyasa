@@ -2452,8 +2452,7 @@ mod tests {
                     } else {
                         f.walking.clone()
                     };
-                    let valid_repo = repo_key == "o/r"
-                        || f.other_commits.contains_key(&commit);
+                    let valid_repo = repo_key == "o/r" || f.other_commits.contains_key(&commit);
                     let body = valid_repo
                         .then(|| f.tree_json(&commit, &tree_ref, recursive))
                         .flatten()
