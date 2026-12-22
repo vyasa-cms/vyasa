@@ -15,7 +15,8 @@ use crate::settings::Settings;
 pub enum Actor {
     /// One of the agents.
     Agent(Role),
-    /// A signed-in person, by user id.
+    /// A signed-in person, by user id. Agents have user accounts too: the
+    /// caller must check that this one belongs to a person.
     Person(i64),
 }
 
@@ -68,6 +69,8 @@ pub struct Verdict {
     pub text_hash: TextHash,
     /// Claims compared with their source.
     pub claims_checked: u32,
+    /// Claims the source supports.
+    pub claims_verified: u32,
     /// Claims the source does not support, or that have no source.
     pub claims_failed: u32,
     /// Sources that did not open.
@@ -75,10 +78,14 @@ pub struct Verdict {
 }
 
 impl Verdict {
-    /// Whether the text passed. A check that looked at nothing did not.
+    /// Whether the text passed: every claim is supported and every source
+    /// opened. A check that looked at nothing did not pass.
     #[must_use]
     pub fn passed(&self) -> bool {
-        self.claims_checked > 0 && self.claims_failed == 0 && self.dead_links == 0
+        self.claims_checked > 0
+            && self.claims_verified == self.claims_checked
+            && self.claims_failed == 0
+            && self.dead_links == 0
     }
 }
 
@@ -92,7 +99,8 @@ pub struct Release {
 }
 
 impl Release {
-    /// The label every released post carries. It cannot be switched off.
+    /// The label for a released post. There is no setting to switch it off;
+    /// whoever shows the post must show it.
     pub const LABEL: &'static str = "Written by AI agents, released by a person";
 }
 
@@ -119,6 +127,9 @@ pub enum HandoffError {
     /// The step names another text than the current one.
     #[error("the step names another text than the current draft")]
     OtherText,
+    /// The draft has no title, body or source.
+    #[error("a draft needs a title, a body and at least one source")]
+    IncompleteDraft,
     /// The editor cannot change the text once more.
     #[error("no revision is left")]
     NoRevisionLeft,
@@ -216,7 +227,7 @@ impl Assignment {
     /// The researcher hands in the draft of `round`.
     ///
     /// # Errors
-    /// For another actor, state or round.
+    /// For another actor, state or round, or an incomplete draft.
     pub fn submit_draft(
         &mut self,
         actor: Actor,
@@ -226,6 +237,7 @@ impl Assignment {
     ) -> Result<(), HandoffError> {
         only(actor, Role::Researcher, settings)?;
         self.expect(State::Assigned, round)?;
+        complete(&draft)?;
         self.draft = Some(draft);
         self.verdict = None;
         self.state = State::Drafted;
@@ -251,7 +263,7 @@ impl Assignment {
         self.verdict = Some(verdict);
         if passed {
             self.state = State::Checked;
-        } else if self.revisions < settings.revisions {
+        } else if self.revisions < settings.revision_limit() {
             self.revisions += 1;
             self.round += 1;
             self.state = State::Assigned;
@@ -287,7 +299,7 @@ impl Assignment {
     ///
     /// # Errors
     /// When `actor` is neither the editor nor a person, nothing is there to
-    /// edit, or the editor has no revision left.
+    /// edit, the new draft is incomplete, or the editor has no revision left.
     pub fn edit(
         &mut self,
         actor: Actor,
@@ -301,8 +313,9 @@ impl Assignment {
         ) {
             return Err(HandoffError::WrongState(self.state));
         }
+        complete(&draft)?;
         if matches!(actor, Actor::Agent(_)) {
-            if self.revisions >= settings.revisions {
+            if self.revisions >= settings.revision_limit() {
                 return Err(HandoffError::NoRevisionLeft);
             }
             self.revisions += 1;
@@ -346,8 +359,9 @@ impl Assignment {
         {
             return Err(HandoffError::OtherText);
         }
-        if released_today >= settings.daily_posts {
-            return Err(HandoffError::DailyLimit(settings.daily_posts));
+        let limit = settings.daily_limit();
+        if released_today >= limit {
+            return Err(HandoffError::DailyLimit(limit));
         }
         self.state = State::Released;
         Ok(self.release.insert(Release {
@@ -371,11 +385,14 @@ impl Assignment {
     }
 
     /// Reserves the highest possible cost of a model call before it
-    /// starts. Returns false, and stops the assignment, when the call could
-    /// exceed the limit; the call must not be made then.
+    /// starts. Returns false when the call could exceed the limit: the call
+    /// must not be made and nothing is reserved, so there is nothing to
+    /// settle. The assignment stops then, unless it already waits for a
+    /// person, who needs no further call.
     ///
     /// # Errors
-    /// When `role` is switched off or the assignment already ended.
+    /// When `role` is switched off or has nothing to do in this state, or
+    /// the assignment already ended.
     pub fn reserve(
         &mut self,
         role: Role,
@@ -386,9 +403,19 @@ impl Assignment {
             return Err(HandoffError::SwitchedOff);
         }
         self.expect_open()?;
+        let has_work = match self.state {
+            State::Assigned => role == Role::Researcher,
+            State::Drafted => matches!(role, Role::FactChecker | Role::Editor),
+            _ => role == Role::Editor,
+        };
+        if !has_work {
+            return Err(HandoffError::NotAllowed(Actor::Agent(role)));
+        }
         let reserved = self.reserved_micros.saturating_add(max_micros);
         if self.spent_micros.saturating_add(reserved) > settings.post_cost_cap_micros {
-            self.state = State::Stopped(StopReason::Cost);
+            if self.state != State::Proposed {
+                self.state = State::Stopped(StopReason::Cost);
+            }
             return Ok(false);
         }
         self.reserved_micros = reserved;
@@ -396,7 +423,8 @@ impl Assignment {
     }
 
     /// Replaces a reservation by the real cost. Works in every state, since
-    /// a call may end after the assignment was stopped.
+    /// a call may end after the assignment was stopped. Call it once for each
+    /// reservation that was granted, with the same amount.
     pub fn settle(&mut self, reserved_micros: u64, actual_micros: u64) {
         self.reserved_micros = self.reserved_micros.saturating_sub(reserved_micros);
         self.spent_micros = self.spent_micros.saturating_add(actual_micros);
@@ -428,6 +456,15 @@ impl Assignment {
         } else {
             Err(HandoffError::OtherText)
         }
+    }
+}
+
+/// Refuses a draft without a title, a body or a source.
+fn complete(draft: &Draft) -> Result<(), HandoffError> {
+    if draft.is_complete() {
+        Ok(())
+    } else {
+        Err(HandoffError::IncompleteDraft)
     }
 }
 

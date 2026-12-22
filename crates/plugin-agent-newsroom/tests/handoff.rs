@@ -30,6 +30,7 @@ fn verdict(body: &str, failed: u32) -> Verdict {
     Verdict {
         text_hash: draft(body).text_hash(),
         claims_checked: 5,
+        claims_verified: 5 - failed,
         claims_failed: failed,
         dead_links: 0,
     }
@@ -320,16 +321,152 @@ fn an_assignment_survives_storage() {
 }
 
 #[test]
-fn the_manifest_asks_for_drafts_only() {
-    let manifest: toml::Table = toml::from_str(include_str!("../manifest.toml")).unwrap();
-    let capabilities: Vec<_> = manifest["capabilities"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|c| c.as_str().unwrap())
-        .collect();
+fn an_agent_that_is_switched_off_takes_no_step() {
+    let without = |role| {
+        let mut settings = on();
+        settings.agents.remove(&role);
+        settings
+    };
+    let refused = Err(HandoffError::SwitchedOff);
+    let off = without(Role::Researcher);
     assert_eq!(
-        capabilities,
-        ["log:write", "db:read:posts", "db:write:posts"]
+        assigned().submit_draft(RESEARCHER, 1, draft("one"), &off),
+        refused
     );
+    assert_eq!(
+        assigned().reserve(Role::Researcher, 1, &off),
+        Err(HandoffError::SwitchedOff)
+    );
+    let off = without(Role::FactChecker);
+    assert_eq!(
+        drafted().record_verdict(CHECKER, 1, verdict("one", 0), &off),
+        refused
+    );
+    let off = without(Role::Editor);
+    assert!(Assignment::new("topic", TopicCheck::Clear, EDITOR, &off).is_err());
+    assert_eq!(
+        checked().propose(EDITOR, 1, TopicCheck::Clear, &off),
+        refused
+    );
+    assert_eq!(checked().edit(EDITOR, draft("two"), &off), refused);
+    assert_eq!(checked().reject(EDITOR, &off), refused);
+}
+
+#[test]
+fn settings_that_skipped_validation_cannot_lift_the_limits() {
+    let settings = Settings {
+        daily_posts: 99,
+        revisions: u32::MAX,
+        ..on()
+    };
+    let hash = draft("one").text_hash();
+    assert_eq!(
+        proposed().approve(PERSON, &hash, 3, &settings).unwrap_err(),
+        HandoffError::DailyLimit(3)
+    );
+    assert!(proposed().approve(PERSON, &hash, 2, &settings).is_ok());
+
+    let mut a = assigned();
+    for round in 1..=4 {
+        assert_eq!(a.state(), State::Assigned);
+        a.submit_draft(RESEARCHER, round, draft("one"), &settings)
+            .unwrap();
+        a.record_verdict(CHECKER, round, verdict("one", 1), &settings)
+            .unwrap();
+    }
+    assert_eq!(a.state(), State::Stopped(StopReason::FactCheck));
+
+    let mut a = drafted();
+    for _ in 0..3 {
+        a.edit(EDITOR, draft("two"), &settings).unwrap();
+    }
+    assert_eq!(
+        a.edit(EDITOR, draft("two"), &settings),
+        Err(HandoffError::NoRevisionLeft)
+    );
+}
+
+#[test]
+fn a_draft_needs_a_title_a_body_and_sources() {
+    let good = draft("one");
+    let with_sources = |sources: &[&str]| Draft {
+        sources: sources.iter().map(|s| (*s).into()).collect(),
+        ..good.clone()
+    };
+    for bad in [
+        Draft {
+            title: " ".into(),
+            ..good.clone()
+        },
+        Draft {
+            body: "\n".into(),
+            ..good.clone()
+        },
+        with_sources(&[]),
+        with_sources(&["https://example.com/a", ""]),
+    ] {
+        let mut a = assigned();
+        assert_eq!(
+            a.submit_draft(RESEARCHER, 1, bad.clone(), &on()),
+            Err(HandoffError::IncompleteDraft)
+        );
+        assert_eq!(a, assigned());
+        let mut a = checked();
+        assert_eq!(
+            a.edit(PERSON, bad, &on()),
+            Err(HandoffError::IncompleteDraft)
+        );
+        assert_eq!(a, checked());
+    }
+}
+
+#[test]
+fn a_claim_that_is_neither_verified_nor_failed_does_not_pass() {
+    let open = Verdict {
+        claims_verified: 4,
+        ..verdict("one", 0)
+    };
+    assert!(!open.passed());
+}
+
+#[test]
+fn only_the_agent_with_work_can_reserve() {
+    for (a, working) in [
+        (assigned(), &[Role::Researcher][..]),
+        (drafted(), &[Role::Editor, Role::FactChecker][..]),
+        (checked(), &[Role::Editor][..]),
+        (proposed(), &[Role::Editor][..]),
+    ] {
+        for role in Role::ALL {
+            let expected = if working.contains(&role) {
+                Ok(true)
+            } else {
+                Err(HandoffError::NotAllowed(Actor::Agent(role)))
+            };
+            assert_eq!(a.clone().reserve(role, 1, &on()), expected);
+        }
+    }
+}
+
+#[test]
+fn a_refused_reservation_does_not_discard_a_proposal() {
+    let mut a = proposed();
+    let before = a.clone();
+    assert_eq!(a.reserve(Role::Editor, u64::MAX, &on()), Ok(false));
+    assert_eq!(a, before);
+    let mut a = checked();
+    assert_eq!(a.reserve(Role::Editor, u64::MAX, &on()), Ok(false));
+    assert_eq!(a.state(), State::Stopped(StopReason::Cost));
+}
+
+#[test]
+fn the_manifest_never_asks_to_publish_or_to_fetch() {
+    let manifest: toml::Table = toml::from_str(include_str!("../manifest.toml")).unwrap();
+    for capability in manifest["capabilities"].as_array().unwrap() {
+        let name = capability.as_str().unwrap();
+        assert!(
+            !name.starts_with("db:publish") && !name.starts_with("net:"),
+            "{name}"
+        );
+    }
 }

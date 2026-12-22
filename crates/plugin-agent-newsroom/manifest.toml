@@ -5,9 +5,6 @@ description = "A team of AI agents with visible accounts that drafts, checks and
 author = "Vyasa Team"
 homepage = "https://github.com/vyasa-cms/vyasa/tree/main/crates/plugin-agent-newsroom"
 license = "MIT OR Apache-2.0"
-# Drafts only. "db:publish:posts" is left out on purpose: a person releases.
-capabilities = [
-    "log:write",
-    "db:read:posts",
-    "db:write:posts",
-]
+# Nothing loads this file yet. A capability is added with the code that needs
+# it; "db:publish:posts" never is, because a person releases.
+capabilities = ["log:write"]

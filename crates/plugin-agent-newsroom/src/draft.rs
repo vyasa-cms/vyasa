@@ -27,6 +27,16 @@ impl TextHash {
 }
 
 impl Draft {
+    /// Whether it has a title, a body and at least one source, none blank.
+    #[must_use]
+    pub fn is_complete(&self) -> bool {
+        let filled = |text: &str| !text.trim().is_empty();
+        filled(&self.title)
+            && filled(&self.body)
+            && !self.sources.is_empty()
+            && self.sources.iter().all(|s| filled(s))
+    }
+
     /// The hash of exactly this text. A fact-check and a release name it.
     #[must_use]
     pub fn text_hash(&self) -> TextHash {

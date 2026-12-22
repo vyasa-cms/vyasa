@@ -57,6 +57,20 @@ impl Settings {
         self.enabled && self.agents.contains(&role)
     }
 
+    /// Posts that may be released per day. Never above [`MAX_DAILY_POSTS`],
+    /// also when the settings were stored without [`Settings::validate`].
+    #[must_use]
+    pub fn daily_limit(&self) -> u32 {
+        self.daily_posts.min(MAX_DAILY_POSTS)
+    }
+
+    /// Revisions after a failed fact-check. Never above [`MAX_REVISIONS`],
+    /// also when the settings were stored without [`Settings::validate`].
+    #[must_use]
+    pub fn revision_limit(&self) -> u32 {
+        self.revisions.min(MAX_REVISIONS)
+    }
+
     /// Checks the limits before saving.
     ///
     /// # Errors
