@@ -308,13 +308,16 @@ fn check_status(status: &str) -> Result<&'static str, String> {
 /// so the attribution is never the only trace. An account whose address
 /// was never confirmed has no public presence, and a suspended one is not
 /// running the site, so neither is ever the byline.
-async fn attribution_author(pool: &PgPool) -> Result<i64, String> {
+async fn attribution_author<'e, E>(executor: E) -> Result<i64, String>
+where
+    E: sqlx::PgExecutor<'e>,
+{
     sqlx::query_scalar::<_, i64>(
         "SELECT id FROM users
          WHERE role = 'admin' AND email_verified_at IS NOT NULL AND suspended_at IS NULL
          ORDER BY created_at, id LIMIT 1",
     )
-    .fetch_optional(pool)
+    .fetch_optional(executor)
     .await
     .map_err(|_| db_err("author lookup"))?
     .ok_or_else(|| String::from("this site has no administrator to attribute the post to"))
@@ -491,6 +494,7 @@ pub async fn update_post(ctx: &Ctx<'_>, id: u64, patch: PostPatch) -> Result<(),
 }
 
 /// An entry a plugin keeps in step with an outside source.
+#[derive(Clone)]
 pub struct EntryInput {
     /// A custom post type a plugin registered.
     pub post_type: String,
@@ -618,13 +622,48 @@ fn apply_seo(
     }
 }
 
+/// Acquires the in-process mutex for one `(plugin_id, key)` so concurrent local
+/// tasks targeting the same key queue before touching the database pool.
+/// Cross-process serialisation is enforced by `ManagedRepo::lock_key_in` on
+/// the operation's own write transaction (no second pool connection needed).
+async fn acquire_local_key_lock(plugin_id: i64, key: &str) -> tokio::sync::OwnedMutexGuard<()> {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex, OnceLock, Weak};
+
+    type KeyLockMap = Mutex<HashMap<(i64, String), Weak<tokio::sync::Mutex<()>>>>;
+    static LOCAL_LOCKS: OnceLock<KeyLockMap> = OnceLock::new();
+
+    let mutex = {
+        let map = LOCAL_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+        let mut guard = map
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.retain(|_, v| v.strong_count() > 0);
+        let k = (plugin_id, key.to_owned());
+        if let Some(existing) = guard.get(&k).and_then(Weak::upgrade) {
+            existing
+        } else {
+            let fresh = Arc::new(tokio::sync::Mutex::new(()));
+            guard.insert(k, Arc::downgrade(&fresh));
+            fresh
+        }
+    };
+
+    mutex.lock_owned().await
+}
+
 /// Creates or updates the entry with this key, owned by the plugin.
 ///
 /// Validated whole before anything is written; idempotent on `source_hash` and status (a matching
 /// hash with a different stored status updates only the status);
 /// parent-first (a child's `parent_key` must already exist); an entry an
-/// author detached is never touched; a trashed entry stays out of the way
-/// until its source changes.
+/// author detached is never touched; an entry an author trashed stays out
+/// of the way until its source changes, while one the plugin itself deleted
+/// is written again (out of the trash) the next time the plugin puts it.
+///
+/// All protected reads and writes run on one database transaction carrying the
+/// `(plugin_id, key)` advisory lock so a 1-connection pool never deadlocks and
+/// restoration never commits an intermediate state on failure.
 ///
 /// # Errors
 /// `capability-denied` without `entries:sync` (or without
@@ -632,8 +671,10 @@ fn apply_seo(
 /// message.
 #[allow(clippy::too_many_lines)]
 pub async fn put_entry(ctx: &Ctx<'_>, input: EntryInput) -> Result<PutResult, String> {
+    use vyasa_core::content::ContentFieldsService;
     use vyasa_core::post::{CreatePost, PostService, UpdatePost};
     use vyasa_db::content_models::{PostStatus, PostType};
+    use vyasa_db::repo::{ManagedRepo, PostsRepo};
 
     ctx.allow(&Capability::EntriesSync).await?;
     let status = match check_status(&input.status)? {
@@ -670,12 +711,22 @@ pub async fn put_entry(ctx: &Ctx<'_>, input: EntryInput) -> Result<PutResult, St
     let seo = json_object(&input.seo_json, "seo-json")?;
     let term_ids = term_ids_for(ctx.pool, &input.terms).await?;
 
-    let managed = vyasa_db::repo::ManagedRepo::new(ctx.pool.clone());
-    let existing = managed
-        .find(ctx.plugin_id, &input.key)
+    // Serialise local tasks for this `(plugin_id, key)` before checking state.
+    let _local = acquire_local_key_lock(ctx.plugin_id, &input.key).await;
+
+    // Pre-check on `ctx.pool` (while no transaction is open, so `max_connections=1`
+    // stays free) from a single joined query so `plugin_deleted` and
+    // `posts.status` are read from one consistent snapshot before charging
+    // write quota, and to validate custom field definitions via `ContentFieldsService`.
+    let managed = ManagedRepo::new(ctx.pool.clone());
+    let fields_svc = ContentFieldsService::new(ctx.pool.clone());
+    let fields_value = serde_json::Value::Object(fields.clone());
+    let pre_existing = managed
+        .find_with_post(ctx.plugin_id, &input.key)
         .await
         .map_err(|_| db_err("put-entry"))?;
-    if let Some(row) = &existing {
+    if let Some(snap) = &pre_existing {
+        let row = &snap.managed;
         let id = u64::try_from(row.post_id).map_err(|_| db_err("put-entry"))?;
         if row.detached {
             return Ok(PutResult {
@@ -683,146 +734,296 @@ pub async fn put_entry(ctx: &Ctx<'_>, input: EntryInput) -> Result<PutResult, St
                 outcome: String::from("detached"),
             });
         }
-        if row.source_hash == input.source_hash {
+        if !row.plugin_deleted && row.source_hash == input.source_hash {
             // The hash says the content is current, not the status: an entry left in draft (or moved
             // between draft and published) is repaired in place. Scheduled, private and trashed entries
             // are answered `unchanged`: an author's choice, or a removal, until the source changes.
-            let svc = PostService::new(vyasa_db::repo::PostsRepo::new(ctx.pool.clone()));
-            let current = svc.get(row.post_id).await.map_err(|e| e.to_string())?;
-            let repairable = matches!(current.status, PostStatus::Draft | PostStatus::Published)
+            let repairable = matches!(snap.post_status, PostStatus::Draft | PostStatus::Published)
                 && matches!(status, PostStatus::Draft | PostStatus::Published);
-            if !repairable || current.status == status {
+            if !repairable || snap.post_status == status {
                 return Ok(PutResult {
                     id,
                     outcome: String::from("unchanged"),
                 });
             }
-            ctx.allow_write(
-                &Capability::EntriesSync,
-                &format!("put-entry {}", input.key),
-            )
-            .await?;
-            svc.update(
-                row.post_id,
-                UpdatePost {
-                    status: Some(status),
-                    ..UpdatePost::default()
-                },
-            )
-            .await
-            .map_err(|e| e.to_string())?;
-            return Ok(PutResult {
-                id,
-                outcome: String::from("updated"),
-            });
+            if status == PostStatus::Published && snap.post_status != PostStatus::Published {
+                let stored = snap
+                    .post_meta
+                    .get("fields")
+                    .and_then(serde_json::Value::as_object)
+                    .cloned()
+                    .unwrap_or_default();
+                fields_svc
+                    .check_required(snap.post_type, &stored)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            }
+        } else {
+            if let Some(parent_key) = &input.parent_key {
+                if managed
+                    .find(ctx.plugin_id, parent_key)
+                    .await
+                    .map_err(|_| db_err("put-entry"))?
+                    .is_none()
+                {
+                    return Err(format!("parent {parent_key:?} has not been written yet"));
+                }
+            }
+            let stored_fields = snap.post_meta.get("fields");
+            let restoring_id = (snap.post_status == PostStatus::Trash).then_some(row.post_id);
+            let checked = fields_svc
+                .validate_values_restoring(
+                    snap.post_type,
+                    &fields_value,
+                    stored_fields,
+                    restoring_id,
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            let merged = fields_svc
+                .keep_orphans(snap.post_type, checked, stored_fields)
+                .await
+                .map_err(|e| e.to_string())?;
+            if status == PostStatus::Published {
+                fields_svc
+                    .check_required(snap.post_type, &merged)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            }
         }
-    }
-    let parent_id = match &input.parent_key {
-        None => None,
-        Some(parent_key) => Some(
-            managed
+    } else {
+        if let Some(parent_key) = &input.parent_key {
+            if managed
                 .find(ctx.plugin_id, parent_key)
                 .await
                 .map_err(|_| db_err("put-entry"))?
-                .ok_or_else(|| format!("parent {parent_key:?} has not been written yet"))?
-                .post_id,
-        ),
-    };
+                .is_none()
+            {
+                return Err(format!("parent {parent_key:?} has not been written yet"));
+            }
+        }
+        let checked = if fields.is_empty() {
+            serde_json::Map::new()
+        } else {
+            fields_svc
+                .validate_values(post_type, &fields_value, None)
+                .await
+                .map_err(|e| e.to_string())?
+        };
+        if status == PostStatus::Published {
+            fields_svc
+                .check_required(post_type, &checked)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+    }
+
+    // Charge write quota and write audit row while no transaction is held.
     ctx.allow_write(
         &Capability::EntriesSync,
         &format!("put-entry {}", input.key),
     )
     .await?;
 
-    let svc = PostService::new(vyasa_db::repo::PostsRepo::new(ctx.pool.clone()));
     let excerpt = (!input.excerpt.trim().is_empty()).then(|| input.excerpt.clone());
     let slug = (!input.slug.trim().is_empty()).then(|| input.slug.clone());
     let hierarchical = post_type.is_hierarchical();
-    let fields_value = serde_json::Value::Object(fields.clone());
-    let (id, outcome) = if let Some(row) = existing {
-        let current = svc.get(row.post_id).await.map_err(|e| e.to_string())?;
-        if current.status == PostStatus::Trash {
-            // The only way out of the trash is through a draft.
-            svc.update(
+
+    // One transaction for the advisory lock, re-read, post write and managed
+    // bookkeeping update: costs zero extra pool connections and rolls back
+    // everything cleanly if validation (such as an invalid slug) fails.
+    let mut tx = ctx.pool.begin().await.map_err(|_| db_err("put-entry"))?;
+    ManagedRepo::lock_key_in(&mut tx, ctx.plugin_id, &input.key)
+        .await
+        .map_err(|_| db_err("put-entry"))?;
+    let existing = ManagedRepo::find_in(&mut tx, ctx.plugin_id, &input.key)
+        .await
+        .map_err(|_| db_err("put-entry"))?;
+
+    let (id, outcome, event) = if let Some(row) = existing {
+        if row.detached {
+            tx.commit().await.map_err(|_| db_err("put-entry"))?;
+            return Ok(PutResult {
+                id: u64::try_from(row.post_id).map_err(|_| db_err("put-entry"))?,
+                outcome: String::from("detached"),
+            });
+        }
+        let current = PostsRepo::get_for_update_in(&mut tx, row.post_id)
+            .await
+            .map_err(|e| e.to_string())?;
+        // Admin status/detach edits do not take the key lock. Re-read and lock
+        // `managed_entries` after locking the post (preserving Admin's
+        // post-then-managed lock order).
+        let row = ManagedRepo::find_for_update_in(&mut tx, ctx.plugin_id, &input.key)
+            .await
+            .map_err(|_| db_err("put-entry"))?
+            .ok_or_else(|| db_err("put-entry"))?;
+        if row.detached {
+            tx.commit().await.map_err(|_| db_err("put-entry"))?;
+            return Ok(PutResult {
+                id: u64::try_from(row.post_id).map_err(|_| db_err("put-entry"))?,
+                outcome: String::from("detached"),
+            });
+        }
+        if !row.plugin_deleted && row.source_hash == input.source_hash {
+            let repairable = matches!(current.status, PostStatus::Draft | PostStatus::Published)
+                && matches!(status, PostStatus::Draft | PostStatus::Published);
+            if !repairable || current.status == status {
+                tx.commit().await.map_err(|_| db_err("put-entry"))?;
+                return Ok(PutResult {
+                    id: u64::try_from(row.post_id).map_err(|_| db_err("put-entry"))?,
+                    outcome: String::from("unchanged"),
+                });
+            }
+            if status == PostStatus::Published && current.status != PostStatus::Published {
+                let stored = current
+                    .meta
+                    .get("fields")
+                    .and_then(serde_json::Value::as_object)
+                    .cloned()
+                    .unwrap_or_default();
+                ContentFieldsService::check_required_in(&mut tx, current.post_type, &stored)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            }
+            let (_, ev) = PostService::update_managed_in(
+                &mut tx,
                 row.post_id,
                 UpdatePost {
-                    status: Some(PostStatus::Draft),
+                    status: Some(status),
                     ..UpdatePost::default()
                 },
+                None,
+                false,
             )
             .await
             .map_err(|e| e.to_string())?;
+            (row.post_id, "updated", ev)
+        } else {
+            let parent_id = match &input.parent_key {
+                None => None,
+                Some(parent_key) => Some(
+                    ManagedRepo::find_in(&mut tx, ctx.plugin_id, parent_key)
+                        .await
+                        .map_err(|_| db_err("put-entry"))?
+                        .ok_or_else(|| format!("parent {parent_key:?} has not been written yet"))?
+                        .post_id,
+                ),
+            };
+            let stored_fields = current.meta.get("fields");
+            let restoring_id = (current.status == PostStatus::Trash).then_some(row.post_id);
+            let checked = ContentFieldsService::validate_values_in_restoring(
+                &mut tx,
+                current.post_type,
+                &fields_value,
+                stored_fields,
+                restoring_id,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+            let merged = ContentFieldsService::keep_orphans_in(
+                &mut tx,
+                current.post_type,
+                checked,
+                stored_fields,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+            if status == PostStatus::Published {
+                ContentFieldsService::check_required_in(&mut tx, current.post_type, &merged)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            }
+            let mut meta = current.meta.as_object().cloned().unwrap_or_default();
+            apply_seo(&mut meta, &seo);
+            let (_, ev) = PostService::update_managed_in(
+                &mut tx,
+                row.post_id,
+                UpdatePost {
+                    status: Some(status),
+                    title: Some(title),
+                    slug,
+                    content: Some(doc),
+                    excerpt: Some(excerpt.unwrap_or_default()),
+                    term_ids: Some(term_ids),
+                    meta: Some(serde_json::Value::Object(meta)),
+                    parent_id: hierarchical.then_some(parent_id),
+                    position: hierarchical.then_some(input.position),
+                    ..UpdatePost::default()
+                },
+                Some(merged),
+                true,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+            ManagedRepo::upsert_row_in(
+                &mut tx,
+                row.post_id,
+                ctx.plugin_id,
+                &input.key,
+                &input.source_hash,
+                &input.edit_url,
+            )
+            .await
+            .map_err(|_| db_err("put-entry"))?;
+            (row.post_id, "updated", ev)
         }
-        let mut meta = current.meta.as_object().cloned().unwrap_or_default();
-        apply_seo(&mut meta, &seo);
-        svc.update(
-            row.post_id,
-            UpdatePost {
-                status: Some(status),
-                title: Some(title),
+    } else {
+        let parent_id = match &input.parent_key {
+            None => None,
+            Some(parent_key) => Some(
+                ManagedRepo::find_in(&mut tx, ctx.plugin_id, parent_key)
+                    .await
+                    .map_err(|_| db_err("put-entry"))?
+                    .ok_or_else(|| format!("parent {parent_key:?} has not been written yet"))?
+                    .post_id,
+            ),
+        };
+        let checked = if fields.is_empty() {
+            serde_json::Map::new()
+        } else {
+            ContentFieldsService::validate_values_in(&mut tx, post_type, &fields_value, None)
+                .await
+                .map_err(|e| e.to_string())?
+        };
+        if status == PostStatus::Published {
+            ContentFieldsService::check_required_in(&mut tx, post_type, &checked)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        let author_id = attribution_author(&mut *tx).await?;
+        let mut meta_map = serde_json::Map::new();
+        if !checked.is_empty() {
+            meta_map.insert(String::from("fields"), serde_json::Value::Object(checked));
+        }
+        apply_seo(&mut meta_map, &seo);
+        let (created, ev) = PostService::create_managed_in(
+            &mut tx,
+            CreatePost {
+                post_type,
+                status,
+                title,
                 slug,
-                content: Some(doc),
-                excerpt: Some(excerpt.unwrap_or_default()),
+                content: doc,
+                excerpt,
+                author_id,
+                parent_id,
+                scheduled_for: None,
+                password: None,
                 term_ids: Some(term_ids),
-                fields: Some(fields_value),
-                meta: Some(serde_json::Value::Object(meta)),
-                parent_id: hierarchical.then_some(parent_id),
+                layout: None,
                 position: hierarchical.then_some(input.position),
-                ..UpdatePost::default()
             },
+            serde_json::Value::Object(meta_map),
         )
         .await
         .map_err(|e| e.to_string())?;
-        (row.post_id, "updated")
-    } else {
-        let author_id = attribution_author(ctx.pool).await?;
-        let created = svc
-            .create_with_fields(
-                CreatePost {
-                    post_type,
-                    status,
-                    title,
-                    slug,
-                    content: doc,
-                    excerpt,
-                    author_id,
-                    parent_id,
-                    scheduled_for: None,
-                    password: None,
-                    term_ids: Some(term_ids),
-                    layout: None,
-                    position: hierarchical.then_some(input.position),
-                },
-                (!fields.is_empty()).then_some(fields_value),
-            )
+        ManagedRepo::record_plugin_post_in(&mut tx, created.id, ctx.plugin_id)
             .await
-            .map_err(|e| e.to_string())?;
-        sqlx::query(
-            "INSERT INTO plugin_posts (post_id, plugin_id) VALUES ($1, $2) ON CONFLICT DO NOTHING",
-        )
-        .bind(created.id)
-        .bind(ctx.plugin_id)
-        .execute(ctx.pool)
-        .await
-        .map_err(|_| db_err("put-entry"))?;
-        if !seo.is_empty() {
-            let mut meta = created.meta.as_object().cloned().unwrap_or_default();
-            apply_seo(&mut meta, &seo);
-            svc.update(
-                created.id,
-                UpdatePost {
-                    meta: Some(serde_json::Value::Object(meta)),
-                    ..UpdatePost::default()
-                },
-            )
-            .await
-            .map_err(|e| e.to_string())?;
-        }
-        (created.id, "created")
-    };
-    managed
-        .upsert_row(
-            id,
+            .map_err(|_| db_err("put-entry"))?;
+        ManagedRepo::upsert_row_in(
+            &mut tx,
+            created.id,
             ctx.plugin_id,
             &input.key,
             &input.source_hash,
@@ -830,6 +1031,10 @@ pub async fn put_entry(ctx: &Ctx<'_>, input: EntryInput) -> Result<PutResult, St
         )
         .await
         .map_err(|_| db_err("put-entry"))?;
+        (created.id, "created", ev)
+    };
+    tx.commit().await.map_err(|_| db_err("put-entry"))?;
+    event.emit();
     Ok(PutResult {
         id: u64::try_from(id).map_err(|_| db_err("put-entry"))?,
         outcome: outcome.to_owned(),
@@ -837,7 +1042,9 @@ pub async fn put_entry(ctx: &Ctx<'_>, input: EntryInput) -> Result<PutResult, St
 }
 
 /// Every entry of `post_type` this plugin manages (and has not lost to an
-/// author), with the hash it last wrote.
+/// Every active entry of `post_type` this plugin manages (not those detached by
+/// an author or deleted by the plugin via `delete-entry`), with the exact
+/// `source_hash` it last wrote.
 ///
 /// # Errors
 /// `capability-denied` without `entries:sync`, or a storage message.
@@ -859,30 +1066,36 @@ pub async fn list_managed(ctx: &Ctx<'_>, post_type: String) -> Result<Vec<Manage
         .collect())
 }
 
-/// Moves a managed entry to the trash. A key the plugin never wrote, one
-/// an author detached, or one already in the trash is left alone, and
-/// spends no write quota.
+/// Moves a managed entry to the trash and marks it plugin-deleted atomically in
+/// one transaction (keeping its `source_hash` intact), so a key the plugin
+/// wants again later (a docs group back in the plan) is written out of the
+/// trash instead of answered `unchanged`, even when `source_hash` is empty.
+/// Any Admin status change clears the flag and restores the hash rule. A key
+/// the plugin never wrote, one an author detached, or one already in the trash
+/// is left alone, and spends no write quota.
 ///
 /// # Errors
 /// `capability-denied` without `entries:sync`, or a storage message.
 pub async fn delete_entry(ctx: &Ctx<'_>, key: String) -> Result<(), String> {
     use vyasa_core::post::{PostService, UpdatePost};
     use vyasa_db::content_models::PostStatus;
+    use vyasa_db::repo::{ManagedRepo, PostsRepo};
 
     ctx.allow(&Capability::EntriesSync).await?;
-    let Some(row) = vyasa_db::repo::ManagedRepo::new(ctx.pool.clone())
-        .find(ctx.plugin_id, &key)
+    let _local = acquire_local_key_lock(ctx.plugin_id, &key).await;
+
+    // Pre-check outside the transaction so no-ops spend no write quota or audit
+    // rows and `ctx.allow_write` never runs while a transaction holds a
+    // connection from a 1-connection pool.
+    let managed = ManagedRepo::new(ctx.pool.clone());
+    let Some(pre) = managed
+        .find_with_post(ctx.plugin_id, &key)
         .await
         .map_err(|_| db_err("delete-entry"))?
     else {
         return Ok(());
     };
-    if row.detached {
-        return Ok(());
-    }
-    let svc = PostService::new(vyasa_db::repo::PostsRepo::new(ctx.pool.clone()));
-    let current = svc.get(row.post_id).await.map_err(|e| e.to_string())?;
-    if current.status == PostStatus::Trash {
+    if pre.managed.detached || pre.post_status == PostStatus::Trash {
         // Nothing to write: a prune that resumes after a stop deletes the
         // same keys again, and must not spend the write quota or add an
         // audit row for pages already in the trash.
@@ -890,15 +1103,53 @@ pub async fn delete_entry(ctx: &Ctx<'_>, key: String) -> Result<(), String> {
     }
     ctx.allow_write(&Capability::EntriesSync, &format!("delete-entry {key}"))
         .await?;
-    svc.update(
+
+    // One transaction for the advisory lock, status check, trash transition
+    // and `plugin_deleted = TRUE` mark so an interruption can never leave
+    // `(trash, plugin_deleted = false)` and an author trash stays a no-op.
+    let mut tx = ctx.pool.begin().await.map_err(|_| db_err("delete-entry"))?;
+    ManagedRepo::lock_key_in(&mut tx, ctx.plugin_id, &key)
+        .await
+        .map_err(|_| db_err("delete-entry"))?;
+    let Some(row) = ManagedRepo::find_in(&mut tx, ctx.plugin_id, &key)
+        .await
+        .map_err(|_| db_err("delete-entry"))?
+    else {
+        tx.commit().await.map_err(|_| db_err("delete-entry"))?;
+        return Ok(());
+    };
+    if row.detached {
+        tx.commit().await.map_err(|_| db_err("delete-entry"))?;
+        return Ok(());
+    }
+    let current = PostsRepo::get_for_update_in(&mut tx, row.post_id)
+        .await
+        .map_err(|e| e.to_string())?;
+    let row = ManagedRepo::find_for_update_in(&mut tx, ctx.plugin_id, &key)
+        .await
+        .map_err(|_| db_err("delete-entry"))?
+        .ok_or_else(|| db_err("delete-entry"))?;
+    if row.detached || current.status == PostStatus::Trash {
+        tx.commit().await.map_err(|_| db_err("delete-entry"))?;
+        return Ok(());
+    }
+    let (_, event) = PostService::update_managed_in(
+        &mut tx,
         row.post_id,
         UpdatePost {
             status: Some(PostStatus::Trash),
             ..UpdatePost::default()
         },
+        None,
+        false,
     )
     .await
     .map_err(|e| e.to_string())?;
+    ManagedRepo::mark_plugin_deleted_in(&mut tx, row.post_id)
+        .await
+        .map_err(|_| db_err("delete-entry"))?;
+    tx.commit().await.map_err(|_| db_err("delete-entry"))?;
+    event.emit();
     Ok(())
 }
 
