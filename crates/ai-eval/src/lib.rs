@@ -30,6 +30,7 @@ pub mod cli;
 pub mod harness;
 pub mod probe;
 pub mod site;
+pub mod social;
 pub mod tasks;
 pub mod usage;
 pub mod writing;
