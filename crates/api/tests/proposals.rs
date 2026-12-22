@@ -379,7 +379,11 @@ async fn a_demo_refuses_to_accept_a_protected_option() {
 #[tokio::test(flavor = "multi_thread")]
 async fn accept_refuses_a_key_that_can_no_longer_be_proposed() {
     let site = Site::start().await;
-    let id = site.propose(option_target("site_title"), json!({"value": "Elsewhere"}));
+    // Valid for `site_url` too, so only the shape check can refuse it.
+    let id = site.propose(
+        option_target("site_title"),
+        json!({"value": "https://elsewhere.example"}),
+    );
     sqlx::query("UPDATE content_proposals SET target_key = 'site_url' WHERE id = $1")
         .bind(id)
         .execute(site.db.pool())
