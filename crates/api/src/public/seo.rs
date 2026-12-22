@@ -172,11 +172,13 @@ pub async fn robots(State(state): State<AppState>, headers: HeaderMap) -> Respon
 
 const LLMS_PAGE_SIZE: u32 = 500;
 const LLMS_MAX_ENTRIES: usize = 5_000;
+const LLMS_MAX_SCANNED: usize = 10_000;
 
 /// Loads advertised entries ordered `page`, `post`, then public custom types
-/// in pages of [`LLMS_PAGE_SIZE`] up to [`LLMS_MAX_ENTRIES`]. Returns
-/// `(rows, truncated)` so `/llms.txt` and `/llms-full.txt` never drop pages
-/// or posts behind a large docs tree.
+/// in pages of [`LLMS_PAGE_SIZE`] inside one `REPEATABLE READ, READ ONLY`
+/// transaction so batches cannot shift, skip, or repeat rows mid-request.
+/// Stops cleanly once [`LLMS_MAX_ENTRIES`] accepted entries or
+/// [`LLMS_MAX_SCANNED`] candidate rows are reached.
 async fn llms_entries(
     state: &AppState,
     base: &str,
@@ -195,8 +197,12 @@ async fn llms_entries(
         }
     }
 
+    let repo = vyasa_db::repo::PostsRepo::new(state.pool.clone());
+    let mut tx = repo.begin_repeatable_read().await.ok()?;
     let mut out = Vec::new();
-    for post_type in types {
+    let mut scanned = 0usize;
+    let mut truncated = false;
+    'types: for post_type in types {
         let mut offset = 0u32;
         loop {
             let filter = PostFilter {
@@ -206,15 +212,24 @@ async fn llms_entries(
                 offset,
                 ..PostFilter::default()
             };
-            let rows = state.posts.list(&filter).await.ok()?;
+            // Visibility (`all = false`) drops password-protected rows in SQL.
+            let rows = vyasa_db::repo::PostsRepo::list_visible_in(&mut *tx, &filter, false, None)
+                .await
+                .ok()?;
             let batch_len = rows.len();
             for p in rows {
+                if scanned >= LLMS_MAX_SCANNED {
+                    truncated = true;
+                    break 'types;
+                }
+                scanned += 1;
                 let path = pattern.path_for(&p);
                 if !advertised(&p, base, &path) {
                     continue;
                 }
                 if out.len() >= LLMS_MAX_ENTRIES {
-                    return Some((out, true));
+                    truncated = true;
+                    break 'types;
                 }
                 out.push(p);
             }
@@ -224,7 +239,8 @@ async fn llms_entries(
             offset = offset.saturating_add(LLMS_PAGE_SIZE);
         }
     }
-    Some((out, false))
+    tx.commit().await.ok()?;
+    Some((out, truncated))
 }
 
 /// `GET /llms.txt` — the site's index for AI answer engines.
@@ -305,7 +321,8 @@ pub async fn llms_txt(State(state): State<AppState>, headers: HeaderMap) -> Resp
     if truncated {
         let _ = writeln!(
             out,
-            "\nTruncated at {LLMS_MAX_ENTRIES} entries; see {base}/sitemap.xml for the full list."
+            "\nTruncated after {} entries (max {LLMS_MAX_ENTRIES} listed, {LLMS_MAX_SCANNED} scanned).",
+            rows.len()
         );
     }
     crate::public::cacheable::cacheable(
@@ -358,7 +375,8 @@ pub async fn llms_full_txt(State(state): State<AppState>, headers: HeaderMap) ->
     if truncated {
         let _ = writeln!(
             out,
-            "\n---\n\nTruncated at {LLMS_MAX_ENTRIES} entries; see {base}/sitemap.xml for the full list."
+            "\n---\n\nTruncated after {} entries (max {LLMS_MAX_ENTRIES} listed, {LLMS_MAX_SCANNED} scanned).",
+            rows.len()
         );
     }
     crate::public::cacheable::cacheable(

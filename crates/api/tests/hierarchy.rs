@@ -1060,6 +1060,16 @@ async fn llms_files_list_pages_and_posts_first_and_page_past_500_docs() {
             "missing News Post {i}"
         );
     }
+    let mut seen_links = std::collections::HashSet::new();
+    for line in llms.lines().filter(|l| l.starts_with("- [")) {
+        let start = line.find("](").expect("link start") + 2;
+        let end = line[start..].find(')').expect("link end") + start;
+        let link = &line[start..end];
+        assert!(
+            seen_links.insert(link.to_owned()),
+            "duplicate entry in /llms.txt: {link}"
+        );
+    }
     for i in 1..=600 {
         assert!(
             llms.contains(&format!("/guide/doc-entry-{i:03}.md")),
@@ -1071,4 +1081,70 @@ async fn llms_files_list_pages_and_posts_first_and_page_past_500_docs() {
     assert_eq!(full_status, 200);
     assert!(full.contains("Site Page 1") && full.contains("News Post 1"));
     assert!(full.contains("Doc Entry 001") && full.contains("Doc Entry 600"));
+}
+
+#[tokio::test]
+async fn llms_files_truncate_honestly_at_scan_cap_and_skip_password_rows_in_sql() {
+    let (db, server, a) = site().await;
+    let base = server.base();
+    let author_id: i64 = sqlx::query_scalar("SELECT id FROM users LIMIT 1")
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+
+    let (status, v) = call(
+        "POST",
+        base,
+        &a,
+        "/api/v1/posts",
+        Some(json!({
+            "type": "page",
+            "title": "Visible Home Page",
+            "status": "published",
+            "content": doc("visible page")
+        })),
+    );
+    assert_eq!(status, 201, "{v}");
+
+    // Insert 10,100 noindex guide rows (more than LLMS_MAX_SCANNED) and 100
+    // password-protected rows; SQL filters password-protected rows before counting.
+    sqlx::query(
+        "INSERT INTO posts (id, type, status, title, slug, content, meta, author_id, published_at)
+         SELECT $1 + g, 'guide', 'published', 'Hidden Guide ' || g, 'hidden-guide-' || g,
+                '{}'::jsonb, '{\"seo_noindex\": true}'::jsonb, $2, now()
+         FROM generate_series(1, 10100) AS g",
+    )
+    .bind(vyasa_common::next_id_i64())
+    .bind(author_id)
+    .execute(db.pool())
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "INSERT INTO posts (id, type, status, title, slug, content, password_hash, author_id, published_at)
+         SELECT $1 + g, 'guide', 'published', 'Locked Guide ' || g, 'locked-guide-' || g,
+                '{}'::jsonb, 'locked', $2, now()
+         FROM generate_series(1, 100) AS g",
+    )
+    .bind(vyasa_common::next_id_i64())
+    .bind(author_id)
+    .execute(db.pool())
+    .await
+    .unwrap();
+
+    for endpoint in ["/llms.txt", "/llms-full.txt"] {
+        let (status, body) = get_public(base, endpoint);
+        assert_eq!(status, 200, "{endpoint}");
+        assert!(body.contains("Visible Home Page"), "{endpoint}: {body}");
+        assert!(!body.contains("Hidden Guide"), "{endpoint}");
+        assert!(!body.contains("Locked Guide"), "{endpoint}");
+        assert!(
+            body.contains("Truncated after 1 entries (max 5000 listed, 10000 scanned)."),
+            "{endpoint}: {body}"
+        );
+        assert!(
+            !body.contains("full list"),
+            "{endpoint} must not promise full sitemap: {body}"
+        );
+    }
 }
