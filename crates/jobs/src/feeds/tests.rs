@@ -237,6 +237,54 @@ async fn a_failing_feed_waits_longer_and_does_not_stop_the_others() {
 }
 
 #[tokio::test]
+async fn links_that_cannot_be_stored_do_not_stop_the_others() {
+    let db = TestDb::new().await;
+    let pool = db.pool().clone();
+    let repo = NewsroomFeedsRepo::new(pool.clone());
+    sqlx::query("ALTER TABLE newsroom_feed_suggestions ADD CHECK (title <> 'One')")
+        .execute(&pool)
+        .await
+        .expect("constraint");
+    let refused = Server::one("200 OK\r\nETag: \"v1\"", &rss(ITEM)).await;
+    let two = "<item><title>Two</title><link>https://example.com/two</link></item>";
+    let good = Server::one("200 OK", &rss(two)).await;
+    watch(&repo, 1, "feed", &refused.address).await;
+    watch(&repo, 2, "feed", &good.address).await;
+
+    let fetcher = Fetcher::for_tests();
+    assert_eq!(poll_due_once(&pool, &fetcher).await.expect("poll"), 1);
+    let row = repo.source(1).await.expect("read").expect("source");
+    assert_eq!(row.failures, 1);
+    assert_eq!(
+        row.last_error.as_deref(),
+        Some("the links could not be stored")
+    );
+    // Asked for in full next time.
+    assert_eq!(row.etag, None);
+}
+
+#[tokio::test]
+async fn an_ordinary_feed_cannot_redirect_to_the_arxiv_api() {
+    let db = TestDb::new().await;
+    let pool = db.pool().clone();
+    let repo = NewsroomFeedsRepo::new(pool.clone());
+    let fetcher = Fetcher::for_tests();
+    // The last two spell the same host differently.
+    let hosts = ["export.arxiv.org", "export.arxiv.org.", "Export.arXiv.org"];
+    for (id, host) in (1..).zip(hosts) {
+        let head = format!("302 Found\r\nLocation: https://{host}/api/query?a=1");
+        let server = Server::one(&head, "").await;
+        watch(&repo, id, "feed", &server.address).await;
+        assert_eq!(poll_due_once(&pool, &fetcher).await.expect("poll"), 0);
+        let error = error_of(&repo, id).await;
+        assert!(
+            error.contains("redirect to arXiv's API refused"),
+            "{host}: {error}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn arxiv_is_asked_one_query_at_a_time() {
     let db = TestDb::new().await;
     let pool = db.pool().clone();
@@ -358,6 +406,12 @@ async fn a_source_is_checked_before_it_is_watched() {
             FeedKind::Feed,
             "x",
             "https://export.arxiv.org/api/query?a=1",
+            60,
+        ),
+        (
+            FeedKind::Feed,
+            "x",
+            "https://export.arxiv.org./api/query?a=1",
             60,
         ),
         (FeedKind::Arxiv, "x", "https://example.com/api/query", 60),

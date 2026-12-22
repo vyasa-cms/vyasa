@@ -35,6 +35,9 @@ const USER_AGENT: &str = "Vyasa-feeds/1.0";
 const ACCEPTED: &str =
     "application/atom+xml, application/rss+xml, application/feed+json, application/xml;q=0.9, */*;q=0.5";
 
+/// The host of arXiv's API.
+const ARXIV_API: &str = "export.arxiv.org";
+
 /// Column limits of `newsroom_feed_sources`, in characters.
 const NAME_CHARS: usize = 120;
 const URL_CHARS: usize = 2048;
@@ -80,10 +83,9 @@ impl FeedKind {
     /// arXiv's pacing hangs on, so its host is fixed, and no other kind may
     /// name that host.
     fn fits(self, url: &Url) -> bool {
-        const ARXIV_API: &str = "export.arxiv.org";
         let host = url.host_str().unwrap_or("");
         match self {
-            Self::Feed => host != ARXIV_API,
+            Self::Feed => !is_arxiv_api(url),
             Self::Arxiv => {
                 url.scheme() == "https"
                     && host == ARXIV_API
@@ -183,7 +185,7 @@ impl Fetcher {
     /// [`AppError::Internal`] when the HTTP client cannot be built.
     pub fn new() -> Result<Self, AppError> {
         Self::build(
-            net_guard::guarded_builder(MAX_REDIRECTS),
+            net_guard::guarded_builder(MAX_REDIRECTS).redirect(redirects()),
             net_guard::url_allowed,
         )
     }
@@ -192,9 +194,7 @@ impl Fetcher {
     /// by the production rule.
     #[cfg(test)]
     fn for_tests() -> Self {
-        let builder = reqwest::Client::builder()
-            .redirect(net_guard::redirect_policy(MAX_REDIRECTS))
-            .no_proxy();
+        let builder = reqwest::Client::builder().redirect(redirects()).no_proxy();
         Self::build(builder, |_| true).expect("client")
     }
 
@@ -253,6 +253,27 @@ impl Fetcher {
     }
 }
 
+/// Whether `url` leads to arXiv's API, also when the host is written with the
+/// final dot of a full DNS name.
+fn is_arxiv_api(url: &Url) -> bool {
+    url.host_str()
+        .is_some_and(|host| host.trim_end_matches('.') == ARXIV_API)
+}
+
+/// The guard's redirect rule, and no way to arXiv's API from another host:
+/// such a request would escape the pacing that arXiv sources are held to.
+fn redirects() -> reqwest::redirect::Policy {
+    let guarded = net_guard::redirect_policy(MAX_REDIRECTS);
+    reqwest::redirect::Policy::custom(move |attempt| {
+        let from_arxiv = attempt.previous().first().is_some_and(is_arxiv_api);
+        if is_arxiv_api(attempt.url()) && !from_arxiv {
+            attempt.error("redirect to arXiv's API refused, add it as an arXiv feed")
+        } else {
+            guarded.redirect(attempt)
+        }
+    })
+}
+
 /// An error with its causes: the outermost of a request error only says that
 /// sending failed.
 fn reason(error: &reqwest::Error) -> String {
@@ -275,11 +296,11 @@ fn validator(headers: &HeaderMap, name: &HeaderName, max: usize) -> Option<Strin
 /// Polls every feed that is due, one after another. Returns how many new
 /// suggestions they brought.
 ///
-/// A feed that fails is recorded with its reason and tried again later; it
-/// never keeps the others from being polled.
+/// A feed that fails, or whose links cannot be stored, is recorded with the
+/// reason and tried again later; it never keeps the others from being polled.
 ///
 /// # Errors
-/// [`AppError::Db`] on database failure.
+/// [`AppError::Db`] when the database cannot record how a poll ended.
 pub async fn poll_due_once(pool: &PgPool, fetcher: &Fetcher) -> Result<u64, AppError> {
     let repo = NewsroomFeedsRepo::new(pool.clone());
     let mut added = 0;
@@ -291,9 +312,17 @@ pub async fn poll_due_once(pool: &PgPool, fetcher: &Fetcher) -> Result<u64, AppE
                 last_modified,
                 items,
             }) => {
-                added += repo
+                let stored = repo
                     .record_items(&source, etag.as_deref(), last_modified.as_deref(), &items)
-                    .await?;
+                    .await;
+                match stored {
+                    Ok(new) => added += new,
+                    Err(error) => {
+                        tracing::warn!("links of feed {} not stored: {error}", source.id);
+                        repo.record_failure(&source, "the links could not be stored")
+                            .await?;
+                    }
+                }
             }
             Err(error) => {
                 tracing::warn!("feed {} failed: {error}", source.id);

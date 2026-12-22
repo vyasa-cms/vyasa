@@ -138,7 +138,7 @@ fn strip_tags(html: &str) -> String {
             at = open + 1;
             continue;
         }
-        let Some(end) = rest.find('>') else {
+        let Some(end) = tag_end(rest) else {
             // A tag cut off by the feed's own shortening.
             return out;
         };
@@ -155,6 +155,31 @@ fn strip_tags(html: &str) -> String {
     }
     out.push_str(&html[at..]);
     out
+}
+
+/// Where the tag at the start of `rest` ends: its first `>` outside a quoted
+/// attribute value. A quote only opens a value right after a `=`. A value that
+/// never closes leaves the tag without an end, as a browser reads it.
+fn tag_end(rest: &str) -> Option<usize> {
+    let mut quote = None;
+    let mut after_equals = false;
+    for (at, byte) in rest.bytes().enumerate() {
+        match (quote, byte) {
+            (Some(open), _) => {
+                if byte == open {
+                    quote = None;
+                }
+            }
+            (None, b'>') => return Some(at),
+            (None, b'"' | b'\'') if after_equals => {
+                quote = Some(byte);
+                after_equals = false;
+            }
+            (None, b'=') => after_equals = true,
+            (None, _) => after_equals &= byte.is_ascii_whitespace(),
+        }
+    }
+    None
 }
 
 /// The element name after a `<`, and whether it is an end tag; the name is
@@ -252,6 +277,13 @@ mod tests {
             ("x<STYLE>p{}</style >y", "x y"),
             ("x<script>never closed", "x"),
             ("cut off <a href=\"http", "cut off"),
+            // A `>` in a quoted value does not end the tag, a stray quote
+            // does not open one.
+            ("<img alt=\"a > b\" src=x>c", "c"),
+            ("<a title = '\">' href=x>c</a>", "c"),
+            ("<p it's>c", "c"),
+            ("<a href=x'>c</a>", "c"),
+            ("cut off <a title=\"a > b", "cut off"),
             // Not markup.
             ("Vec<T> and a < b", "Vec<T> and a < b"),
             ("$a<b$ holds", "$a<b$ holds"),
@@ -301,6 +333,8 @@ mod tests {
             "&",
             "&amp",
             "<a href='",
+            "<a href='>",
+            "<a href='x'>",
             "</",
         ] {
             let text = piece.repeat(2 * 1024 * 1024 / piece.len());

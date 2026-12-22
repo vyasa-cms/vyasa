@@ -58,7 +58,7 @@ pub(super) fn suggestions(
     let mut items: Vec<_> = feed
         .entries
         .iter()
-        .filter_map(|entry| suggestion(kind, prefix.as_deref().unwrap_or(""), entry, now))
+        .filter_map(|entry| suggestion(kind, address, prefix.as_deref().unwrap_or(""), entry, now))
         .filter(|item| item.published_at.is_none_or(|date| date >= oldest))
         .collect();
     items.sort_by_key(|item| std::cmp::Reverse(item.published_at));
@@ -68,13 +68,14 @@ pub(super) fn suggestions(
 
 fn suggestion(
     kind: FeedKind,
+    base: &Url,
     prefix: &str,
     entry: &Entry,
     now: DateTime<Utc>,
 ) -> Option<NewFeedSuggestion> {
-    let (canonical_url, canonical_url_hash) = address(kind, entry)?.into_parts();
-    let title = clean(&entry.title.as_ref()?.content, TITLE_CHARS);
-    if title.is_empty() {
+    let (canonical_url, canonical_url_hash) = address(kind, base, entry)?.into_parts();
+    let title = &entry.title.as_ref()?.content;
+    if clean(title, TITLE_CHARS).is_empty() {
         return None;
     }
     let summary = entry
@@ -99,6 +100,7 @@ fn suggestion(
         id: vyasa_common::ids::next_id_i64(),
         canonical_url,
         canonical_url_hash,
+        // The raw title: text cleaned twice would lose what it spells out.
         title: clean(&format!("{prefix}{title}"), TITLE_CHARS),
         summary: clean(summary, SUMMARY_CHARS),
         author: clean(&authors.join(", "), AUTHOR_CHARS),
@@ -107,18 +109,22 @@ fn suggestion(
 }
 
 /// The page an entry is about: its `alternate` link, else its first link,
-/// else its id when that is an address.
-fn address(kind: FeedKind, entry: &Entry) -> Option<CanonicalUrl> {
+/// else its id when that is an address. Links may be relative to `base`: the
+/// parser resolves those of XML feeds, but not those of a JSON feed.
+fn address(kind: FeedKind, base: &Url, entry: &Entry) -> Option<CanonicalUrl> {
     let is_page = |link: &&Link| matches!(link.rel.as_deref(), None | Some("alternate"));
     entry
         .links
         .iter()
         .filter(is_page)
         .chain(entry.links.iter().filter(|link| !is_page(link)))
-        .map(|link| link.href.as_str())
-        .chain([entry.id.as_str()])
+        // An empty link would resolve to the feed itself.
+        .filter(|link| !link.href.trim().is_empty())
+        .filter_map(|link| base.join(&link.href).ok())
+        .map(String::from)
+        .chain([entry.id.clone()])
         .find_map(|href| {
-            let canonical = canonicalize(href)?;
+            let canonical = canonicalize(&href)?;
             let public = Url::parse(canonical.url()).is_ok_and(|url| net_guard::url_allowed(&url));
             let expected =
                 kind != FeedKind::Arxiv || canonical.url().starts_with("https://arxiv.org/abs/");
@@ -189,6 +195,40 @@ mod tests {
         );
         let titles: Vec<_> = items.iter().map(|item| item.title.as_str()).collect();
         assert_eq!(titles, ["Good"]);
+    }
+
+    #[test]
+    fn a_title_that_spells_out_markup_keeps_it() {
+        let item =
+            "<item><title>&amp;lt;b&amp;gt;</title><link>https://example.com/b</link></item>";
+        let items = parse(FeedKind::Feed, "https://example.com/feed.xml", &rss(item));
+        assert_eq!(items[0].title, "<b>");
+    }
+
+    #[test]
+    fn json_feed_links_may_be_relative() {
+        let items = parse(
+            FeedKind::Feed,
+            "https://example.com/blog/feed.json",
+            r#"{"version": "https://jsonfeed.org/version/1.1", "title": "T", "items": [
+                {"id": "1", "title": "Root", "content_text": "x", "url": "/posts/a"},
+                {"id": "2", "title": "Beside", "content_text": "x", "url": "b"},
+                {"id": "3", "title": "Full", "content_text": "x", "url": "https://example.org/c"},
+                {"id": "4", "title": "Empty", "content_text": "x", "url": ""},
+                {"id": "5", "title": "None", "content_text": "x"}]}"#,
+        );
+        let links: Vec<_> = items
+            .iter()
+            .map(|item| item.canonical_url.as_str())
+            .collect();
+        assert_eq!(
+            links,
+            [
+                "https://example.com/posts/a",
+                "https://example.com/blog/b",
+                "https://example.org/c"
+            ]
+        );
     }
 
     #[test]
