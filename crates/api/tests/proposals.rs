@@ -342,6 +342,164 @@ async fn an_editor_can_still_reject_the_proposal_of_a_deleted_post() {
         .execute(site.db.pool())
         .await
         .expect("delete");
-    let (status, rejected) = site.decide(id, "reject", json!({"reason": "Post is gone"}));
+    let editor = seed_user(site.db.pool(), Role::Editor).await;
+    let editor = login_cookie(site.server.base(), &editor.email, &editor.password);
+    let (status, rejected) = site.send(
+        &editor,
+        "POST",
+        &format!("/api/v1/proposals/{id}/reject"),
+        Some(json!({"reason": "Post is gone"})),
+    );
     assert_eq!(status, 200, "{rejected}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_demo_refuses_to_accept_a_protected_option() {
+    let db = TestDb::new().await;
+    let user = seed_user(db.pool(), Role::Admin).await;
+    let server = TestServer::builder(common::BIN, &db)
+        .env("VYASA_DEMO__ENABLED", "true")
+        .env("VYASA_DEMO__EMAIL", &user.email)
+        .env("VYASA_DEMO__PASSWORD", common::PASSWORD)
+        .start();
+    let admin = login_cookie(server.base(), &user.email, &user.password);
+    let site = Site { db, server, admin };
+    // A pending proposal for a key that has since become protected: such a
+    // key cannot be proposed, so the row is pointed at it.
+    let id = site.propose(option_target("site_title"), json!({"value": "Elsewhere"}));
+    sqlx::query("UPDATE content_proposals SET target_key = 'site_url' WHERE id = $1")
+        .bind(id)
+        .execute(site.db.pool())
+        .await
+        .expect("retarget");
+    assert_eq!(site.accept(id), 403);
+    assert_eq!(site.status_of(id), "pending");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_guarded_post_or_term_write_rolls_back() {
+    use vyasa_db::repo::{
+        ContentProposalsRepo, PostUpdate, PostsRepo, ProposalGuard, TermUpdate, TermsRepo,
+    };
+
+    let site = Site::start().await;
+    let post = site.post("Original");
+    let term = site.term("News");
+    let on_post = site.propose(post_target(post), json!({"title": "Proposed"}));
+    let on_term = site.propose(term_target(term), json!({"name": "Updates"}));
+    let repo = ContentProposalsRepo::new(site.db.pool().clone());
+    let posts = PostsRepo::new(site.db.pool().clone());
+    let terms = TermsRepo::new(site.db.pool().clone());
+    let update = PostUpdate {
+        id: post,
+        status: None,
+        slug: None,
+        title: Some("Proposed".to_owned()),
+        content: None,
+        excerpt: None,
+        parent_id: None,
+        position: None,
+        meta: None,
+        fields: None,
+        clear_schedule: false,
+        scheduled_for: None,
+        password_hash: None,
+        term_ids: None,
+        expect_status: None,
+        touch_updated_at: true,
+        layout: None,
+    };
+    let rename = TermUpdate {
+        name: Some("Updates"),
+        slug: None,
+        meta: None,
+    };
+    let before = content(site.db.pool()).await;
+
+    for (id, is_post) in [(on_post, true), (on_term, false)] {
+        let row = repo.get(id).await.expect("proposal");
+        let by = row.created_by.expect("creator");
+        let mut guard = ProposalGuard {
+            proposal_id: id,
+            base: "moved".to_owned(),
+            decided_by: by,
+        };
+        for decided in [false, true] {
+            if decided {
+                repo.reject(id, "no", by).await.expect("reject");
+                guard.base.clone_from(&row.proposal_base);
+            }
+            let refused = if is_post {
+                posts.update_guarded(&update, Some(&guard)).await.is_err()
+            } else {
+                terms
+                    .update_guarded(term, &rename, None, Some(&guard))
+                    .await
+                    .is_err()
+            };
+            assert!(refused, "proposal {id}, decided: {decided}");
+            assert_eq!(content(site.db.pool()).await, before);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn accept_refuses_a_new_address_once_the_type_is_a_tree() {
+    let site = Site::start().await;
+    site.ok(
+        "POST",
+        "/api/v1/content-types",
+        Some(json!({"slug": "guide", "singular": "Guide", "plural": "Guides"})),
+    );
+    let guide = site.ok(
+        "POST",
+        "/api/v1/posts",
+        Some(json!({"type": "guide", "title": "Setup",
+                    "content": {"schema_version":1,"blocks":[]}})),
+    );
+    let guide = guide["id"].as_i64().unwrap();
+    let id = site.propose(post_target(guide), json!({"slug": "install"}));
+    site.ok(
+        "PUT",
+        "/api/v1/content-types/guide",
+        Some(json!({"hierarchical": true})),
+    );
+    let before = content(site.db.pool()).await;
+    let (status, value) = site.decide(id, "accept", json!({}));
+    assert_eq!(status, 400, "{value}");
+    assert_eq!(content(site.db.pool()).await, before);
+    assert_eq!(site.status_of(id), "pending");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_proposal_refuses_field_values_the_type_cannot_take() {
+    let site = Site::start().await;
+    site.ok(
+        "POST",
+        "/api/v1/content-types",
+        Some(json!({"slug": "guide", "singular": "Guide", "plural": "Guides"})),
+    );
+    site.ok(
+        "POST",
+        "/api/v1/content-types/guide/fields",
+        Some(json!({"key": "minutes", "label": "Minutes", "kind": "number"})),
+    );
+    let guide = site.ok(
+        "POST",
+        "/api/v1/posts",
+        Some(json!({"type": "guide", "title": "Setup",
+                    "content": {"schema_version":1,"blocks":[]}})),
+    );
+    let guide = guide["id"].as_i64().unwrap();
+    for fields in [json!([1]), json!({"minutes": "soon"}), json!({"nope": 1})] {
+        let mut body = json!({"task_kind": "writing", "summary": "s",
+                              "change": {"fields": fields}});
+        body.as_object_mut()
+            .unwrap()
+            .extend(post_target(guide).as_object().unwrap().clone());
+        let (status, value) = site.send(&site.admin, "POST", "/api/v1/proposals", Some(body));
+        assert_eq!(status, 400, "{fields}: {value}");
+    }
+    let id = site.propose(post_target(guide), json!({"fields": {"minutes": 5}}));
+    assert_eq!(site.accept(id), 200);
 }

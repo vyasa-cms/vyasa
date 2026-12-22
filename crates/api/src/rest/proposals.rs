@@ -165,7 +165,7 @@ async fn detail(state: &AppState, row: ContentProposalRow) -> ApiResult<Json<Pro
 /// `GET /api/v1/proposals` — the review queue, newest first.
 ///
 /// # Errors
-/// 422 for an unknown status.
+/// 400 for an unknown status.
 #[utoipa::path(
     get, path = "/api/v1/proposals", operation_id = "proposal_list", tag = "proposals",
     security(("session_cookie" = []), ("api_key" = [])),
@@ -175,7 +175,7 @@ async fn detail(state: &AppState, row: ContentProposalRow) -> ApiResult<Json<Pro
     ),
     responses(
         (status = 200, description = "A page of proposals", body = ProposalList),
-        (status = 422, description = "Unknown status", body = ApiErrorBody),
+        (status = 400, description = "Unknown status", body = ApiErrorBody),
     )
 )]
 pub async fn list(
@@ -231,7 +231,7 @@ pub async fn get(
 /// `POST /api/v1/proposals` — propose a change. Writes no content.
 ///
 /// # Errors
-/// 403/404 for the target; 422 for a change it cannot take.
+/// 403/404 for the target; 400 for a change it cannot take.
 #[utoipa::path(
     post, path = "/api/v1/proposals", operation_id = "proposal_create", tag = "proposals",
     security(("session_cookie" = []), ("api_key" = [])),
@@ -240,7 +240,7 @@ pub async fn get(
         (status = 200, description = "The pending proposal", body = ProposalResponse),
         (status = 403, description = "Forbidden", body = ApiErrorBody),
         (status = 404, description = "Target not found", body = ApiErrorBody),
-        (status = 422, description = "Invalid change", body = ApiErrorBody),
+        (status = 400, description = "Invalid change", body = ApiErrorBody),
     )
 )]
 pub async fn create(
@@ -301,6 +301,10 @@ pub async fn accept(
     let (row, target) = for_decision(&state, &principal, id).await?;
     let by = principal.user().id;
     let service = service(&state);
+    // A key can become administrator-only after it was proposed.
+    if let Target::Option(key) = &target {
+        policy::demo_options(&state, [key.as_str()])?;
+    }
     if let Target::Post(post_id) = target {
         super::posts::refuse_managed(&state, &[post_id]).await?;
         let before = state.posts.get(post_id).await?;
@@ -322,7 +326,7 @@ pub async fn accept(
 /// `POST /api/v1/proposals/{id}/reject` — keep it, with the reason.
 ///
 /// # Errors
-/// 403/404; 409 when already decided; 422 without a reason.
+/// 403/404; 409 when already decided; 400 without a reason.
 #[utoipa::path(
     post, path = "/api/v1/proposals/{id}/reject", operation_id = "proposal_reject", tag = "proposals",
     security(("session_cookie" = []), ("api_key" = [])),
@@ -333,7 +337,7 @@ pub async fn accept(
         (status = 403, description = "Forbidden", body = ApiErrorBody),
         (status = 404, description = "Not found", body = ApiErrorBody),
         (status = 409, description = "Already decided", body = ApiErrorBody),
-        (status = 422, description = "No reason given", body = ApiErrorBody),
+        (status = 400, description = "No reason given", body = ApiErrorBody),
     )
 )]
 pub async fn reject(
