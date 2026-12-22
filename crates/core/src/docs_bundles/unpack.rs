@@ -888,11 +888,15 @@ mod tests {
         );
     }
 
-    /// Waits up to 30 s for the background sync to mark `cache/<id>`.
+    /// Waits up to 30 s for the background sync to mark `cache/<id>` and remove
+    /// its boot record.
     fn wait_for_marker(cache: &Path, id: &str) {
         let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        while !marker_path(cache, id).is_file() {
-            assert!(std::time::Instant::now() < until, "no marker for {id}");
+        while !marker_path(cache, id).is_file() || boot_record_path(cache, id).exists() {
+            assert!(
+                std::time::Instant::now() < until,
+                "timed out waiting for marker and boot-record removal for {id}"
+            );
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
     }
@@ -955,6 +959,7 @@ mod tests {
             .expect("page");
         assert_eq!(html, "<p>install</p>");
         wait_for_marker(dir.path(), &id);
+        assert!(!boot_record_path(dir.path(), &id).exists());
     }
 
     /// A bundle-id folder name (64 hex digits) from a short label.
