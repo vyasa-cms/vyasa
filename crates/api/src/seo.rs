@@ -674,7 +674,7 @@ mod tests {
             {"kind": "paragraph", "attrs": {"text": a}}]})
     }
 
-    fn asked(blocks: serde_json::Value, meta: serde_json::Value) -> Vec<String> {
+    fn asked(blocks: &serde_json::Value, meta: serde_json::Value) -> Vec<String> {
         let post = post(
             serde_json::json!({"schema_version": 1, "blocks": blocks}),
             meta,
@@ -689,10 +689,10 @@ mod tests {
             {"kind": "group", "attrs": {"role": "faq"}, "children": [details("Why?", "So.")]},
             {"kind": "group", "attrs": {}, "children": [details("Aside", "More.")]},
         ]);
-        assert_eq!(asked(blocks.clone(), serde_json::json!({})), ["Why?"]);
+        assert_eq!(asked(&blocks, serde_json::json!({})), ["Why?"]);
         // The author's choice of the FAQ type covers the whole post.
         assert_eq!(
-            asked(blocks, serde_json::json!({"schema_type": "faq"})),
+            asked(&blocks, serde_json::json!({"schema_type": "faq"})),
             ["Spoiler", "Why?", "Aside"]
         );
     }
@@ -730,7 +730,7 @@ mod tests {
             ),
             timed(serde_json::json!({"from": "2000-01-01T00:00:00Z"}), "Now?"),
         ]);
-        assert_eq!(asked(blocks, serde_json::json!({})), ["Now?"]);
+        assert_eq!(asked(&blocks, serde_json::json!({})), ["Now?"]);
     }
 
     #[test]

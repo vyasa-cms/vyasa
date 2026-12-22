@@ -8,12 +8,12 @@ const ANSWER: &str = "Vyasa serves a page in 12 ms on a small server, because it
 const ENTRY: &str =
     "How long Vyasa needs to serve a page, 12 ms on a small server, and what keeps it fast.";
 
-fn doc(blocks: Value) -> BlockDocument {
+fn doc(blocks: &Value) -> BlockDocument {
     BlockDocument::from_json(json!({"schema_version": 1, "blocks": blocks})).expect("document")
 }
 
 fn base() -> BlockDocument {
-    doc(json!([
+    doc(&json!([
         {"kind": "paragraph", "attrs": {"text": "Vyasa serves a page in <b>12 ms</b>."}},
         {"kind": "table", "attrs": {"rows": [["PostgreSQL", "16.2"], ["Requests", "1,000"]]}},
         {"kind": "separator", "attrs": {}},
@@ -55,7 +55,7 @@ fn paragraph(text: &str) -> Value {
 
 /// The base with blocks around it.
 fn with(before: Option<Value>, after: Option<Value>) -> BlockDocument {
-    let one = |v: Option<Value>| v.map(|v| doc(json!([v])).blocks).unwrap_or_default();
+    let one = |v: Option<Value>| v.map(|v| doc(&json!([v])).blocks).unwrap_or_default();
     let mut blocks = one(before);
     blocks.extend(base().blocks);
     blocks.extend(one(after));
@@ -309,7 +309,7 @@ fn parts_are_plain_text_in_the_agreed_shape() {
         content: &base,
         meta: &json!({}),
     };
-    let mut group = doc(json!([faq(&questions())])).blocks.remove(0);
+    let mut group = doc(&json!([faq(&questions())])).blocks.remove(0);
     group.children[0].attrs = json!({"level": 3, "text": "Questions"});
     assert_eq!(
         check_faq(post, &group, &sources().questions),
@@ -321,7 +321,7 @@ fn parts_are_plain_text_in_the_agreed_shape() {
 
 #[test]
 fn a_post_without_spaces_between_words_is_not_supported() {
-    let base = doc(json!([paragraph("これは日本語の記事です。")]));
+    let base = doc(&json!([paragraph("これは日本語の記事です。")]));
     let post = Post {
         title: "記事",
         content: &base,
