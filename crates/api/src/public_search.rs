@@ -199,11 +199,17 @@ async fn entries(
         }
     };
     // A new server fills its index in the background after it starts.
-    if proposed.is_empty()
-        && index.doc_count() == 0
-        && crate::search_indexer::searchable_count(state).await? > 0
-    {
-        missing.push(Missing::Entries);
+    if proposed.is_empty() && index.doc_count() == 0 {
+        let unfilled = match crate::search_indexer::searchable_count(state).await {
+            Ok(count) => count > 0,
+            Err(e) => {
+                tracing::warn!(error = %e, "could not count the entries to search");
+                true
+            }
+        };
+        if unfilled {
+            missing.push(Missing::Entries);
+        }
         return Ok(Vec::new());
     }
     let mut out = Vec::new();

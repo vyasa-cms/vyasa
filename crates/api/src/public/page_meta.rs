@@ -882,6 +882,30 @@ mod tests {
             serde_json::json!({"blocks": []}),
         );
         assert_eq!(excerpt_for(&explicit), "Use x and `y`");
+
+        // A page that shows the opening lines is told that they change soon.
+        let ends = now + chrono::Duration::minutes(5);
+        let ending = serde_json::json!({"schema_version": 1, "blocks": [
+            {"kind": "timed", "attrs": {"until": ends.to_rfc3339()}, "children": [
+                {"kind": "paragraph", "attrs": {"text": "Last call."}}
+            ]}
+        ]});
+        let noted = |post: PostRow| {
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .expect("runtime")
+                .block_on(crate::public::cacheable::noting_timed_text(async move {
+                    excerpt_for(&post)
+                }))
+        };
+        assert_eq!(
+            noted(make_row(None, ending.clone())),
+            ("Last call.".to_owned(), true)
+        );
+        assert_eq!(
+            noted(make_row(Some("By hand."), ending)),
+            ("By hand.".to_owned(), false)
+        );
     }
 
     #[test]

@@ -527,6 +527,26 @@ async fn an_unbuilt_docs_index_is_reported_and_posts_still_come() {
 }
 
 #[tokio::test]
+async fn a_docs_index_that_cannot_be_built_is_not_said_to_be_on_its_way() {
+    let site = site().await;
+    let id = site.docs_version("0-3", "sameword", Some(true)).await;
+    let docs = site.docs();
+    // A corpus with fewer lines than the bundle has pages is refused.
+    let corpus = docs.cache.dir().join(&id).join("search/docs.jsonl");
+    std::fs::write(&corpus, "").expect("corpus emptied");
+    assert!(docs.search.ensure(&docs.cache, &id).is_err());
+
+    assert_eq!(
+        site.find("sameword").await.missing,
+        [Missing::Docs {
+            product: "engine".to_owned(),
+            version: "0-3".to_owned(),
+            building: false,
+        }]
+    );
+}
+
+#[tokio::test]
 async fn an_absent_entry_index_is_reported_and_a_long_query_refused() {
     let mut site = site().await;
     site.state.search_index = None;
