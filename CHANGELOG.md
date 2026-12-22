@@ -7,6 +7,9 @@ follows [semantic versioning](https://semver.org) as described in
 
 ## [Unreleased]
 
+### Changed
+- The page composer follows the `ai_harness` option (Settings > AI "Agent harness"), as Theme Studio does: with `sarathi` it runs on Sarathi, calling the registry's primary text model with native tool use, and must `look` at the rendered page after its last edit before it may finish. A site that already set the option to `sarathi` for Theme Studio switches its page composer too. The default, `vyasa`, is unchanged, and so is the response.
+
 ### Fixed
 - Privacy tools: exporting a person's data now includes their newsletter subscription, and erasing them now deletes it. Both queried a table that does not exist and ignored the error, so the export left the subscription out and erasure reported 0 and kept the address. If you erased someone who had subscribed, run the erasure for that address again.
 - Plugins: `delete-entry` marks the managed entry explicitly as plugin-deleted (separate from `source_hash`, and cleared on any Admin status change), and `put-entry`/`delete-entry` serialize per `(plugin, key)` with a transaction-scoped advisory lock. A key the plugin deleted and later puts again with the same hash (including an empty hash) comes back out of the trash, while an entry an author trashed (or restored and re-trashed) in Admin stays in the trash until its source changes.
