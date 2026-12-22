@@ -4,6 +4,7 @@
    Literata: SIL Open Font License 1.1. Licence texts follow.
 
 ---- ubuntu-5.3.1 ----
+Copyright 2011 Canonical Ltd.  Licensed under the Ubuntu Font Licence 1.0
 -------------------------------
 UBUNTU FONT LICENCE Version 1.0
 -------------------------------
@@ -101,6 +102,7 @@ DAMAGES, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
 FROM, OUT OF THE USE OR INABILITY TO USE THE FONT SOFTWARE OR FROM OTHER
 DEALINGS IN THE FONT SOFTWARE.
 ---- variable-ubuntu-sans-5.3.1 ----
+Copyright 2011, 2022, 2023 Canonical Ltd. Licensed under the Ubuntu Font Licence 1.0
 -------------------------------
 UBUNTU FONT LICENCE Version 1.0
 -------------------------------
@@ -304,8 +306,8 @@ a { color: var(--ais-gold-soft); }
 .vy-site-name { min-height: 48px; font-size: 1.35rem; }
 .vy-logo { max-height: 48px; max-width: min(16rem, 60vw); }
 .vy-nav a, .vy-menu a { display: inline-flex; align-items: center; min-height: 44px; min-width: 44px; justify-content: center; border-bottom: 2px solid transparent; }
-.vy-nav a:hover, .vy-menu a:hover, .vy-menu a[aria-current="page"] { color: var(--ais-gold-soft); border-bottom-color: var(--vy-color-primary); }
-.vy-menu button, button.vy-menu-toggle { min-height: 44px; min-width: 44px; }
+.vy-nav a:hover, .vy-menu a:hover { color: var(--ais-gold-soft); border-bottom-color: var(--vy-color-primary); }
+.vy-menu button { min-height: 44px; min-width: 44px; }
 .vy-footer { color: var(--vy-color-text-muted); }
 /* The footer links are few: always shown, never behind a Menu button. */
 .vy .vy-nav[aria-label="Footer"] .vy-nav-toggle { display: none; }
@@ -320,10 +322,10 @@ a { color: var(--ais-gold-soft); }
 #today .vy-hero-sub { font-family: var(--ais-serif); font-size: 1.125rem; max-width: 34em; }
 .vy-signup-form { grid-template-columns: repeat(auto-fit, minmax(min(100%, 14rem), 1fr)); align-items: end; max-width: 36rem; }
 .vy-signup-form .vy-signup-field:has(input[name="name"]) { display: none; }
-.vy-signup-field input { min-height: 44px; min-width: 0; width: 100%; border-radius: 999px; border-color: #2b3b7e; background: var(--vy-color-bg); }
+.vy-signup-field input { min-height: 44px; min-width: 0; width: 100%; border-radius: 999px; border-color: #6f7fc2; background: var(--vy-color-bg); }
 .vy-button, .vy-btn { display: inline-flex; align-items: center; justify-content: center; min-height: 44px; padding-inline: 1.4rem; border-radius: 999px; font: inherit; cursor: pointer; }
 .vy-signup-form .vy-button { background: transparent; color: var(--ais-gold-soft); border: 1px solid var(--vy-color-primary); justify-self: start; }
-.vy-signup-form .vy-button:hover { background: var(--vy-color-primary); color: var(--vy-color-on_primary, #020a2f); }
+.vy-signup-form .vy-button:hover { background: var(--vy-color-primary); color: var(--vy-color-on-primary); }
 
 /* The daily brief: a timeline */
 #brief { margin-block: 2.5rem; }
@@ -343,14 +345,14 @@ a { color: var(--ais-gold-soft); }
 .vy-post-card__excerpt { margin: .4rem 0 0; max-width: 40em; font-family: var(--ais-serif); font-size: .95rem; line-height: 1.6; color: #c8d0ee; }
 
 /* The aside */
-#rules .vy-product-items { grid-template-columns: minmax(0, 1fr); }
+#rules .vy-cards { grid-template-columns: minmax(0, 1fr); }
 #meet .vy-cta-title { font-size: 1.5rem; }
 
 /* Reading pages. The entry templates render the body in .vy-single / .vy-page. */
-.vy-single, .vy-page, .vy-section--post-content { max-width: 44rem; margin-inline: auto; margin-block-start: 1.5rem; }
-.vy-single, .vy-page, .vy-section--post-content { font-family: var(--ais-serif); font-size: 1.125rem; line-height: 1.7; }
+.vy-single, .vy-page { max-width: 44rem; margin-inline: auto; margin-block-start: 1.5rem; }
+.vy-single, .vy-page { font-family: var(--ais-serif); font-size: 1.125rem; line-height: 1.7; }
 .vy-single header, .vy-page header { font-family: var(--vy-font-body); }
-.vy-single .vy-p a, .vy-page .vy-p a, .vy-section--post-content a { text-decoration: underline; }
+.vy-single .vy-p a, .vy-page .vy-p a { text-decoration: underline; }
 .vy-single img, .vy-single video, .vy-page img, .vy-page video { max-width: 100%; height: auto; }
 .vy-single pre, .vy-single table, .vy-page pre, .vy-page table { max-width: 100%; overflow-x: auto; }
 .vy-breadcrumbs a, .vy-pagination a { display: inline-flex; align-items: center; justify-content: center; min-height: 44px; min-width: 44px; }
