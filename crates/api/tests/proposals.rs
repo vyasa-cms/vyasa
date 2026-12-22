@@ -345,3 +345,26 @@ async fn an_editor_can_still_reject_the_proposal_of_a_deleted_post() {
     let (status, rejected) = site.decide(id, "reject", json!({"reason": "Post is gone"}));
     assert_eq!(status, 200, "{rejected}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_demo_refuses_to_accept_a_protected_option() {
+    let db = TestDb::new().await;
+    let user = seed_user(db.pool(), Role::Admin).await;
+    let server = TestServer::builder(common::BIN, &db)
+        .env("VYASA_DEMO__ENABLED", "true")
+        .env("VYASA_DEMO__EMAIL", &user.email)
+        .env("VYASA_DEMO__PASSWORD", common::PASSWORD)
+        .start();
+    let admin = login_cookie(server.base(), &user.email, &user.password);
+    let site = Site { db, server, admin };
+    // A pending proposal for a key that has since become protected: such a
+    // key cannot be proposed, so the row is pointed at it.
+    let id = site.propose(option_target("site_title"), json!({"value": "Elsewhere"}));
+    sqlx::query("UPDATE content_proposals SET target_key = 'site_url' WHERE id = $1")
+        .bind(id)
+        .execute(site.db.pool())
+        .await
+        .expect("retarget");
+    assert_eq!(site.accept(id), 403);
+    assert_eq!(site.status_of(id), "pending");
+}

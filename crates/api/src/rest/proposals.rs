@@ -301,6 +301,10 @@ pub async fn accept(
     let (row, target) = for_decision(&state, &principal, id).await?;
     let by = principal.user().id;
     let service = service(&state);
+    // A key can become administrator-only after it was proposed.
+    if let Target::Option(key) = &target {
+        policy::demo_options(&state, [key.as_str()])?;
+    }
     if let Target::Post(post_id) = target {
         super::posts::refuse_managed(&state, &[post_id]).await?;
         let before = state.posts.get(post_id).await?;
