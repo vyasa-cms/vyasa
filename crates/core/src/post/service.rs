@@ -1004,23 +1004,24 @@ impl PostService {
                 }
             }
         }
+        let snap = expected.iter().find(|n| n.id == current.id);
         // An entry placed by this write (a new parent, or back from the trash)
         // must have a live parent; an orphan it leaves where it is (only its
         // content or slug changes) is not refused, so one old orphan does not
         // stop every write to the type.
-        let reparented = new_parent.is_some_and(|p| p != current.parent_id);
+        let reparented = new_parent.is_some_and(|p| Some(p) != snap.map(|s| s.parent_id));
         if joining || reparented {
             hierarchy::check_parent(&nodes, current.id).map_err(AppError::validation)?;
         }
         hierarchy::validate_tree(&nodes).map_err(AppError::validation)?;
         // Parent and slug unchanged (a sync re-puts every entry with its
         // parent and position, or a PUT changes nothing about the tree): no
-        // path moves, so the stored one is kept and the subtree is not
-        // rewritten.
-        let slug_changed = new_slug.is_some_and(|s| s != current.slug);
+        // path moves, so the stored one from the same locked snapshot as
+        // `expected` is kept and the subtree is not rewritten.
+        let slug_changed = new_slug.is_some_and(|s| Some(s) != snap.map(|s| s.slug.as_str()));
         if !joining && !reparented && !slug_changed {
             if let (Some(path), Some(node)) = (
-                current.path.clone(),
+                snap.and_then(|s| s.path.clone()),
                 nodes.iter().find(|n| n.id == current.id),
             ) {
                 return Ok((
@@ -1085,5 +1086,89 @@ mod tests {
             .err()
             .map_or(String::new(), |e| e.to_string());
         assert!(err.contains("trash -> published"), "err: {err}");
+    }
+
+    #[tokio::test]
+    #[allow(clippy::unwrap_used)]
+    async fn subtree_changes_uses_path_from_locked_snapshot_over_stale_current() {
+        let db = vyasa_testkit::TestDb::new().await;
+        let pool = db.pool().clone();
+        let posts = vyasa_db::repo::PostsRepo::new(pool.clone());
+        let users = vyasa_db::repo::UsersRepo::new(pool);
+        let svc = super::PostService::new(posts);
+
+        let pw = crate::user::password::hash_password("pw-secret-1").unwrap();
+        let author = users
+            .insert(&vyasa_db::repo::NewUser {
+                id: 98_301,
+                email: "sub@example.test",
+                username: "subauthor",
+                display_name: "Sub Author",
+                password_hash: Some(&pw),
+                role: vyasa_db::models::Role::Author,
+                bio: "",
+            })
+            .await
+            .unwrap();
+        let ty = vyasa_db::content_models::PostType::register("guide-core-snap").unwrap();
+        vyasa_db::content_models::PostType::set_traits("guide-core-snap", true, None).unwrap();
+        let parent = svc
+            .create(super::CreatePost {
+                post_type: ty,
+                status: super::PostStatus::Published,
+                title: "Guides".into(),
+                slug: Some("guides".into()),
+                content: crate::block::BlockDocument::new(Vec::new()),
+                excerpt: None,
+                author_id: author.id,
+                parent_id: None,
+                scheduled_for: None,
+                password: None,
+                term_ids: None,
+                layout: None,
+                position: Some(0),
+            })
+            .await
+            .unwrap();
+        let child = svc
+            .create(super::CreatePost {
+                post_type: ty,
+                status: super::PostStatus::Published,
+                title: "Install".into(),
+                slug: Some("install".into()),
+                content: crate::block::BlockDocument::new(Vec::new()),
+                excerpt: None,
+                author_id: author.id,
+                parent_id: Some(parent.id),
+                scheduled_for: None,
+                password: None,
+                term_ids: None,
+                layout: None,
+                position: Some(0),
+            })
+            .await
+            .unwrap();
+        // Concurrent parent rename updates child's committed path after `child` was loaded.
+        svc.update(
+            parent.id,
+            super::UpdatePost {
+                slug: Some("docs-renamed".into()),
+                ..super::UpdatePost::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let (expected, changes) = svc
+            .subtree_changes(&child, None, None, Some(4))
+            .await
+            .unwrap();
+        let snap_path = expected
+            .iter()
+            .find(|n| n.id == child.id)
+            .and_then(|n| n.path.as_deref());
+        assert_eq!(snap_path, Some("docs-renamed/install"));
+        assert_eq!(changes.len(), 1);
+        assert_eq!(changes[0].path, "docs-renamed/install");
     }
 }

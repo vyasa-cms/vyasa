@@ -246,24 +246,63 @@ impl SocialCards {
             .insert(key.to_owned(), Bytes::from_static(b"png"));
     }
 
-    /// Takes the served card paths of entry `id`, or of every entry of
-    /// its type when that type has trees (a child's label is its top
-    /// ancestor's title), and drops their cached PNGs.
-    pub fn take_urls(&self, id: i64, post_type: PostType) -> Vec<String> {
-        self.take_urls_of(id, post_type.as_str(), labels_from_tree(post_type))
+    /// Returns the served card paths for `id` (and every entry of its type
+    /// when hierarchical) and evicts the in-process PNG cache, while keeping
+    /// the served-path tracking until [`Self::forget_urls`] confirms the edge
+    /// purge succeeded.
+    pub fn peek_urls(&self, id: i64, post_type: PostType) -> Vec<String> {
+        self.peek_urls_of(id, post_type.as_str(), labels_from_tree(post_type))
     }
 
-    /// [`Self::take_urls`] with the type's name and whether every card of
-    /// that type goes.
-    fn take_urls_of(&self, id: i64, name: &str, all_of_type: bool) -> Vec<String> {
+    fn peek_urls_of(&self, id: i64, name: &str, all_of_type: bool) -> Vec<String> {
         let paths: Vec<String> = self
             .served
             .iter()
             .filter(|(_, (entry, ty))| *entry == id || (all_of_type && *ty == name))
             .map(|(path, _)| path.as_ref().clone())
             .collect();
-        for path in &paths {
+        self.invalidate_pngs(&paths);
+        paths
+    }
+
+    /// Removes `paths` from served-path tracking (and evicts any remaining PNG
+    /// cache entries) after the edge purge succeeds.
+    pub fn forget_urls(&self, paths: &[String]) {
+        self.invalidate_pngs(paths);
+        for path in paths {
             self.served.invalidate(path);
+        }
+    }
+
+    /// Removes all served-path tracking and cached PNGs recorded for `id`
+    /// after a hard delete's zone purge succeeds.
+    pub fn forget_id(&self, id: i64) {
+        let paths: Vec<String> = self
+            .served
+            .iter()
+            .filter(|(_, (entry, _))| *entry == id)
+            .map(|(path, _)| path.as_ref().clone())
+            .collect();
+        self.forget_urls(&paths);
+    }
+
+    /// Takes the served card paths of entry `id`, or of every entry of
+    /// its type when that type has trees (a child's label is its top
+    /// ancestor's title), and drops their cached PNGs and tracking.
+    #[cfg(test)]
+    pub fn take_urls(&self, id: i64, post_type: PostType) -> Vec<String> {
+        self.take_urls_of(id, post_type.as_str(), labels_from_tree(post_type))
+    }
+
+    #[cfg(test)]
+    fn take_urls_of(&self, id: i64, name: &str, all_of_type: bool) -> Vec<String> {
+        let paths = self.peek_urls_of(id, name, all_of_type);
+        self.forget_urls(&paths);
+        paths
+    }
+
+    fn invalidate_pngs(&self, paths: &[String]) {
+        for path in paths {
             if let Some(key) = path
                 .strip_prefix("/_card/")
                 .and_then(|f| f.strip_suffix(".png"))
@@ -273,7 +312,6 @@ impl SocialCards {
                 self.cache.invalidate(key);
             }
         }
-        paths
     }
 
     /// The PNG for `key`: cached, joined to a render in flight, or a new

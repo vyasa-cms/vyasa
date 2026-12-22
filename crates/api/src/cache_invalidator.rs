@@ -305,6 +305,38 @@ async fn purge_edge_batch(
     .await;
 }
 
+fn is_card_withdrawal(event: &events::Event, post: &vyasa_db::content_models::PostRow) -> bool {
+    matches!(event, events::Event::Trashed(_) | events::Event::Deleted(_))
+        || matches!(
+            event,
+            events::Event::Updated(_) if post.status != vyasa_db::content_models::PostStatus::Published
+        )
+}
+
+fn dedup_paths(paths: &mut Vec<String>) {
+    let mut seen = std::collections::HashSet::with_capacity(paths.len());
+    paths.retain(|p| seen.insert(p.clone()));
+}
+
+async fn purge_withdrawal_cards(
+    purger: &Arc<dyn Purger>,
+    cards: &crate::social_card::SocialCards,
+    base_url: Option<&str>,
+    mut card_paths: Vec<String>,
+) {
+    dedup_paths(&mut card_paths);
+    if card_paths.is_empty() {
+        return;
+    }
+    let ok = match edge_urls(base_url, &card_paths) {
+        Some(urls) => purger.purge(urls).await,
+        None => purger.purge_all().await,
+    };
+    if ok {
+        cards.forget_urls(&card_paths);
+    }
+}
+
 async fn purge_edge_batch_with_discovery<F, Fut>(
     purger: &Arc<dyn Purger>,
     posts: &vyasa_core::post::PostService,
@@ -324,7 +356,9 @@ async fn purge_edge_batch_with_discovery<F, Fut>(
     }
 
     let mut resolved = Vec::with_capacity(batch.len());
-    let mut need_zone_fallback = false;
+    let mut sent_immediate_zone_purge = false;
+    let mut immediate_zone_purged = false;
+    let mut missing_post_ids = Vec::new();
     let mut any_include_listings = false;
 
     for (event, linked) in batch {
@@ -335,17 +369,25 @@ async fn purge_edge_batch_with_discovery<F, Fut>(
             events::Event::Restored(e) => e.post_id,
             events::Event::Deleted(e) => e.post_id,
             events::Event::CommentAdded(e) | events::Event::CommentApproved(e) => e.post_id,
-            // An option change can alter every page, and there is no list of
-            // which; the edge gets the same blunt answer the render cache does.
+            // An option or menu change can alter every page, and there is no
+            // targeted list of which; purge the zone right away on its own.
             events::Event::OptionChanged(_) | events::Event::MenuChanged => {
-                need_zone_fallback = true;
+                if !sent_immediate_zone_purge {
+                    sent_immediate_zone_purge = true;
+                    immediate_zone_purged = purger.purge_all().await;
+                }
                 continue;
             }
         };
         let Ok(post) = posts.get(post_id).await else {
             // The row is gone (a hard delete), so its URL cannot be derived.
-            // Everything is the only safe answer.
-            need_zone_fallback = true;
+            // Purge the zone immediately rather than waiting behind listing
+            // discovery or unrelated targeted chunks.
+            missing_post_ids.push(post_id);
+            if !sent_immediate_zone_purge {
+                sent_immediate_zone_purge = true;
+                immediate_zone_purged = purger.purge_all().await;
+            }
             continue;
         };
         if affects_public_listing(posts, event, &post).await {
@@ -356,6 +398,11 @@ async fn purge_edge_batch_with_discovery<F, Fut>(
             post,
             linked,
         });
+    }
+    if immediate_zone_purged {
+        for id in missing_post_ids {
+            cards.forget_id(id);
+        }
     }
 
     // Coalesce listing discovery to at most once per burst (for example a parent
@@ -378,8 +425,10 @@ async fn purge_edge_batch_with_discovery<F, Fut>(
     };
 
     let listing_overflow = any_include_listings && listing_pages.len() > MAX_TARGETED_LISTING_URLS;
-    let effective_zone_fallback = need_zone_fallback || discovery_zone_fallback || listing_overflow;
+    let effective_zone_fallback = discovery_zone_fallback || listing_overflow;
 
+    let mut withdrawal_card_paths = Vec::new();
+    let mut ordinary_card_paths = Vec::new();
     let mut paths = Vec::new();
     for item in &resolved {
         let is_post_event = post_id_of(item.event).is_some();
@@ -392,7 +441,13 @@ async fn purge_edge_batch_with_discovery<F, Fut>(
         paths.extend(prior_public_url_path(item.event, &item.post, pattern));
         paths.extend(item.linked.iter().map(|row| pattern.path_for(row)));
         if is_post_event {
-            paths.extend(cards.take_urls(item.post.id, item.post.post_type));
+            let card_urls = cards.peek_urls(item.post.id, item.post.post_type);
+            if is_card_withdrawal(item.event, &item.post) {
+                withdrawal_card_paths.extend(card_urls);
+            } else {
+                paths.extend(card_urls.iter().cloned());
+                ordinary_card_paths.extend(card_urls);
+            }
         }
     }
     if any_include_listings && !listing_overflow {
@@ -402,7 +457,13 @@ async fn purge_edge_batch_with_discovery<F, Fut>(
                 .map(|page| pattern.path_for_candidate(page)),
         );
     }
-    send_edge_purge(purger, base_url, paths, effective_zone_fallback).await;
+
+    // Purge withdrawn social card URLs in their own call before unrelated
+    // batch chunks, and keep their tracking until that purge succeeds.
+    purge_withdrawal_cards(purger, cards, base_url, withdrawal_card_paths).await;
+    if send_edge_purge(purger, base_url, paths, effective_zone_fallback).await {
+        cards.forget_urls(&ordinary_card_paths);
+    }
 }
 
 async fn send_edge_purge(
@@ -410,21 +471,24 @@ async fn send_edge_purge(
     base_url: Option<&str>,
     mut paths: Vec<String>,
     effective_zone_fallback: bool,
-) {
-    let mut seen = std::collections::HashSet::with_capacity(paths.len());
-    paths.retain(|p| seen.insert(p.clone()));
+) -> bool {
+    dedup_paths(&mut paths);
 
     if paths.is_empty() {
-        if effective_zone_fallback {
-            purger.purge_all().await;
-        }
-        return;
+        return if effective_zone_fallback {
+            purger.purge_all().await
+        } else {
+            true
+        };
     }
     match edge_urls(base_url, &paths) {
         Some(urls) => {
-            purger.purge(urls).await;
+            let targeted_ok = purger.purge(urls).await;
             if effective_zone_fallback {
-                purger.purge_all().await;
+                let zone_ok = purger.purge_all().await;
+                targeted_ok && zone_ok
+            } else {
+                targeted_ok
             }
         }
         None => purger.purge_all().await,
@@ -464,10 +528,21 @@ async fn purge_entry_edge(
             .map(|page| pattern.path_for_candidate(page)),
     )
     .collect();
+    let mut ordinary_card_paths = Vec::new();
+    let mut withdrawal_card_paths = Vec::new();
     if is_post_event {
-        paths.extend(cards.take_urls(post.id, post.post_type));
+        let card_urls = cards.peek_urls(post.id, post.post_type);
+        if is_card_withdrawal(event, post) {
+            withdrawal_card_paths = card_urls;
+        } else {
+            paths.extend(card_urls.iter().cloned());
+            ordinary_card_paths = card_urls;
+        }
     }
-    send_edge_purge(purger, base_url, paths, effective_zone_fallback).await;
+    purge_withdrawal_cards(purger, cards, base_url, withdrawal_card_paths).await;
+    if send_edge_purge(purger, base_url, paths, effective_zone_fallback).await {
+        cards.forget_urls(&ordinary_card_paths);
+    }
 }
 
 /// Upper bound on targeted listing URLs appended to a single edge purge.
@@ -811,16 +886,16 @@ mod tests {
         fn purge<'a>(
             &'a self,
             urls: Vec<String>,
-        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
             self.urls.lock().unwrap().extend(urls);
-            Box::pin(async {})
+            Box::pin(async { true })
         }
 
         fn purge_all<'a>(
             &'a self,
-        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
             self.all.store(true, std::sync::atomic::Ordering::SeqCst);
-            Box::pin(async {})
+            Box::pin(async { true })
         }
     }
 
@@ -1389,18 +1464,20 @@ mod tests {
             fn purge<'a>(
                 &'a self,
                 urls: Vec<String>,
-            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>>
+            {
                 self.urls.lock().unwrap().extend(urls);
-                Box::pin(async {})
+                Box::pin(async { true })
             }
 
             fn purge_all<'a>(
                 &'a self,
-            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>>
+            {
                 self.zone_attempts
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 tracing::warn!("simulated zone purge refusal (HTTP 500)");
-                Box::pin(async {})
+                Box::pin(async { false })
             }
         }
 
@@ -3511,5 +3588,189 @@ mod tests {
         assert!(urls.contains(&"https://example.test/guide-coalesce/old-docs".to_owned()));
         assert!(urls.contains(&"https://example.test/guide-coalesce/docs/c5".to_owned()));
         assert!(urls.contains(&"https://example.test/guide-coalesce/old-docs/c5".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn withdrawn_social_card_purges_apart_from_batch_and_keeps_tracking_on_failure() {
+        #[derive(Default)]
+        struct CallRecorder {
+            succeed: std::sync::atomic::AtomicBool,
+            batches: std::sync::Mutex<Vec<Vec<String>>>,
+        }
+
+        impl Purger for CallRecorder {
+            fn purge<'a>(
+                &'a self,
+                urls: Vec<String>,
+            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>>
+            {
+                self.batches.lock().unwrap().push(urls);
+                let ok = self.succeed.load(std::sync::atomic::Ordering::SeqCst);
+                Box::pin(async move { ok })
+            }
+
+            fn purge_all<'a>(
+                &'a self,
+            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>>
+            {
+                Box::pin(async { true })
+            }
+        }
+
+        let db = vyasa_testkit::TestDb::new().await;
+        let posts = seed_listing_fixture(&db).await;
+        let withdrawn = create_test_post(
+            &posts,
+            vyasa_db::content_models::PostStatus::Published,
+            "withdrawn-card-post",
+        )
+        .await;
+        let other = create_test_post(
+            &posts,
+            vyasa_db::content_models::PostStatus::Published,
+            "unrelated-live-post",
+        )
+        .await;
+        posts.trash(withdrawn.id).await.unwrap();
+
+        let cards = crate::social_card::SocialCards::new(1 << 20);
+        cards.record_served_for_test(withdrawn.id, "post", "abcdef0123456789");
+        let pattern = vyasa_core::options::PermalinkPattern(
+            vyasa_core::options::PermalinkPattern::DEFAULT.into(),
+        );
+        let rec = Arc::new(CallRecorder::default());
+        let purger: Arc<dyn Purger> = rec.clone();
+
+        let trashed_ev = events::Event::Trashed(events::PostTrashed {
+            post_id: withdrawn.id,
+            was_public: true,
+            prior_public_path: Some("withdrawn-card-post".into()),
+        });
+        let pub_ev = events::Event::Published(events::PostPublished {
+            post_id: other.id,
+            author_id: 9801,
+        });
+        let batch = vec![(&pub_ev, Vec::new()), (&trashed_ev, Vec::new())];
+
+        // First attempt fails: withdrawal card went in its own call and remains tracked.
+        purge_edge_batch_with_discovery(
+            &purger,
+            &posts,
+            &cards,
+            &batch,
+            Some("https://example.test"),
+            &pattern,
+            || async { Ok(ListingDiscovery::Entries(Vec::new())) },
+        )
+        .await;
+        {
+            let batches = rec.batches.lock().unwrap();
+            assert_eq!(batches.len(), 2, "{batches:?}");
+            let expected_card = format!(
+                "https://example.test/_card/{}-abcdef0123456789.png",
+                withdrawn.id
+            );
+            assert_eq!(batches[0], vec![expected_card.clone()]);
+            assert!(
+                !batches[1].contains(&expected_card),
+                "combined batch must not mix withdrawn card URL: {:?}",
+                batches[1]
+            );
+        }
+        assert_eq!(
+            cards
+                .peek_urls(withdrawn.id, vyasa_db::content_models::PostType::Post)
+                .len(),
+            1,
+            "card tracking must survive failed edge purge"
+        );
+
+        // Retry succeeds: card tracking is now removed.
+        rec.succeed.store(true, std::sync::atomic::Ordering::SeqCst);
+        purge_edge_batch_with_discovery(
+            &purger,
+            &posts,
+            &cards,
+            &[(&trashed_ev, Vec::new())],
+            Some("https://example.test"),
+            &pattern,
+            || async { Ok(ListingDiscovery::Entries(Vec::new())) },
+        )
+        .await;
+        assert!(cards
+            .take_urls(withdrawn.id, vyasa_db::content_models::PostType::Post)
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn hard_delete_missing_row_sends_zone_purge_immediately_before_targeted_chunks() {
+        #[derive(Default)]
+        struct OrderRecorder {
+            log: std::sync::Mutex<Vec<&'static str>>,
+        }
+
+        impl Purger for OrderRecorder {
+            fn purge<'a>(
+                &'a self,
+                _urls: Vec<String>,
+            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>>
+            {
+                self.log.lock().unwrap().push("purge");
+                Box::pin(async { true })
+            }
+
+            fn purge_all<'a>(
+                &'a self,
+            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>>
+            {
+                self.log.lock().unwrap().push("purge_all");
+                Box::pin(async { true })
+            }
+        }
+
+        let db = vyasa_testkit::TestDb::new().await;
+        let posts = seed_listing_fixture(&db).await;
+        let live = create_test_post(
+            &posts,
+            vyasa_db::content_models::PostStatus::Published,
+            "live-post",
+        )
+        .await;
+
+        let rec = Arc::new(OrderRecorder::default());
+        let purger: Arc<dyn Purger> = rec.clone();
+        let cards = crate::social_card::SocialCards::new(1 << 20);
+        cards.record_served_for_test(999_999, "post", "fedcba9876543210");
+        let pattern = vyasa_core::options::PermalinkPattern(
+            vyasa_core::options::PermalinkPattern::DEFAULT.into(),
+        );
+
+        let del_ev = events::Event::Deleted(events::PostDeleted { post_id: 999_999 });
+        let pub_ev = events::Event::Published(events::PostPublished {
+            post_id: live.id,
+            author_id: 9801,
+        });
+        let batch = vec![(&del_ev, Vec::new()), (&pub_ev, Vec::new())];
+        purge_edge_batch_with_discovery(
+            &purger,
+            &posts,
+            &cards,
+            &batch,
+            Some("https://example.test"),
+            &pattern,
+            || async {
+                rec.log.lock().unwrap().push("discover");
+                Ok(ListingDiscovery::Entries(Vec::new()))
+            },
+        )
+        .await;
+
+        assert_eq!(
+            *rec.log.lock().unwrap(),
+            vec!["purge_all", "discover", "purge"]
+        );
+        assert!(cards
+            .take_urls(999_999, vyasa_db::content_models::PostType::Post)
+            .is_empty());
     }
 }
