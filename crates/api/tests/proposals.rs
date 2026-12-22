@@ -377,6 +377,19 @@ async fn a_demo_refuses_to_accept_a_protected_option() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn accept_refuses_a_key_that_can_no_longer_be_proposed() {
+    let site = Site::start().await;
+    let id = site.propose(option_target("site_title"), json!({"value": "Elsewhere"}));
+    sqlx::query("UPDATE content_proposals SET target_key = 'site_url' WHERE id = $1")
+        .bind(id)
+        .execute(site.db.pool())
+        .await
+        .expect("retarget");
+    assert_eq!(site.accept(id), 400);
+    assert_eq!(site.status_of(id), "pending");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_guarded_post_or_term_write_rolls_back() {
     use vyasa_db::repo::{
         ContentProposalsRepo, PostUpdate, PostsRepo, ProposalGuard, TermUpdate, TermsRepo,

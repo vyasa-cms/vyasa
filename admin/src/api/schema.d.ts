@@ -2617,7 +2617,8 @@ export interface paths {
         /**
          * `POST /api/v1/proposals/{id}/accept` — write the change as the caller.
          * @description # Errors
-         *     403/404; 409 when the target moved or the proposal was already decided.
+         *     403/404; 409 when the target moved or the proposal was already decided;
+         *     400 when the target can no longer take the change.
          */
         post: operations["proposal_accept"];
         delete?: never;
@@ -12229,6 +12230,15 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ProposalDetail"];
+                };
+            };
+            /** @description The target no longer takes this change */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
                 };
             };
             /** @description Forbidden */
