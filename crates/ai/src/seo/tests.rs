@@ -268,7 +268,10 @@ async fn an_seo_run_never_changes_a_word() {
         ),
         ("set_alt", json!({"block": 1, "text": "A loaf on a board"})),
         ("set_heading_level", json!({"block": 0, "level": 2})),
-        ("add_link", json!({"block": 2, "words": "starter", "post_id": 2})),
+        (
+            "add_link",
+            json!({"block": 2, "words": "starter", "post_id": 2}),
+        ),
     ] {
         call(&mut toolbox, tool, input).await.expect(tool);
     }

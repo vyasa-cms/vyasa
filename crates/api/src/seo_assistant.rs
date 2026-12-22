@@ -9,6 +9,7 @@ use vyasa_common::AppError;
 use vyasa_core::ai_models::ModelKind;
 use vyasa_core::block::{Block, BlockDocument, SCHEMA_VERSION};
 use vyasa_core::proposal::{ProposalService, Propose, Target, TaskKind};
+use vyasa_core::user::{can, Capability};
 use vyasa_db::content_models::{PostRow, PostStatus, PostType};
 use vyasa_db::repo::content_proposals::post_base;
 use vyasa_db::repo::posts::PostFilter;
@@ -18,6 +19,7 @@ use crate::ai_registry;
 use crate::policy::PublicTypes;
 use crate::public::page_meta::{excerpt_for, Head};
 use crate::state::AppState;
+use crate::writing_assistant::still_may_edit;
 
 /// The job kind.
 pub const JOB_KIND: &str = "ai_seo";
@@ -201,9 +203,9 @@ async fn request_for(
 /// without a model is refused here, so the person hears it at once.
 ///
 /// # Errors
-/// [`AppError::Conflict`] when the post is not the one the person read, and
-/// [`AppError::Validation`] for a request no run could answer or a site with
-/// no usable model.
+/// [`AppError::Conflict`] when the post is not the one the person read or a
+/// request about it is still running, and [`AppError::Validation`] for a
+/// request no run could answer or a site with no usable model.
 pub async fn ask(
     state: &AppState,
     post: &PostRow,
@@ -237,7 +239,9 @@ pub async fn ask(
 
     let stored = serde_json::to_value(&input)
         .map_err(|e| AppError::internal_msg(format!("search request not stored: {e}")))?;
-    let row = AssistantRequestsRepo::new(state.pool.clone())
+    let repo = AssistantRequestsRepo::new(state.pool.clone());
+    repo.end_abandoned(post.id).await?;
+    let row = repo
         .create(&NewAssistantRequest {
             post_id: post.id,
             task_kind: TaskKind::Seo.as_str(),
@@ -245,10 +249,17 @@ pub async fn ask(
             read_hash,
             created_by: Some(asked_by),
         })
-        .await?;
-    vyasa_jobs::queue::enqueue(&state.pool, JOB_KIND, json!({ "request_id": row.id }), None)
-        .await
-        .map_err(|e| AppError::internal_msg(format!("could not queue the request: {e}")))?;
+        .await?
+        .ok_or_else(|| {
+            AppError::conflict("a request about this post is still running; wait for it")
+        })?;
+    let payload = json!({ "request_id": row.id });
+    if let Err(err) = vyasa_jobs::queue::enqueue(&state.pool, JOB_KIND, payload, None).await {
+        // Nothing would ever run it, and it would hold the post's one place.
+        repo.finish(row.id, true, None, Some("could not be queued; ask again"))
+            .await?;
+        return Err(err);
+    }
     state.publisher_notify.notify_one();
     Ok(row.id)
 }
@@ -260,17 +271,10 @@ pub async fn ask(
 /// Only when the request itself cannot be read or written.
 pub async fn run(state: &AppState, request_id: i64) -> Result<(), AppError> {
     let repo = AssistantRequestsRepo::new(state.pool.clone());
+    // Delivered again while it runs, or after it ended: left alone. A run that
+    // was cut off is ended by `end_abandoned`.
     let Some(row) = repo.start(request_id).await? else {
-        // Delivered again: ends a run that was cut off, and leaves a
-        // finished one alone.
-        return repo
-            .finish(
-                request_id,
-                true,
-                None,
-                Some("the run was interrupted; ask again"),
-            )
-            .await;
+        return Ok(());
     };
     match run_started(state, &row).await {
         Ok(done) => {
@@ -299,11 +303,14 @@ fn with_search_fields(meta: &Value, title: Option<String>, description: Option<S
 
 async fn run_started(state: &AppState, row: &AssistantRequestRow) -> Result<Done, AppError> {
     let post = state.posts.get(row.post_id).await?;
+    let asker = still_may_edit(state, &post, row.created_by).await?;
     if post_base(&post) != row.read_hash {
         return Err(AppError::conflict(MOVED));
     }
     let mut input = SeoInput::deserialize(&row.input)
         .map_err(|e| AppError::internal_msg(format!("stored request is unreadable: {e}")))?;
+    // Lost since asking: other people's drafts are no longer named.
+    input.edit_others &= can(&asker, Capability::EditOthers);
     let request = request_for(state, &post, &input, row.created_by).await?;
 
     let provider = ai_registry::chain(state, ModelKind::Text).await?;
