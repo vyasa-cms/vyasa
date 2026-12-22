@@ -9,6 +9,7 @@ follows [semantic versioning](https://semver.org) as described in
 
 ### Added
 - Proposals: a suggested change to a post, page, term or setting is stored for review and written only when a person accepts it. New admin page **Proposals** and `/api/v1/proposals` routes. An accept is refused when the target changed after the proposal was made; a rejection keeps the proposal and its reason. Nothing creates proposals on its own yet.
+- Search repair assistant (API only, behind the same `VYASA_CMS_ASSISTANT` flag): ask it to repair a post's search title, search description and internal links. The answer is a proposal to review. It changes no word of the post, links only to posts a signed-out reader can open (checked again when you accept), and refuses a title or description that is too long or already used.
 - Writing assistant (API only, off by default; turn it on with `VYASA_CMS_ASSISTANT=true`): ask for a draft, rewrite, shorten, expand, continue or fix of some blocks of a post. The answer is a proposal to review; the post is not written. An edit that drops a link, media, form, pattern or code block, or adds an address nobody wrote, is refused.
 - `ai-eval replay DIR` replays recorded writing, SEO, audit, docs sync and analytics briefs offline.
 
