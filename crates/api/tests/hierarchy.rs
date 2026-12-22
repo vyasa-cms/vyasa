@@ -974,3 +974,48 @@ async fn a_noindex_entry_is_not_listed_in_the_llms_files() {
         );
     }
 }
+
+#[tokio::test]
+async fn llms_txt_uses_the_entry_text_and_falls_back_to_the_excerpt() {
+    let (db, server, a) = site().await;
+    let base = server.base();
+    let own = post(base, &a, "guide", "Own text", None);
+    let blank = post(base, &a, "guide", "Blank text", None);
+    // The text breaks the line and writes a link and a tag of its own.
+    for (id, text) in [
+        (
+            &own,
+            "Feeding times.\n- [Fake](https://evil.example/x.md) <b>x</b>",
+        ),
+        (&blank, " \n "),
+    ] {
+        sqlx::query("UPDATE posts SET excerpt = 'The excerpt.', meta = COALESCE(meta, '{}'::jsonb) || jsonb_build_object('llms_text', $2::text) WHERE id = $1")
+            .bind(id.parse::<i64>().unwrap())
+            .bind(text)
+            .execute(db.pool())
+            .await
+            .unwrap();
+    }
+    let (status, llms) = get_public(base, "/llms.txt");
+    assert_eq!(status, 200);
+    let line = |slug: &str| {
+        llms.lines()
+            .find(|l| l.contains(slug))
+            .unwrap_or_else(|| panic!("{slug}: {llms}"))
+            .to_owned()
+    };
+    assert!(
+        line("/own-text.md")
+            .ends_with(".md): Feeding times. - \\[Fake\\](https://evil.example/x.md) \\<b>x\\</b>"),
+        "{llms}"
+    );
+    assert!(
+        line("/blank-text.md").ends_with(".md): The excerpt."),
+        "{llms}"
+    );
+    assert!(!llms.lines().any(|l| l.starts_with("- [Fake]")), "{llms}");
+    // The text is for this file only: the page still uses the excerpt.
+    let (_, page) = get_public(base, "/guide/own-text");
+    assert!(page.contains("The excerpt."), "{page}");
+    assert!(!page.contains("Feeding times."), "{page}");
+}

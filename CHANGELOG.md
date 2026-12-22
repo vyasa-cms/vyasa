@@ -7,6 +7,13 @@ follows [semantic versioning](https://semver.org) as described in
 
 ## [Unreleased]
 
+### Added
+- An entry can have its own text for `llms.txt` (SEO panel, "AI answer engines"). It replaces the excerpt there and nowhere else; without one the excerpt is used as before.
+- A group block with the role `faq` marks its Details blocks as the entry's questions and answers.
+
+### Changed
+- A page has at most one `FAQPage` in its structured data. The entry's questions and the questions of the FAQ sections on the page go into it together; before, each FAQ section wrote its own next to the entry's.
+
 ### Fixed
 - Plugins: `delete-entry` marks the managed entry explicitly as plugin-deleted (separate from `source_hash`, and cleared on any Admin status change), and `put-entry`/`delete-entry` serialize per `(plugin, key)` with a transaction-scoped advisory lock. A key the plugin deleted and later puts again with the same hash (including an empty hash) comes back out of the trash, while an entry an author trashed (or restored and re-trashed) in Admin stays in the trash until its source changes.
 - Search and derived excerpts: `blocks_to_text` now strips inline HTML tags (`<code>`, `<em>`, links) and decodes entities from block text rather than leaving raw tags in fallback excerpts, and `search.html` renders `post.excerpt` consistently with `index.html` and `archive.html` instead of double-escaping it when a hit falls back to the excerpt (for example a title-only match).

@@ -226,3 +226,14 @@ describe("wire-format tolerance", () => {
     expect(docToBlocks(blocksToDoc(blocks))).toEqual(blocks);
   });
 });
+
+describe("the FAQ group", () => {
+  it("keeps its role through the canvas, so its questions stay in the page's FAQ data", () => {
+    const blocks = [
+      b("group", { role: "faq" }, [
+        b("details", { summary: "How often do I feed it?" }, [b("paragraph", { text: "Once a day." })]),
+      ]),
+    ];
+    expect(docToBlocks(blocksToDoc(blocks))).toEqual(blocks);
+  });
+});

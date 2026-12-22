@@ -71,12 +71,19 @@ which is how the library serves files: `/api/v1/media/{id}/raw`) or a numeric
 
 | kind | attrs | children |
 |---|---|---|
-| `group`, `row`, `columns`, `grid` | `caption` inline | any |
+| `group`, `row`, `columns`, `grid` | `caption` inline; `group` also `role`: `faq` | any |
 | `buttons` | — | `button` blocks only |
 | `button` | `label` **(required)** inline, `href` **(required)** http(s), root-relative, `#anchor` or `mailto:` | — |
 | `details` | `summary` inline | any |
 | `separator` | — | — |
 | `page_break` | — | — |
+
+A `group` with the role `faq` holds an entry's questions: each `details` in
+it is one, its `summary` the question and its children the answer. They go
+into the page's structured data, together with the questions of any FAQ
+section, as a single `FAQPage`. A `details` outside such a group is only
+something to unfold, unless the entry's schema type is "FAQ", which makes
+every `details` a question.
 
 ### Special
 
