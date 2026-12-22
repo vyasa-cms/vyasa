@@ -11,13 +11,11 @@
 //! Code cannot see a wrong relation between right words. The person who
 //! accepts the proposal is the check for that.
 
-mod facts;
-mod text;
-
 use std::collections::HashSet;
 use std::fmt;
 use std::ops::RangeInclusive;
 
+use crate::ai_text::{facts, text};
 use crate::block::{Block, BlockDocument, BlockKind};
 
 /// Meta key of a post's entry text for `llms.txt`.

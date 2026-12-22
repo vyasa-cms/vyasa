@@ -4,6 +4,7 @@
 
 pub mod aeo;
 pub mod ai_models;
+mod ai_text;
 pub mod block;
 pub mod comment;
 pub mod content;
@@ -16,6 +17,7 @@ pub mod notify;
 pub mod options;
 pub mod post;
 pub mod proposal;
+pub mod social;
 pub mod social_card;
 pub mod taxonomy;
 pub mod user;
