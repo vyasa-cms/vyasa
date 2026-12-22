@@ -1,0 +1,198 @@
+//! Webhook hints waiting for the sync task.
+//!
+//! Every push keeps a key of its own. With one shared key, a push that
+//! arrived while a sync ran was forgotten: the sync had already looked up its
+//! commits, and it cleared the key when it finished.
+
+use crate::sync::Env;
+use sha2::{Digest, Sha256};
+
+/// Key prefix of the waiting hints. A hint stored before 0.1.20 is under the
+/// prefix itself; so is the shared hint past [`MAX_WAITING`].
+const PREFIX: &str = "sync/pending";
+/// The hint that names no commit: ask GitHub for the newest.
+const REFRESH: &str = "refresh";
+/// Most keys the hints take. Past it, pushes share one key.
+const MAX_WAITING: usize = 100;
+
+/// The hints one task run found waiting when it started.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Pending {
+    keys: Vec<String>,
+    hint: Option<String>,
+}
+
+impl Pending {
+    /// Reads the waiting hints. Call it before looking up any commit: what
+    /// [`Pending::done`] clears is what was waiting here.
+    pub fn read<E: Env>(env: &mut E) -> Result<Self, String> {
+        let keys = env.kv_list(PREFIX)?;
+        let hint = match keys.as_slice() {
+            [] => None,
+            [one] => env.kv_get(one)?.filter(|v| !v.is_empty()),
+            // Pushes can arrive out of order, so none of several commits is
+            // known to be the newest.
+            _ => Some(REFRESH.to_owned()),
+        };
+        Ok(Self { keys, hint })
+    }
+
+    /// Whether a push waits for a sync.
+    pub fn waiting(&self) -> bool {
+        self.hint.is_some()
+    }
+
+    /// The commit to sync, or `refresh`.
+    pub fn hint(&self) -> Option<&str> {
+        self.hint.as_deref()
+    }
+
+    /// Clears the hints this run found, and no later one.
+    pub fn done<E: Env>(&self, env: &mut E) {
+        for k in &self.keys {
+            env.kv_delete(k);
+        }
+    }
+}
+
+/// Keeps the hint `value` of one verified push with body `delivery`.
+pub fn record<E: Env>(env: &mut E, delivery: &str, value: &str) -> Result<(), String> {
+    // A refused list must not lose the push, so it counts as room left.
+    if env
+        .kv_list(PREFIX)
+        .is_ok_and(|keys| keys.len() >= MAX_WAITING)
+    {
+        return env.kv_set(PREFIX, REFRESH);
+    }
+    let digest: String = Sha256::digest(delivery.as_bytes())
+        .iter()
+        .take(4)
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    env.kv_set(&format!("{PREFIX}/{:013}-{digest}", env.now_ms()), value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sync::{Entry, Managed, Put, Reply};
+    use std::collections::BTreeMap;
+
+    const A: &str = "1111111111111111111111111111111111111111";
+    const B: &str = "2222222222222222222222222222222222222222";
+
+    /// Key-value storage and a clock; the rest of [`Env`] is never called.
+    #[derive(Default)]
+    struct Store {
+        kv: BTreeMap<String, String>,
+        now: u64,
+        refuse_reads: bool,
+    }
+
+    impl Env for Store {
+        fn get(&mut self, _: &str, _: &[(&str, String)]) -> Result<Reply, String> {
+            Err("not used".to_owned())
+        }
+        fn now_ms(&self) -> u64 {
+            self.now
+        }
+        fn kv_get(&mut self, key: &str) -> Result<Option<String>, String> {
+            if self.refuse_reads {
+                return Err(crate::sync::QUOTA_EXCEEDED.to_owned());
+            }
+            Ok(self.kv.get(key).cloned())
+        }
+        fn kv_set(&mut self, key: &str, value: &str) -> Result<(), String> {
+            self.kv.insert(key.to_owned(), value.to_owned());
+            Ok(())
+        }
+        fn kv_delete(&mut self, key: &str) {
+            self.kv.remove(key);
+        }
+        fn kv_list(&mut self, prefix: &str) -> Result<Vec<String>, String> {
+            if self.refuse_reads {
+                return Err(crate::sync::QUOTA_EXCEEDED.to_owned());
+            }
+            Ok(self
+                .kv
+                .keys()
+                .filter(|k| k.starts_with(prefix))
+                .cloned()
+                .collect())
+        }
+        fn put_entry(&mut self, _: &Entry) -> Result<Put, String> {
+            Err("not used".to_owned())
+        }
+        fn list_managed(&mut self) -> Result<Vec<Managed>, String> {
+            Err("not used".to_owned())
+        }
+        fn delete_entry(&mut self, _: &str) -> Result<(), String> {
+            Err("not used".to_owned())
+        }
+    }
+
+    #[test]
+    fn a_push_during_a_sync_waits_for_the_next_run() {
+        // Two pushes that both store "refresh", and two with their commits.
+        for (first, second) in [("refresh", "refresh"), (A, B)] {
+            let mut s = Store::default();
+            record(&mut s, "push one", first).unwrap();
+            let run = Pending::read(&mut s).unwrap();
+            assert_eq!(run.hint(), Some(first));
+            // The run has looked up its commits by now.
+            s.now += 5_000;
+            record(&mut s, "push two", second).unwrap();
+            run.done(&mut s);
+            let next = Pending::read(&mut s).unwrap();
+            assert!(next.waiting(), "the second push was forgotten");
+            assert_eq!(next.hint(), Some(second));
+            next.done(&mut s);
+            assert!(!Pending::read(&mut s).unwrap().waiting());
+            assert!(s.kv.is_empty(), "{:?}", s.kv);
+        }
+    }
+
+    #[test]
+    fn several_hints_ask_for_the_newest_commit() {
+        let mut s = Store::default();
+        record(&mut s, "push one", A).unwrap();
+        record(&mut s, "push two", B).unwrap();
+        let p = Pending::read(&mut s).unwrap();
+        assert_eq!(p.hint(), Some(REFRESH));
+        p.done(&mut s);
+        assert!(s.kv.is_empty(), "{:?}", s.kv);
+    }
+
+    #[test]
+    fn a_hint_of_an_older_version_is_read_and_cleared() {
+        let mut s = Store::default();
+        s.kv.insert(PREFIX.to_owned(), A.to_owned());
+        let p = Pending::read(&mut s).unwrap();
+        assert_eq!(p.hint(), Some(A));
+        p.done(&mut s);
+        assert!(s.kv.is_empty(), "{:?}", s.kv);
+    }
+
+    #[test]
+    fn a_flood_of_pushes_keeps_a_bounded_number_of_keys() {
+        let mut s = Store::default();
+        for i in 0..3 * MAX_WAITING {
+            s.now += 1;
+            record(&mut s, &format!("push {i}"), A).unwrap();
+        }
+        assert_eq!(s.kv.len(), MAX_WAITING + 1);
+        assert_eq!(Pending::read(&mut s).unwrap().hint(), Some(REFRESH));
+    }
+
+    #[test]
+    fn a_push_is_kept_when_the_keys_cannot_be_counted() {
+        let mut s = Store {
+            refuse_reads: true,
+            ..Store::default()
+        };
+        record(&mut s, "push one", A).unwrap();
+        assert!(Pending::read(&mut s).is_err());
+        s.refuse_reads = false;
+        assert_eq!(Pending::read(&mut s).unwrap().hint(), Some(A));
+    }
+}

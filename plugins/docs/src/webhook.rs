@@ -115,7 +115,7 @@ pub fn interpret(event: &str, body: &str, branch: &str, others: &[String]) -> De
 }
 
 /// Interprets a verified delivery across configured repositories and refs,
-/// returning the delivery plus the value to store in `sync/pending`.
+/// returning the delivery plus the hint to keep for the sync task.
 #[must_use]
 pub fn interpret_targets(
     event: &str,

@@ -518,7 +518,7 @@ async fn the_webhook_queues_a_sync_only_for_a_correctly_signed_push() {
     };
     let queued = || async {
         sqlx::query_scalar::<_, String>(
-            "SELECT value FROM plugin_kv WHERE plugin_id = $1 AND key = 'sync/pending'",
+            "SELECT value FROM plugin_kv WHERE plugin_id = $1 AND key LIKE 'sync/pending%'",
         )
         .bind(plugin)
         .fetch_optional(db.pool())

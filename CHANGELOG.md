@@ -9,6 +9,10 @@ follows [semantic versioning](https://semver.org) as described in
 
 ### Fixed
 - Search and derived excerpts: `blocks_to_text` now strips inline HTML tags (`<code>`, `<em>`, links) and decodes entities from block text rather than leaving raw tags in fallback excerpts, and `search.html` renders `post.excerpt` consistently with `index.html` and `archive.html` instead of double-escaping it when a hit falls back to the excerpt (for example a title-only match).
+- Docs plugin 0.1.20: a push that arrives while a sync runs is imported by the next run instead of being forgotten when the sync ends, and GitHub's etag is kept only beside the commit it was given for, so an unimported commit can no longer be answered "not modified".
+
+### Added
+- Docs plugin 0.1.20: a section can name its own GitHub repository (`slug = Title | folder | https://github.com/owner/name`); its pages, images and edit links come from there, and pushes to it start a sync.
 
 ## [0.4.9] - 2026-12-11
 

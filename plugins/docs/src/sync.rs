@@ -54,6 +54,11 @@ pub const NEAR_LIMIT_PERCENT: usize = 80;
 /// Key prefix of the commit an unfinished sync works on, per ref: its hash
 /// and GitHub's etag for it, one value, so a 304 names the right commit.
 const WORKING_PREFIX: &str = "sync/working/";
+/// The same pair for the commit the last finished sync imported. The etag is
+/// empty when GitHub was not asked for that commit (a webhook named it).
+const DONE_PREFIX: &str = "sync/done/";
+/// Keys that kept the etag and the commit apart before 0.1.20.
+const OLD_HEAD_PREFIXES: [&str; 2] = ["sync/commit-etag", "sync/head/"];
 /// Key prefix of the packed scan cache. The broker allows 600 key-value
 /// reads a minute even in an extended task, so a site of a thousand pages
 /// cannot keep one key per page: the cache is a few packs of ~40 KB.
@@ -878,17 +883,14 @@ fn sync<E: Env>(cx: &mut Ctx<E>, hint: Option<&str>) -> Result<(), Stop> {
         && cx.env.kv_get("sync/format")?.as_deref() == Some(RUN_FORMAT);
     let has_section_repo = cx.cfg.sections.iter().any(|s| s.repo.is_some());
     let mut heads: Vec<String> = Vec::new();
+    // The etag GitHub gave for each of `heads`, by the same index.
+    let mut etags: Vec<Option<String>> = Vec::new();
     let mut all_unchanged = true;
     for (i, (repo, r)) in refs.iter().enumerate() {
-        let (etag_key, head_key) = if i == 0 {
-            ("sync/commit-etag".to_owned(), "sync/head/0".to_owned())
-        } else {
-            (format!("sync/commit-etag/{i}"), format!("sync/head/{i}"))
-        };
-        let sha = match hint {
+        let (sha, etag) = match hint {
             Some(h) if i == 0 && !has_section_repo && h.len() >= 40 => {
                 all_unchanged = false;
-                h.to_owned()
+                (h.to_owned(), None)
             }
             _ => {
                 let url = format!(
@@ -898,41 +900,35 @@ fn sync<E: Env>(cx: &mut Ctx<E>, hint: Option<&str>) -> Result<(), Stop> {
                     github::encode_path(r)
                 );
                 // A finished sync asks with the etag of the commit it
-                // finished. An unfinished one asks with the etag of the
-                // commit it is working on, kept beside that commit in one
-                // value: without a token GitHub allows 60 API calls an hour,
-                // and a 304 does not count, while asking for every head in
-                // full each minute used them all within half an hour, so a
-                // long import failed with 403 before it could finish.
-                let (kept, etag) = if done {
-                    (cx.env.kv_get(&head_key)?, cx.env.kv_get(&etag_key)?)
-                } else {
-                    match cx.env.kv_get(&format!("{WORKING_PREFIX}{i}"))? {
-                        Some(v) => match v.split_once('\n') {
-                            Some((sha, e)) => (Some(sha.to_owned()), Some(e.to_owned())),
-                            None => (None, None),
-                        },
-                        None => (None, None),
-                    }
-                };
-                let use_etag = kept.is_some() && etag.is_some();
+                // finished, an unfinished one with that of the commit it is
+                // working on: without a token GitHub allows 60 API calls an
+                // hour, and a 304 does not count, while asking for every head
+                // in full each minute used them all within half an hour, so a
+                // long import failed with 403 before it could finish. Commit
+                // and etag are one value, so a 304 names the right commit.
+                let prefix = if done { DONE_PREFIX } else { WORKING_PREFIX };
+                let kept = cx.env.kv_get(&format!("{prefix}{i}"))?.and_then(|v| {
+                    v.split_once('\n')
+                        .filter(|(_, e)| !e.is_empty())
+                        .map(|(sha, e)| (sha.to_owned(), e.to_owned()))
+                });
                 let reply = cx.get(
                     &url,
                     "application/vnd.github.sha",
-                    if use_etag { etag.as_deref() } else { None },
+                    kept.as_ref().map(|(_, e)| e.as_str()),
                 )?;
-                if reply.status == 304 && use_etag {
-                    kept.unwrap_or_default()
-                } else {
-                    all_unchanged = false;
-                    let sha = reply.body.trim().to_owned();
-                    if let Some(e) = &reply.etag {
-                        let _ = cx.env.kv_set(&format!("{etag_key}-next"), e);
-                        let _ = cx
-                            .env
-                            .kv_set(&format!("{WORKING_PREFIX}{i}"), &format!("{sha}\n{e}"));
+                match kept {
+                    Some((sha, e)) if reply.status == 304 => (sha, Some(e)),
+                    _ => {
+                        all_unchanged = false;
+                        let sha = reply.body.trim().to_owned();
+                        if let Some(e) = &reply.etag {
+                            let _ = cx
+                                .env
+                                .kv_set(&format!("{WORKING_PREFIX}{i}"), &format!("{sha}\n{e}"));
+                        }
+                        (sha, reply.etag)
                     }
-                    sha
                 }
             }
         };
@@ -940,6 +936,7 @@ fn sync<E: Env>(cx: &mut Ctx<E>, hint: Option<&str>) -> Result<(), Stop> {
             return Err(Stop::Fail("GitHub did not return a commit hash".to_owned()));
         }
         heads.push(sha);
+        etags.push(etag);
     }
     // Unchanged heads mean nothing to do only once the sync of them finished;
     // an unfinished one carries on with them.
@@ -957,9 +954,6 @@ fn sync<E: Env>(cx: &mut Ctx<E>, hint: Option<&str>) -> Result<(), Stop> {
     let new_commit = cx.env.kv_get("sync/commit")?.as_deref() != Some(combined.as_str());
     if new_commit {
         cx.env.kv_set("sync/complete", "0")?;
-    }
-    for (i, sha) in heads.iter().enumerate() {
-        cx.env.kv_set(&format!("sync/head/{i}"), sha)?;
     }
     if new_commit {
         cx.env.kv_set("sync/commit", &combined)?;
@@ -1404,18 +1398,21 @@ fn sync<E: Env>(cx: &mut Ctx<E>, hint: Option<&str>) -> Result<(), Stop> {
     {
         cx.env.kv_delete(&k);
     }
-    for i in 0..refs.len() {
-        let key = if i == 0 {
-            "sync/commit-etag".to_owned()
-        } else {
-            format!("sync/commit-etag/{i}")
-        };
-        if let Some(next) = cx.env.kv_get(&format!("{key}-next"))? {
-            cx.env.kv_set(&key, &next)?;
+    // The commits this run imported, each with its own etag: one that an
+    // earlier run saw, or that a webhook did not give, belongs to another
+    // commit, and a 304 for it would hide a commit that was never imported.
+    for (i, (sha, etag)) in heads.iter().zip(&etags).enumerate() {
+        let etag = etag.as_deref().unwrap_or_default();
+        cx.env
+            .kv_set(&format!("{DONE_PREFIX}{i}"), &format!("{sha}\n{etag}"))?;
+    }
+    for prefix in OLD_HEAD_PREFIXES {
+        for k in cx.env.kv_list(prefix)? {
+            cx.env.kv_delete(&k);
         }
     }
     // The working commits of the unfinished sync: a finished one asks with
-    // `sync/commit-etag`, and the next unfinished one starts afresh.
+    // `sync/done/`, and the next unfinished one starts afresh.
     for k in cx.env.kv_list(WORKING_PREFIX)? {
         cx.env.kv_delete(&k);
     }
@@ -2743,6 +2740,99 @@ mod tests {
         assert_eq!(report.created + report.updated, 0);
     }
 
+    /// A copy of the repository in which the install page says `body`.
+    fn install_page(f: &RefCell<Fake>, sha: &str, body: &str) {
+        let mut fk = f.borrow_mut();
+        let mut files = fk.commits[SHA1].clone();
+        files.insert(
+            "docs/guides/install.md".into(),
+            format!("# Install\n\n{body}\n"),
+        );
+        fk.commits.insert(sha.to_owned(), files);
+    }
+
+    fn installed(f: &RefCell<Fake>) -> String {
+        f.borrow().entries["main:guides/install.md"]
+            .0
+            .blocks_json
+            .clone()
+    }
+
+    #[test]
+    fn a_late_hint_does_not_keep_the_etag_of_another_commit() {
+        let f = fake_with(repo_one());
+        let b = budget(&f);
+        assert!(run(&mut Wrap(&f), &cfg(), None, b).unwrap().finished);
+        let first = installed(&f);
+        // The branch went to SHA2 and back; the hint for SHA2 arrives late.
+        install_page(&f, SHA2, "Changed body.");
+        let b = budget(&f);
+        assert!(run(&mut Wrap(&f), &cfg(), Some(SHA2), b).unwrap().finished);
+        assert!(installed(&f).contains("Changed body"));
+
+        let b = budget(&f);
+        let r = run(&mut Wrap(&f), &cfg(), None, b).unwrap();
+        assert!(r.finished && !r.up_to_date, "{r:?}");
+        assert_eq!(r.commit, SHA1);
+        assert_eq!(installed(&f), first, "the branch's own commit is served");
+        // And the poll after that is one conditional request again.
+        let before = f.borrow().requests.len();
+        let b = budget(&f);
+        assert!(run(&mut Wrap(&f), &cfg(), None, b).unwrap().up_to_date);
+        assert_eq!(f.borrow().requests.len() - before, 1);
+    }
+
+    #[test]
+    fn a_commit_seen_by_a_failed_run_does_not_lend_its_etag() {
+        const SHA_E1: &str = "5555555555555555555555555555555555555555";
+        const SHA_E2: &str = "6666666666666666666666666666666666666666";
+        let f = fake_with(repo_one());
+        let mut c = cfg();
+        c.sections = vec![crate::settings::SectionDef {
+            slug: "engine".into(),
+            title: "Engine".into(),
+            folder: vec!["docs".into()],
+            git_ref: None,
+            repo: Some(github::parse_repo("https://github.com/o/r2").unwrap()),
+        }];
+        let mut plat = Files::new();
+        plat.insert("docs/index.md".into(), "# Engine\n\nHome.\n".into());
+        {
+            let mut fk = f.borrow_mut();
+            fk.other_refs.insert("o/r2@main".into(), SHA_E1.into());
+            fk.other_commits.insert(SHA_E1.into(), plat.clone());
+        }
+        let b = budget(&f);
+        assert!(run(&mut Wrap(&f), &c, None, b).unwrap().finished);
+
+        // The branch moves to SHA2, but the section's repository cannot be read.
+        install_page(&f, SHA2, "Changed body.");
+        {
+            let mut fk = f.borrow_mut();
+            fk.head = SHA2.into();
+            fk.other_refs.clear();
+        }
+        let b = budget(&f);
+        assert!(run(&mut Wrap(&f), &c, None, b).is_err());
+        // The branch goes back, and the section has a new commit: a sync of SHA1.
+        plat.insert("docs/index.md".into(), "# Engine\n\nNew.\n".into());
+        {
+            let mut fk = f.borrow_mut();
+            fk.head = SHA1.into();
+            fk.other_refs.insert("o/r2@main".into(), SHA_E2.into());
+            fk.other_commits.insert(SHA_E2.into(), plat);
+        }
+        let b = budget(&f);
+        assert!(run(&mut Wrap(&f), &c, None, b).unwrap().finished);
+        assert!(!installed(&f).contains("Changed body"));
+
+        f.borrow_mut().head = SHA2.into();
+        let b = budget(&f);
+        let r = run(&mut Wrap(&f), &c, None, b).unwrap();
+        assert!(r.finished && !r.up_to_date, "{r:?}");
+        assert!(installed(&f).contains("Changed body"));
+    }
+
     #[test]
     fn a_sync_by_an_older_importer_runs_again_on_the_same_commit() {
         let f = fake_with(repo_one());
@@ -3205,7 +3295,7 @@ mod tests {
 
     #[test]
     fn a_write_refused_while_recording_a_new_commit_leaves_it_unfinished() {
-        for key in ["sync/complete", "sync/head/0", "sync/commit"] {
+        for key in ["sync/complete", "sync/commit"] {
             let f = fake_with(repo_one());
             let b = budget(&f);
             assert!(run(&mut Wrap(&f), &cfg(), None, b).unwrap().finished);
