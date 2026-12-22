@@ -292,14 +292,13 @@ pub fn parse_sections(text: &str) -> Result<Vec<SectionDef>, String> {
         let bad = || format!("Sections: `{line}` is not `slug = Title | folder`");
         let (slug, rest) = line.split_once('=').ok_or_else(bad)?;
         let (title, after_title) = rest.split_once('|').ok_or_else(bad)?;
-        let (folder, repo) = match after_title.split_once('|') {
-            Some((f, r)) => {
-                let raw = r.trim();
+        let (folder, repo) = match after_title.rsplit_once('|') {
+            Some((f, r)) if r.trim().starts_with("https://github.com/") => {
                 let parsed =
-                    github::parse_repo(raw).map_err(|e| format!("Sections: `{line}`: {e}"))?;
+                    github::parse_repo(r.trim()).map_err(|e| format!("Sections: `{line}`: {e}"))?;
                 (f, Some(parsed))
             }
-            None => (after_title, None),
+            _ => (after_title, None),
         };
         let slug = slug.trim();
         // One or two segments (`engine` or `engine/0.2`): a product and one of its versions.
@@ -433,16 +432,29 @@ mod tests {
                 name: "cli".into()
             })
         );
-        let bad_repo = "plat = Platform | docs | https://example.com/o/r";
+        let pipe_folder = parse_sections("docs = Docs | a|b").unwrap();
+        assert_eq!(pipe_folder[0].folder, vec!["a|b"]);
+        assert_eq!(pipe_folder[0].repo, None);
+        let pipe_folder_and_repo =
+            parse_sections("docs = Docs | a|b | https://github.com/other/docs").unwrap();
+        assert_eq!(pipe_folder_and_repo[0].folder, vec!["a|b"]);
+        assert_eq!(
+            pipe_folder_and_repo[0].repo,
+            Some(github::Repo {
+                owner: "other".into(),
+                name: "docs".into()
+            })
+        );
+        let bad_repo = "plat = Platform | docs | https://github.com/only-owner";
         let err = parse_sections(bad_repo).unwrap_err();
         assert!(
             err.starts_with("Sections:") && err.contains(bad_repo),
             "{err}"
         );
-        let empty_repo = "plat = Platform | docs | ";
-        let err = parse_sections(empty_repo).unwrap_err();
+        let empty_gh_repo = "plat = Platform | docs | https://github.com/";
+        let err = parse_sections(empty_gh_repo).unwrap_err();
         assert!(
-            err.starts_with("Sections:") && err.contains(empty_repo.trim()),
+            err.starts_with("Sections:") && err.contains(empty_gh_repo),
             "{err}"
         );
         for bad in [

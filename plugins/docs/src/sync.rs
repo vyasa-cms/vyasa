@@ -876,6 +876,15 @@ fn sync<E: Env>(cx: &mut Ctx<E>, hint: Option<&str>) -> Result<(), Stop> {
     // changes what pages are made of, the same commit syncs again.
     let done = cx.env.kv_get("sync/complete")?.as_deref() == Some("1")
         && cx.env.kv_get("sync/format")?.as_deref() == Some(RUN_FORMAT);
+    let has_section_repo = cx.cfg.sections.iter().any(|s| s.repo.is_some());
+    let parsed_hint = hint.and_then(|h| {
+        let mut lines = h.splitn(3, '\n');
+        match (lines.next(), lines.next(), lines.next()) {
+            (Some(hr), Some(href), Some(sha)) if sha.len() >= 40 => Some((Some((hr, href)), sha)),
+            _ if !has_section_repo && h.len() >= 40 => Some((None, h)),
+            _ => None,
+        }
+    });
     let mut heads: Vec<String> = Vec::new();
     let mut all_unchanged = true;
     for (i, (repo, r)) in refs.iter().enumerate() {
@@ -884,12 +893,21 @@ fn sync<E: Env>(cx: &mut Ctx<E>, hint: Option<&str>) -> Result<(), Stop> {
         } else {
             (format!("sync/commit-etag/{i}"), format!("sync/head/{i}"))
         };
-        let sha = match hint {
-            Some(h) if i == 0 && h.len() >= 40 => {
+        let hint_sha = parsed_hint.and_then(|(scope, sha)| match scope {
+            Some((hr, href)) => {
+                let target_name = format!("{}/{}", repo.owner, repo.name);
+                (hr.eq_ignore_ascii_case(&target_name) && href == format!("refs/heads/{r}"))
+                    .then_some(sha)
+            }
+            None if i == 0 => Some(sha),
+            None => None,
+        });
+        let sha = match hint_sha {
+            Some(h) => {
                 all_unchanged = false;
                 h.to_owned()
             }
-            _ => {
+            None => {
                 let url = format!(
                     "https://api.github.com/repos/{}/{}/commits/{}",
                     repo.owner,
@@ -1161,13 +1179,21 @@ fn sync<E: Env>(cx: &mut Ctx<E>, hint: Option<&str>) -> Result<(), Stop> {
                 // A page of an unreleased version is `noindex`; the flag is
                 // in its hash, only where set, so releasing the version
                 // rewrites its pages without it (and every other page keeps
-                // the hash it had).
-                Source::Page(f) if cx.cfg.unreleased.contains(&pe.version) => {
-                    format!("{FORMAT}:{}:{sig}|unreleased", f.sha)
+                // the hash it had). Sections with their own repository also
+                // carry that repository in their hash so switching forks
+                // rewrites their links without touching other pages.
+                Source::Page(f) => {
+                    let mut basis = format!("{FORMAT}:{}:{sig}", f.sha);
+                    if cx.cfg.unreleased.contains(&pe.version) {
+                        basis.push_str("|unreleased");
+                    }
+                    if let Some(repo) = section_repo_for_entry(cx.cfg, pe) {
+                        basis.push_str(&format!("|repo:{}/{}", repo.owner, repo.name));
+                    }
+                    basis
                 }
-                Source::Page(f) => format!("{FORMAT}:{}:{sig}", f.sha),
                 Source::Generated => {
-                    let mut basis = generated_basis(pe, &p.entries, &infos);
+                    let mut basis = generated_basis(cx.cfg, pe, &p.entries, &infos);
                     // Only where it is set, so the hash of every other
                     // generated entry stays as it was and is not rewritten.
                     if generated_noindex(cx.cfg, pe) {
@@ -1763,7 +1789,16 @@ fn plan_signature(entries: &[PlannedEntry]) -> String {
     hex(&h.finalize())[..16].to_owned()
 }
 
+fn section_repo_for_entry<'a>(cfg: &'a Config, pe: &PlannedEntry) -> Option<&'a Repo> {
+    let slug = pe.version.strip_prefix(SECTION_PREFIX)?;
+    cfg.sections
+        .iter()
+        .find(|s| s.slug == slug)
+        .and_then(|s| s.repo.as_ref())
+}
+
 fn generated_basis(
+    cfg: &Config,
     pe: &PlannedEntry,
     all: &[PlannedEntry],
     infos: &BTreeMap<String, Scan>,
@@ -1776,6 +1811,9 @@ fn generated_basis(
         pe.planned.position,
         pe.planned.parent_key.as_deref().unwrap_or("")
     );
+    if let Some(repo) = section_repo_for_entry(cfg, pe) {
+        s.push_str(&format!("|repo:{}/{}", repo.owner, repo.name));
+    }
     for c in all
         .iter()
         .filter(|c| c.planned.parent_key.as_deref() == Some(pe.planned.key.as_str()))
@@ -1787,6 +1825,9 @@ fn generated_basis(
             card_text(c, infos),
             c.planned.hide
         ));
+        if let Some(repo) = section_repo_for_entry(cfg, c) {
+            s.push_str(&format!("|repo:{}/{}", repo.owner, repo.name));
+        }
         if let Source::Page(f) = &c.source {
             if !f.path.contains('/') && plan::is_index(&f.path) {
                 s.push_str(&format!("|{}", f.sha));
@@ -4480,6 +4521,155 @@ mod tests {
             .requests
             .iter()
             .any(|u| u.starts_with("https://raw.githubusercontent.com/other/plat/")));
+    }
+
+    #[test]
+    fn a_signed_push_from_a_section_repository_on_main_syncs_and_clears_hint() {
+        const PLAT_NEW_SHA: &str = "4444444444444444444444444444444444444444";
+        let mut plat_files = Files::new();
+        plat_files.insert("docs/index.md".into(), "# Platform\n\nHome.\n".into());
+        plat_files.insert(
+            "docs/start.md".into(),
+            "# Getting Started\n\nFrom pushed commit.\n".into(),
+        );
+
+        let settings = crate::settings::Settings::from_json(
+            r#"{
+                "repo_url":"https://github.com/o/r",
+                "branch":"main",
+                "folder":"docs",
+                "webhook_secret":"shh",
+                "sections":"plat = Platform | docs | https://github.com/other/plat"
+            }"#,
+        );
+        let push_body = format!(
+            r#"{{"ref":"refs/heads/main","after":"{PLAT_NEW_SHA}","repository":{{"full_name":"other/plat"}}}}"#
+        );
+        let headers = vec![
+            (
+                "x-hub-signature-256".into(),
+                crate::webhook::sign("shh", push_body.as_bytes()),
+            ),
+            ("x-github-event".into(), "push".into()),
+        ];
+        let outcome = crate::routes::handle("POST", "webhook", &headers, &push_body, &settings);
+        assert_eq!(outcome.status, 202);
+        let mut pending = outcome.pending;
+        assert!(pending.is_some());
+
+        // `other/plat@main` intentionally absent from `other_refs`: sync must
+        // resolve the section commit from the hint rather than treating
+        // PLAT_NEW_SHA as the main repository's commit (which has only COMMIT).
+        let f = fake_with(repo_one());
+        f.borrow_mut()
+            .other_commits
+            .insert(PLAT_NEW_SHA.to_owned(), plat_files);
+        let c = settings.sync_config().unwrap();
+        let b = budget(&f);
+        let report = run(&mut Wrap(&f), &c, pending.as_deref(), b).unwrap();
+        assert!(report.finished, "{report:?}");
+        if report.finished {
+            pending = None;
+        }
+        assert!(pending.is_none());
+        let fk = f.borrow();
+        assert!(fk.entries.contains_key("main:intro.md"));
+        assert!(fk.entries.contains_key("s:plat:start.md"));
+        assert_eq!(
+            fk.entries["main:intro.md"].0.edit_url,
+            "https://github.com/o/r/edit/main/docs/intro.md"
+        );
+        assert_eq!(
+            fk.entries["s:plat:start.md"].0.edit_url,
+            "https://github.com/other/plat/edit/main/docs/start.md"
+        );
+    }
+
+    #[test]
+    fn switching_a_sections_repository_with_identical_files_rewrites_its_links() {
+        const SHA_A: &str = "5555555555555555555555555555555555555555";
+        const SHA_B: &str = "6666666666666666666666666666666666666666";
+        let mut plat_files = Files::new();
+        plat_files.insert(
+            "docs/index.md".into(),
+            "# Platform\n\nSee ![img](img/a.png) and [spec](spec.txt).\n".into(),
+        );
+        plat_files.insert("docs/page.md".into(), "# Page\n\nBody.\n".into());
+
+        let f = fake_with(repo_one());
+        {
+            let mut fk = f.borrow_mut();
+            fk.other_commits
+                .insert(SHA_A.to_owned(), plat_files.clone());
+            fk.other_commits.insert(SHA_B.to_owned(), plat_files);
+            fk.other_refs
+                .insert("fork-a/plat@main".to_owned(), SHA_A.to_owned());
+            fk.other_refs
+                .insert("fork-b/plat@main".to_owned(), SHA_B.to_owned());
+        }
+        let mut c = cfg();
+        c.sections = vec![crate::settings::SectionDef {
+            slug: "plat".into(),
+            title: "Platform".into(),
+            folder: vec!["docs".into()],
+            git_ref: None,
+            repo: Some(Repo {
+                owner: "fork-a".into(),
+                name: "plat".into(),
+            }),
+        }];
+        let b = budget(&f);
+        let first = run(&mut Wrap(&f), &c, None, b).unwrap();
+        assert!(first.finished, "{first:?}");
+        assert!(f.borrow().entries["s:plat:page.md"]
+            .0
+            .edit_url
+            .contains("fork-a/plat"));
+        assert!(f.borrow().entries["@section/plat"]
+            .0
+            .blocks_json
+            .contains("fork-a/plat"));
+
+        c.sections[0].repo = Some(Repo {
+            owner: "fork-b".into(),
+            name: "plat".into(),
+        });
+        f.borrow()
+            .kv
+            .borrow_mut()
+            .insert("sync/complete".into(), "0".into());
+        let b = budget(&f);
+        let second = run(&mut Wrap(&f), &c, None, b).unwrap();
+        assert!(second.finished, "{second:?}");
+        // Section page + generated overview rewritten; main-repo entries unchanged.
+        assert!(second.updated >= 2, "{second:?}");
+        assert!(second.unchanged >= 1, "{second:?}");
+
+        let fk = f.borrow();
+        assert!(
+            fk.entries["s:plat:page.md"]
+                .0
+                .edit_url
+                .contains("https://github.com/fork-b/plat/edit/main/docs/page.md"),
+            "{}",
+            fk.entries["s:plat:page.md"].0.edit_url
+        );
+        assert!(
+            fk.entries["@section/plat"]
+                .0
+                .blocks_json
+                .contains("https://raw.githubusercontent.com/fork-b/plat/"),
+            "{}",
+            fk.entries["@section/plat"].0.blocks_json
+        );
+        assert!(
+            fk.entries["@section/plat"]
+                .0
+                .blocks_json
+                .contains("https://github.com/fork-b/plat/blob/"),
+            "{}",
+            fk.entries["@section/plat"].0.blocks_json
+        );
     }
 
     #[test]

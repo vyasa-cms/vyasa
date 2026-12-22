@@ -1,7 +1,8 @@
 //! The plugin's one public route: the GitHub webhook.
 
+use crate::github;
 use crate::settings::{self, Settings};
-use crate::webhook::{self, Delivery};
+use crate::webhook::{self, Delivery, Target};
 
 /// The route path, below the plugin's mount point.
 pub const WEBHOOK_PATH: &str = "webhook";
@@ -60,26 +61,58 @@ pub fn handle(
     ) {
         return reply(401, r#"{"error":"bad signature"}"#);
     }
-    let others: Vec<String> = settings::parse_versions(&settings.versions)
+    let mut others: Vec<String> = settings::parse_versions(&settings.versions)
         .map(|(_, refs)| refs.into_values().collect())
         .unwrap_or_default();
-    match webhook::interpret(
-        header("x-github-event").unwrap_or(""),
-        body,
-        &settings.branch,
-        &others,
-    ) {
+    let sections = settings::parse_sections(&settings.sections).unwrap_or_default();
+    let main_repo = github::parse_repo(&settings.repo_url)
+        .ok()
+        .map(|r| format!("{}/{}", r.owner, r.name));
+    let mut section_targets: Vec<(String, String)> = Vec::new();
+    for s in &sections {
+        if let Some(repo) = &s.repo {
+            let repo_name = format!("{}/{}", repo.owner, repo.name);
+            let branch = s.git_ref.clone().unwrap_or_else(|| settings.branch.clone());
+            if main_repo
+                .as_deref()
+                .is_some_and(|m| m.eq_ignore_ascii_case(&repo_name))
+            {
+                if branch != settings.branch {
+                    others.push(branch);
+                }
+            } else {
+                section_targets.push((repo_name, branch));
+            }
+        } else if let Some(r) = &s.git_ref {
+            others.push(r.clone());
+        }
+    }
+    let mut targets = vec![Target {
+        repo: main_repo.as_deref(),
+        branch: &settings.branch,
+        others: &others,
+    }];
+    for (repo_name, branch) in &section_targets {
+        targets.push(Target {
+            repo: Some(repo_name.as_str()),
+            branch: branch.as_str(),
+            others: &[],
+        });
+    }
+    let (delivery, pending) =
+        webhook::interpret_targets(header("x-github-event").unwrap_or(""), body, &targets);
+    match delivery {
         Delivery::Refresh => Outcome {
             status: 202,
             body: r#"{"queued":true}"#.to_owned(),
-            pending: Some("refresh".to_owned()),
+            pending,
         },
         Delivery::Ping => reply(200, r#"{"pong":true}"#),
         Delivery::Ignored => reply(200, r#"{"ignored":true}"#),
-        Delivery::Push { sha } => Outcome {
+        Delivery::Push { .. } => Outcome {
             status: 202,
             body: r#"{"queued":true}"#.to_owned(),
-            pending: Some(sha),
+            pending,
         },
     }
 }

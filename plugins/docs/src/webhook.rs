@@ -73,46 +73,122 @@ pub enum Delivery {
 /// The two fields of a push event the sync needs; the rest of the body is
 /// skipped without being kept.
 #[derive(serde::Deserialize)]
+struct PushRepo<'a> {
+    #[serde(borrow, default)]
+    full_name: Option<std::borrow::Cow<'a, str>>,
+}
+
+#[derive(serde::Deserialize)]
 struct PushBody<'a> {
     #[serde(borrow, default)]
     r#ref: Option<std::borrow::Cow<'a, str>>,
     #[serde(borrow, default)]
     after: Option<std::borrow::Cow<'a, str>>,
+    #[serde(borrow, default)]
+    repository: Option<PushRepo<'a>>,
 }
 
-/// Interprets a verified delivery.
+/// One repository and its primary/secondary refs accepted by the webhook.
+#[derive(Debug, Clone)]
+pub struct Target<'a> {
+    /// Repository `owner/name` (when `None`, matches payloads that omit `repository`).
+    pub repo: Option<&'a str>,
+    /// Branch whose pushes carry a direct commit hint.
+    pub branch: &'a str,
+    /// Additional branches or tags that queue a plain refresh.
+    pub others: &'a [String],
+}
+
+/// Interprets a verified delivery against the configured main repository.
 #[must_use]
 pub fn interpret(event: &str, body: &str, branch: &str, others: &[String]) -> Delivery {
+    let target = Target {
+        repo: None,
+        branch,
+        others,
+    };
+    interpret_targets(event, body, &[target]).0
+}
+
+/// Interprets a verified delivery across configured repositories and refs,
+/// returning the delivery plus an optional qualified hint (`owner/name\nref\nsha`).
+#[must_use]
+pub fn interpret_targets(
+    event: &str,
+    body: &str,
+    targets: &[Target<'_>],
+) -> (Delivery, Option<String>) {
     match event {
-        "ping" => Delivery::Ping,
+        "ping" => (Delivery::Ping, None),
         "push" => {
-            // Only `ref` and `after`: a push of thousands of files is a body of
-            // megabytes, and a whole JSON tree of it takes several times that
-            // in the guest's 64 MiB.
+            // Only `ref`, `after`, and `repository.full_name`: a push of
+            // thousands of files is megabytes, and keeping a whole tree blows
+            // the guest's 64 MiB limit.
             let Ok(v) = serde_json::from_str::<PushBody<'_>>(body) else {
-                return Delivery::Ignored;
+                return (Delivery::Ignored, None);
             };
             let pushed: &str = v.r#ref.as_deref().unwrap_or("");
+            let pushed_repo = v
+                .repository
+                .as_ref()
+                .and_then(|r| r.full_name.as_deref())
+                .filter(|r| !r.is_empty());
+            let sha_opt = v.after.as_deref().filter(|sha| {
+                sha.len() >= 7
+                    && sha.chars().all(|c| c.is_ascii_hexdigit())
+                    && !sha.chars().all(|c| c == '0')
+            });
+            let multi_repo = targets.iter().filter_map(|t| t.repo).count() > 1;
             let named =
                 |r: &str| pushed == format!("refs/heads/{r}") || pushed == format!("refs/tags/{r}");
-            if others.iter().any(|r| named(r)) && !named(branch) {
-                return Delivery::Refresh;
+
+            let matched: Vec<&Target<'_>> = match pushed_repo {
+                Some(repo_name) => targets
+                    .iter()
+                    .filter(|t| t.repo.is_some_and(|tr| tr.eq_ignore_ascii_case(repo_name)))
+                    .collect(),
+                None => targets.iter().collect(),
+            };
+            if matched.is_empty() {
+                return (Delivery::Ignored, None);
             }
-            let on_branch = pushed == format!("refs/heads/{branch}");
-            match (on_branch, v.after.as_deref()) {
-                (true, Some(sha))
-                    if sha.len() >= 7
-                        && sha.chars().all(|c| c.is_ascii_hexdigit())
-                        && !sha.chars().all(|c| c == '0') =>
-                {
-                    Delivery::Push {
-                        sha: sha.to_owned(),
-                    }
+
+            let mut matched_branch: Option<Option<&str>> = None;
+            let mut matched_other = false;
+            for t in &matched {
+                if pushed == format!("refs/heads/{}", t.branch) {
+                    matched_branch = Some(t.repo);
+                    break;
                 }
-                _ => Delivery::Ignored,
+                if t.others.iter().any(|r| named(r)) {
+                    matched_other = true;
+                }
             }
+
+            if let Some(target_repo) = matched_branch {
+                if let Some(sha) = sha_opt {
+                    if pushed_repo.is_none() && multi_repo {
+                        return (Delivery::Refresh, Some("refresh".to_owned()));
+                    }
+                    let hint = match pushed_repo.or(target_repo) {
+                        Some(r) if pushed_repo.is_some() => format!("{r}\n{pushed}\n{sha}"),
+                        _ => sha.to_owned(),
+                    };
+                    return (
+                        Delivery::Push {
+                            sha: sha.to_owned(),
+                        },
+                        Some(hint),
+                    );
+                }
+                return (Delivery::Ignored, None);
+            }
+            if matched_other {
+                return (Delivery::Refresh, Some("refresh".to_owned()));
+            }
+            (Delivery::Ignored, None)
         }
-        _ => Delivery::Ignored,
+        _ => (Delivery::Ignored, None),
     }
 }
 
