@@ -317,7 +317,7 @@ a { color: var(--ais-gold-soft); }
 #today { background: var(--vy-color-surface); border-bottom: 1px solid var(--vy-color-border); padding-block: 2.5rem; }
 #today .vy-hero { padding-block: 0; }
 #today .vy-hero-title { color: var(--vy-color-primary); letter-spacing: -0.02em; font-size: clamp(2.2rem, 1.4rem + 3.5vw, 3.5rem); }
-#today .vy-hero-subhead { font-family: var(--ais-serif); font-size: 1.125rem; max-width: 34em; }
+#today .vy-hero-sub { font-family: var(--ais-serif); font-size: 1.125rem; max-width: 34em; }
 .vy-signup-form { grid-template-columns: repeat(auto-fit, minmax(min(100%, 14rem), 1fr)); align-items: end; max-width: 36rem; }
 .vy-signup-form .vy-signup-field:has(input[name="name"]) { display: none; }
 .vy-signup-field input { min-height: 44px; min-width: 0; width: 100%; border-radius: 999px; border-color: #2b3b7e; background: var(--vy-color-bg); }

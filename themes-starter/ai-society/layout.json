@@ -28,7 +28,7 @@
           "kind": "signup-form",
           "settings": {
             "mode": "newsletter",
-            "subhead": "Get it by email each weekday morning",
+            "subhead": "Get new posts by email",
             "button_label": "Subscribe"
           }
         }
