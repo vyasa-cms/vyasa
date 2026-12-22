@@ -135,6 +135,20 @@ impl Part {
         Self::CardLabel,
     ];
 
+    /// The text's place in [`Drafts`].
+    #[must_use]
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::X => "x",
+            Self::LinkedIn => "linkedin",
+            Self::Subject => "newsletter.subject",
+            Self::Preview => "newsletter.preview",
+            Self::Summary => "newsletter.summary",
+            Self::CardTitle => "card.title",
+            Self::CardLabel => "card.label",
+        }
+    }
+
     /// Whether the text may have more than one line.
     const fn has_lines(self) -> bool {
         matches!(self, Self::X | Self::LinkedIn | Self::Summary)
