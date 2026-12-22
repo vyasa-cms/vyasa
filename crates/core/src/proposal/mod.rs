@@ -163,6 +163,14 @@ fn text(what: &str, value: &str) -> Result<String, AppError> {
     Ok(value.to_owned())
 }
 
+/// The summary as it is stored.
+///
+/// # Errors
+/// [`AppError::Validation`] for a blank or overlong one.
+pub fn check_summary(summary: &str) -> Result<String, AppError> {
+    text("summary", summary)
+}
+
 /// The part of the check that needs no database: the change has only the
 /// fields its target takes, changes something, and names a target a
 /// proposal may change. Returns the change in its stored form.
@@ -179,6 +187,9 @@ pub fn check_shape(target: &Target, change: &Value) -> Result<Value, AppError> {
             )?;
             if let Some(content) = &change.content {
                 BlockDocument::from_json(content.clone())?.validate()?;
+            }
+            if change.fields.as_ref().is_some_and(|f| !f.is_object()) {
+                return Err(AppError::validation("fields must be a JSON object"));
             }
             serde_json::to_value(change)
         }
@@ -328,7 +339,7 @@ impl ProposalService {
         input: Propose,
         created_by: Option<i64>,
     ) -> Result<ContentProposalRow, AppError> {
-        let summary = text("summary", &input.summary)?;
+        let summary = check_summary(&input.summary)?;
         let change = self.checked(&input.target, &input.change).await?;
         let base = match input.base {
             Some(base) => base,
@@ -363,6 +374,9 @@ impl ProposalService {
                     return Err(AppError::validation(
                         "a proposal does not change the address of a page in a tree",
                     ));
+                }
+                if let Some(fields) = stored.get("fields") {
+                    self.posts.check_proposed_fields(&post, fields).await?;
                 }
             }
             Target::Term(id) => {

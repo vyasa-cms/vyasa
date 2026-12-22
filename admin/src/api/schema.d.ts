@@ -2636,14 +2636,14 @@ export interface paths {
         /**
          * `GET /api/v1/proposals` — the review queue, newest first.
          * @description # Errors
-         *     422 for an unknown status.
+         *     400 for an unknown status.
          */
         get: operations["proposal_list"];
         put?: never;
         /**
          * `POST /api/v1/proposals` — propose a change. Writes no content.
          * @description # Errors
-         *     403/404 for the target; 422 for a change it cannot take.
+         *     403/404 for the target; 400 for a change it cannot take.
          */
         post: operations["proposal_create"];
         delete?: never;
@@ -2706,7 +2706,7 @@ export interface paths {
         /**
          * `POST /api/v1/proposals/{id}/reject` — keep it, with the reason.
          * @description # Errors
-         *     403/404; 409 when already decided; 422 without a reason.
+         *     403/404; 409 when already decided; 400 without a reason.
          */
         post: operations["proposal_reject"];
         delete?: never;
@@ -10932,7 +10932,7 @@ export interface operations {
             };
         };
     };
-    writing: {
+    seo: {
         parameters: {
             query?: never;
             header?: never;
@@ -10944,7 +10944,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["WritingAskRequest"];
+                "application/json": components["schemas"]["SeoAskRequest"];
             };
         };
         responses: {
@@ -10998,7 +10998,7 @@ export interface operations {
             };
         };
     };
-    seo: {
+    writing: {
         parameters: {
             query?: never;
             header?: never;
@@ -11010,7 +11010,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": components["schemas"]["SeoAskRequest"];
+                "application/json": components["schemas"]["WritingAskRequest"];
             };
         };
         responses: {
@@ -12437,7 +12437,7 @@ export interface operations {
                 };
             };
             /** @description Unknown status */
-            422: {
+            400: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -12469,6 +12469,15 @@ export interface operations {
                     "application/json": components["schemas"]["ProposalResponse"];
                 };
             };
+            /** @description Invalid change */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
             /** @description Forbidden */
             403: {
                 headers: {
@@ -12480,15 +12489,6 @@ export interface operations {
             };
             /** @description Target not found */
             404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorBody"];
-                };
-            };
-            /** @description Invalid change */
-            422: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -12614,6 +12614,15 @@ export interface operations {
                     "application/json": components["schemas"]["ProposalResponse"];
                 };
             };
+            /** @description No reason given */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
             /** @description Forbidden */
             403: {
                 headers: {
@@ -12634,15 +12643,6 @@ export interface operations {
             };
             /** @description Already decided */
             409: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiErrorBody"];
-                };
-            };
-            /** @description No reason given */
-            422: {
                 headers: {
                     [name: string]: unknown;
                 };
