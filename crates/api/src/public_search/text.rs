@@ -103,8 +103,11 @@ fn tag_end(s: &str) -> usize {
 /// What follows the closing tag of `name`; nothing when it is never closed.
 fn after_close<'a>(s: &'a str, name: &str) -> &'a str {
     let close = format!("</{name}");
-    // ASCII lowercasing keeps every byte offset.
-    let Some(at) = s.to_ascii_lowercase().find(&close) else {
+    let Some(at) = s
+        .as_bytes()
+        .windows(close.len())
+        .position(|w| w.eq_ignore_ascii_case(close.as_bytes()))
+    else {
         return "";
     };
     &s[at + tag_end(&s[at..])..]

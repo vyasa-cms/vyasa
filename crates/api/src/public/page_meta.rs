@@ -169,7 +169,7 @@ pub fn excerpt_for(post: &PostRow) -> String {
         Ok(doc) => doc,
         Err(_) => return String::new(),
     };
-    let text = vyasa_themes::blocks_to_text(&doc.blocks);
+    let text = vyasa_themes::blocks_to_text(&vyasa_themes::blocks_open_now(&doc.blocks));
     truncate_words(&text, EXCERPT_CHARS)
 }
 
@@ -864,6 +864,17 @@ mod tests {
             excerpt_for(&derived),
             "One agent (setu-agent.service) & `cli`."
         );
+
+        let timed = make_row(
+            None,
+            serde_json::json!({"schema_version": 1, "blocks": [
+                {"kind": "timed", "attrs": {"from": "2999-01-01T00:00:00Z"}, "children": [
+                    {"kind": "paragraph", "attrs": {"text": "Not yet."}}
+                ]},
+                {"kind": "paragraph", "attrs": {"text": "Now."}}
+            ]}),
+        );
+        assert_eq!(excerpt_for(&timed), "Now.");
 
         let explicit = make_row(
             Some("Use <code>x</code> and `y`"),

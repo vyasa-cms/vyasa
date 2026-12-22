@@ -57,7 +57,7 @@ pub enum PageRef {
 /// The docs versions a search covers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DocsVersions {
-    /// The default version of each product.
+    /// The default version of each product. A product that has none is reported as missing.
     Default,
     /// Every active version, the default one first.
     All,
@@ -264,6 +264,13 @@ async fn docs_pages(
             } else if versions == DocsVersions::All {
                 &mut others
             } else {
+                if default.is_none() {
+                    missing.push(Missing::Docs {
+                        product: product.to_owned(),
+                        version: channel.slug.clone(),
+                        building: false,
+                    });
+                }
                 continue;
             };
             list.push(Target {
@@ -338,6 +345,15 @@ fn docs_found(product: &str, found: Hit) -> Found {
 
 /// The title and text of `page` as they are now, or `None` when it is not
 /// there or not open to everyone (the two are not told apart).
+///
+/// The text of an entry is its excerpt and its Markdown mirror, so:
+/// - an entry marked `noindex` is read: that keeps it out of a search, and
+///   anyone can still open it;
+/// - the body is there even when the entry's own layout has no section for it;
+/// - a pattern, a form or a plugin block that is filled in when the page is
+///   rendered is absent.
+///
+/// The text has no size limit: a caller that needs one cuts it.
 ///
 /// # Errors
 /// A database failure, or a docs page that cannot be read from disk.

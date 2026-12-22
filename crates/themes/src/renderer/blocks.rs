@@ -4,6 +4,7 @@
 //! escaped; inline-HTML-bearing fields go through the ammonia allowlist in
 //! [`super`]. Container kinds recurse into their children.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
@@ -168,6 +169,37 @@ fn timed_boundary_between(
             });
         near || timed_boundary_between(&b.children, now, soon)
     })
+}
+
+/// `blocks` without the timed blocks, at any depth, that are outside their
+/// window now: what the page shows. For every public output that is not the
+/// page itself (Markdown, an excerpt).
+#[must_use]
+pub fn blocks_open_now(blocks: &[Block]) -> Cow<'_, [Block]> {
+    blocks_open_at(blocks, chrono::Utc::now())
+}
+
+fn blocks_open_at(blocks: &[Block], now: chrono::DateTime<chrono::Utc>) -> Cow<'_, [Block]> {
+    fn closed(b: &Block, now: chrono::DateTime<chrono::Utc>) -> bool {
+        b.kind == BlockKind::Timed && !timed_is_open(&b.attrs, now)
+    }
+    fn any_closed(blocks: &[Block], now: chrono::DateTime<chrono::Utc>) -> bool {
+        blocks
+            .iter()
+            .any(|b| closed(b, now) || any_closed(&b.children, now))
+    }
+    fn drop_closed(blocks: &mut Vec<Block>, now: chrono::DateTime<chrono::Utc>) {
+        blocks.retain(|b| !closed(b, now));
+        for block in blocks {
+            drop_closed(&mut block.children, now);
+        }
+    }
+    if !any_closed(blocks, now) {
+        return Cow::Borrowed(blocks);
+    }
+    let mut open = blocks.to_vec();
+    drop_closed(&mut open, now);
+    Cow::Owned(open)
 }
 
 /// Whether a timed block is inside its window at `now`. A bound that is

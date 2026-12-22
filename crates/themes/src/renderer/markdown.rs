@@ -16,11 +16,11 @@ use vyasa_core::block::{Block, BlockKind};
 /// Renders a whole document. Blocks that have no textual meaning
 /// (separators, page breaks) become idiomatic markdown; blocks that are
 /// purely visual chrome (cover backgrounds, embeds) reduce to their text
-/// or a link.
+/// or a link. A timed block outside its window is left out, as on the page.
 #[must_use]
 pub fn blocks_to_markdown(blocks: &[Block]) -> String {
     let mut out = String::new();
-    for block in blocks {
+    for block in super::blocks::blocks_open_now(blocks).iter() {
         let piece = block_md(block, 0);
         if piece.trim().is_empty() {
             continue;
@@ -316,6 +316,44 @@ mod tests {
         let mut b = block(kind, attrs);
         b.children = children;
         b
+    }
+
+    /// A timed block around `children`, whose window is given in hours from now.
+    fn timed(from: Option<i64>, until: Option<i64>, children: Vec<Block>) -> Block {
+        let at = |hours: Option<i64>| {
+            hours.map(|h| (chrono::Utc::now() + chrono::Duration::hours(h)).to_rfc3339())
+        };
+        let attrs = serde_json::json!({"from": at(from), "until": at(until)});
+        with_children("timed", &attrs, children)
+    }
+
+    #[test]
+    fn a_timed_block_is_written_only_inside_its_window() {
+        let say = |t: &str| vec![block("paragraph", &serde_json::json!({"text": t}))];
+        let none = serde_json::json!({});
+        let doc = vec![
+            timed(Some(1), None, say("early")),
+            timed(None, Some(-1), say("late")),
+            timed(Some(-1), Some(1), say("open")),
+            timed(None, None, say("always")),
+            // An open one does not open what it holds.
+            timed(Some(-1), None, vec![timed(Some(1), None, say("inner"))]),
+            with_children("group", &none, vec![timed(Some(1), None, say("grouped"))]),
+        ];
+        assert_eq!(blocks_to_markdown(&doc), "open\n\nalways\n");
+    }
+
+    #[test]
+    fn a_closed_timed_block_leaves_no_item_in_a_list() {
+        let item = |t: &str| block("paragraph", &serde_json::json!({"text": t}));
+        let none = serde_json::json!({});
+        let hidden = with_children("list", &none, vec![item("hidden")]);
+        let doc = vec![with_children(
+            "list",
+            &none,
+            vec![item("one"), timed(Some(1), None, vec![hidden]), item("two")],
+        )];
+        assert_eq!(blocks_to_markdown(&doc), "- one\n- two\n");
     }
 
     #[test]

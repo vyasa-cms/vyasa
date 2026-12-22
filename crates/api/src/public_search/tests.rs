@@ -350,6 +350,29 @@ async fn words_removed_from_a_page_are_not_returned() {
 }
 
 #[tokio::test]
+async fn a_timed_block_outside_its_window_is_not_read() {
+    let site = site().await;
+    let mut post = entry(100, "openword");
+    let timed = |until: &str, text: &str| {
+        json!({"kind": "timed", "attrs": {"until": until}, "children": [
+            {"kind": "paragraph", "attrs": {"text": text}}
+        ]})
+    };
+    let blocks = post.content["blocks"].as_array_mut().expect("blocks");
+    blocks.push(timed("2001-01-01T00:00:00Z", "Closedword."));
+    blocks.push(timed("2999-01-01T00:00:00Z", "Stillopen."));
+    site.add(post, "openword").await;
+    let page = read(&site.state, &PageRef::Entry(100))
+        .await
+        .expect("read")
+        .expect("open");
+    assert_eq!(
+        page.text,
+        "Shared openword.\n\nThe second paragraph.\n\nStillopen."
+    );
+}
+
+#[tokio::test]
 async fn docs_hits_name_their_version() {
     let site = site().await;
     site.add(entry(100, "sameword"), "sameword").await;
@@ -403,6 +426,65 @@ async fn an_inactive_docs_bundle_is_not_searched() {
     let got = read(&site.state, &docs_page("0-4")).await.expect("read");
     assert_eq!(got, None);
     assert_eq!(site.find("activeword").await.pages.len(), 1);
+}
+
+#[tokio::test]
+async fn only_the_docs_bundle_served_now_is_searched_and_read() {
+    let site = site().await;
+    let first = site.docs_version("0-3", "firstword", Some(true)).await;
+    let second = site.docs_version("0-3", "secondword", Some(true)).await;
+    site.build(&first);
+    site.build(&second);
+    let served = async |word: &str, other: &str| {
+        assert_eq!(site.find(word).await.pages.len(), 1, "{word}");
+        assert_eq!(site.find(other).await, Results::default());
+        let page = read(&site.state, &docs_page("0-3"))
+            .await
+            .expect("read")
+            .expect("served");
+        assert_eq!(page.text, format!("Start\n\nSay {word} now."));
+    };
+    served("secondword", "firstword").await;
+    crate::docs_activate::rollback(
+        site.docs(),
+        &vyasa_core::media::LocalFsBackend::new(site.dir.path().join("media")),
+        site.state.cdn.as_ref(),
+        "engine",
+        "0-3",
+    )
+    .await
+    .expect("rolled back");
+    served("firstword", "secondword").await;
+
+    // A version that serves nothing.
+    site.sql("UPDATE docs_channels SET active_bundle = NULL, latest = false")
+        .await;
+    let found = search(&site.state, "firstword", DocsVersions::All, 10)
+        .await
+        .expect("search");
+    assert_eq!(found, Results::default());
+    let got = read(&site.state, &docs_page("0-3")).await.expect("read");
+    assert_eq!(got, None);
+}
+
+#[tokio::test]
+async fn a_product_without_a_default_version_is_reported() {
+    let site = site().await;
+    let id = site.docs_version("0-3", "sameword", Some(false)).await;
+    site.build(&id);
+    site.sql("UPDATE docs_channels SET latest = false").await;
+    let found = site.find("sameword").await;
+    assert_eq!(found.pages, []);
+    let missing = Missing::Docs {
+        product: "engine".to_owned(),
+        version: "0-3".to_owned(),
+        building: false,
+    };
+    assert_eq!(found.missing, [missing]);
+    let all = search(&site.state, "sameword", DocsVersions::All, 10)
+        .await
+        .expect("search");
+    assert_eq!((all.pages.len(), all.missing), (1, vec![]));
 }
 
 #[tokio::test]
