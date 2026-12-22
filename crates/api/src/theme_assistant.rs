@@ -117,7 +117,7 @@ pub async fn run(
 /// and Sarathi can run side by side without a restart. Sarathi calls the
 /// chain's primary model itself; that model is resolved only when Sarathi
 /// is asked for, so Vyasa's loop never reads the registry twice.
-async fn pick_harness(
+pub(crate) async fn pick_harness(
     state: &AppState,
     kind: ModelKind,
 ) -> (
