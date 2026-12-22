@@ -73,13 +73,21 @@ async fn send_digest(state: &AppState, post_id: i64) {
         .filter(|t| !t.is_empty())
         .unwrap_or_else(|| base.clone());
     let path = crate::permalinks::path(state, &post).await;
+    let text = vyasa_core::notify::NewsletterText::of(
+        &site,
+        &post.title,
+        post.excerpt.as_deref().unwrap_or(""),
+        &post.meta,
+    );
     let mailer = vyasa_core::notify::EmailService::new(state.pool.clone());
     let mut queued = 0usize;
     for sub in &subscribers {
         let ctx = serde_json::json!({
             "site": site,
             "post_title": post.title,
-            "excerpt": post.excerpt.as_deref().unwrap_or("").trim(),
+            "subject": text.subject,
+            "preview": text.preview,
+            "summary": text.summary,
             "url": format!("{base}{path}"),
             "unsubscribe_url":
                 format!("{base}/newsletter/unsubscribe?token={}", sub.token),
@@ -195,5 +203,34 @@ mod tests {
         assert_eq!(payloads.len(), 1, "{payloads:?}");
         assert!(payloads[0].contains("Live Post"), "{payloads:?}");
         assert!(!payloads[0].contains("Withdrawn Post"), "{payloads:?}");
+        assert!(payloads[0].contains("Still live"), "{payloads:?}");
+
+        // The author's own words replace the title line and the excerpt.
+        sqlx::query("UPDATE posts SET meta = $2 WHERE id = $1")
+            .bind(live.id)
+            .bind(serde_json::json!({
+                "newsletter_subject": "My subject",
+                "newsletter_preview": "My preview",
+                "newsletter_summary": "My summary",
+            }))
+            .execute(db.pool())
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM jobs")
+            .execute(db.pool())
+            .await
+            .unwrap();
+        send_digest(&state, live.id).await;
+        let (subject, body): (String, String) =
+            sqlx::query_as("SELECT payload->>'subject', payload->>'body' FROM jobs")
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
+        assert_eq!(subject, "My subject");
+        assert!(
+            body.starts_with("My preview\n\nLive Post\n\nMy summary\n\n"),
+            "{body}"
+        );
+        assert!(!body.contains("Still live"), "{body}");
     }
 }

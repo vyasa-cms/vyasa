@@ -1,9 +1,11 @@
-{{ site }}: {{ post_title }}
-{{ post_title }}
+{{ subject }}
+{% if preview %}{{ preview }}
 
-{{ excerpt }}
+{% endif %}{{ post_title }}
 
-Read it here:
+{% if summary %}{{ summary }}
+
+{% endif %}Read it here:
 
     {{ url }}
 

@@ -115,6 +115,9 @@ function positionForSave(chrome: ChromeValue): { position?: number } {
 const EMPTY_CHROME: ChromeValue = {
   slug: "",
   excerpt: "",
+  newsletter_subject: "",
+  newsletter_preview: "",
+  newsletter_summary: "",
   seo_title: "",
   seo_description: "",
   status: "draft",
@@ -645,6 +648,9 @@ export function PostEditor({ mode }: { mode: Mode }) {
       ...EMPTY_CHROME,
       slug: p.slug ?? "",
       excerpt: p.excerpt ?? "",
+      newsletter_subject: str(meta["newsletter_subject"]),
+      newsletter_preview: str(meta["newsletter_preview"]),
+      newsletter_summary: str(meta["newsletter_summary"]),
       seo_title: typeof meta["seo_title"] === "string" ? meta["seo_title"] : "",
       seo_description: typeof meta["seo_description"] === "string" ? meta["seo_description"] : "",
       status: p.status ?? "draft",
@@ -766,9 +772,12 @@ export function PostEditor({ mode }: { mode: Mode }) {
       seo_title: c.seo_title,
       seo_description: c.seo_description,
     };
-    // SEO settings ride in meta; an empty one is removed rather than
+    // SEO settings and the newsletter texts ride in meta; an empty one is removed rather than
     // stored as "", so the head falls back to the entry itself.
     const seoText: [string, string][] = [
+      ["newsletter_subject", c.newsletter_subject],
+      ["newsletter_preview", c.newsletter_preview],
+      ["newsletter_summary", c.newsletter_summary],
       ["seo_keyphrase", c.seo_keyphrase],
       ["seo_canonical", c.seo_canonical],
       ["og_title", c.og_title],

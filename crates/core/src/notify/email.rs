@@ -288,7 +288,7 @@ mod tests {
             "inviter": "Grace", "role": "editor", "username": "ada",
             "post_title": "Post", "author": "Grace", "comment_excerpt": "hi",
             "plugin": "bookshelf", "subject": "Hello", "body": "A message.",
-            "excerpt": "One line about the post.",
+            "preview": "What the inbox shows.", "summary": "One line about the post.",
             "unsubscribe_url": "https://x.test/newsletter/unsubscribe?token=t",
             "form": "Contact us", "path": "/contact",
             "confirm_url": "https://x.test/form/confirm?token=t",
@@ -304,6 +304,31 @@ mod tests {
             assert!(!out.subject.is_empty(), "{name} has an empty subject");
             assert!(!out.body.is_empty(), "{name} has an empty body");
         }
+    }
+
+    #[test]
+    fn newsletter_mail_leaves_no_gap_for_a_missing_preview_or_summary() {
+        let mut ctx = serde_json::json!({
+            "site": "Notes", "subject": "Notes: Post", "preview": "", "post_title": "Post",
+            "summary": "", "url": "https://x.test/post",
+            "unsubscribe_url": "https://x.test/u",
+        });
+        let out = render_template("newsletter_post", &ctx).unwrap();
+        assert_eq!(out.subject, "Notes: Post");
+        assert!(
+            out.body.starts_with("Post\n\nRead it here:"),
+            "{}",
+            out.body
+        );
+        ctx["preview"] = "First line".into();
+        ctx["summary"] = "The summary".into();
+        let out = render_template("newsletter_post", &ctx).unwrap();
+        assert!(
+            out.body
+                .starts_with("First line\n\nPost\n\nThe summary\n\nRead it here:"),
+            "{}",
+            out.body
+        );
     }
 
     #[test]

@@ -7,6 +7,9 @@ follows [semantic versioning](https://semver.org) as described in
 
 ## [Unreleased]
 
+### Added
+- Newsletter: an entry can carry its own email subject (up to 60 characters), preview line (110) and summary (1,200), written in the editor's Newsletter section after the first save and stored in `meta` (`newsletter_subject`, `newsletter_preview`, `newsletter_summary`). Each one left empty falls back as before: the subject to the site name and title, the summary to the excerpt, and no preview line. An entry's meta is public with the entry, and so are these texts.
+
 ### Changed
 - The page composer follows the `ai_harness` option (Settings > AI "Agent harness"), as Theme Studio does: with `sarathi` it runs on Sarathi, calling the registry's primary text model with native tool use, and must `look` at the rendered page after its last edit before it may finish. A site that already set the option to `sarathi` for Theme Studio switches its page composer too. The default, `vyasa`, is unchanged, and so is the response.
 
