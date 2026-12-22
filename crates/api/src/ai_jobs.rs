@@ -98,6 +98,9 @@ impl AiJobs {
             crate::writing_assistant::JOB_KIND => {
                 crate::writing_assistant::run(state, id("request_id")?).await
             }
+            crate::seo_assistant::JOB_KIND => {
+                crate::seo_assistant::run(state, id("request_id")?).await
+            }
             other => return Err(format!("not an AI job: {other}")),
         };
         outcome.map_err(|e| e.to_string())

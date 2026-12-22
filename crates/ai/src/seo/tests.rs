@@ -238,6 +238,53 @@ async fn no_change_carries_its_reason() {
     );
 }
 
+/// A text without its tags.
+fn words(html: &str) -> String {
+    let mut inside = false;
+    html.chars()
+        .filter(|&c| {
+            let tag = inside || c == '<';
+            inside = tag && c != '>';
+            !tag
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn an_seo_run_never_changes_a_word() {
+    let request = request(json!([
+        heading(3, "Flour"),
+        {"kind": "image", "attrs": {"url": "/media/loaf.jpg", "alt": ""}},
+        para("Feed your <strong>starter</strong> daily &amp; keep it warm."),
+    ]));
+    let mut toolbox = SeoToolbox::new(&request);
+    for (tool, input) in [
+        (
+            "set_search_fields",
+            json!({
+                "title": "Bread at home",
+                "description": "Feed a starter, keep it warm and bake a plain loaf at home.",
+            }),
+        ),
+        ("set_alt", json!({"block": 1, "text": "A loaf on a board"})),
+        ("set_heading_level", json!({"block": 0, "level": 2})),
+        ("add_link", json!({"block": 2, "words": "starter", "post_id": 2})),
+    ] {
+        call(&mut toolbox, tool, input).await.expect(tool);
+    }
+    let now = changed(toolbox);
+    let before = &request.post.blocks;
+    assert_eq!(now.len(), before.len());
+    for (new, old) in now.iter().zip(before) {
+        assert_eq!(new.kind, old.kind);
+        assert_eq!(
+            new.attrs.get("text").and_then(Value::as_str).map(words),
+            old.attrs.get("text").and_then(Value::as_str).map(words),
+        );
+    }
+    assert_ne!(now[2], before[2], "the link was added");
+}
+
 #[tokio::test]
 async fn a_scripted_run_recovers_from_a_refused_link() {
     use crate::agent::tests::{NullSink, Scripted};
