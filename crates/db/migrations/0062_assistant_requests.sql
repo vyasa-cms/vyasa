@@ -16,7 +16,13 @@ CREATE TABLE assistant_requests (
     note        TEXT,
     created_by  BIGINT      REFERENCES users (id) ON DELETE SET NULL,
     created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    -- When a job took it; tells a run in progress from an abandoned one.
+    started_at  TIMESTAMPTZ,
     finished_at TIMESTAMPTZ
 );
 
 CREATE INDEX assistant_requests_post ON assistant_requests (post_id, id DESC);
+
+-- One request of a task at a time on a post: each one is a paid run.
+CREATE UNIQUE INDEX assistant_requests_in_flight ON assistant_requests (post_id, task_kind)
+    WHERE status IN ('queued', 'running');

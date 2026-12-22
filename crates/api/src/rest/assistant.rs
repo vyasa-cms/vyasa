@@ -121,6 +121,7 @@ pub async fn post(
         (status = 202, body = AssistantQueuedResponse),
         (status = 403, body = ApiErrorBody),
         (status = 404, body = ApiErrorBody),
+        (status = 400, body = ApiErrorBody),
         (status = 409, body = ApiErrorBody),
         (status = 422, body = ApiErrorBody),
     )
@@ -195,9 +196,9 @@ pub async fn request(
     Path((id, request_id)): Path<(i64, i64)>,
 ) -> ApiResult<Json<AssistantRequestResponse>> {
     askable(&state, &principal, id).await?;
-    let row = AssistantRequestsRepo::new(state.pool.clone())
-        .get(request_id)
-        .await?;
+    let repo = AssistantRequestsRepo::new(state.pool.clone());
+    repo.end_abandoned(id).await?;
+    let row = repo.get(request_id).await?;
     if row.post_id != id {
         return Err(ApiError(AppError::not_found(
             "assistant request",

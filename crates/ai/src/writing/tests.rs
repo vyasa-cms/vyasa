@@ -129,6 +129,36 @@ async fn a_new_address_is_refused() {
 }
 
 #[tokio::test]
+async fn a_block_without_an_address_is_not_added() {
+    let code = |text: &str| json!({"kind": "code", "attrs": {"code": text}});
+    let request = request(json!([para("one"), code("ls")]), 0, 2);
+    let mut toolbox = WritingToolbox::new(&request);
+    for bad in [
+        json!([para("one"), code("ls"), code("ls")]),
+        json!([para("one"), code("ls"), code("rm -r build")]),
+    ] {
+        let refused = replace(&mut toolbox, bad.clone()).await;
+        assert!(
+            refused
+                .expect_err("added")
+                .contains("only a person can add"),
+            "{bad}"
+        );
+    }
+    replace(&mut toolbox, json!([para("1"), code("ls")]))
+        .await
+        .expect("the block that was there stays");
+}
+
+#[test]
+fn a_selection_too_long_for_the_prompt_is_refused() {
+    let long = "word ".repeat(9_000);
+    let post = json!([para(&long), para("two")]);
+    assert!(request(post.clone(), 0, 1).validate().is_err());
+    assert!(request(post, 1, 1).validate().is_ok());
+}
+
+#[tokio::test]
 async fn an_invalid_or_unchanged_edit_is_refused() {
     let request = request(json!([para("one")]), 0, 1);
     let mut toolbox = WritingToolbox::new(&request);

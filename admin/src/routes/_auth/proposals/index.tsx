@@ -198,11 +198,16 @@ export function ProposalsPage() {
           summary={open.summary}
           onClose={() => setOpen(null)}
           onDecided={() => {
-            setOpen(null);
-            // An accepted change must not be overwritten by an editor that
-            // opens on what it had cached before.
-            queryClient.removeQueries({ queryKey: ["post"] });
-            void queryClient.invalidateQueries({ queryKey: ["proposals"] });
+            // A slow decision must not close a proposal opened since.
+            setOpen((now) => (now?.id === open.id ? null : now));
+            // An accepted change must not be overwritten by an editor or a
+            // settings form that opens on what it had cached before.
+            for (const queryKey of [["post"], ["options"], ["terms"]]) {
+              queryClient.removeQueries({ queryKey });
+            }
+            for (const queryKey of [["posts"], ["post-tree"], ["proposals"]]) {
+              void queryClient.invalidateQueries({ queryKey });
+            }
           }}
         />
       )}
@@ -245,7 +250,11 @@ function Review({
       notify.success("Proposal rejected");
       onDecided();
     },
-    onError: (e) => notify.error("Couldn't reject the proposal", e),
+    onError: (e) => {
+      notify.error("Couldn't reject the proposal", e);
+      // It may have been decided by someone else.
+      void detail.refetch();
+    },
   });
 
   const proposal = detail.data?.proposal;

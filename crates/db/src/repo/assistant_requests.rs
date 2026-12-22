@@ -9,6 +9,10 @@ use vyasa_common::AppError;
 const COLUMNS: &str = "id, post_id, task_kind, input, read_hash, status, proposal_id, note,
      created_by, created_at, finished_at";
 
+/// Minutes after which an unfinished request counts as abandoned. A run is a
+/// few model calls with their own time limits, so it ends well before this.
+const STALE_MINUTES: i32 = 30;
+
 /// A row of `assistant_requests`.
 #[derive(Clone, Debug, sqlx::FromRow)]
 pub struct AssistantRequestRow {
@@ -64,17 +68,19 @@ impl AssistantRequestsRepo {
         Self { pool }
     }
 
-    /// Stores a queued request.
+    /// Stores a queued request: `None` when the post already has one of this
+    /// task that has not ended.
     ///
     /// # Errors
     /// Returns [`AppError::Db`] on database failure.
     pub async fn create(
         &self,
         new: &NewAssistantRequest<'_>,
-    ) -> Result<AssistantRequestRow, AppError> {
+    ) -> Result<Option<AssistantRequestRow>, AppError> {
         sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "INSERT INTO assistant_requests (id, post_id, task_kind, input, read_hash, created_by)
              VALUES ($1, $2, $3, $4, $5, $6)
+             ON CONFLICT (post_id, task_kind) WHERE status IN ('queued', 'running') DO NOTHING
              RETURNING {COLUMNS}"
         )))
         .bind(vyasa_common::next_id_i64())
@@ -83,7 +89,7 @@ impl AssistantRequestsRepo {
         .bind(new.input)
         .bind(new.read_hash)
         .bind(new.created_by)
-        .fetch_one(&self.pool)
+        .fetch_optional(&self.pool)
         .await
         .map_err(|err| AppError::db(format!("assistant request insert failed: {err}")))
     }
@@ -110,7 +116,7 @@ impl AssistantRequestsRepo {
     /// Returns [`AppError::Db`] on database failure.
     pub async fn start(&self, id: i64) -> Result<Option<AssistantRequestRow>, AppError> {
         sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "UPDATE assistant_requests SET status = 'running'
+            "UPDATE assistant_requests SET status = 'running', started_at = now()
              WHERE id = $1 AND status = 'queued'
              RETURNING {COLUMNS}"
         )))
@@ -118,6 +124,27 @@ impl AssistantRequestsRepo {
         .fetch_optional(&self.pool)
         .await
         .map_err(|err| AppError::db(format!("assistant request start failed: {err}")))
+    }
+
+    /// Fails the requests of a post that were started, or queued, too long
+    /// ago to still be running.
+    ///
+    /// # Errors
+    /// Returns [`AppError::Db`] on database failure.
+    pub async fn end_abandoned(&self, post_id: i64) -> Result<(), AppError> {
+        sqlx::query(
+            "UPDATE assistant_requests
+             SET status = 'failed', note = 'the run was interrupted; ask again',
+                 finished_at = now()
+             WHERE post_id = $1 AND status IN ('queued', 'running')
+               AND COALESCE(started_at, created_at) < now() - make_interval(mins => $2)",
+        )
+        .bind(post_id)
+        .bind(STALE_MINUTES)
+        .execute(&self.pool)
+        .await
+        .map_err(|err| AppError::db(format!("assistant request cleanup failed: {err}")))?;
+        Ok(())
     }
 
     /// Ends a run that has not ended: `done` with a proposal or a reason, or

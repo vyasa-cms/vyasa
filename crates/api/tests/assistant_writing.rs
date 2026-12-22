@@ -129,6 +129,56 @@ impl Site {
         }
     }
 
+    /// A request already stored, as `ask` leaves it or as a job holds it.
+    async fn stored(&self, post: i64, asked_by: Option<i64>, status: &str) -> i64 {
+        let input = json!({"kind": "rewrite", "text": "Plainer.", "span": {"start": 1, "len": 1}});
+        sqlx::query_scalar(
+            "INSERT INTO assistant_requests
+                 (id, post_id, task_kind, input, read_hash, created_by, status, started_at)
+             VALUES ($1, $2, 'writing', $3, $4, $5, $6,
+                     CASE WHEN $6 = 'running' THEN now() END)
+             RETURNING id",
+        )
+        .bind(vyasa_common::next_id_i64())
+        .bind(post)
+        .bind(input)
+        .bind(self.read_hash(post))
+        .bind(asked_by)
+        .bind(status)
+        .fetch_one(self.db.pool())
+        .await
+        .unwrap()
+    }
+
+    /// Hands the request to a worker and waits for the job to be done with.
+    async fn deliver(&self, request: i64) {
+        let payload = json!({ "request_id": request });
+        let job = vyasa_jobs::queue::enqueue(self.db.pool(), "ai_writing", payload, None)
+            .await
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let status: String = sqlx::query_scalar("SELECT status::text FROM jobs WHERE id = $1")
+                .bind(job)
+                .fetch_one(self.db.pool())
+                .await
+                .unwrap();
+            if status != "queued" && status != "running" {
+                break;
+            }
+            assert!(Instant::now() < deadline, "the job was never run");
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+
+    async fn status(&self, request: i64) -> String {
+        sqlx::query_scalar("SELECT status FROM assistant_requests WHERE id = $1")
+            .bind(request)
+            .fetch_one(self.db.pool())
+            .await
+            .unwrap()
+    }
+
     fn model_calls(&self) -> usize {
         self.calls.lock().unwrap().len()
     }
@@ -268,6 +318,56 @@ async fn a_stale_read_hash_makes_no_model_call() {
     assert_eq!(status, 409, "{body}");
     assert_eq!(site.model_calls(), 0);
     assert_eq!(site.count("assistant_requests").await, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_delivery_leaves_a_running_request_alone() {
+    let site = Site::start(true).await;
+    let post = site.post();
+    let request = site.stored(post, None, "running").await;
+    site.deliver(request).await;
+    assert_eq!(site.status(request).await, "running");
+    assert_eq!(site.model_calls(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_post_has_one_request_at_a_time_until_it_is_abandoned() {
+    let site = Site::start(true).await;
+    let post = site.post();
+    let first = site.stored(post, None, "running").await;
+    let (status, body) = site.ask(&site.admin, post, &site.read_hash(post), 1);
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(site.count("assistant_requests").await, 1);
+
+    sqlx::query("UPDATE assistant_requests SET started_at = now() - interval '1 hour'")
+        .execute(site.db.pool())
+        .await
+        .unwrap();
+    let ended = site.ok(
+        "GET",
+        &format!("/api/v1/posts/{post}/assistant/requests/{first}"),
+        None,
+    );
+    assert_eq!(ended["status"], "failed", "{ended}");
+    load(
+        &site.script,
+        vec![
+            vyasa_step("no_change", &json!({"reason": "Plain already."}), ""),
+            vyasa_step("done", &json!({}), "Nothing to do."),
+        ],
+    );
+    assert_eq!(site.run(post)["status"], "done");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn someone_who_lost_the_right_to_edit_gets_no_run() {
+    let site = Site::start(true).await;
+    let post = site.post();
+    let author = seed_user(site.db.pool(), Role::Author).await;
+    let request = site.stored(post, Some(author.id), "queued").await;
+    site.deliver(request).await;
+    assert_eq!(site.status(request).await, "failed");
+    assert_eq!(site.model_calls(), 0);
 }
 
 #[tokio::test(flavor = "multi_thread")]
