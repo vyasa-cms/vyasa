@@ -206,6 +206,8 @@ pub async fn ask(
     Json(body): Json<AdminPlanAskRequest>,
 ) -> ApiResult<(StatusCode, Json<AdminPlanQueuedResponse>)> {
     switched_on(&state)?;
+    // Before the limit: a refused API key must not use up its owner's requests.
+    job::ensure_may_ask(&principal)?;
     let user = principal.user().id.to_string();
     if !state.rate_limiter.check(rate_limit::ADMIN_PLAN, &user) {
         return Err(ApiError(AppError::rate_limited(

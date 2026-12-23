@@ -50,7 +50,7 @@ use crate::usage::AiUsageSink;
 const DEFAULT_MAX_TOKENS: u32 = 4096;
 
 /// The provider name an error carries when the run fails.
-const ERROR_SOURCE: &str = "sarathi";
+pub const ERROR_SOURCE: &str = "sarathi";
 
 /// The wire format Sarathi speaks to a model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

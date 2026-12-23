@@ -475,9 +475,14 @@ async fn an_api_key_cannot_accept() {
     let path = format!("{PLANS}/{}/accept", plan["id"].as_str().unwrap());
     let (status, refused) = site.send_as(key, "POST", &path, Some(json!({})));
     assert_eq!(status, 403, "{refused}");
-    let ask = Some(json!({"request": "Pin it"}));
-    let (status, refused) = site.send_as(key, "POST", PLANS, ask);
-    assert_eq!(status, 403, "{refused}");
+    // Nor ask, and its attempts do not use up the requests of its owner.
+    let ask = || Some(json!({"request": "Pin it"}));
+    for _ in 0..11 {
+        let (status, refused) = site.send_as(key, "POST", PLANS, ask());
+        assert_eq!(status, 403, "{refused}");
+    }
+    let (status, asked) = site.send(&site.admin, "POST", PLANS, ask());
+    assert_eq!(status, 202, "{asked}");
     assert_eq!(site.status_of(post).await, "draft");
 }
 
