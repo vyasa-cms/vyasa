@@ -11,6 +11,7 @@ use vyasa_core::block::{Block, BlockDocument, SCHEMA_VERSION};
 use vyasa_core::proposal::{ProposalService, Propose, Target, TaskKind};
 use vyasa_core::user::{can, Capability};
 use vyasa_db::content_models::PostRow;
+use vyasa_db::models::UserRow;
 use vyasa_db::repo::content_proposals::post_base;
 use vyasa_db::repo::{AssistantRequestRow, AssistantRequestsRepo, NewAssistantRequest};
 
@@ -139,7 +140,8 @@ pub async fn run(state: &AppState, request_id: i64) -> Result<(), AppError> {
     }
 }
 
-/// The right to edit the post can be withdrawn while a request waits.
+/// The right to edit the post can be withdrawn while a request waits. Returns
+/// the asker as they are now.
 ///
 /// # Errors
 /// [`AppError::Forbidden`] when the person may no longer edit it.
@@ -147,12 +149,12 @@ pub(crate) async fn still_may_edit(
     state: &AppState,
     post: &PostRow,
     asked_by: Option<i64>,
-) -> Result<(), AppError> {
+) -> Result<UserRow, AppError> {
     let refused = || AppError::forbidden("you can no longer edit this post");
     let user = state.users.get(asked_by.ok_or_else(refused)?).await?;
     let own = post.author_id == user.id;
     if can(&user, Capability::EditPosts) && (own || can(&user, Capability::EditOthers)) {
-        Ok(())
+        Ok(user)
     } else {
         Err(refused())
     }

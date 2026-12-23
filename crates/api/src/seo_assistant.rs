@@ -9,6 +9,7 @@ use vyasa_common::AppError;
 use vyasa_core::ai_models::ModelKind;
 use vyasa_core::block::{Block, BlockDocument, SCHEMA_VERSION};
 use vyasa_core::proposal::{ProposalService, Propose, Target, TaskKind};
+use vyasa_core::user::{can, Capability};
 use vyasa_db::content_models::{PostRow, PostStatus, PostType};
 use vyasa_db::repo::content_proposals::post_base;
 use vyasa_db::repo::posts::PostFilter;
@@ -18,6 +19,7 @@ use crate::ai_registry;
 use crate::policy::PublicTypes;
 use crate::public::page_meta::{excerpt_for, Head};
 use crate::state::AppState;
+use crate::writing_assistant::still_may_edit;
 
 /// The job kind.
 pub const JOB_KIND: &str = "ai_seo";
@@ -201,9 +203,9 @@ async fn request_for(
 /// without a model is refused here, so the person hears it at once.
 ///
 /// # Errors
-/// [`AppError::Conflict`] when the post is not the one the person read, and
-/// [`AppError::Validation`] for a request no run could answer or a site with
-/// no usable model.
+/// [`AppError::Conflict`] when the post is not the one the person read or a
+/// request about it is still running, and [`AppError::Validation`] for a
+/// request no run could answer or a site with no usable model.
 pub async fn ask(
     state: &AppState,
     post: &PostRow,
@@ -301,12 +303,14 @@ fn with_search_fields(meta: &Value, title: Option<String>, description: Option<S
 
 async fn run_started(state: &AppState, row: &AssistantRequestRow) -> Result<Done, AppError> {
     let post = state.posts.get(row.post_id).await?;
-    crate::writing_assistant::still_may_edit(state, &post, row.created_by).await?;
+    let asker = still_may_edit(state, &post, row.created_by).await?;
     if post_base(&post) != row.read_hash {
         return Err(AppError::conflict(MOVED));
     }
     let mut input = SeoInput::deserialize(&row.input)
         .map_err(|e| AppError::internal_msg(format!("stored request is unreadable: {e}")))?;
+    // Lost since asking: other people's drafts are no longer named.
+    input.edit_others &= can(&asker, Capability::EditOthers);
     let request = request_for(state, &post, &input, row.created_by).await?;
 
     let provider = ai_registry::chain(state, ModelKind::Text).await?;
