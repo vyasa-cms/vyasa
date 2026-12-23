@@ -1005,40 +1005,47 @@ pub async fn home(
     let edge_seconds =
         (q.page.is_some() || q.search.is_some() || q.post_type.is_some() || q.term.is_some())
             .then_some(0);
-    respond_cached_with_edge(state_ref, &headers, Some(key), edge_seconds, async move {
-        let per_page = u32::try_from(site.per_page).unwrap_or(10);
-        let filter = PostFilter {
-            status: Some(PostStatus::Published),
-            search: search_term.clone(),
-            // One extra row answers "is there a next page?" without a
-            // second COUNT query — and without offering an "Older" link
-            // that leads to an empty listing.
-            limit: per_page + 1,
-            offset: (page_no - 1).saturating_mul(per_page),
-            sticky_first: true,
-            readable_types: crate::policy::readable_custom_types(state_ref, None).await,
-            ..PostFilter::default()
-        };
-        let mut rows = state_ref.posts.list(&filter).await.map_err(internal)?;
-        let has_more = rows.len() > per_page as usize;
-        rows.truncate(per_page as usize);
-        let query = search_term
-            .as_deref()
-            .map_or_else(String::new, |t| format!("&s={}", urlencode(t)));
-        let page_ctx = PageContext {
-            title: "Home".into(),
-            posts: cards(state_ref, &site, &rows).await,
-            pagination_page: page_no,
-            pagination_next: has_more.then(|| format!("/?page={}{query}", page_no + 1)),
-            pagination_prev: (page_no > 1).then(|| format!("/?page={}{query}", page_no - 1)),
-            head: page_meta::Head::page("/", &site.title, &site.tagline)
-                .filtered(state_ref)
-                .await
-                .render(&site),
-            ..PageContext::default()
-        };
-        do_render(state_ref, &bundle, TemplateType::Index, &page_ctx, None).await
-    })
+    // Boxed: the render future is too large to hold inline.
+    Box::pin(respond_cached_with_edge(
+        state_ref,
+        &headers,
+        Some(key),
+        edge_seconds,
+        async move {
+            let per_page = u32::try_from(site.per_page).unwrap_or(10);
+            let filter = PostFilter {
+                status: Some(PostStatus::Published),
+                search: search_term.clone(),
+                // One extra row answers "is there a next page?" without a
+                // second COUNT query — and without offering an "Older" link
+                // that leads to an empty listing.
+                limit: per_page + 1,
+                offset: (page_no - 1).saturating_mul(per_page),
+                sticky_first: true,
+                readable_types: crate::policy::readable_custom_types(state_ref, None).await,
+                ..PostFilter::default()
+            };
+            let mut rows = state_ref.posts.list(&filter).await.map_err(internal)?;
+            let has_more = rows.len() > per_page as usize;
+            rows.truncate(per_page as usize);
+            let query = search_term
+                .as_deref()
+                .map_or_else(String::new, |t| format!("&s={}", urlencode(t)));
+            let page_ctx = PageContext {
+                title: "Home".into(),
+                posts: cards(state_ref, &site, &rows).await,
+                pagination_page: page_no,
+                pagination_next: has_more.then(|| format!("/?page={}{query}", page_no + 1)),
+                pagination_prev: (page_no > 1).then(|| format!("/?page={}{query}", page_no - 1)),
+                head: page_meta::Head::page("/", &site.title, &site.tagline)
+                    .filtered(state_ref)
+                    .await
+                    .render(&site),
+                ..PageContext::default()
+            };
+            do_render(state_ref, &bundle, TemplateType::Index, &page_ctx, None).await
+        },
+    ))
     .await
 }
 
