@@ -33,7 +33,7 @@ use crate::state::AppState;
 mod text;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 /// The most pages one search returns.
 pub const MAX_PAGES: usize = 50;
