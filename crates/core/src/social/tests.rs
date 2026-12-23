@@ -69,13 +69,16 @@ fn a_right_set_has_no_problem() {
     assert_eq!(check(source(), &drafts()), []);
 }
 
+/// A part, a maker of a text of a given length, and the part's lowest and highest length.
+type Bound<'a> = (Part, &'a dyn Fn(usize) -> String, usize, usize);
+
 #[test]
 fn a_text_over_its_bound_is_refused() {
     // The address counts 23 and the space before it 1.
     let x = |n: usize| format!("{} {ADDRESS}", "a".repeat(n - 24));
     let linked = |n: usize| format!("{} {ADDRESS}", words(n));
     let chars = |n: usize| "a".repeat(n);
-    let cases: [(Part, &dyn Fn(usize) -> String, usize, usize); 7] = [
+    let cases: [Bound; 7] = [
         (Part::X, &x, 25, 280),
         (Part::LinkedIn, &linked, 50, 200),
         (Part::Subject, &chars, 1, 60),
