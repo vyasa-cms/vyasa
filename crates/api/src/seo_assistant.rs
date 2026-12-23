@@ -19,7 +19,7 @@ use crate::ai_registry;
 use crate::policy::PublicTypes;
 use crate::public::page_meta::{excerpt_for, Head};
 use crate::state::AppState;
-use crate::writing_assistant::still_may_edit;
+use crate::writing_assistant::{still_may_edit, RUN_LIMIT};
 
 /// The job kind.
 pub const JOB_KIND: &str = "ai_seo";
@@ -276,7 +276,10 @@ pub async fn run(state: &AppState, request_id: i64) -> Result<(), AppError> {
     let Some(row) = repo.start(request_id).await? else {
         return Ok(());
     };
-    match run_started(state, &row).await {
+    let ran = tokio::time::timeout(RUN_LIMIT, run_started(state, &row))
+        .await
+        .unwrap_or_else(|_| Err(AppError::conflict("the run took too long; ask again")));
+    match ran {
         Ok(done) => {
             repo.finish(row.id, false, done.proposal_id, done.note.as_deref())
                 .await

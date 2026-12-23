@@ -2,6 +2,8 @@
 //! run and, when the run changes something, one proposal a person reviews.
 //! Nothing here writes to the post.
 
+use std::time::Duration;
+
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use vyasa_ai::writing::{Span, WritingKind, WritingOutcome, WritingRequest};
@@ -22,6 +24,9 @@ use crate::state::AppState;
 pub const JOB_KIND: &str = "ai_writing";
 /// The longest summary stored with a proposal.
 const SUMMARY_CHARS: usize = 500;
+/// The longest a run may take. It is shorter than the time after which a
+/// running request is taken for abandoned, so two runs never overlap.
+pub(crate) const RUN_LIMIT: Duration = Duration::from_mins(20);
 /// What a person reads when the post changed under a queued request.
 const MOVED: &str = "the post changed after you asked; ask again";
 
@@ -66,13 +71,13 @@ async fn request_for(
     })
 }
 
-/// Stores a request and queues its run. Everything that can be refused
-/// without a model is refused here, so the person hears it at once.
+/// Stores a request and queues its run. What can be refused without a model
+/// is refused here, so the person hears it at once.
 ///
 /// # Errors
-/// [`AppError::Conflict`] when the post is not the one the person read or a
-/// request about it is still running, and [`AppError::Validation`] for a request no run could answer or a site with
-/// no usable model.
+/// [`AppError::Conflict`] when the post changed or already has a request that
+/// has not ended; [`AppError::Validation`] for a request no run could answer or
+/// a site with no usable model.
 pub async fn ask(
     state: &AppState,
     post: &PostRow,
@@ -127,7 +132,10 @@ pub async fn run(state: &AppState, request_id: i64) -> Result<(), AppError> {
     let Some(row) = repo.start(request_id).await? else {
         return Ok(());
     };
-    match run_started(state, &row).await {
+    let ran = tokio::time::timeout(RUN_LIMIT, run_started(state, &row))
+        .await
+        .unwrap_or_else(|_| Err(AppError::conflict("the run took too long; ask again")));
+    match ran {
         Ok(done) => {
             repo.finish(row.id, false, done.proposal_id, done.note.as_deref())
                 .await
@@ -150,7 +158,10 @@ pub(crate) async fn still_may_edit(
     let refused = || AppError::forbidden("you can no longer edit this post");
     let user = state.users.get(asked_by.ok_or_else(refused)?).await?;
     let own = post.author_id == user.id;
-    if can(&user, Capability::EditPosts) && (own || can(&user, Capability::EditOthers)) {
+    if user.suspended_at.is_none()
+        && can(&user, Capability::EditPosts)
+        && (own || can(&user, Capability::EditOthers))
+    {
         Ok(user)
     } else {
         Err(refused())
