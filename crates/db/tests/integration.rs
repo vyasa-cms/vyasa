@@ -1450,7 +1450,7 @@ async fn published_listing_candidates_projects_lightweight_fields_and_filters_te
 
     // Without template fallbacks, only entries with their own non-empty layout match.
     let own_only = posts
-        .published_listing_candidates(&[], false)
+        .published_listing_candidates(&[], false, 0, 100)
         .await
         .expect("own-only query");
     assert!(own_only.iter().any(|r| r.id == own_page_id));
@@ -1459,7 +1459,7 @@ async fn published_listing_candidates_projects_lightweight_fields_and_filters_te
 
     // With `"page"` inherited + single entries included:
     let inherited = posts
-        .published_listing_candidates(&[String::from("page")], true)
+        .published_listing_candidates(&[String::from("page")], true, 0, 100)
         .await
         .expect("inherited query");
     assert!(inherited.iter().any(|r| r.id == own_page_id));
@@ -1476,6 +1476,20 @@ async fn published_listing_candidates_projects_lightweight_fields_and_filters_te
         inherited.iter().any(|r| r.id == excluded_custom_id),
         "single-template entries are all candidates when single template lists posts"
     );
+
+    // Batches follow id order and resume after the last id read.
+    let first = posts
+        .published_listing_candidates(&[String::from("page")], true, 0, 2)
+        .await
+        .expect("first batch");
+    let rest = posts
+        .published_listing_candidates(&[String::from("page")], true, first[1].id, 100)
+        .await
+        .expect("rest");
+    let paged: Vec<i64> = first.iter().chain(&rest).map(|r| r.id).collect();
+    let whole: Vec<i64> = inherited.iter().map(|r| r.id).collect();
+    assert_eq!(first.len(), 2);
+    assert_eq!(paged, whole);
 
     pool.close().await;
 }
