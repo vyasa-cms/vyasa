@@ -285,6 +285,32 @@ async fn an_ordinary_feed_cannot_redirect_to_the_arxiv_api() {
 }
 
 #[tokio::test]
+async fn a_row_whose_address_does_not_fit_its_kind_is_not_fetched() {
+    let db = TestDb::new().await;
+    let pool = db.pool().clone();
+    let repo = NewsroomFeedsRepo::new(pool.clone());
+    let server = Server::one("200 OK", &rss(ITEM)).await;
+    // Rows that `add_source` would have refused.
+    watch(&repo, 1, "arxiv", &server.address).await;
+    let releases = format!("{}?b=1", server.address);
+    watch(&repo, 2, "github_releases", &releases).await;
+    let api = "https://export.arxiv.org/api/query?a=1";
+    watch(&repo, 3, "feed", api).await;
+    watch(&repo, 4, "feed", &api.replace(".org", ".org.")).await;
+
+    let fetcher = Fetcher::for_tests();
+    assert_eq!(poll_due_once(&pool, &fetcher).await.expect("poll"), 0);
+    for id in 1..=4 {
+        assert_eq!(
+            error_of(&repo, id).await,
+            "the address does not fit the kind of feed",
+            "{id}"
+        );
+    }
+    assert!(server.requests().is_empty());
+}
+
+#[tokio::test]
 async fn arxiv_is_asked_one_query_at_a_time() {
     let db = TestDb::new().await;
     let pool = db.pool().clone();

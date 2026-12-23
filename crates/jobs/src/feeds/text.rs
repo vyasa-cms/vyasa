@@ -147,7 +147,7 @@ fn strip_tags(html: &str) -> String {
             out.push(' ');
         }
         if hidden && !closing && !rest[..end].ends_with('/') {
-            let Some(close) = lower[at..].find(&format!("</{name}")) else {
+            let Some(close) = end_tag(&lower[at..], name) else {
                 return out;
             };
             at += close;
@@ -155,6 +155,15 @@ fn strip_tags(html: &str) -> String {
     }
     out.push_str(&html[at..]);
     out
+}
+
+/// Where the first end tag of the element `name` starts in `text`. The name has
+/// to end there: `</scriptx>` does not close a script.
+fn end_tag(text: &str, name: &str) -> Option<usize> {
+    let tag = format!("</{name}");
+    text.match_indices(&tag)
+        .map(|(at, _)| at)
+        .find(|at| tag_name(&text[at + 1..]).0 == name)
 }
 
 /// Where the tag at the start of `rest` ends: its first `>` outside a quoted
@@ -276,6 +285,9 @@ mod tests {
             ("x<script>if (a < b) {}</script>y", "x y"),
             ("x<STYLE>p{}</style >y", "x y"),
             ("x<script>never closed", "x"),
+            ("x<script>a</scriptx>b</script>y", "x y"),
+            ("x<script>a</script-x>b</script\n>y", "x y"),
+            ("x<script>a</scriptx>b", "x"),
             ("cut off <a href=\"http", "cut off"),
             // A `>` in a quoted value does not end the tag, a stray quote
             // does not open one.
@@ -330,6 +342,7 @@ mod tests {
             "<a",
             "<!--",
             "<script>",
+            "<script></scriptx",
             "&",
             "&amp",
             "<a href='",

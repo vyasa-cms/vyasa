@@ -214,6 +214,10 @@ impl Fetcher {
         if !(self.allowed)(&url) {
             return Err("the address is not public".to_owned());
         }
+        // An arXiv address under another kind would escape arXiv's pacing.
+        if !kind.fits(&url) {
+            return Err("the address does not fit the kind of feed".to_owned());
+        }
         let mut request = self.client.get(url).header(ACCEPT, ACCEPTED);
         if let Some(etag) = &source.etag {
             request = request.header(IF_NONE_MATCH, etag);
