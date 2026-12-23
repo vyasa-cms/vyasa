@@ -22,5 +22,6 @@ The search page shows the search box after the results.
 ## Fonts
 
 Ubuntu and Ubuntu Sans (Ubuntu Font Licence 1.0) and Literata (SIL OFL 1.1).
-The licence texts are at the top of `assets/theme.css`. Only the latin subsets
-are bundled; other characters use the system fonts.
+The licence texts are at the top of `assets/theme.css`. Ubuntu and Ubuntu Sans
+are the complete upstream files, unmodified (about 2 MB together). Literata is
+the latin subset only; other characters in it use the system fonts.
