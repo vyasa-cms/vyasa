@@ -928,10 +928,11 @@ pub(super) async fn respond_cached_with_edge(
             return etag_response(headers, &page, &cache_control);
         }
     }
-    match render.await {
+    let (rendered, changes_soon) = crate::public::cacheable::noting_timed_text(render).await;
+    match rendered {
         Ok(html) => {
             let page = CachedPage::new(html);
-            if let Some(key) = key {
+            if let Some(key) = key.filter(|_| !changes_soon) {
                 cache_svc.insert(&key, page.clone());
             }
             html_response(&page, &cache_control)
@@ -1274,7 +1275,7 @@ pub(super) async fn render_single(
     // An entry with a timed block about to open or close is rendered
     // fresh, or the cached page would show the old state until its TTL.
     let near_boundary = serde_json::from_value::<vyasa_core::BlockDocument>(post.content.clone())
-        .is_ok_and(|d| vyasa_themes::timed_boundary_within(&d.blocks, 3600));
+        .is_ok_and(|d| crate::public::cacheable::timed_block_changes_soon(&d.blocks));
     // A later page of a paginated listing is not the entry's cached page.
     let cacheable = params.comment.is_none()
         && params.reply_to.is_none()
@@ -1618,14 +1619,34 @@ async fn markdown_mirror_path(state: &AppState, t: PostType, path: &str, headers
     markdown_of(state, post, headers).await
 }
 
+/// The body of an entry as Markdown, then its non-empty text fields, labelled.
+pub(crate) async fn entry_markdown(state: &AppState, post: &PostRow) -> String {
+    use std::fmt::Write as _;
+    let doc: vyasa_core::BlockDocument = serde_json::from_value(post.content.clone())
+        .unwrap_or_else(|_| vyasa_core::BlockDocument::new(Vec::new()));
+    let mut md = vyasa_themes::blocks_to_markdown(&doc.blocks);
+    let mut defs = crate::entry_fields::Definitions::default();
+    let facts =
+        crate::entry_fields::text_values(defs.of(&state.pool, post.post_type).await, &post.meta);
+    if !facts.is_empty() {
+        md.push_str("\n\n---\n\n");
+        for (label, value) in facts {
+            let _ = writeln!(md, "**{label}:** {value}\n");
+        }
+    }
+    md
+}
+
 async fn markdown_of(state: &AppState, post: PostRow, headers: &HeaderMap) -> R {
     use std::fmt::Write as _;
     if !matches!(post.status, PostStatus::Published) || post.password_hash.is_some() {
         return missing(state).await;
     }
-    let doc: vyasa_core::BlockDocument = serde_json::from_value(post.content.clone())
-        .unwrap_or_else(|_| vyasa_core::BlockDocument::new(Vec::new()));
-    let body = vyasa_themes::blocks_to_markdown(&doc.blocks);
+    // Read before the text is made, so a block that opens meanwhile shortens the lifetime.
+    let boundary = serde_json::from_value::<vyasa_core::BlockDocument>(post.content.clone())
+        .ok()
+        .and_then(|d| vyasa_themes::next_timed_boundary(&d.blocks));
+    let body = entry_markdown(state, &post).await;
     let origin = crate::feeds::origin_from_headers(headers);
     let site = page_meta::SiteContext::load(state, &origin).await;
     let path = crate::permalinks::path(state, &post).await;
@@ -1643,21 +1664,11 @@ async fn markdown_of(state: &AppState, post: PostRow, headers: &HeaderMap) -> R 
         "Published {} · Canonical: {canonical}\n\n---\n",
         published.format("%Y-%m-%d")
     );
-    // Non-empty text fields after the body, labelled.
-    let mut defs = crate::entry_fields::Definitions::default();
-    let facts =
-        crate::entry_fields::text_values(defs.of(&state.pool, post.post_type).await, &post.meta);
     md.push_str(&body);
-    if !facts.is_empty() {
-        md.push_str("\n\n---\n\n");
-        for (label, value) in facts {
-            let _ = writeln!(md, "**{label}:** {value}\n");
-        }
-    }
     crate::public::cacheable::cacheable(
         headers,
         "text/markdown; charset=utf-8",
-        crate::public::cacheable::FEED_MAX_AGE,
+        crate::public::cacheable::max_age_until(crate::public::cacheable::FEED_MAX_AGE, boundary),
         md,
     )
 }
