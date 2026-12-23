@@ -82,9 +82,11 @@ describe("newsletter texts", () => {
     await waitFor(() => expect(subject).toHaveValue("Old subject"));
     expect(subject).toHaveAttribute("maxlength", "60");
     await user.clear(subject);
-    await user.type(subject, "New subject");
+    await user.click(subject);
+    await user.paste("New subject");
     await user.clear(screen.getByLabelText("Preview line"));
-    await user.type(screen.getByLabelText("Email summary"), "One.{enter}Two.");
+    await user.click(screen.getByLabelText("Email summary"));
+    await user.paste("One.\nTwo.");
     await user.click(screen.getAllByRole("button", { name: "Save draft" })[0]!);
     await waitFor(() => expect(update).toHaveBeenCalledTimes(1));
     expect(update.mock.calls[0]?.[1]?.meta).toEqual({
@@ -94,6 +96,15 @@ describe("newsletter texts", () => {
       // These two are always sent, empty or not.
       seo_title: "",
       seo_description: "",
+    });
+    await user.click(screen.getByLabelText("Preview line"));
+    await user.paste("New preview");
+    await user.click(screen.getAllByRole("button", { name: "Save draft" })[0]!);
+    await waitFor(() => expect(update).toHaveBeenCalledTimes(2));
+    expect(update.mock.calls[1]?.[1]?.meta).toMatchObject({
+      newsletter_subject: "New subject",
+      newsletter_preview: "New preview",
+      newsletter_summary: "One.\nTwo.",
     });
   });
 });
