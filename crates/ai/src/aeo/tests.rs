@@ -194,7 +194,7 @@ async fn the_same_question_again_replaces_its_answer() {
     let mut toolbox = AeoToolbox::new(&request);
     question(&mut toolbox, 1).await.expect("question");
     let again = json!({
-        "question": "How HOT should the oven be?",
+        "question": "how hot should the oven be?",
         "answer": "Set the oven to 230 degrees and wait until it is hot.",
         "block": 1
     });
@@ -314,7 +314,20 @@ async fn texts_are_stored_as_text_and_tags_are_refused() {
     let mut toolbox = AeoToolbox::new(&request);
     let ask = |answer: &str| json!({"question": "How long should the dough rest?", "answer": answer, "block": 1});
     let tagged = ask("Mix flour and water, then let the <b>dough</b> rest for 2 hours.");
+    let why = call(&mut toolbox, "add_question", tagged)
+        .await
+        .expect_err("a tag in the answer");
+    assert!(why.contains("answer must be plain text"), "{why}");
+    let mut tagged = ask("Mix flour and water, then let the dough rest for 2 hours.");
+    tagged["question"] = json!("How long should the <i>dough</i> rest?");
     assert!(call(&mut toolbox, "add_question", tagged).await.is_err());
+    let tagged = json!({"text": "Let the <b>dough</b> rest for 2 hours.", "blocks": [1]});
+    for tool in ["set_answer", "set_llms_text"] {
+        let why = call(&mut toolbox, tool, tagged.clone())
+            .await
+            .expect_err("a tag in the text");
+        assert!(why.contains("text must be plain text"), "{tool}: {why}");
+    }
     let plain = ask("Mix flour & water, then let the dough rest for 2 hours.");
     call(&mut toolbox, "add_question", plain)
         .await
