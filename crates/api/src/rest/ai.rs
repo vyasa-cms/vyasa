@@ -158,8 +158,16 @@ pub async fn usage(State(state): State<AppState>) -> ApiResult<Json<Value>> {
     let repo = vyasa_db::repo::AiLogRepo::new(state.pool.clone());
     let by_purpose = repo.month_spend_by_purpose().await.map_err(ApiError)?;
     let total = repo.month_spend_total().await.map_err(ApiError)?;
+    let ask_site_today = repo
+        .purpose_spend_since(
+            vyasa_ai::ask::PURPOSE,
+            super::ask::day_start(chrono::Utc::now()),
+        )
+        .await
+        .map_err(ApiError)?;
     Ok(Json(serde_json::json!({
         "month": "utc-calendar",
+        "ask_site_today_usd": ask_site_today,
         "total_usd": total,
         "by_purpose": by_purpose.into_iter().collect::<std::collections::BTreeMap<String, f64>>(),
     })))

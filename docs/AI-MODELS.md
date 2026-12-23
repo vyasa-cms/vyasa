@@ -124,7 +124,7 @@ switches. Storage is migration 0023.
 | Image generation | `ai_images` | **Generate** in the editor's image block; `POST /ai/images` | a media item, capped at 50 a day site-wide |
 | Transcription | `ai_transcription` | **Transcribe** in the media library and on audio/video blocks | `media.transcript`; insertable as a Details block |
 | Read aloud | `ai_read_aloud` | publish; **Generate audio** in the sidebar | an MP3 media item + `post_audio`, rendered by the `read-aloud` block |
-| Ask this site | `ask_site` = `editors` | `POST /ask` | an answer with links to the pages it used; neither the question nor the answer is stored |
+| Ask this site | `ask_site` = `editors` | theme block `ask-site`; `POST /ask` | an answer with links to the pages it used; neither the question nor the answer is stored |
 | Theme studio assistant | Text (Vision for images) | Appearance → studio → Assistant | Edits a theme draft through validated operations; never writes CSS |
 
 ### Ask this site
@@ -157,6 +157,16 @@ a visitor who is not signed in can open, whoever asks.
   model, the tokens and the cost. The asker's address is kept in memory for
   up to a day, for the limits above. The route sets no cookie. If your site
   has a privacy notice, name the provider there before you turn this on.
+- **On a page.** The theme block `ask-site` (settings: heading, placeholder
+  and button label) puts a question box on any template. Only people who may
+  ask see it; for everyone else the block prints nothing. A page that shows
+  the box is not cached: it is sent as `private, no-store`. A CDN that
+  ignores cookies may give an editor the visitors' copy, without the box.
+  Without JavaScript the box opens the site's search page. Every answer
+  comes with a line that AI wrote it and that it may be wrong.
+- **Spend.** Settings > Assistants shows what answers have cost today (UTC)
+  next to the cap. Past the cap, the box says there is no answer right now
+  and lists search results.
 
 Costs: usage rows are priced from the registry's per-model costs when set
 (falling back to the built-in table); images, transcription and speech log

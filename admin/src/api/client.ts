@@ -1590,6 +1590,11 @@ export const api = {
     return request("/api/v1/ai/available");
   },
 
+  /** What AI has cost: this month, and "Ask this site" since midnight UTC. */
+  aiUsage(): Promise<{ total_usd: number; by_purpose: Record<string, number>; ask_site_today_usd: number }> {
+    return request("/api/v1/ai/usage");
+  },
+
   aiModels(): Promise<AiRegistry> {
     return request("/api/v1/ai/models");
   },

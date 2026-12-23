@@ -386,7 +386,7 @@ const SECTIONS: Section[] = [
           { value: "editors", label: "People who can edit posts" },
         ],
       },
-      { key: "ask_site_day_cap_usd", label: "Ask this site: daily cap", hint: "Past it, questions get search results without an answer until the next day (UTC). The monthly cap counts too. Empty means 1.", placeholder: "1", kind: "money", unit: "USD" },
+      { key: "ask_site_day_cap_usd", label: "Ask this site: daily cap", hint: "Past it, the person asking is told there is no answer right now and gets search results, until the next day (UTC). The monthly cap counts too. Empty means 1.", placeholder: "1", kind: "money", unit: "USD" },
       { key: "ai_alt_text", label: "Write alt text for uploaded images", hint: "Vision model, on upload and on demand in the media library.", kind: "toggle" },
       {
         key: "ai_comment_screening",
@@ -743,6 +743,7 @@ export function SettingsPage() {
                         <Field label={k.label} htmlFor={`opt-${k.key}`} hint={k.hint} error={errors[k.key] ?? null}>
                           <div className={WIDTH[k.kind]}>{control(k)}</div>
                         </Field>
+                        {k.key === "ask_site_day_cap_usd" ? <AskSpend cap={opts.data?.ask_site_day_cap_usd} /> : null}
                         {k.key === "social_cards" && (socialCards.data?.unknown_post_types?.length ?? 0) > 0 ? (
                           <p className="mt-1 text-xs text-warning" data-testid="social-cards-unknown-types">
                             The theme's card layout names post types this site doesn't have: {socialCards.data?.unknown_post_types?.join(", ")}. Entries of those types can't get a card until a plugin or a content type adds them.
@@ -835,6 +836,20 @@ export function SettingsPage() {
   );
 }
 
+
+/** What "Ask this site" has cost since midnight UTC, next to the saved cap. */
+function AskSpend({ cap }: { cap: unknown }) {
+  const usage = useQuery({ queryKey: ["ai-usage"], queryFn: () => api.aiUsage(), retry: false });
+  if (!usage.data) return null;
+  const spent = usage.data.ask_site_today_usd;
+  const limit = typeof cap === "number" ? cap : 1;
+  return (
+    <p className="mt-1 text-xs text-muted-foreground" data-testid="ask-site-spend">
+      Spent today (UTC): ${spent.toFixed(4)} of ${limit.toFixed(2)}.
+      {spent >= limit ? " The cap is reached: questions get search results only." : null}
+    </p>
+  );
+}
 
 function AiBackfill({ options }: { options: Record<string, unknown> }) {
   const [feature, setFeature] = React.useState<"embeddings" | "autofill" | "screen">("embeddings");

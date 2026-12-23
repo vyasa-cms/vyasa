@@ -6,6 +6,7 @@
 //! `resolve` signature real implementations will fill in during phases
 //! 25/26), per-kind settings validation, and the built-in kind registry.
 
+mod ask;
 mod product;
 pub mod queries;
 mod resolvers;

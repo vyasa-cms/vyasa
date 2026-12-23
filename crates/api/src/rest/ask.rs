@@ -215,11 +215,15 @@ async fn answer(
     Ok(Json(response).into_response())
 }
 
-/// Whether there are answers for this caller at all. Anything that cannot be
+/// Whether there are answers for this caller at all.
+pub(crate) async fn may_ask(state: &AppState, principal: Option<&Principal>) -> bool {
+    principal.is_some_and(|p| p.ensure(Capability::EditPosts).is_ok()) && is_open(state).await
+}
+
+/// Whether the site answers questions from anybody. Anything that cannot be
 /// read counts as no.
-async fn may_ask(state: &AppState, principal: Option<&Principal>) -> bool {
+pub(crate) async fn is_open(state: &AppState) -> bool {
     crate::policy::outbound_jobs_allowed(state)
-        && principal.is_some_and(|p| p.ensure(Capability::EditPosts).is_ok())
         && state
             .options
             .get_or_default("ask_site", serde_json::Value::Null)
@@ -319,7 +323,7 @@ async fn may_spend(state: &AppState, logs: &AiLogRepo) -> Result<bool, AppError>
 }
 
 /// Midnight UTC of the day `now` is in.
-fn day_start(now: DateTime<Utc>) -> DateTime<Utc> {
+pub(crate) fn day_start(now: DateTime<Utc>) -> DateTime<Utc> {
     now.date_naive().and_time(NaiveTime::MIN).and_utc()
 }
 
