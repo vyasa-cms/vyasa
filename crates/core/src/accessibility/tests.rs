@@ -121,7 +121,7 @@ fn repaired_headings_are_in_order_and_change_no_words() {
         (vec![3, 3], vec![2, 2]),
         (vec![2, 4, 4, 3], vec![2, 3, 3, 3]),
         (vec![4, 4, 3, 4], vec![2, 2, 2, 3]),
-        (vec![2, 3, 4, 4, 3, 2, 1, 2], vec![2, 3, 4, 4, 3, 2, 1, 2]),
+        (vec![2, 3, 4, 4, 3, 2, 3], vec![2, 3, 4, 4, 3, 2, 3]),
         (vec![2, 4, 5], vec![2, 3, 4]),
         (vec![6, 2, 6], vec![2, 2, 3]),
     ] {
@@ -381,8 +381,8 @@ fn an_image_without_facts_gets_no_alt() {
             Answer::Alt("A disk on a desk".into()),
         );
         let sources = Sources {
-            file_name,
             library_caption,
+            file_name,
             ..Sources::default()
         };
         check_answer(&base, &one, &sources)

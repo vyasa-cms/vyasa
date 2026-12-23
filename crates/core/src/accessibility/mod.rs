@@ -317,7 +317,7 @@ pub fn faults(doc: &BlockDocument) -> Vec<Fault> {
         };
         if block.kind == BlockKind::Heading {
             let level = level(block);
-            if level > last + 1 {
+            if level > last.saturating_add(1) {
                 add(Rule::SkippedHeading, None);
             }
             last = level;
