@@ -5,10 +5,11 @@
 mod common;
 
 use std::io::Write as _;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use common::stub::{answer, load, slow, stub, Script, MODEL};
+use common::stub::{answer, load, refused, slow, stub, Script, MODEL};
 use common::{login_cookie, seed_user};
 use serde_json::{json, Value};
 use sqlx::Row as _;
@@ -63,6 +64,10 @@ impl Site {
     }
 
     async fn start(env: &[(&str, &str)], model: &str) -> Self {
+        Self::start_logging(env, model, None).await
+    }
+
+    async fn start_logging(env: &[(&str, &str)], model: &str, log: Option<&Path>) -> Self {
         let (url, script, calls) = stub().await;
         let db = TestDb::new().await;
         let user = seed_user(db.pool(), Role::Admin).await;
@@ -71,6 +76,9 @@ impl Site {
             .env("VYASA_CMS_ASSISTANT", "true");
         for (key, value) in env {
             server = server.env(key, *value);
+        }
+        if let Some(path) = log {
+            server = server.log_file(path);
         }
         let server = server.start();
         let admin = login_cookie(server.base(), &user.email, &user.password);
@@ -327,7 +335,24 @@ async fn another_sites_origin_is_refused() {
         let headers = [("Cookie", site.admin.as_str()), ("Origin", origin)];
         assert_eq!(site.ask_with("When?", &headers).status, 403, "{origin}");
     }
+    // An API key has no session cookie, so only this route looks at its origin.
+    let key = site.ok(
+        "POST",
+        "/api/v1/api-keys",
+        &json!({"name": "asks", "capabilities": ["edit_posts"]}),
+    );
+    let bearer = format!("Bearer {}", key["key"].as_str().unwrap());
+    for origin in ["https://example.com", "null"] {
+        let headers = [("Authorization", bearer.as_str()), ("Origin", origin)];
+        assert_eq!(
+            site.ask_with("When?", &headers).status,
+            403,
+            "key, {origin}"
+        );
+    }
     assert_eq!(site.calls(), 0);
+    let allowed = site.ask_with("zzyzx", &[("Authorization", bearer.as_str())]);
+    assert_eq!(allowed.status, 200, "the key itself may ask");
     load(&site.script, vec![from_page_one("At seven.")]);
     let headers = [
         ("Cookie", site.admin.as_str()),
@@ -419,6 +444,25 @@ async fn past_the_daily_cap_no_model_is_called_and_results_come() {
     let reply = site.ask("When does the bakery open?");
     assert_eq!(reply.outcome(), "unavailable");
     assert_eq!(site.calls(), 2);
+}
+
+/// The provider may charge for a call it answered with an error, so the call
+/// counts at the most it can have cost.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_without_usage_is_in_the_days_spending() {
+    let site = Site::open(&[]).await;
+    load(&site.script, vec![refused("not today")]);
+    let reply = site.ask("When does the bakery open?");
+    assert_eq!(reply.outcome(), "unavailable", "{}", reply.body);
+    assert_eq!(site.calls(), 1);
+    let rows =
+        sqlx::query("SELECT prompt_tokens, cost_usd FROM ai_logs WHERE purpose = 'ask_site'")
+            .fetch_all(site.db.pool())
+            .await
+            .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].get::<i32, _>(0), 30_000);
+    assert!(rows[0].get::<f64, _>(1) > 0.0);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -544,14 +588,20 @@ async fn a_dropped_connection_gives_its_place_back() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_question_is_stored_nowhere() {
-    let site = Site::open(&[]).await;
+    let log = std::env::temp_dir().join(format!("vyasa-ask-{}.log", std::process::id()));
+    let site = Site::start_logging(&[("VYASA_LOG__LEVEL", "debug")], MODEL, Some(&log)).await;
+    site.option("ask_site", &json!("editors"));
     load(
         &site.script,
         vec![from_page_one("Marmaladeword, at seven.")],
     );
     let reply = site.ask("When does the bakery open, Zanzibarword?");
     assert_eq!(reply.outcome(), "answered", "{}", reply.body);
-    // A provider's refusal, too: the script is empty now.
+    // A provider that refuses the call and quotes the question, too.
+    load(
+        &site.script,
+        vec![refused("cannot answer: Is the bakery open, Zanzibarword?")],
+    );
     let reply = site.ask("Is the bakery open, Zanzibarword?");
     assert_eq!(reply.outcome(), "unavailable");
 
@@ -587,4 +637,16 @@ async fn the_question_is_stored_nowhere() {
         public_page_seen |= holds("opens at seven").await;
     }
     assert!(public_page_seen, "the search over the tables finds nothing");
+
+    let read = || std::fs::read_to_string(&log).unwrap();
+    until("the failed call in the log", || {
+        read().contains("AI call failed")
+    });
+    let lines = read().to_lowercase();
+    std::fs::remove_file(&log).unwrap();
+    assert!(lines.contains("debug"), "the log has no debug lines");
+    for word in ["zanzibarword", "marmaladeword"] {
+        let line = lines.lines().find(|line| line.contains(word));
+        assert_eq!(line, None, "{word} is in the log");
+    }
 }

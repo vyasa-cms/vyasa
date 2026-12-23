@@ -52,7 +52,10 @@ pub async fn stub() -> (String, Script, Arc<Mutex<Vec<Value>>>) {
                         .unwrap()
                         .push(serde_json::from_slice(&body).unwrap_or(Value::Null));
                     match answers.lock().unwrap().next() {
-                        Some(a) => ("200 OK", a),
+                        Some(a) => match a.strip_prefix(REFUSED) {
+                            Some(error) => ("400 Bad Request", error.to_owned()),
+                            None => ("200 OK", a),
+                        },
                         // Over-calling shows up as a failed run, not a hang.
                         None => (
                             "400 Bad Request",
@@ -72,6 +75,17 @@ pub async fn stub() -> (String, Script, Arc<Mutex<Vec<Value>>>) {
         }
     });
     (url, script, bodies)
+}
+
+const REFUSED: &str = "refused:";
+
+/// The provider refuses the call and says `message`.
+pub fn refused(message: &str) -> String {
+    let error = serde_json::json!({
+        "type": "error",
+        "error": {"type": "invalid_request_error", "message": message},
+    });
+    format!("{REFUSED}{error}")
 }
 
 const WAIT: &str = "wait-ms:";
