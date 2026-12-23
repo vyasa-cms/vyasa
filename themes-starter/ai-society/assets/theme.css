@@ -356,6 +356,8 @@ a { color: var(--ais-gold-soft); }
 .vy-single .vy-p a, .vy-page .vy-p a { text-decoration: underline; }
 .vy-single img, .vy-single video, .vy-page img, .vy-page video { max-width: 100%; height: auto; }
 .vy-single pre, .vy-single table, .vy-page pre, .vy-page table { max-width: 100%; overflow-x: auto; }
+/* A table written as raw HTML has no figure.vy-table around it. */
+.vy-single .vy-html, .vy-page .vy-html { max-width: 100%; overflow-x: auto; }
 .vy-breadcrumbs a, .vy-pagination a { display: inline-flex; align-items: center; justify-content: center; min-height: 44px; min-width: 44px; }
 .vy-search input, .vy-search button { min-height: 44px; min-width: 44px; }
 .vy-credit a { display: inline-flex; align-items: center; justify-content: center; min-height: 44px; min-width: 44px; }
