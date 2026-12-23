@@ -322,7 +322,7 @@ async fn an_editors_run_is_not_told_of_drafts_the_posts_author_may_not_read() {
             vyasa_step("done", &json!({}), "Done."),
         ],
     );
-    // The author reads what comes of it, though the editor asked.
+    // The run is told only what the post's author may read, though an admin asked.
     let request = site.run_as(&site.admin, post);
     assert_eq!(request["note"], "It is fine.", "{request}");
     let sent = serde_json::to_string(&*site.calls.lock().unwrap()).unwrap();

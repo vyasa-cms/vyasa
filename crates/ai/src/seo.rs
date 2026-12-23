@@ -460,7 +460,10 @@ impl<'a> SeoToolbox<'a> {
                 "the text is {n} characters; the limit is {ALT_MAX}"
             ));
         }
-        let (index, block) = self.block(input)?;
+        let (index, _) = self.block(input)?;
+        // Borrow the blocks alone: the run's own repairs are read below.
+        let block = block_mut(&mut self.blocks, index, &mut 0)
+            .ok_or_else(|| format!("there is no block {index}"))?;
         if block.kind != BlockKind::Image {
             return Err(format!("block {index} is not an image"));
         }
