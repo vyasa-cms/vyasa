@@ -345,6 +345,7 @@ fn link_words_are_checked() {
     );
     assert_eq!(check(" "), [Problem::Blank]);
     assert_eq!(check("the\nguide"), [Problem::NotOneLine]);
+    assert_eq!(check("how to <b>upgrade</b>"), [Problem::Markup]);
 }
 
 #[test]
