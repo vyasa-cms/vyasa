@@ -201,6 +201,11 @@ async fn run_started(
         &request,
     )
     .await?;
+    // The model takes minutes. What it read must still be the page, or the
+    // proposal could never be accepted.
+    if post_base(&state.posts.get(row.post_id).await?) != row.read_hash {
+        return Err(AppError::conflict(MOVED));
+    }
 
     let note = match ran.outcome {
         AeoOutcome::Changed(change) => {

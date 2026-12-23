@@ -131,14 +131,23 @@ impl Site {
         )
     }
 
-    /// Asks and waits for the run to end.
-    fn run(&self, post: i64) -> Value {
+    /// Asks for a run and gives the address of the request.
+    fn queue(&self, post: i64) -> String {
         let (status, queued) = self.ask(&self.admin, post, &self.read_hash(post));
         assert_eq!(status, 202, "{queued}");
-        let path = format!("/api/v1/posts/{post}/assistant/requests/{}", queued["id"]);
+        format!("/api/v1/posts/{post}/assistant/requests/{}", queued["id"])
+    }
+
+    /// Asks and waits for the run to end.
+    fn run(&self, post: i64) -> Value {
+        self.ended(&self.queue(post))
+    }
+
+    /// Waits for a queued request to end.
+    fn ended(&self, path: &str) -> Value {
         let deadline = Instant::now() + Duration::from_secs(60);
         loop {
-            let request = self.ok("GET", &path, None);
+            let request = self.ok("GET", path, None);
             if request["status"] == "done" || request["status"] == "failed" {
                 return request;
             }
@@ -411,6 +420,37 @@ async fn what_no_run_could_answer_is_refused_before_any_model_call() {
     assert_eq!(status, 409, "{body}");
     assert_eq!(site.model_calls(), 0);
     assert_eq!(site.count("assistant_requests").await, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_page_changed_during_the_run_gets_no_proposal() {
+    let site = Site::start(true).await;
+    let post = site.post();
+    let mut answers: Vec<String> = steps()
+        .iter()
+        .map(|(tool, input)| vyasa_step(tool, input, ""))
+        .collect();
+    answers.push(vyasa_step("done", &json!({}), "Done."));
+    load(&site.script, answers);
+    // The stand-in reads its script under this lock, so the first answer
+    // waits until the post has changed.
+    let held = site.script.lock().unwrap();
+    let path = site.queue(post);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while site.model_calls() == 0 {
+        assert!(Instant::now() < deadline, "the run never called the model");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    site.ok(
+        "PUT",
+        &format!("/api/v1/posts/{post}"),
+        Some(json!({"title": "Flat bread"})),
+    );
+    drop(held);
+    let request = site.ended(&path);
+    assert_eq!(request["status"], "failed", "{request}");
+    assert_eq!(request["proposal_id"], Value::Null);
+    assert_eq!(site.count("content_proposals").await, 0);
 }
 
 #[tokio::test(flavor = "multi_thread")]
