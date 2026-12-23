@@ -566,7 +566,9 @@ fn text(input: &Value, key: &str) -> Result<String, String> {
 fn untagged(input: &Value, key: &str) -> Result<String, String> {
     let text = text(input, key)?;
     if aeo::has_tags(&text) {
-        return Err(format!("{key} must be plain text without HTML tags"));
+        return Err(format!(
+            "{key} must be plain text without HTML tags; write < and > as words"
+        ));
     }
     Ok(text)
 }
