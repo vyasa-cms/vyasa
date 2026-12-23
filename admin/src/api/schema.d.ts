@@ -1955,10 +1955,60 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** The fingerprint a request about this post must carry. */
+        /**
+         * The fingerprint a request about this post must carry, and the
+         *     accessibility faults a request could repair.
+         */
         get: operations["post"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/posts/{id}/assistant/access": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Asks for repairs of the accessibility faults the check finds in a post:
+         *     image texts, heading levels, table headers and the words of links.
+         * @description The run changes nothing. It ends with one proposal for a person to review.
+         *
+         *     # Errors
+         *
+         *     400 when the post has no faults or no model is set up, 403 without the
+         *     right to edit the post, 404 when the assistant is off, and 409 when the
+         *     post changed or a request about it is running.
+         */
+        post: operations["access"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/posts/{id}/assistant/aeo": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Asks for the missing parts of a post that answer engines quote: a direct
+         *     answer, questions with answers, and a line for `llms.txt`.
+         */
+        post: operations["aeo"];
         delete?: never;
         options?: never;
         head?: never;
@@ -4126,6 +4176,11 @@ export interface components {
             /** @description Always the same sentence. */
             message: string;
         };
+        /** @description A request to repair the accessibility faults of a post. */
+        AccessAskRequest: {
+            /** @description The post's fingerprint when you read it. */
+            read_hash: string;
+        };
         /** @description Step 1. */
         AccountInput: {
             display_name?: string | null;
@@ -4208,6 +4263,13 @@ export interface components {
              */
             updated_at: string;
         };
+        /** @description A request for the parts answer engines quote. */
+        AeoAskRequest: {
+            /** @description The post's fingerprint when you read it. */
+            read_hash: string;
+            /** @description Anything to keep in mind (up to 2000 characters). */
+            text?: string | null;
+        };
         /**
          * @description What AI the editor can offer right now.
          *
@@ -4284,6 +4346,12 @@ export interface components {
         };
         /** @description What to ask about a post first. */
         AssistantPostResponse: {
+            /**
+             * @description What the accessibility check finds in the post as it is now, each with
+             *     its `rule`, the `path` of its block (counted from 0), the `link` in
+             *     that block, its `subject` and the `media_id` of an image.
+             */
+            faults: Record<string, never>[];
             /** @description Fingerprint of the post as it is now; send it back with a request. */
             read_hash: string;
         };
@@ -4309,6 +4377,15 @@ export interface components {
              * @description The proposal to review, when the run changed something.
              */
             proposal_id?: number | null;
+            /**
+             * @description What an answer-engine run wrote: `answer`, `questions` and
+             *     `entry_text`, each with the numbers of the blocks it comes from
+             *     (counted from 1), and `left`, the parts not written and why. Of an
+             *     accessibility run: `repairs`, each with its `rule`, its place, `how` it
+             *     was repaired and the text `before` and `after`, and `left`, the faults
+             *     that stay and `why`.
+             */
+            result?: Record<string, never> | null;
             /** @description `queued`, `running`, `done` or `failed`. */
             status: string;
         };
@@ -4807,7 +4884,7 @@ export interface components {
             target_key?: string | null;
             /** @description `post`, `term` or `option`. */
             target_kind: string;
-            /** @description `writing`, `seo`, `audit`, `docs_sync` or `analytics`. */
+            /** @description `writing`, `seo`, `aeo`, `audit`, `docs_sync` or `analytics`. */
             task_kind: string;
         };
         /** @description A new custom role. */
@@ -5919,7 +5996,7 @@ export interface components {
             target_key?: string | null;
             /** @description `post`, `term` or `option`. */
             target_kind: string;
-            /** @description `writing`, `seo`, `audit`, `docs_sync` or `analytics`. */
+            /** @description `writing`, `seo`, `aeo`, `audit`, `docs_sync` or `analytics`. */
             task_kind: string;
         };
         /** @description Provider settings body. */
@@ -10883,6 +10960,130 @@ export interface operations {
                 };
             };
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+        };
+    };
+    access: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Post id */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AccessAskRequest"];
+            };
+        };
+        responses: {
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AssistantQueuedResponse"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+        };
+    };
+    aeo: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Post id */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AeoAskRequest"];
+            };
+        };
+        responses: {
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AssistantQueuedResponse"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            422: {
                 headers: {
                     [name: string]: unknown;
                 };

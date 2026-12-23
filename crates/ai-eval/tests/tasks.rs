@@ -1,4 +1,4 @@
-//! The six task kinds: each is recorded from a local stub of the Messages
+//! The task kinds: each is recorded from a local stub of the Messages
 //! API and replayed from the committed cassette with no server at all.
 //! The stub plays the model, so these show that a recorded run replays,
 //! not that a provider answers this way. `UPDATE_CASSETTES=1` rewrites the
@@ -28,6 +28,11 @@ fn expected(id: &str) -> Value {
         }
         "aeo" => {
             json!({"meta": {"llms_text": "Three monthly plans for a hosted site; the free plan covers one site."}})
+        }
+        "access" => {
+            json!({"content": {"schema_version": 1, "blocks": [
+                {"kind": "image", "attrs": {"url": "/a/DSC_0042.jpg", "alt": "A loaf cooling on a wire rack",
+                                            "caption": "The loaf after an hour on the wire rack"}}]}})
         }
         "audit" => json!({"name": "Announcements"}),
         "docs_sync" => json!({"excerpt": "Run vyasa export to write the site to a file."}),
@@ -130,7 +135,7 @@ fn every_cassette_replays_and_a_changed_brief_does_not() {
     }
     let mut out = Vec::new();
     replay_all(&dir(), &mut out).unwrap();
-    assert_eq!(out.iter().filter(|&&b| b == b'\n').count(), 6);
+    assert_eq!(out.iter().filter(|&&b| b == b'\n').count(), 7);
 
     let mut brief = briefs(&dir()).unwrap().remove(0);
     let committed = std::fs::read_to_string(cassette_path(&dir(), &brief)).unwrap();

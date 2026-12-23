@@ -177,11 +177,11 @@ impl AccessRequest {
         };
         match fault.rule {
             Rule::VagueLink => {
-                let Some(link) = accessibility::faulty_link(&self.content, fault) else {
+                let Some(vague) = accessibility::faulty_link(&self.content, fault) else {
                     return;
                 };
-                line("words now", &link.words);
-                line("address", &link.target);
+                line("words now", &vague.words);
+                line("address", &vague.target);
                 if let Some(target) = &facts.target {
                     line("title there", &target.title);
                     line("excerpt there", &target.excerpt);

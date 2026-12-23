@@ -314,8 +314,8 @@ impl<'a> AeoToolbox<'a> {
         }
         let block = number(input.get("block")).ok_or("block must be a block number")?;
         let new = Question {
-            question: text(input, "question")?,
-            answer: text(input, "answer")?,
+            question: untagged(input, "question")?,
+            answer: untagged(input, "answer")?,
             block,
         };
         // The count is settled at the end; one question alone is checked here.
@@ -561,6 +561,16 @@ fn text(input: &Value, key: &str) -> Result<String, String> {
         .ok_or_else(|| format!("{key} is required"))
 }
 
+/// A required text that goes into the page, which is escaped there: a tag
+/// would be shown to readers as it is written.
+fn untagged(input: &Value, key: &str) -> Result<String, String> {
+    let text = text(input, key)?;
+    if aeo::has_tags(&text) {
+        return Err(format!("{key} must be plain text without HTML tags"));
+    }
+    Ok(text)
+}
+
 /// A block number: 1 or more.
 fn number(value: Option<&Value>) -> Option<usize> {
     let n = usize::try_from(value?.as_u64()?).ok()?;
@@ -577,7 +587,7 @@ fn backed(input: &Value) -> Result<Backed, String> {
     blocks.sort_unstable();
     blocks.dedup();
     Ok(Backed {
-        text: text(input, "text")?,
+        text: untagged(input, "text")?,
         blocks,
     })
 }
