@@ -50,7 +50,7 @@ fn levels(doc: &BlockDocument) -> Vec<u8> {
 fn headings(levels: &[u8]) -> BlockDocument {
     let blocks: Vec<Value> = levels
         .iter()
-        .map(|level| json!({"type": "heading", "attrs": {"level": level, "text": "Part"}}))
+        .map(|level| json!({"kind": "heading", "attrs": {"level": level, "text": "Part"}}))
         .collect();
     doc(&json!(blocks))
 }
@@ -58,12 +58,12 @@ fn headings(levels: &[u8]) -> BlockDocument {
 #[test]
 fn a_clean_page_has_no_faults() {
     let page = doc(&json!([
-        {"type": "heading", "attrs": {"level": 2, "text": "Restore"}},
-        {"type": "heading", "attrs": {"level": 3, "text": "By hand"}},
-        {"type": "paragraph", "attrs": {"text": "See <a href=\"/a\">the restore guide</a>."}},
-        {"type": "image", "attrs": {"url": "https://x.test/a.png", "alt": "A disk"}},
-        {"type": "table", "attrs": {"header": ["Day"], "rows": [["Monday"]]}},
-        {"type": "html", "attrs": {"html": "<img src=\"https://x.test/a.png\"><a href=\"/\">here</a>"}}
+        {"kind": "heading", "attrs": {"level": 2, "text": "Restore"}},
+        {"kind": "heading", "attrs": {"level": 3, "text": "By hand"}},
+        {"kind": "paragraph", "attrs": {"text": "See <a href=\"/a\">the restore guide</a>."}},
+        {"kind": "image", "attrs": {"url": "https://x.test/a.png", "alt": "A disk"}},
+        {"kind": "table", "attrs": {"header": ["Day"], "rows": [["Monday"]]}},
+        {"kind": "html", "attrs": {"html": "<img src=\"https://x.test/a.png\"><a href=\"/\">here</a>"}}
     ]));
     assert_eq!(faults(&page), []);
     assert_eq!(heading_repairs(&page), []);
@@ -72,16 +72,16 @@ fn a_clean_page_has_no_faults() {
 #[test]
 fn every_rule_names_its_block() {
     let page = doc(&json!([
-        {"type": "heading", "attrs": {"level": 3, "text": "Restore"}},
-        {"type": "image", "attrs": {"mediaId": 4, "alt": " "}},
-        {"type": "table", "attrs": {"header": [], "rows": [["Monday"]]}},
-        {"type": "group", "children": [
-            {"type": "media_text", "attrs": {"url": "https://x.test/a.png", "text": "One"}},
-            {"type": "paragraph", "attrs": {
+        {"kind": "heading", "attrs": {"level": 3, "text": "Restore"}},
+        {"kind": "image", "attrs": {"mediaId": 4, "alt": " "}},
+        {"kind": "table", "attrs": {"header": [], "rows": [["Monday"]]}},
+        {"kind": "group", "children": [
+            {"kind": "media_text", "attrs": {"url": "https://x.test/a.png", "text": "One"}},
+            {"kind": "paragraph", "attrs": {
                 "text": "<a href=\"/a\">the guide</a> or <a href=\"/b\">Click <b>here</b></a>"
             }},
-            {"type": "button", "attrs": {"label": "Read more", "href": "/c"}},
-            {"type": "heading", "attrs": {"level": 5, "text": "Deep"}}
+            {"kind": "button", "attrs": {"label": "Read more", "href": "/c"}},
+            {"kind": "heading", "attrs": {"level": 5, "text": "Deep"}}
         ]}
     ]));
     assert_eq!(
@@ -101,8 +101,8 @@ fn every_rule_names_its_block() {
 #[test]
 fn a_decorative_image_is_no_fault() {
     let page = doc(&json!([
-        {"type": "image", "attrs": {"url": "https://x.test/a.png", "decorative": true}},
-        {"type": "media_text", "attrs": {"url": "https://x.test/a.png", "decorative": true}}
+        {"kind": "image", "attrs": {"url": "https://x.test/a.png", "decorative": true}},
+        {"kind": "media_text", "attrs": {"url": "https://x.test/a.png", "decorative": true}}
     ]));
     assert_eq!(faults(&page), []);
 }
@@ -110,7 +110,7 @@ fn a_decorative_image_is_no_fault() {
 #[test]
 fn a_layout_table_is_no_fault() {
     let page = doc(&json!([
-        {"type": "table", "attrs": {"rows": [["Left", "Right"]], "layout": true}}
+        {"kind": "table", "attrs": {"rows": [["Left", "Right"]], "layout": true}}
     ]));
     assert_eq!(faults(&page), []);
 }
@@ -135,10 +135,10 @@ fn repaired_headings_are_in_order_and_change_no_words() {
 #[test]
 fn the_library_fills_only_images_without_a_text() {
     let base = doc(&json!([
-        {"type": "image", "attrs": {"mediaId": 1}},
-        {"type": "image", "attrs": {"mediaId": 1, "alt": "Mine"}},
-        {"type": "image", "attrs": {"mediaId": 1, "decorative": true}},
-        {"type": "image", "attrs": {"mediaId": 2}}
+        {"kind": "image", "attrs": {"mediaId": 1}},
+        {"kind": "image", "attrs": {"mediaId": 1, "alt": "Mine"}},
+        {"kind": "image", "attrs": {"mediaId": 1, "decorative": true}},
+        {"kind": "image", "attrs": {"mediaId": 2}}
     ]));
     let library = HashMap::from([(1, "A disk".to_owned()), (2, " ".to_owned())]);
     let repairs = library_alt_repairs(&base, &library);
@@ -157,16 +157,16 @@ fn the_library_fills_only_images_without_a_text() {
 #[test]
 fn a_repair_changes_only_its_block() {
     let base = doc(&json!([
-        {"type": "paragraph", "attrs": {
+        {"kind": "paragraph", "attrs": {
             "text": "<a href=\"/a\">Here</a> is the restore guide, and <a href=\"/b\">here</a> the plan &amp; costs."
         }},
-        {"type": "heading", "attrs": {"level": 4, "text": "Restore"}},
-        {"type": "image", "attrs": {"url": "https://x.test/a.png", "caption": "Our disks"}},
-        {"type": "image", "attrs": {"url": "https://x.test/b.png", "alt": ""}},
-        {"type": "table", "attrs": {"rows": [["Day", "Task"], ["Monday", "Copy"]]}},
-        {"type": "table", "attrs": {"rows": [["Monday", "Copy"]], "header": []}},
-        {"type": "table", "attrs": {"rows": [["Left"]]}},
-        {"type": "button", "attrs": {"label": "Read more", "href": "/c"}}
+        {"kind": "heading", "attrs": {"level": 4, "text": "Restore"}},
+        {"kind": "image", "attrs": {"url": "https://x.test/a.png", "caption": "Our disks"}},
+        {"kind": "image", "attrs": {"url": "https://x.test/b.png", "alt": ""}},
+        {"kind": "table", "attrs": {"rows": [["Day", "Task"], ["Monday", "Copy"]]}},
+        {"kind": "table", "attrs": {"rows": [["Monday", "Copy"]], "header": []}},
+        {"kind": "table", "attrs": {"rows": [["Left"]]}},
+        {"kind": "button", "attrs": {"label": "Read more", "href": "/c"}}
     ]));
     let settled = [
         settle(
@@ -225,8 +225,8 @@ fn a_repair_changes_only_its_block() {
 #[test]
 fn a_change_outside_the_repair_is_refused() {
     let base = doc(&json!([
-        {"type": "paragraph", "attrs": {"text": "Go <a href=\"/a\">here</a> now."}},
-        {"type": "table", "attrs": {"rows": [["Day"], ["Monday"]]}}
+        {"kind": "paragraph", "attrs": {"text": "Go <a href=\"/a\">here</a> now."}},
+        {"kind": "table", "attrs": {"rows": [["Day"], ["Monday"]]}}
     ]));
     let settled = [
         settle(
@@ -266,7 +266,7 @@ fn a_change_outside_the_repair_is_refused() {
 #[test]
 fn a_changed_target_is_refused() {
     let base = doc(&json!([
-        {"type": "paragraph", "attrs": {"text": "Go <a href=\"/a\">here</a> now."}}
+        {"kind": "paragraph", "attrs": {"text": "Go <a href=\"/a\">here</a> now."}}
     ]));
     let settled = [settle(
         Rule::VagueLink,
@@ -283,10 +283,10 @@ fn a_changed_target_is_refused() {
 #[test]
 fn a_link_moves_only_onto_words_that_are_there_once() {
     let base = doc(&json!([
-        {"type": "paragraph", "attrs": {
+        {"kind": "paragraph", "attrs": {
             "text": "The guide, the plan and the plan: <a href=\"/a\">here</a>, <a href=\"/b\">prices</a>, the end."
         }},
-        {"type": "button", "attrs": {"label": "Here", "href": "/c"}}
+        {"kind": "button", "attrs": {"label": "Here", "href": "/c"}}
     ]));
     let check = |path: usize, words: &str| {
         let one = settle(
@@ -317,7 +317,7 @@ fn a_link_moves_only_onto_words_that_are_there_once() {
 #[test]
 fn link_words_are_checked() {
     let base = doc(&json!([
-        {"type": "paragraph", "attrs": {"text": "Go <a href=\"/a\">here</a> now."}}
+        {"kind": "paragraph", "attrs": {"text": "Go <a href=\"/a\">here</a> now."}}
     ]));
     let check = |words: &str| {
         let one = settle(
@@ -349,8 +349,8 @@ fn link_words_are_checked() {
 fn two_links_with_the_same_words_need_the_same_target() {
     let page_with = |second: &str| {
         doc(&json!([
-            {"type": "paragraph", "attrs": {"text": "Go <a href=\"/a\">here</a> now."}},
-            {"type": "paragraph", "attrs": {
+            {"kind": "paragraph", "attrs": {"text": "Go <a href=\"/a\">here</a> now."}},
+            {"kind": "paragraph", "attrs": {
                 "text": format!("Read <a href=\"{second}\">The guide</a> first.")
             }}
         ]))
@@ -370,7 +370,7 @@ fn two_links_with_the_same_words_need_the_same_target() {
 
 #[test]
 fn an_image_without_facts_gets_no_alt() {
-    let base = doc(&json!([{"type": "image", "attrs": {"mediaId": 1}}]));
+    let base = doc(&json!([{"kind": "image", "attrs": {"mediaId": 1}}]));
     let check = |file_name: &str, library_caption: &str| {
         let one = settle(
             Rule::MissingAlt,
@@ -401,7 +401,7 @@ fn an_image_without_facts_gets_no_alt() {
 #[test]
 fn an_alt_that_repeats_the_caption_is_refused() {
     let base = doc(&json!([
-        {"type": "image", "attrs": {"mediaId": 1, "caption": "Our <b>disks</b>."}}
+        {"kind": "image", "attrs": {"mediaId": 1, "caption": "Our <b>disks</b>."}}
     ]));
     let check = |alt: &str| {
         let one = settle(Rule::MissingAlt, &[0], None, Answer::Alt(alt.into()));
@@ -421,7 +421,7 @@ fn an_alt_that_repeats_the_caption_is_refused() {
 #[test]
 fn the_first_row_moves_and_no_cell_is_lost() {
     let base = doc(&json!([
-        {"type": "table", "attrs": {
+        {"kind": "table", "attrs": {
             "rows": [["Day", "<a href=\"/t\">Task</a>"], ["Monday", "<a href=\"/c\">here</a>"]]
         }}
     ]));
@@ -449,7 +449,7 @@ fn the_first_row_moves_and_no_cell_is_lost() {
 #[test]
 fn a_header_names_every_column_once() {
     let check = |rows: Value, answer: Answer| {
-        let base = doc(&json!([{"type": "table", "attrs": {"rows": rows}}]));
+        let base = doc(&json!([{"kind": "table", "attrs": {"rows": rows}}]));
         let one = settle(Rule::TableWithoutHeader, &[0], None, answer);
         check_answer(&base, &one, &Sources::default())
     };
@@ -487,8 +487,8 @@ fn a_header_names_every_column_once() {
 #[test]
 fn an_answer_needs_its_fault() {
     let base = doc(&json!([
-        {"type": "image", "attrs": {"mediaId": 1}},
-        {"type": "image", "attrs": {"mediaId": 1, "alt": "Mine"}}
+        {"kind": "image", "attrs": {"mediaId": 1}},
+        {"kind": "image", "attrs": {"mediaId": 1, "alt": "Mine"}}
     ]));
     let alt = |path: usize| {
         settle(
@@ -513,7 +513,7 @@ fn an_answer_needs_its_fault() {
 
 #[test]
 fn an_image_left_for_a_person_stays_a_fault() {
-    let base = doc(&json!([{"type": "image", "attrs": {"mediaId": 1}}]));
+    let base = doc(&json!([{"kind": "image", "attrs": {"mediaId": 1}}]));
     let settled = [settle(Rule::MissingAlt, &[0], None, Answer::NoFacts)];
     let (after, problems) = repair(&base, &settled);
     assert_eq!(after, base);

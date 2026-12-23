@@ -513,7 +513,7 @@ fn apply_one(block: &mut Block, settled: &Settled) -> Result<(), Problem> {
         Answer::LinkWords(words) => links::set_words(block, number, words.trim()),
         Answer::MoveLink(words) => {
             let (from, to) = place_for(block, number, words)?;
-            links::move_to(block, &from, to);
+            links::move_to(block, &from, &to);
         }
         Answer::FirstRow => {
             if let Some(problem) = check_first_row(block).into_iter().next() {

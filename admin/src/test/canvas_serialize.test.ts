@@ -246,7 +246,7 @@ describe("the accessibility marks", () => {
 
   it("come back from the canvas as they went in", () => {
     const blocks = [
-      b("image", { url: "/a.png", alt: "", decorative: true }),
+      b("image", { url: "/a.png", alt: "", caption: "", decorative: true }),
       b("table", { rows: [["a", "b"]], layout: true }),
       b("media_text", { url: "/b.png", alt: "", decorative: true }, [b("paragraph", { text: "x" })]),
       b("gallery", {}, [b("image", { url: "/c.png", alt: "", decorative: true })]),

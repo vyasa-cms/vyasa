@@ -200,7 +200,7 @@ pub(super) fn find(block: &Block, words: &str) -> Vec<(usize, Range<usize>)> {
 
 /// Moves the link `from` onto the words at `to`. The words it had stay as
 /// text.
-pub(super) fn move_to(block: &mut Block, from: &Place, to: (usize, Range<usize>)) {
+pub(super) fn move_to(block: &mut Block, from: &Place, to: &(usize, Range<usize>)) {
     let all = fields(block);
     let source = all[from.field].get(block).to_owned();
     let open = &source[from.open.clone()];
@@ -411,7 +411,7 @@ mod tests {
             let mut block = paragraph(html);
             let place = links(&block)[0].place.clone().expect("in text");
             let to = find(&block, "the docs").remove(0);
-            move_to(&mut block, &place, to);
+            move_to(&mut block, &place, &to);
             assert_eq!(block.attrs["text"], moved);
         }
         let mut table = Block::new(
@@ -420,7 +420,7 @@ mod tests {
         );
         let place = links(&table)[0].place.clone().expect("in text");
         let to = find(&table, "Setup guide").remove(0);
-        move_to(&mut table, &place, to);
+        move_to(&mut table, &place, &to);
         assert_eq!(
             table.attrs["rows"],
             json!([["<a href=\"/x\">Setup guide</a>", "here"]])
