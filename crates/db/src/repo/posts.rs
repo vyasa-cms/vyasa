@@ -411,7 +411,9 @@ impl PostsRepo {
     ///   resolves a listing block in any region), every non-block, non-page
     ///   entry.
     ///
-    /// Omits `content`, `excerpt`, `meta` and other heavy columns.
+    /// Omits `content`, `excerpt`, `meta` and other heavy columns. Returns at
+    /// most `limit` rows with an id above `after_id`, in id order; pass the
+    /// last id back to read the next batch (start at 0).
     ///
     /// # Errors
     ///
@@ -420,6 +422,8 @@ impl PostsRepo {
         &self,
         inherited_types: &[String],
         include_single_entries: bool,
+        after_id: i64,
+        limit: i64,
     ) -> Result<Vec<ListingCandidateRow>, AppError> {
         sqlx::query_as(
             "SELECT p.id, p.type AS post_type, p.slug, p.parent_id, p.path,
@@ -435,10 +439,14 @@ impl PostsRepo {
                    OR p.type = ANY($1)
                    OR ($2 AND p.type <> 'page')
                )
-             ORDER BY p.id ASC",
+               AND p.id > $3
+             ORDER BY p.id ASC
+             LIMIT $4",
         )
         .bind(inherited_types)
         .bind(include_single_entries)
+        .bind(after_id)
+        .bind(limit)
         .fetch_all(&self.pool)
         .await
         .map_err(|err| AppError::db(format!("listing composed candidates failed: {err}")))

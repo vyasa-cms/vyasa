@@ -941,7 +941,8 @@ impl PostService {
 
     /// Lists lightweight projections of public, unprotected entries that can
     /// render listing blocks (`latest-posts`, `collection`), omitting heavy
-    /// columns (`content`, `excerpt`, `meta`).
+    /// columns (`content`, `excerpt`, `meta`). Reads one batch of at most
+    /// `limit` rows with an id above `after_id`.
     ///
     /// # Errors
     ///
@@ -950,9 +951,11 @@ impl PostService {
         &self,
         inherited_types: &[String],
         include_single_entries: bool,
+        after_id: i64,
+        limit: i64,
     ) -> Result<Vec<vyasa_db::content_models::ListingCandidateRow>, AppError> {
         self.posts
-            .published_listing_candidates(inherited_types, include_single_entries)
+            .published_listing_candidates(inherited_types, include_single_entries, after_id, limit)
             .await
     }
 

@@ -322,8 +322,9 @@ async fn purge_withdrawal_cards(
     purger: &Arc<dyn Purger>,
     cards: &crate::social_card::SocialCards,
     base_url: Option<&str>,
-    mut card_paths: Vec<String>,
+    card_urls: Vec<crate::social_card::ServedUrl>,
 ) {
+    let mut card_paths: Vec<String> = card_urls.iter().map(|url| url.path.clone()).collect();
     dedup_paths(&mut card_paths);
     if card_paths.is_empty() {
         return;
@@ -333,7 +334,7 @@ async fn purge_withdrawal_cards(
         None => purger.purge_all().await,
     };
     if ok {
-        cards.forget_urls(&card_paths);
+        cards.forget_urls(&card_urls);
     }
 }
 
@@ -427,8 +428,8 @@ async fn purge_edge_batch_with_discovery<F, Fut>(
     let listing_overflow = any_include_listings && listing_pages.len() > MAX_TARGETED_LISTING_URLS;
     let effective_zone_fallback = discovery_zone_fallback || listing_overflow;
 
-    let mut withdrawal_card_paths = Vec::new();
-    let mut ordinary_card_paths = Vec::new();
+    let mut withdrawal_card_urls = Vec::new();
+    let mut ordinary_card_urls = Vec::new();
     let mut paths = Vec::new();
     for item in &resolved {
         let is_post_event = post_id_of(item.event).is_some();
@@ -443,10 +444,10 @@ async fn purge_edge_batch_with_discovery<F, Fut>(
         if is_post_event {
             let card_urls = cards.peek_urls(item.post.id, item.post.post_type);
             if is_card_withdrawal(item.event, &item.post) {
-                withdrawal_card_paths.extend(card_urls);
+                withdrawal_card_urls.extend(card_urls);
             } else {
-                paths.extend(card_urls.iter().cloned());
-                ordinary_card_paths.extend(card_urls);
+                paths.extend(card_urls.iter().map(|url| url.path.clone()));
+                ordinary_card_urls.extend(card_urls);
             }
         }
     }
@@ -460,9 +461,9 @@ async fn purge_edge_batch_with_discovery<F, Fut>(
 
     // Purge withdrawn social card URLs in their own call before unrelated
     // batch chunks, and keep their tracking until that purge succeeds.
-    purge_withdrawal_cards(purger, cards, base_url, withdrawal_card_paths).await;
+    purge_withdrawal_cards(purger, cards, base_url, withdrawal_card_urls).await;
     if send_edge_purge(purger, base_url, paths, effective_zone_fallback).await {
-        cards.forget_urls(&ordinary_card_paths);
+        cards.forget_urls(&ordinary_card_urls);
     }
 }
 
@@ -528,20 +529,20 @@ async fn purge_entry_edge(
             .map(|page| pattern.path_for_candidate(page)),
     )
     .collect();
-    let mut ordinary_card_paths = Vec::new();
-    let mut withdrawal_card_paths = Vec::new();
+    let mut ordinary_card_urls = Vec::new();
+    let mut withdrawal_card_urls = Vec::new();
     if is_post_event {
         let card_urls = cards.peek_urls(post.id, post.post_type);
         if is_card_withdrawal(event, post) {
-            withdrawal_card_paths = card_urls;
+            withdrawal_card_urls = card_urls;
         } else {
-            paths.extend(card_urls.iter().cloned());
-            ordinary_card_paths = card_urls;
+            paths.extend(card_urls.iter().map(|url| url.path.clone()));
+            ordinary_card_urls = card_urls;
         }
     }
-    purge_withdrawal_cards(purger, cards, base_url, withdrawal_card_paths).await;
+    purge_withdrawal_cards(purger, cards, base_url, withdrawal_card_urls).await;
     if send_edge_purge(purger, base_url, paths, effective_zone_fallback).await {
-        cards.forget_urls(&ordinary_card_paths);
+        cards.forget_urls(&ordinary_card_urls);
     }
 }
 
@@ -674,16 +675,21 @@ async fn discover_listing_pages(
         }
     }
 
-    let candidates = posts
-        .published_listing_candidates(&inherited_listing_types, single_template_has_listing)
-        .await?;
-    let Some(matched) = filter_listing_entries(
-        candidates,
+    let fetch = |after_id| {
+        posts.published_listing_candidates(
+            &inherited_listing_types,
+            single_template_has_listing,
+            after_id,
+            LISTING_CANDIDATE_BATCH,
+        )
+    };
+    let Some(matched) = collect_listing_entries(
+        fetch,
         theme_layout.as_ref(),
         plugin_surface,
         MAX_TARGETED_LISTING_URLS,
     )
-    .await
+    .await?
     else {
         tracing::debug!(
             "listing page discovery exceeded {MAX_TARGETED_LISTING_URLS} URLs; falling back to purge_all"
@@ -694,6 +700,45 @@ async fn discover_listing_pages(
         Ok(ListingDiscovery::ZoneFallback(matched))
     } else {
         Ok(ListingDiscovery::Entries(matched))
+    }
+}
+
+/// Candidate rows read per query during listing discovery.
+const LISTING_CANDIDATE_BATCH: i64 = 500;
+
+/// Reads candidates from `fetch` (the rows after an id, in id order) until
+/// they run out, keeping those [`filter_listing_entries`] matches.
+///
+/// Returns `None` once more than `limit` match, without reading further.
+async fn collect_listing_entries<F, Fut>(
+    mut fetch: F,
+    theme_layout: Option<&vyasa_themes::Layout>,
+    plugin_surface: &crate::plugin_surface::PluginSurface,
+    limit: usize,
+) -> Result<Option<Vec<vyasa_db::content_models::ListingCandidateRow>>, vyasa_common::error::AppError>
+where
+    F: FnMut(i64) -> Fut,
+    Fut: std::future::Future<
+        Output = Result<
+            Vec<vyasa_db::content_models::ListingCandidateRow>,
+            vyasa_common::error::AppError,
+        >,
+    >,
+{
+    let mut matched = Vec::new();
+    let mut after_id = 0;
+    loop {
+        let batch = fetch(after_id).await?;
+        let Some(last) = batch.last() else {
+            return Ok(Some(matched));
+        };
+        after_id = last.id;
+        let room = limit - matched.len();
+        let Some(more) = filter_listing_entries(batch, theme_layout, plugin_surface, room).await
+        else {
+            return Ok(None);
+        };
+        matched.extend(more);
     }
 }
 
@@ -1369,6 +1414,56 @@ mod tests {
             overflow.is_none(),
             "matching entries past MAX_TARGETED_LISTING_URLS must signal zone fallback"
         );
+    }
+
+    #[tokio::test]
+    async fn listing_discovery_reads_batches_until_the_url_limit() {
+        let now = chrono::Utc::now();
+        let page = |id: i64, kind: &str| vyasa_db::content_models::ListingCandidateRow {
+            id,
+            post_type: vyasa_db::content_models::PostType::Page,
+            slug: format!("p-{id}"),
+            parent_id: None,
+            path: None,
+            layout: Some(serde_json::json!([{"id": "s", "kind": kind}])),
+            published_at: Some(now),
+            created_at: now,
+        };
+        let surface = crate::plugin_surface::PluginSurface::new();
+        let rows = [
+            page(1, "hero"),
+            page(2, "hero"),
+            page(3, "latest-posts"),
+            page(4, "latest-posts"),
+            page(5, "latest-posts"),
+            page(6, "hero"),
+        ];
+        let reads = std::cell::RefCell::new(Vec::new());
+        let fetch = |after_id: i64| {
+            reads.borrow_mut().push(after_id);
+            let batch: Vec<_> = rows
+                .iter()
+                .filter(|row| row.id > after_id)
+                .take(2)
+                .cloned()
+                .collect();
+            async move { Ok(batch) }
+        };
+
+        let all = collect_listing_entries(fetch, None, &surface, 3)
+            .await
+            .expect("fetch")
+            .expect("at the limit");
+        let ids: Vec<i64> = all.iter().map(|row| row.id).collect();
+        assert_eq!(ids, [3, 4, 5], "matches past the first batch are found");
+        assert_eq!(*reads.borrow(), [0, 2, 4, 6]);
+
+        reads.borrow_mut().clear();
+        let over = collect_listing_entries(fetch, None, &surface, 1)
+            .await
+            .expect("fetch");
+        assert!(over.is_none());
+        assert_eq!(*reads.borrow(), [0, 2], "stops reading past the limit");
     }
 
     #[tokio::test]
