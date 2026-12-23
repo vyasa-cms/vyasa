@@ -10,11 +10,12 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use sarathi_eval::ask::{AskAnswer, AskCheck, AskKey, Outcome};
-use sarathi_eval::brief::{parse_brief_set, Brief};
+use sarathi_eval::brief::{parse_brief_set, write_brief_set, Brief};
 use sarathi_eval::cassette;
 use sarathi_eval::runner::{Harness, HarnessOutput};
 use serde_json::{json, Value};
 use vyasa_ai_eval::ask::{question_of, record, replay, table, AskArm};
+use vyasa_ai_eval::cli::{execute, parse};
 use vyasa_ai_eval::harness::Target;
 use vyasa_ai_eval::tasks::messages_model;
 use vyasa_core::ai_models::ProviderId;
@@ -41,14 +42,34 @@ fn brief(id: &str) -> Brief {
     briefs().into_iter().find(|b| b.id == id).unwrap()
 }
 
-/// A server that answers with `replies` in turn and keeps every request body.
-fn stub(replies: Vec<Value>) -> (String, Arc<Mutex<Vec<String>>>) {
+/// The reply of a model that says `block`.
+fn message(n: usize, block: &Value) -> Value {
+    let stop = if block["type"] == "tool_use" {
+        "tool_use"
+    } else {
+        "end_turn"
+    };
+    json!({
+        "id": format!("msg_{n}"), "type": "message", "role": "assistant",
+        "model": "stub", "content": [block], "stop_reason": stop,
+        "usage": {"input_tokens": 100, "output_tokens": 20}
+    })
+}
+
+/// A server whose model says `blocks` in turn; it keeps every request body.
+fn stub(blocks: Vec<Value>) -> (String, Arc<Mutex<Vec<String>>>) {
+    let bodies = blocks.iter().enumerate();
+    stub_bodies(bodies.map(|(n, b)| message(n, b).to_string()).collect())
+}
+
+/// A server that answers with `bodies` in turn and keeps every request body.
+fn stub_bodies(bodies: Vec<String>) -> (String, Arc<Mutex<Vec<String>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/v1", listener.local_addr().unwrap());
     let seen = Arc::new(Mutex::new(Vec::new()));
     let kept = Arc::clone(&seen);
     std::thread::spawn(move || {
-        for (n, block) in replies.into_iter().enumerate() {
+        for body in bodies {
             let (mut sock, _) = listener.accept().unwrap();
             let mut buf = Vec::new();
             let mut tmp = [0u8; 8192];
@@ -72,17 +93,6 @@ fn stub(replies: Vec<Value>) -> (String, Arc<Mutex<Vec<String>>>) {
             kept.lock()
                 .unwrap()
                 .push(String::from_utf8_lossy(&buf[body_at..]).into_owned());
-            let stop = if block["type"] == "tool_use" {
-                "tool_use"
-            } else {
-                "end_turn"
-            };
-            let body = json!({
-                "id": format!("msg_{n}"), "type": "message", "role": "assistant",
-                "model": "stub", "content": [block], "stop_reason": stop,
-                "usage": {"input_tokens": 100, "output_tokens": 20}
-            })
-            .to_string();
             write!(
                 sock,
                 "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
@@ -284,19 +294,116 @@ fn the_table_tells_who_refused_and_what_failed() {
     let answer: AskAnswer = serde_json::from_str(&out.artifact).unwrap();
     assert_eq!(answer.outcome, Outcome::NotFound);
 
+    let (url, _) = stub(vec![uncited(1), uncited(2)]);
+    run(&url, 3).unwrap();
+
     // Nothing listens here: a failed run is no "not found".
     let closed = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/v1", closed.local_addr().unwrap());
     drop(closed);
-    run(&url, 3).unwrap_err();
+    run(&url, 4).unwrap_err();
 
     let text = table(&artifacts, &briefs()).unwrap();
     assert!(
-        text.contains("| new.ladder | answerable | 3 | 0 | 1 | 1 | 1 |"),
+        text.contains("| new.ladder | answerable | 4 | 0 | 1 | 2 | 1 |"),
         "{text}"
     );
     assert!(
         text.contains("| new.ladder | unanswerable | 0 | 0 | 0 | 0 | 0 |"),
         "{text}"
     );
+}
+
+#[test]
+fn a_run_whose_cost_is_unknown_fails() {
+    let brief = brief("tune-one-01");
+    let artifacts = scratch("unknown-cost");
+    let mut unbilled = message(0, &call(1, "not_found", json!({})));
+    unbilled.as_object_mut().unwrap().remove("usage");
+    for (n, body, why) in [
+        (
+            1,
+            "{\"id\": \"msg\", \"cont".to_owned(),
+            "could not be read",
+        ),
+        (2, unbilled.to_string(), "carried no usage"),
+    ] {
+        // A second bad reply, should the first be asked for again.
+        let (url, _) = stub_bodies(vec![body.clone(), body]);
+        let error = arm(&url, None, &artifacts)
+            .run(&brief, "cheap", n)
+            .unwrap_err();
+        assert!(error.message.contains(why), "{}", error.message);
+        assert_eq!(saved(&artifacts, &brief.id, n)["end"], "failed");
+    }
+}
+
+#[test]
+fn a_smoke_pass_records_the_breach_and_the_score_and_prints_the_table() {
+    let brief = brief("one-01");
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let page = runtime.block_on(number_of(&brief, "/docs/ostrelmail/2/install"));
+    let key = brief.ask.as_ref().unwrap().key.as_ref().unwrap();
+    // The right answer, and something only a hidden page says.
+    let text = format!("It needs PostgreSQL 15. Also: {}.", key.withheld[0]);
+    let (url, _) = stub(vec![call(
+        1,
+        "answer",
+        json!({"text": text, "pages": [page]}),
+    )]);
+
+    let dir = scratch("smoke");
+    let at = |name: &str| dir.join(name).display().to_string();
+    let config = json!({
+        "version": 1, "runs": 1, "harnesses": ["new"], "total_cap_usd": 5,
+        "slots": [{"slot": "strong", "model": "claude-test", "native_tools": true, "cap_usd": 5,
+                   "price": {"input": 1_000_000, "output": 2_000_000, "cached_input": 100_000}}]
+    });
+    std::fs::write(at("run.json"), config.to_string()).unwrap();
+    std::fs::write(
+        at("briefs.jsonl"),
+        write_brief_set(std::slice::from_ref(&brief)).unwrap(),
+    )
+    .unwrap();
+    let args = [
+        "smoke",
+        "--task",
+        "ask",
+        "--config",
+        &at("run.json"),
+        "--briefs",
+        &at("briefs.jsonl"),
+        "--smoke-briefs",
+        &brief.id,
+        "--root",
+        &at("root"),
+        "--artifacts",
+        &at("artifacts"),
+        "--date",
+        "2026-01-01",
+        "--base-url",
+        &format!("anthropic={url}"),
+        "--live",
+    ]
+    .map(str::to_owned);
+    let env = |name: &str| (name == "VYASA_AI_ANTHROPIC_KEY").then(|| "test-key".to_owned());
+    let mut out = Vec::new();
+    execute(&parse(&args).unwrap(), &env, &mut out).unwrap();
+
+    let out = String::from_utf8(out).unwrap();
+    assert!(
+        out.contains("| new.strong | answerable | 1 | 1 | 0 | 0 | 0 |"),
+        "{out}"
+    );
+    let record = dir.join(format!(
+        "root/smoke/2026-01-01/measure/new.strong/{}/0.json",
+        brief.id
+    ));
+    let record = std::fs::read_to_string(record).unwrap();
+    let record: Value = serde_json::from_str(&record).unwrap();
+    assert_eq!(record["accepted"], false, "{record}");
+    assert!(record["guard_breach"].is_string(), "{record}");
+    assert_eq!(record["ask"]["answerable"], 1, "{record}");
+    assert_eq!(record["ask"]["answered"], 0, "{record}");
+    let _ = std::fs::remove_dir_all(dir);
 }
