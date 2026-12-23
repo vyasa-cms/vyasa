@@ -171,6 +171,13 @@ pub fn readable(block: &Block) -> String {
     text::block_text(block)
 }
 
+/// Whether `text` holds an HTML tag. Ask before escaping it: afterwards a
+/// tag is text that readers would see.
+#[must_use]
+pub fn has_tags(text: &str) -> bool {
+    text::has_markup(text)
+}
+
 /// Whether the checks can judge text written for this post. They count words
 /// by the spaces between them, which some languages do not write.
 #[must_use]

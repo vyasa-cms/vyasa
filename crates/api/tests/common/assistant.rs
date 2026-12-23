@@ -132,14 +132,23 @@ impl Site {
         )
     }
 
-    /// Asks and waits for the run to end.
-    pub fn run(&self, post: i64) -> Value {
+    /// Asks for a run and gives the address of the request.
+    pub fn queue(&self, post: i64) -> String {
         let (status, queued) = self.ask(&self.admin, post, &self.read_hash(post));
         assert_eq!(status, 202, "{queued}");
-        let path = format!("/api/v1/posts/{post}/assistant/requests/{}", queued["id"]);
+        format!("/api/v1/posts/{post}/assistant/requests/{}", queued["id"])
+    }
+
+    /// Asks and waits for the run to end.
+    pub fn run(&self, post: i64) -> Value {
+        self.ended(&self.queue(post))
+    }
+
+    /// Waits for a queued request to end.
+    pub fn ended(&self, path: &str) -> Value {
         let deadline = Instant::now() + Duration::from_secs(60);
         loop {
-            let request = self.ok("GET", &path, None);
+            let request = self.ok("GET", path, None);
             if request["status"] == "done" || request["status"] == "failed" {
                 return request;
             }
