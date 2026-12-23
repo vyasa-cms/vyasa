@@ -189,6 +189,7 @@ pub async fn writing(
         (status = 202, body = AssistantQueuedResponse),
         (status = 403, body = ApiErrorBody),
         (status = 404, body = ApiErrorBody),
+        (status = 400, body = ApiErrorBody),
         (status = 409, body = ApiErrorBody),
         (status = 422, body = ApiErrorBody),
     )
