@@ -72,6 +72,7 @@ mod policy;
 mod post_workflow;
 mod privacy;
 mod public;
+mod public_search;
 mod registry;
 mod render_cache;
 #[cfg(test)]
