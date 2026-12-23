@@ -26,6 +26,7 @@
 //!   out. A reply cut off that way and then retried is billed by the
 //!   provider and is not counted here.
 
+pub mod ask;
 pub mod cli;
 pub mod harness;
 pub mod probe;
