@@ -149,6 +149,21 @@ pub async fn may_read_type(
         || crate::entry_fields::publicly_served(&state.plugin_surface, &state.pool, post_type).await
 }
 
+/// Whether a search may show `post` to `principal`: published, without a
+/// password, and of a type they may read. A search never unlocks anything,
+/// so an editor's drafts are not in it either.
+pub async fn may_find(state: &AppState, principal: Option<&Principal>, post: &PostRow) -> bool {
+    post.status == PostStatus::Published
+        && post.password_hash.is_none()
+        && may_read_type(state, principal, post.post_type).await
+}
+
+/// Whether anyone at all may open `post`, signed in or not. The one test
+/// for handing an entry's text to something that acts for the public.
+pub async fn is_public_entry(state: &AppState, post: &PostRow) -> bool {
+    may_find(state, None, post).await
+}
+
 /// Whether `principal` may edit `post` — for details only an editor of
 /// the entry is shown (which references point at something gone).
 #[must_use]
