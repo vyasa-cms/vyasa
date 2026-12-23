@@ -169,7 +169,8 @@ pub fn excerpt_for(post: &PostRow) -> String {
         Ok(doc) => doc,
         Err(_) => return String::new(),
     };
-    let text = vyasa_themes::blocks_to_text(&doc.blocks);
+    crate::public::cacheable::note_timed_text(&doc.blocks);
+    let text = vyasa_themes::blocks_to_text(&vyasa_themes::blocks_open_now(&doc.blocks));
     truncate_words(&text, EXCERPT_CHARS)
 }
 
@@ -865,11 +866,46 @@ mod tests {
             "One agent (setu-agent.service) & `cli`."
         );
 
+        let timed = make_row(
+            None,
+            serde_json::json!({"schema_version": 1, "blocks": [
+                {"kind": "timed", "attrs": {"from": "2999-01-01T00:00:00Z"}, "children": [
+                    {"kind": "paragraph", "attrs": {"text": "Not yet."}}
+                ]},
+                {"kind": "paragraph", "attrs": {"text": "Now."}}
+            ]}),
+        );
+        assert_eq!(excerpt_for(&timed), "Now.");
+
         let explicit = make_row(
             Some("Use <code>x</code> and `y`"),
             serde_json::json!({"blocks": []}),
         );
         assert_eq!(excerpt_for(&explicit), "Use x and `y`");
+
+        // A page that shows the opening lines is told that they change soon.
+        let ends = now + chrono::Duration::minutes(5);
+        let ending = serde_json::json!({"schema_version": 1, "blocks": [
+            {"kind": "timed", "attrs": {"until": ends.to_rfc3339()}, "children": [
+                {"kind": "paragraph", "attrs": {"text": "Last call."}}
+            ]}
+        ]});
+        let noted = |post: PostRow| {
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .expect("runtime")
+                .block_on(crate::public::cacheable::noting_timed_text(async move {
+                    excerpt_for(&post)
+                }))
+        };
+        assert_eq!(
+            noted(make_row(None, ending.clone())),
+            ("Last call.".to_owned(), true)
+        );
+        assert_eq!(
+            noted(make_row(Some("By hand."), ending)),
+            ("By hand.".to_owned(), false)
+        );
     }
 
     #[test]
