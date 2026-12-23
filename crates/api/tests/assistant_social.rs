@@ -6,6 +6,8 @@
 
 mod common;
 
+use std::time::{Duration, Instant};
+
 use common::assistant::Site;
 use common::stub::{answer, load, vyasa_step};
 use common::{login_cookie, seed_user};
@@ -158,6 +160,33 @@ async fn what_no_run_could_answer_is_refused_before_any_model_call() {
     assert_eq!(status, 409, "{body}");
     assert_eq!(site.model_calls(), 0);
     assert_eq!(site.count("assistant_requests").await, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_post_changed_during_the_run_gets_no_drafts() {
+    let site = start().await;
+    let post = site.post();
+    load(&site.script, one_save(&good(&address(&site, post))));
+    // The stand-in reads its script under this lock, so the first answer
+    // waits until the post has changed.
+    let held = site.script.lock().unwrap();
+    let path = site.queue(post);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while site.model_calls() == 0 {
+        assert!(Instant::now() < deadline, "the run never called the model");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    site.ok(
+        "PUT",
+        &format!("/api/v1/posts/{post}"),
+        Some(json!({"title": "Flat bread"})),
+    );
+    drop(held);
+    let request = site.ended(&path);
+    assert_eq!(request["status"], "failed", "{request}");
+    assert_eq!(request["result"], Value::Null, "{request}");
+    let note = request["note"].as_str().unwrap();
+    assert!(note.contains("the post changed after you asked"), "{note}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

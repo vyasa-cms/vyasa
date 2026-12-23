@@ -182,6 +182,10 @@ async fn run_started(
     )
     .await?;
 
+    // Drafts of a text that is gone would announce what the post no longer says.
+    if post_base(&state.posts.get(row.post_id).await?) != row.read_hash {
+        return Err(AppError::conflict(MOVED));
+    }
     if ran.drafts == Drafts::default() {
         return Ok(Some(nothing(&ran.left)));
     }
