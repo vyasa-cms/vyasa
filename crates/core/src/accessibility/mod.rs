@@ -404,6 +404,52 @@ pub fn library_alt_repairs<S: std::hash::BuildHasher>(
     out
 }
 
+/// A block's inline HTML, for example a caption, as plain text.
+#[must_use]
+pub fn plain_text(html: &str) -> String {
+    plain(html)
+}
+
+/// The block a fault is in.
+#[must_use]
+pub fn faulty_block<'a>(doc: &'a BlockDocument, fault: &Fault) -> Option<&'a Block> {
+    block_at(&doc.blocks, &fault.path)
+}
+
+/// A link as a reader meets it: its words, and the address it goes to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinkText {
+    /// The words, as plain text.
+    pub words: String,
+    /// The address, as the page has it.
+    pub target: String,
+}
+
+/// The link of a [`Rule::VagueLink`] fault.
+#[must_use]
+pub fn faulty_link(doc: &BlockDocument, fault: &Fault) -> Option<LinkText> {
+    let number = fault.link?;
+    let all = links::links(faulty_block(doc, fault)?);
+    all.into_iter().nth(number).map(|link| LinkText {
+        words: link.words,
+        target: link.target,
+    })
+}
+
+/// The first `limit` rows of a table without a header, as plain text.
+#[must_use]
+pub fn table_rows(block: &Block, limit: usize) -> Vec<Vec<String>> {
+    let rows = block.attrs.get("rows").and_then(Value::as_array);
+    rows.into_iter()
+        .flatten()
+        .take(limit)
+        .map(|row| {
+            let cells = row.as_array().into_iter().flatten();
+            cells.map(|c| plain(c.as_str().unwrap_or(""))).collect()
+        })
+        .collect()
+}
+
 /// What is known besides the page's content, for one fault.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Sources<'a> {

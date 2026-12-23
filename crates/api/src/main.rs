@@ -9,6 +9,7 @@ use clap::{Parser, Subcommand};
 use vyasa_common::VyasaConfig;
 use vyasa_db::{health, pool, run_migrations};
 
+mod access_assistant;
 mod admin_assets;
 mod aeo_assistant;
 mod agent_eyes;

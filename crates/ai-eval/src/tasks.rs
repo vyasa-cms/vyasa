@@ -84,6 +84,7 @@ fn role(kind: TaskKind) -> &'static str {
         TaskKind::Writing => "You are a site's writing assistant. Improve the text as asked, keeping its meaning.",
         TaskKind::Seo => "You are a site's search assistant. Propose search titles and descriptions that say what the page says.",
         TaskKind::Aeo => "You prepare a site's pages for answer engines. Write only what the page itself says.",
+        TaskKind::Access => "You repair a page's accessibility faults. Change only what the fault names.",
         TaskKind::Audit => "You are a site's content auditor. Find the fault asked about and propose the smallest change that fixes it.",
         TaskKind::DocsSync => "You keep a documentation page in step with its source. Change only what the source changed.",
         TaskKind::Analytics => "You turn a site's analytics into one change. Name the figures you acted on in the summary.",
