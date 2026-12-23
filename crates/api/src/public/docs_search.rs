@@ -125,8 +125,8 @@ impl DocsSearch {
     }
 
     /// Builds the index of the unpacked `bundle_id` from its `search/docs.jsonl` unless it is built or being built.
-    /// Blocking: call it off the async workers. A page its author marked `noindex` is left
-    /// out. A corpus whose document count is not the bundle's page count is refused and its index removed.
+    /// Blocking: call it off the async workers. A page its author marked `noindex` is left out. A corpus whose
+    /// document count is not the bundle's page count is refused and its index removed.
     ///
     /// # Errors
     /// Not found when the bundle is not unpacked; the corpus refusal; an internal error when the index cannot be

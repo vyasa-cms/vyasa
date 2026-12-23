@@ -134,21 +134,29 @@ pub(crate) fn search_probe(docs: &DocsBundles, bundle_id: &str) -> Result<(), Ap
     .ok_or_else(|| {
         AppError::validation("docs bundle refused: its search index could not be built")
     })?;
-    let word = probe_word(docs, bundle_id)?;
+    let Some(word) = probe_word(docs, bundle_id)? else {
+        return Ok(());
+    };
     if index.search(&word, 1)?.is_empty() {
         return Err(AppError::validation(format!(
-            "docs bundle refused: the search probe {word:?} (the corpus's first word) found nothing"
+            "docs bundle refused: the search probe {word:?} (the first word of the pages it lists) found nothing"
         )));
     }
     Ok(())
 }
 
-/// The probe query, which the index must find: the first word of the corpus (documents in order; in each its title,
-/// headings, then body). A word is a run of alphanumeric characters, as the index's default tokenizer cuts them,
-/// shorter than 40 bytes (the tokenizer's `RemoveLongFilter` drops a token of 40 bytes or more), so a one-letter
-/// title (`R 1.0`) probes `r`. Only ASCII letters are lowercased here: `AND`, `OR`, `NOT` and `IN` become plain words
-/// the query parser does not read as operators, and other letters are left for the analyzer to lowercase once.
-pub(crate) fn probe_word(docs: &DocsBundles, bundle_id: &str) -> Result<String, AppError> {
+/// The probe query, which the index must find: the first word of the pages the search offers (documents in corpus
+/// order; in each its title, headings, then body). A page its author marked `noindex` is not in the index, so its
+/// words are passed over; `None` when every page is marked so, since such a bundle is valid and has nothing to find. A
+/// word is a run of alphanumeric characters, as the index's default tokenizer cuts them, shorter than 40 bytes (the
+/// tokenizer's `RemoveLongFilter` drops a token of 40 bytes or more), so a one-letter title (`R 1.0`) probes `r`. Only
+/// ASCII letters are lowercased here: `AND`, `OR`, `NOT` and `IN` become plain words the query parser does not read as
+/// operators, and other letters are left for the analyzer to lowercase once.
+///
+/// # Errors
+/// A validation error ("docs bundle refused: …") when the offered pages have no word, or a document is of no page of
+/// the bundle; internal when the corpus or a page's metadata cannot be read.
+pub(crate) fn probe_word(docs: &DocsBundles, bundle_id: &str) -> Result<Option<String>, AppError> {
     let corpus = docs
         .cache
         .dir()
@@ -157,20 +165,36 @@ pub(crate) fn probe_word(docs: &DocsBundles, bundle_id: &str) -> Result<String, 
         .join("docs.jsonl");
     let text = std::fs::read_to_string(&corpus)
         .map_err(|e| internal(format!("{}: {e}", corpus.display())))?;
+    let pages = docs.cache.index(bundle_id)?;
     let indexed = |w: &&str| !w.is_empty() && w.len() < 40;
+    let mut all_hidden = true;
     for line in text.lines().filter(|l| !l.trim().is_empty()) {
         let Ok(doc) = serde_json::from_str::<serde_json::Value>(line) else {
+            all_hidden = false;
             continue;
         };
+        let path = doc["id"].as_str().unwrap_or_default();
+        if !pages.has_page(path) {
+            return Err(AppError::validation(format!(
+                "docs bundle refused: its search document {path:?} is of no page of the bundle"
+            )));
+        }
+        if !docs.cache.offers_page(bundle_id, path)? {
+            continue;
+        }
+        all_hidden = false;
         let headings = doc["headings"].as_array().into_iter().flatten();
         let fields = std::iter::once(&doc["title"])
             .chain(headings)
             .chain(std::iter::once(&doc["body"]));
         for field in fields.filter_map(serde_json::Value::as_str) {
             if let Some(word) = field.split(|c: char| !c.is_alphanumeric()).find(indexed) {
-                return Ok(word.to_ascii_lowercase());
+                return Ok(Some(word.to_ascii_lowercase()));
             }
         }
+    }
+    if all_hidden {
+        return Ok(None);
     }
     Err(AppError::validation(
         "docs bundle refused: its search documents have no word to probe",
@@ -239,7 +263,10 @@ mod tests {
             .await
             .expect("verify");
         assert_eq!(outcome, Outcome::Verified);
-        assert_eq!(probe_word(&site.docs, &id).expect("word"), "r");
+        assert_eq!(
+            probe_word(&site.docs, &id).expect("word").as_deref(),
+            Some("r")
+        );
     }
 
     #[tokio::test]
@@ -247,7 +274,7 @@ mod tests {
         let site = site().await;
         let page = clean("<p>x</p>");
         let corpus = concat!(
-            r#"{"id":"_root","url":"/docs/engine/0-3","title":"—","headings":["· ·"],"body":"— Body words"}"#,
+            r#"{"id":"","url":"/docs/engine/0-3","title":"—","headings":["· ·"],"body":"— Body words"}"#,
             "\n"
         );
         let (id, archive) = packed(
@@ -262,7 +289,10 @@ mod tests {
             .await
             .expect("verify");
         assert_eq!(outcome, Outcome::Verified);
-        assert_eq!(probe_word(&site.docs, &id).expect("word"), "body");
+        assert_eq!(
+            probe_word(&site.docs, &id).expect("word").as_deref(),
+            Some("body")
+        );
     }
 
     #[tokio::test]
@@ -272,7 +302,7 @@ mod tests {
         let long = "a".repeat(40);
         let corpus = format!(
             "{}\n",
-            serde_json::json!({"id": "_root", "url": "/docs/engine/0-3", "title": format!("{long} AND"),
+            serde_json::json!({"id": "", "url": "/docs/engine/0-3", "title": format!("{long} AND"),
                 "headings": [], "body": "searchable"})
         );
         let (id, archive) = packed(
@@ -288,9 +318,85 @@ mod tests {
             .expect("verify");
         assert_eq!(outcome, Outcome::Verified);
         assert_eq!(
-            probe_word(&site.docs, &id).expect("word"),
-            "and",
+            probe_word(&site.docs, &id).expect("word").as_deref(),
+            Some("and"),
             "the 40-byte token is skipped, the operator word is a plain lowercase term"
+        );
+    }
+
+    const HIDDEN: &str = r#"{"title":"Page","noindex":true}"#;
+
+    #[tokio::test]
+    async fn the_probe_passes_over_a_noindex_page() {
+        let site = site().await;
+        let page = clean("<p>x</p>");
+        let corpus = concat!(
+            r#"{"id":"","url":"/docs/engine/0-3","title":"Hidden","headings":[],"body":"hidden"}"#,
+            "\n",
+            r#"{"id":"guides","url":"/docs/engine/0-3/guides","title":"Guides","headings":[],"body":"text"}"#,
+            "\n"
+        );
+        let (id, archive) = packed(
+            &[
+                ("pages/_root.html", page.as_str()),
+                ("pages/_root.json", HIDDEN),
+                ("pages/guides.html", page.as_str()),
+                ("search/docs.jsonl", corpus),
+            ],
+            "—",
+        );
+        uploaded(&site, &id, &archive).await;
+        let outcome = verify(&site.docs, &site.storage, &id)
+            .await
+            .expect("verify");
+        assert_eq!(outcome, Outcome::Verified);
+        assert_eq!(
+            probe_word(&site.docs, &id).expect("word").as_deref(),
+            Some("guides")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_bundle_of_noindex_pages_only_is_verified_without_a_probe() {
+        let site = site().await;
+        let page = clean("<p>x</p>");
+        let (id, archive) = packed(
+            &[
+                ("pages/_root.html", page.as_str()),
+                ("pages/_root.json", HIDDEN),
+            ],
+            "Hidden",
+        );
+        uploaded(&site, &id, &archive).await;
+        let outcome = verify(&site.docs, &site.storage, &id)
+            .await
+            .expect("verify");
+        assert_eq!(outcome, Outcome::Verified);
+        assert_eq!(probe_word(&site.docs, &id).expect("read"), None);
+    }
+
+    #[tokio::test]
+    async fn a_search_document_of_no_page_refuses_the_bundle() {
+        let site = site().await;
+        let page = clean("<p>x</p>");
+        let corpus = concat!(
+            r#"{"id":"gone","url":"/docs/engine/0-3/gone","title":"Gone","headings":[],"body":"text"}"#,
+            "\n"
+        );
+        let (id, archive) = packed(
+            &[
+                ("pages/_root.html", page.as_str()),
+                ("search/docs.jsonl", corpus),
+            ],
+            "Root",
+        );
+        uploaded(&site, &id, &archive).await;
+        let outcome = verify(&site.docs, &site.storage, &id)
+            .await
+            .expect("verify");
+        assert!(
+            matches!(&outcome, Outcome::Refused(r) if r.contains("gone")),
+            "{outcome:?}"
         );
     }
 
@@ -299,7 +405,7 @@ mod tests {
         let site = site().await;
         let page = clean("<p>x</p>");
         let corpus = concat!(
-            r#"{"id":"_root","url":"/docs/engine/0-3","title":"—","headings":[],"body":"— · —"}"#,
+            r#"{"id":"","url":"/docs/engine/0-3","title":"—","headings":[],"body":"— · —"}"#,
             "\n"
         );
         let (id, archive) = packed(

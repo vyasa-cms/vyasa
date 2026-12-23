@@ -2,10 +2,10 @@
 //!
 //! Right after an activation through the API, the channel's live addresses are asked on this node the way a visitor
 //! asks them: its version root, up to [`SAMPLED_PAGES`] other pages of the bundle (evenly spaced over its sorted page
-//! list, so a rerun asks the same ones) and one search for the corpus's first word
+//! list, so a rerun asks the same ones) and one search for the first word of the pages it lists
 //! ([`crate::docs_verify::probe_word`]). Each address must be routed to the bundle just activated (not handed off, not
 //! cold, not another bundle) and its handler must answer `200` (a page's body is not read); the search must answer
-//! JSON with at least one hit. A failure switches the channel back to the bundle it
+//! JSON, with at least one hit unless every page of the bundle is `noindex`. A failure switches the channel back to the bundle it
 //! served before ([`crate::docs_activate::activate`] does that), counts `vyasa_docs_probe_failures_total` (the
 //! `VyasaDocsProbeFailed` alert) and logs at error level.
 //!
@@ -48,7 +48,7 @@ pub enum Ask {
 pub struct Probe {
     /// Pages asked, the root included.
     pub pages: usize,
-    /// Whether the search answered with a hit.
+    /// Whether the search answered with a hit (without one when every page is `noindex`).
     pub search: bool,
     /// The first problems found; empty when the channel serves the bundle.
     pub problems: Vec<String>,
@@ -134,11 +134,14 @@ where
             out.problem(format!("{shown} answered {}", status.as_u16()));
         }
     }
+    // A bundle whose pages are all `noindex` has nothing to find: its search must still answer.
+    let must_find = word.is_some();
+    let word = word.unwrap_or_else(|| "docs".to_owned());
     let shown = format!("/docs/{product}/{slug}/_search?q={word}");
     match routed(docs, product, slug, "_search").await {
         Ok(Some(id)) if id == bundle_id => {
             let (status, body) = get(Ask::Search(word)).await;
-            if status == StatusCode::OK && hits(&body) > 0 {
+            if status == StatusCode::OK && (!must_find || hits(&body) > 0) {
                 out.search = true;
             } else if status == StatusCode::OK {
                 out.problem(format!("{shown} found nothing"));
