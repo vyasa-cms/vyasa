@@ -702,7 +702,7 @@ fn tells_of_renaming(sentence: &str, former: &str, current: &str) -> bool {
         while let Some(start) = old.next_if(|&start| start <= at) {
             last_old = Some(start);
         }
-        !last_old.is_some_and(|start| at + current.len() <= start + former.len())
+        last_old.is_none_or(|start| at + current.len() > start + former.len())
     });
     new_apart || FUTURE.iter().any(|cue| has_word(sentence, cue))
 }
