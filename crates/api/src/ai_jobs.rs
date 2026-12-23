@@ -19,6 +19,7 @@ pub const KINDS: &[&str] = &[
     "ai_transcribe_media",
     "ai_read_aloud",
     crate::theme_assistant::JOB_KIND,
+    crate::admin_plan::job::JOB_KIND,
 ];
 
 /// Queues a job and wakes the workers.
@@ -92,6 +93,9 @@ impl AiJobs {
                     &crate::theme_assistant::payload_ids(&payload),
                 )
                 .await
+            }
+            crate::admin_plan::job::JOB_KIND => {
+                crate::admin_plan::job::run(state, id("request_id")?).await
             }
             other => return Err(format!("not an AI job: {other}")),
         };

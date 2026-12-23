@@ -137,6 +137,13 @@ const BLIND_ROUTES: &[(&str, &str)] = &[
     ("/ai/backfill", "POST"),
     ("/ai/generate", "POST"),
     ("/ai/images", "POST"),
+    // The assistant is off in the matrix (404). Once it is on, each handler
+    // shows a plan to its owner alone (404 to everyone else), and asking and
+    // accepting refuse an API key (403).
+    ("/admin-plans", "POST"),
+    ("/admin-plans/{id}", "GET"),
+    ("/admin-plans/{id}/accept", "POST"),
+    ("/admin-plans/{id}/discard", "POST"),
     ("/ai/models", "POST"),
     ("/ai/models/order", "PUT"),
     ("/ai/models/{id}", "DELETE"),

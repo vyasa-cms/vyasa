@@ -133,6 +133,10 @@ pub const CONFIRMATION_MAIL: &str = "confirmation-mail";
 /// [`address_key`].
 pub const RESET_MAIL: &str = "reset-mail";
 
+/// Requests to the administration assistant one person may make in ten
+/// minutes. Keyed by the user, wherever they are signed in.
+pub const ADMIN_PLAN: &str = "admin-plan";
+
 /// The key an email address is counted under by every per-address bucket:
 /// [`address_digest`] in hex, so 64 bytes whatever was typed. `None` for
 /// anything that is not an address by registration's rule
@@ -197,9 +201,9 @@ impl RateLimiter {
 /// far more tightly than ordinary reads.
 ///
 /// `(bucket, max requests, window seconds)`. [`REGISTER`],
-/// [`REGISTER_RESEND`], [`CONFIRMATION_MAIL`] and [`RESET_MAIL`] are not
-/// picked by [`bucket_for`]: handlers check them where the key is known.
-pub const DEFAULT_LIMITS: [(&str, u32, u64); 9] = [
+/// [`REGISTER_RESEND`], [`CONFIRMATION_MAIL`], [`RESET_MAIL`] and
+/// [`ADMIN_PLAN`] are not picked by [`bucket_for`]: handlers check them where the key is known.
+pub const DEFAULT_LIMITS: [(&str, u32, u64); 10] = [
     // Credential endpoints: enough for a person who mistypes, not enough to
     // grind through a password list.
     ("auth", 10, 60),
@@ -217,6 +221,7 @@ pub const DEFAULT_LIMITS: [(&str, u32, u64); 9] = [
     (REGISTER_RESEND, 5, 3600),
     (CONFIRMATION_MAIL, 3, 3600),
     (RESET_MAIL, 3, 3600),
+    (ADMIN_PLAN, 10, 600),
 ];
 
 /// Whether the request carries an API key (`Authorization: Bearer vy_...`).
@@ -586,6 +591,7 @@ mod tests {
             debug: true,
             package_trusted_keys: Vec::new(),
             docs_release_prefixes: Vec::new(),
+            cms_assistant: false,
             plugin_quotas: Vec::new(),
             marketplace: vyasa_common::config::SourceConfig::default(),
             updates: vyasa_common::config::SourceConfig::default(),

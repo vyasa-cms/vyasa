@@ -198,12 +198,17 @@ pub async fn post_for_edit(state: &AppState, principal: &Principal, id: i64) -> 
     Ok(post)
 }
 
+/// Who may ask for an administration plan: anyone who could carry out at
+/// least one of its steps.
+pub const PLANNERS: &[Capability] = &[
+    Capability::EditPosts,
+    Capability::PublishPosts,
+    Capability::ManageCategories,
+    Capability::ModerateComments,
+];
+
 /// What `principal` may do in an administration plan, beyond editing the
 /// entries [`post_for_edit`] gives them.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the routes that use it are not written yet")
-)]
 pub fn plan_rights(principal: &Principal) -> vyasa_core::admin_plan::Rights {
     vyasa_core::admin_plan::Rights {
         publish: principal.ensure(Capability::PublishPosts).is_ok(),
@@ -675,6 +680,12 @@ fn demo_refusal(what: &str) -> AppError {
 /// two-factor), re-running setup, importing a site, and actions that would
 /// lock the next visitor out of the shared account.
 pub const DEMO_REFUSED_ROUTES: &[(&str, &str, &str)] = &[
+    ("POST", "/api/v1/admin-plans", "Changing the site by asking"),
+    (
+        "POST",
+        "/api/v1/admin-plans/{id}/accept",
+        "Changing the site by asking",
+    ),
     ("POST", "/api/v1/updates/apply", "Updating the site"),
     ("PUT", "/api/v1/media/storage", "Changing media storage"),
     (

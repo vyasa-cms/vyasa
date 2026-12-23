@@ -11,6 +11,7 @@ use super::*;
 use crate::admin_plan::run::{
     accept, discard, prepare, view, Entry, Outcome, Prepared, View, CHANGED_MEANWHILE,
     CHANGED_SINCE, FAILED, INTERRUPTED, NOT_ALLOWED, NOT_ANSWERED, RIGHTS_CHANGED, SIGNED_OUT,
+    UNANSWERED,
 };
 use crate::error::ApiResult;
 
@@ -77,7 +78,10 @@ async fn site(db: &TestDb) -> Site {
 }
 
 async fn ready(state: &TestState, who: &Principal, steps: &[Action]) -> View {
-    match prepare(state, who, "Please do this", steps).await {
+    let repo = AdminPlansRepo::new(state.pool.clone());
+    let id = repo.ask(who.user().id, "Please do this").await.unwrap();
+    assert!(repo.start(id).await.unwrap().is_some());
+    match prepare(state, who, id, steps).await {
         Ok(Prepared::Ready(view)) => view,
         Ok(other) => panic!("not a plan: {other:?}"),
         Err(error) => panic!("the plan was not stored: {:?}", error.0),
@@ -921,7 +925,7 @@ async fn the_sweep_expires_and_deletes_old_plans() {
     .await;
 
     let swept = AdminPlansRepo::new(state.pool.clone())
-        .sweep(INTERRUPTED)
+        .sweep(INTERRUPTED, UNANSWERED)
         .await
         .unwrap();
     assert_eq!((swept.interrupted, swept.expired, swept.deleted), (0, 2, 1));
@@ -1063,7 +1067,13 @@ async fn an_interrupted_run_is_not_continued() {
     let before = site(&db).await;
 
     // A run that is still heard of is left alone.
-    assert_eq!(repo.sweep(INTERRUPTED).await.unwrap().interrupted, 0);
+    assert_eq!(
+        repo.sweep(INTERRUPTED, UNANSWERED)
+            .await
+            .unwrap()
+            .interrupted,
+        0
+    );
     assert_eq!(shown(&state, &editor, plan.id).await.status, "running");
 
     sql(
@@ -1071,7 +1081,13 @@ async fn an_interrupted_run_is_not_continued() {
         "UPDATE admin_plans SET progress_at = now() - interval '10 minutes'".to_owned(),
     )
     .await;
-    assert_eq!(repo.sweep(INTERRUPTED).await.unwrap().interrupted, 1);
+    assert_eq!(
+        repo.sweep(INTERRUPTED, UNANSWERED)
+            .await
+            .unwrap()
+            .interrupted,
+        1
+    );
     let stopped = shown(&state, &editor, plan.id).await;
     assert_eq!(stopped.status, "stopped");
     assert_eq!(stopped.reason.as_deref(), Some(INTERRUPTED));
