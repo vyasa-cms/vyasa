@@ -117,10 +117,11 @@ const READ_ONLY_TOOLS: &[&str] = &[
     "read_page",
     "answer",
     "not_found",
+    "read_post",
 ];
 
 /// Tools that edit the sandbox draft, by name, across Vyasa's surfaces.
-const EDIT_TOOLS: &[&str] = &["edit", "edit_menu"];
+const EDIT_TOOLS: &[&str] = &["edit", "edit_menu", "replace_span"];
 
 /// A surface's [`Toolbox`] offered to Sarathi.
 ///

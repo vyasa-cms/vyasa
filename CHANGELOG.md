@@ -7,6 +7,11 @@ follows [semantic versioning](https://semver.org) as described in
 
 ## [Unreleased]
 
+### Added
+- Proposals: a suggested change to a post, page, term or setting is stored for review and written only when a person accepts it. New admin page **Proposals** and `/api/v1/proposals` routes. An accept is refused when the target changed after the proposal was made; a rejection keeps the proposal and its reason. Nothing creates proposals on its own yet.
+- Writing assistant (API only, off by default; turn it on with `VYASA_CMS_ASSISTANT=true`): ask for a draft, rewrite, shorten, expand, continue or fix of some blocks of a post. The answer is a proposal to review; the post is not written. An edit that drops a link, media, form, pattern or code block, adds a form, pattern, plugin or code block, or adds an address nobody wrote, is refused. A post has one request running at a time.
+- `ai-eval replay DIR` replays recorded writing, SEO, audit, docs sync and analytics briefs offline.
+
 ### Changed
 - Search: `/api/v1/search`, the docs search and the Markdown mirror of an entry share their rules with a new internal module that searches and reads only what a visitor who is not signed in can open (posts, pages and docs in one list). Search answers are unchanged, and no route is added.
 - The page composer follows the `ai_harness` option (Settings > AI "Agent harness"), as Theme Studio does: with `sarathi` it runs on Sarathi, calling the registry's primary text model with native tool use, and must `look` at the rendered page after its last edit before it may finish. A site that already set the option to `sarathi` for Theme Studio switches its page composer too. The default, `vyasa`, is unchanged, and so is the response.
