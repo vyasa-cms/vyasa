@@ -1,31 +1,33 @@
 //! Best-effort HTML → block-document conversion.
 //!
-//! Walks the source HTML with html5ever and emits core-registry-v1 blocks:
-//! paragraphs, headings, lists, blockquotes, pre/code, images (figure),
-//! links inline, and embeds. Anything unrecognised degrades to a paragraph
-//! containing ammonia-sanitized HTML; every degradation is reported as a
-//! warning so operators know what needs manual review.
+//! Walks the source HTML with html5ever and emits core-registry-v1 blocks.
+//! Text and inline elements gather into one paragraph until a block element
+//! (or, in classic-editor content, a blank line) ends it; images and other
+//! media found inside text become their own blocks. What the block registry
+//! cannot say (a linked picture, a table with merged cells) stays as an
+//! `html` block, and what is left out is reported as a warning so operators
+//! know what needs manual review.
 
 #![cfg(feature = "importer")]
 
-use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 use super::rcdom::{Handle, NodeData, RcDom};
 use html5ever::tendril::TendrilSink;
-use vyasa_core::block::Block;
+use vyasa_core::block::{Block, BlockKind};
 
 /// Parses and converts `html` into a block document.
 #[must_use]
 pub fn convert(html: &str) -> (vyasa_core::BlockDocument, Vec<String>) {
-    let mut warnings = Vec::new();
     // `Parser` is a TendrilSink: feed the whole document with `.one`.
     let dom = html5ever::parse_document(RcDom::default(), html5ever::ParseOpts::default())
         .one(html.to_owned());
-    let mut blocks = Vec::new();
-    walk_children(&dom.document, &mut blocks, &mut warnings);
-    // Drop empty trailing paragraphs produced by whitespace-only nodes.
-    blocks.retain(|b| !is_blank(b));
+    let mut warnings = Vec::new();
+    // Block-editor content marks each block with a comment; without them it
+    // is classic-editor content, where newlines break lines and paragraphs.
+    let mut flow = Flow::new(!html.contains("<!-- wp:"), &mut warnings);
+    flow.children(&dom.document);
+    let blocks = flow.finish();
     (
         vyasa_core::BlockDocument {
             schema_version: 1,
@@ -35,251 +37,721 @@ pub fn convert(html: &str) -> (vyasa_core::BlockDocument, Vec<String>) {
     )
 }
 
-fn is_blank(b: &Block) -> bool {
-    b.attrs
-        .get("text")
-        .or_else(|| b.attrs.get("html"))
-        .and_then(serde_json::Value::as_str)
-        .is_some_and(|t| t.trim().is_empty())
+/// Elements that end the running paragraph and hold further content.
+const CONTAINERS: &[&str] = &[
+    "address", "article", "aside", "center", "dd", "details", "dir", "div", "dl", "dt", "fieldset",
+    "footer", "form", "header", "main", "menu", "nav", "section", "summary",
+];
+
+/// The blocks gathered from one stretch of the source.
+struct Flow<'w> {
+    out: Vec<Block>,
+    /// Inline HTML of the paragraph being gathered.
+    run: String,
+    /// Inline elements open around the current position: tag, opening tag.
+    open: Vec<(String, String)>,
+    /// Whether newlines in text mean anything (classic-editor content).
+    classic: bool,
+    warnings: &'w mut Vec<String>,
 }
 
-fn walk_children(handle: &Handle, out: &mut Vec<Block>, warnings: &mut Vec<String>) {
-    for child in handle.children.borrow().iter() {
-        walk(child, out, warnings);
+impl<'w> Flow<'w> {
+    fn new(classic: bool, warnings: &'w mut Vec<String>) -> Self {
+        Self {
+            out: Vec::new(),
+            run: String::new(),
+            open: Vec::new(),
+            classic,
+            warnings,
+        }
     }
-}
 
-fn walk(handle: &Handle, out: &mut Vec<Block>, warnings: &mut Vec<String>) {
-    match &handle.data {
-        NodeData::Element { name, .. } => {
-            let tag = &*name.local;
-            match tag {
-                "p" => {
-                    let text = inline_html(handle);
-                    if !text.trim().is_empty() {
-                        out.push(block("paragraph", serde_json::json!({ "text": text })));
-                    }
+    fn finish(mut self) -> Vec<Block> {
+        self.flush();
+        self.out
+    }
+
+    /// Converts the children of `handle` apart from the running paragraph.
+    fn sub(&mut self, handle: &Handle) -> Vec<Block> {
+        let mut flow = Flow::new(false, self.warnings);
+        flow.children(handle);
+        flow.finish()
+    }
+
+    /// The content of `handle` as one inline string; blocks found in it
+    /// (images, nested structure) are returned beside it.
+    fn inline_of(&mut self, handle: &Handle) -> (String, Vec<Block>) {
+        let mut texts = Vec::new();
+        let mut rest = Vec::new();
+        for b in self.sub(handle) {
+            match b.kind {
+                BlockKind::Paragraph | BlockKind::Heading => texts.push(attr_str(&b, "text")),
+                _ => rest.push(b),
+            }
+        }
+        (texts.join("<br><br>"), rest)
+    }
+
+    /// Ends the running paragraph, keeping the open inline elements open
+    /// for whatever follows.
+    fn flush(&mut self) {
+        let mut text = std::mem::take(&mut self.run);
+        for (tag, _) in self.open.iter().rev() {
+            let _ = write!(text, "</{tag}>");
+        }
+        for (_, start) in &self.open {
+            self.run.push_str(start);
+        }
+        let text = trim_breaks(&text);
+        if has_text(text) {
+            self.out
+                .push(block("paragraph", serde_json::json!({ "text": text })));
+        }
+    }
+
+    fn push(&mut self, b: Block) {
+        self.flush();
+        self.out.push(b);
+    }
+
+    fn warn(&mut self, message: impl Into<String>) {
+        self.warnings.push(message.into());
+    }
+
+    fn children(&mut self, handle: &Handle) {
+        for child in handle.children.borrow().iter() {
+            self.node(child);
+        }
+    }
+
+    fn text(&mut self, text: &str) {
+        if !self.classic {
+            self.run.push_str(&esc(text));
+            return;
+        }
+        let text = text.replace("\r\n", "\n");
+        for (i, line) in text.split('\n').enumerate() {
+            if i > 0 {
+                // A second newline with nothing but space since the first
+                // is a blank line.
+                let before = self.run.trim_end_matches([' ', '\t']);
+                if before.ends_with("<br>") {
+                    self.run.truncate(before.len() - "<br>".len());
+                    self.flush();
+                } else if has_text(before) {
+                    self.run.push_str("<br>");
                 }
-                "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
-                    let level: u64 = tag[1..].parse().unwrap_or(2).clamp(2, 6);
-                    let text = plain_text(handle);
-                    if !text.is_empty() {
-                        out.push(block(
-                            "heading",
-                            serde_json::json!({ "text": text, "level": level }),
+            }
+            self.run.push_str(&esc(line));
+        }
+    }
+
+    fn node(&mut self, handle: &Handle) {
+        let tag = match &handle.data {
+            NodeData::Text { contents } => {
+                let text = contents.borrow().to_string();
+                self.text(&text);
+                return;
+            }
+            NodeData::Element { name, .. } => name.local.to_string(),
+            NodeData::Document => {
+                self.children(handle);
+                return;
+            }
+            _ => return,
+        };
+        match tag.as_str() {
+            "p" => {
+                self.flush();
+                let classic = std::mem::replace(&mut self.classic, false);
+                self.children(handle);
+                self.flush();
+                self.classic = classic;
+            }
+            "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => self.heading(handle, &tag),
+            "ul" | "ol" => self.list(handle, tag == "ol"),
+            "blockquote" => self.quote(handle),
+            "pre" => self.code(handle),
+            "figure" => self.figure(handle),
+            "img" => self.image(handle),
+            "a" => self.link(handle),
+            "br" => self.run.push_str("<br>"),
+            "hr" => self.push(block("separator", serde_json::json!({}))),
+            "video" | "audio" => self.player(handle, &tag),
+            "iframe" => match attr(handle, "src") {
+                Some(src) => self.push(block(
+                    "embed",
+                    serde_json::json!({ "url": src, "title": null }),
+                )),
+                None => self.warn("iframe without src dropped"),
+            },
+            "table" => self.table(handle, None),
+            "script" | "style" | "noscript" | "template" => {
+                self.warn(format!("<{tag}> dropped"));
+            }
+            "html" | "head" | "body" => self.children(handle),
+            "div" if has_class(handle, "wp-block-buttons") => self.buttons(handle),
+            "div" if has_class(handle, "gallery") => self.gallery(handle),
+            t if CONTAINERS.contains(&t) => {
+                self.flush();
+                self.children(handle);
+                self.flush();
+            }
+            "object" | "embed" | "svg" | "canvas" | "math" | "input" | "select" | "textarea" => {
+                self.warn(format!("<{tag}> handled generically"));
+                self.children(handle);
+            }
+            t if vyasa_core::block::INLINE_TAGS.contains(&t) => {
+                self.wrap(handle, &tag, format!("<{tag}>"));
+            }
+            // Any other element (span, font, abbr, …) keeps only its content.
+            _ => self.children(handle),
+        }
+    }
+
+    /// Writes an inline element around its content.
+    fn wrap(&mut self, handle: &Handle, tag: &str, start: String) {
+        self.run.push_str(&start);
+        self.open.push((tag.to_owned(), start));
+        self.children(handle);
+        if let Some((tag, start)) = self.open.pop() {
+            // Nothing since the element was (re)opened: leave no empty pair.
+            if self.run.ends_with(&start) {
+                self.run.truncate(self.run.len() - start.len());
+            } else {
+                let _ = write!(self.run, "</{tag}>");
+            }
+        }
+    }
+
+    fn link(&mut self, handle: &Handle) {
+        let href = attr(handle, "href").filter(|h| !is_script_url(h));
+        if has_class(handle, "wp-block-button__link") {
+            if let Some(href) = href.as_deref().filter(|h| is_link_url(h)) {
+                let (label, _) = self.inline_of(handle);
+                self.push(block(
+                    "button",
+                    serde_json::json!({ "label": label, "href": href }),
+                ));
+                return;
+            }
+        }
+        if let Some(img) = only_image(handle) {
+            self.linked_image(&img, href.as_deref(), "");
+            return;
+        }
+        match href {
+            Some(href) => self.wrap(handle, "a", format!("<a href=\"{}\">", esc_attr(&href))),
+            None => self.children(handle),
+        }
+    }
+
+    fn heading(&mut self, handle: &Handle, tag: &str) {
+        let level: u64 = tag[1..].parse().unwrap_or(2).clamp(2, 6);
+        let (text, rest) = self.inline_of(handle);
+        self.flush();
+        if has_text(&text) {
+            self.out.push(block(
+                "heading",
+                serde_json::json!({ "text": text, "level": level }),
+            ));
+        }
+        self.out.extend(rest);
+    }
+
+    fn list(&mut self, handle: &Handle, ordered: bool) {
+        let mut list = block("list", serde_json::json!({ "ordered": ordered }));
+        let mut after = Vec::new();
+        for child in handle.children.borrow().iter() {
+            match tag_of(child).as_deref() {
+                Some("li") => {
+                    let mut texts = Vec::new();
+                    let mut nested = Vec::new();
+                    for b in self.sub(child) {
+                        match b.kind {
+                            BlockKind::Paragraph | BlockKind::Heading => {
+                                texts.push(attr_str(&b, "text"));
+                            }
+                            BlockKind::List => nested.push(b),
+                            _ => after.push(b),
+                        }
+                    }
+                    if !texts.is_empty() || !nested.is_empty() {
+                        list.children.push(block(
+                            "paragraph",
+                            serde_json::json!({ "text": texts.join("<br><br>") }),
                         ));
                     }
+                    list.children.extend(nested);
                 }
-                "ul" | "ol" => {
-                    let mut items = Vec::new();
-                    collect_list_items(handle, &mut items);
-                    if !items.is_empty() {
-                        out.push(Block {
-                            kind: vyasa_core::block::BlockKind::List,
-                            plugin_kind: None,
-                            attrs: serde_json::json!({"ordered": tag == "ol"}),
-                            children: items
-                                .into_iter()
-                                .map(|t| block("paragraph", serde_json::json!({ "text": t })))
-                                .collect(),
-                        });
+                // A list written directly inside a list.
+                Some("ul" | "ol") => {
+                    let mut flow = Flow::new(false, self.warnings);
+                    flow.node(child);
+                    list.children.extend(flow.finish());
+                }
+                _ => {}
+            }
+        }
+        self.flush();
+        if !list.children.is_empty() {
+            self.out.push(list);
+        }
+        self.out.extend(after);
+    }
+
+    fn quote(&mut self, handle: &Handle) {
+        let mut flow = Flow::new(self.classic, self.warnings);
+        let mut citation = String::new();
+        for child in handle.children.borrow().iter() {
+            if matches!(tag_of(child).as_deref(), Some("cite" | "footer")) {
+                citation = flow.inline_of(child).0;
+            } else {
+                flow.node(child);
+            }
+        }
+        let mut texts = Vec::new();
+        let mut rest = Vec::new();
+        for b in flow.finish() {
+            match b.kind {
+                BlockKind::Paragraph | BlockKind::Heading => texts.push(attr_str(&b, "text")),
+                _ => rest.push(b),
+            }
+        }
+        self.flush();
+        if !texts.is_empty() {
+            let mut attrs = serde_json::json!({ "text": texts.join("<br><br>") });
+            if !citation.is_empty() {
+                attrs["citation"] = citation.into();
+            }
+            self.out.push(block("quote", attrs));
+        }
+        self.out.extend(rest);
+    }
+
+    fn code(&mut self, handle: &Handle) {
+        let code = raw_text(handle);
+        let code = code.strip_suffix('\n').unwrap_or(&code);
+        if !code.trim().is_empty() {
+            self.push(block(
+                "code",
+                serde_json::json!({ "code": code, "language": null }),
+            ));
+        }
+    }
+
+    fn image(&mut self, handle: &Handle) {
+        match image_attrs(handle) {
+            Some(attrs) => self.push(block("image", attrs)),
+            None => self.warn("image without src dropped"),
+        }
+    }
+
+    /// An image inside a link. An image block has no link, so a picture
+    /// that leads somewhere stays as HTML; a link to the picture's own
+    /// file (WordPress's default) adds nothing and is left out.
+    fn linked_image(&mut self, img: &Handle, href: Option<&str>, caption: &str) {
+        let Some(src) = attr(img, "src") else {
+            self.warn("image without src dropped");
+            return;
+        };
+        if let Some(href) = href.filter(|h| is_link_url(h) && !is_image_url(h)) {
+            let figcaption = if caption.is_empty() {
+                String::new()
+            } else {
+                format!("<figcaption>{caption}</figcaption>")
+            };
+            let html = format!(
+                "<figure><a href=\"{}\"><img src=\"{}\" alt=\"{}\"></a>{figcaption}</figure>",
+                esc_attr(href),
+                esc_attr(&src),
+                esc_attr(&attr(img, "alt").unwrap_or_default()),
+            );
+            self.warn("linked image converted to HTML");
+            self.push(block("html", serde_json::json!({ "html": html })));
+        } else {
+            let mut attrs = serde_json::json!({
+                "url": src,
+                "alt": attr(img, "alt").unwrap_or_default(),
+            });
+            if !caption.is_empty() {
+                attrs["caption"] = caption.into();
+            }
+            self.push(block("image", attrs));
+        }
+    }
+
+    fn figure(&mut self, handle: &Handle) {
+        let caption = match child_named(handle, "figcaption") {
+            Some(c) => self.inline_of(&c).0,
+            None => String::new(),
+        };
+        let images = descendants(handle, "img");
+        if images.len() > 1 {
+            self.gallery(handle);
+            return;
+        }
+        if let Some(table) = descendants(handle, "table").first() {
+            self.table(table, Some(caption));
+            return;
+        }
+        if let Some(img) = images.first() {
+            let href = descendants(handle, "a")
+                .into_iter()
+                .find(|a| only_image(a).is_some())
+                .and_then(|a| attr(&a, "href"));
+            self.linked_image(img, href.as_deref(), &caption);
+            return;
+        }
+        // A player, an embed or plain content, with the caption on it.
+        let mut blocks = Vec::new();
+        for child in handle.children.borrow().iter() {
+            if tag_of(child).as_deref() != Some("figcaption") {
+                let mut flow = Flow::new(false, self.warnings);
+                flow.node(child);
+                blocks.extend(flow.finish());
+            }
+        }
+        self.flush();
+        if !caption.is_empty() {
+            match blocks.iter_mut().find(|b| {
+                matches!(
+                    b.kind,
+                    BlockKind::Video | BlockKind::Audio | BlockKind::Embed
+                )
+            }) {
+                Some(b) => b.attrs["caption"] = caption.into(),
+                None => blocks.push(block("paragraph", serde_json::json!({ "text": caption }))),
+            }
+        }
+        self.out.extend(blocks);
+    }
+
+    /// Every image under `handle`, in order, as one gallery block.
+    fn gallery(&mut self, handle: &Handle) {
+        let mut items = Vec::new();
+        self.gallery_items(handle, &mut items);
+        let caption = match child_named(handle, "figcaption") {
+            Some(c) => self.inline_of(&c).0,
+            None => String::new(),
+        };
+        self.flush();
+        if items.is_empty() {
+            return;
+        }
+        if items.iter().any(|i| i.attrs.get("caption").is_some()) {
+            self.warn("gallery image captions are stored but not shown");
+        }
+        let mut gallery = block("gallery", serde_json::json!({}));
+        gallery.children = items;
+        if !caption.is_empty() {
+            gallery.attrs["caption"] = caption.clone().into();
+        }
+        self.out.push(gallery);
+        // A gallery shows no caption of its own.
+        if !caption.is_empty() {
+            self.out
+                .push(block("paragraph", serde_json::json!({ "text": caption })));
+        }
+    }
+
+    fn gallery_items(&mut self, handle: &Handle, items: &mut Vec<Block>) {
+        for child in handle.children.borrow().iter() {
+            match tag_of(child).as_deref() {
+                Some("img") => match image_attrs(child) {
+                    Some(attrs) => items.push(block("image", attrs)),
+                    None => self.warn("image without src dropped"),
+                },
+                Some("figure" | "dl") => {
+                    let before = items.len();
+                    self.gallery_items(child, items);
+                    let caption = child_named(child, "figcaption")
+                        .or_else(|| child_named(child, "dd"))
+                        .map(|c| self.inline_of(&c).0)
+                        .unwrap_or_default();
+                    if items.len() == before + 1 && !caption.is_empty() {
+                        items[before].attrs["caption"] = caption.into();
                     }
                 }
-                "blockquote" => {
-                    let text = inline_html(handle);
-                    if !text.trim().is_empty() {
-                        out.push(block("quote", serde_json::json!({ "text": text })));
-                    }
-                }
-                "pre" => {
-                    let code = plain_text(handle);
-                    if !code.trim().is_empty() {
-                        out.push(block(
-                            "code",
-                            serde_json::json!({ "code": code, "language": null }),
-                        ));
-                    }
-                }
-                "figure" => figure_block(handle, out),
-                "img" => image_block(handle, None, out),
-                "iframe" => {
-                    if let Some(src) = attr(handle, "src") {
-                        out.push(block(
-                            "embed",
-                            serde_json::json!({ "url": src, "title": null }),
-                        ));
-                    } else {
-                        warnings.push(String::from("iframe without src dropped"));
-                    }
-                }
-                "table" => {
-                    // Degrade honestly: sanitized raw HTML table.
-                    let html = inner_html(handle);
-                    warnings.push(String::from("table converted to sanitized HTML"));
-                    out.push(block("html", serde_json::json!({ "html": html })));
-                }
-                "html" | "head" | "body" => {
-                    // Document scaffolding from full-page parses.
-                    walk_children(handle, out, warnings);
-                }
-                _ => {
-                    // Unknown container: recurse so children are preserved.
-                    let before = out.len();
-                    walk_children(handle, out, warnings);
-                    if out.len() == before && !inline_leaf(handle) {
-                        warnings.push(format!("<{tag}> handled generically"));
-                        let html = sanitize_fragment(&inner_html(handle));
-                        if !html.trim().is_empty() {
-                            out.push(block("paragraph", serde_json::json!({ "text": html })));
+                Some("figcaption" | "dd") => {}
+                _ => self.gallery_items(child, items),
+            }
+        }
+    }
+
+    fn buttons(&mut self, handle: &Handle) {
+        let blocks = self.sub(handle);
+        self.flush();
+        if !blocks.is_empty() && blocks.iter().all(|b| b.kind == BlockKind::Button) {
+            let mut group = block("buttons", serde_json::json!({}));
+            group.children = blocks;
+            self.out.push(group);
+        } else {
+            self.out.extend(blocks);
+        }
+    }
+
+    fn player(&mut self, handle: &Handle, tag: &str) {
+        let src = attr(handle, "src").or_else(|| {
+            descendants(handle, "source")
+                .iter()
+                .find_map(|s| attr(s, "src"))
+        });
+        match src.filter(|s| !s.is_empty()) {
+            Some(src) => self.push(block(tag, serde_json::json!({ "url": src }))),
+            None => self.warn(format!("<{tag}> without src dropped")),
+        }
+    }
+
+    /// A table block, or sanitized HTML when cells are merged or hold more
+    /// than text (the table block cannot say either).
+    fn table(&mut self, handle: &Handle, figcaption: Option<String>) {
+        let caption = match child_named(handle, "caption") {
+            Some(c) => self.inline_of(&c).0,
+            None => figcaption.clone().unwrap_or_default(),
+        };
+        // Rows with whether each is a heading row; footer rows go last.
+        let mut rows = Vec::new();
+        let mut foot = Vec::new();
+        for child in handle.children.borrow().iter() {
+            match tag_of(child).as_deref() {
+                Some("tr") => rows.push((child.clone(), false)),
+                Some(part @ ("thead" | "tbody" | "tfoot")) => {
+                    for tr in child.children.borrow().iter() {
+                        if tag_of(tr).as_deref() == Some("tr") {
+                            if part == "tfoot" {
+                                foot.push((tr.clone(), false));
+                            } else {
+                                rows.push((tr.clone(), part == "thead"));
+                            }
                         }
                     }
                 }
+                _ => {}
             }
         }
-        NodeData::Text { ref contents } => {
-            let text = contents.borrow().trim().to_owned();
-            if !text.is_empty() {
-                out.push(block(
-                    "paragraph",
-                    serde_json::json!({ "text": esc(&text) }),
-                ));
+        rows.append(&mut foot);
+        let mut header: Option<Vec<String>> = None;
+        let mut body = Vec::new();
+        for (i, (tr, in_head)) in rows.iter().enumerate() {
+            let cells: Vec<Handle> = tr
+                .children
+                .borrow()
+                .iter()
+                .filter(|c| matches!(tag_of(c).as_deref(), Some("td" | "th")))
+                .cloned()
+                .collect();
+            let is_header = i == 0
+                && (*in_head
+                    || (!cells.is_empty()
+                        && cells.iter().all(|c| tag_of(c).as_deref() == Some("th"))));
+            let mut texts = Vec::new();
+            for cell in &cells {
+                if is_merged(cell) {
+                    self.table_html(handle, figcaption);
+                    return;
+                }
+                let (text, rest) = self.inline_of(cell);
+                if !rest.is_empty() {
+                    self.table_html(handle, figcaption);
+                    return;
+                }
+                texts.push(text);
+            }
+            if is_header {
+                header = Some(texts);
+            } else {
+                body.push(texts);
             }
         }
-        _ => {}
-    }
-}
-
-fn figure_block(handle: &Handle, out: &mut Vec<Block>) {
-    // <figure><img …><figcaption>c</figcaption></figure>
-    let mut img: Option<(String, Option<String>)> = None;
-    let mut caption = String::new();
-    collect_figure(handle, &mut img, &mut caption);
-    match img {
-        Some((src, alt)) => {
-            let mut attrs = serde_json::json!({ "url": src, "alt": alt.unwrap_or_default() });
-            if let Some(o) = attrs.as_object_mut() {
-                o.insert("caption".into(), serde_json::Value::String(caption));
-            }
-            out.push(block("image", attrs));
-        }
-        None => walk_children(handle, out, &mut Vec::new()),
-    }
-}
-
-fn collect_figure(
-    handle: &Handle,
-    img: &mut Option<(String, Option<String>)>,
-    caption: &mut String,
-) {
-    if let NodeData::Element { name, .. } = &handle.data {
-        match &*name.local {
-            "img" => {
-                let src = attr(handle, "src").unwrap_or_default();
-                *img = Some((src, attr(handle, "alt")));
-            }
-            "figcaption" => *caption = plain_text(handle),
-            _ => {}
-        }
-    }
-    for c in handle.children.borrow().iter() {
-        collect_figure(c, img, caption);
-    }
-}
-
-fn image_block(handle: &Handle, caption: Option<String>, out: &mut Vec<Block>) {
-    if let Some(src) = attr(handle, "src") {
-        let mut attrs =
-            serde_json::json!({ "url": src, "alt": attr(handle, "alt").unwrap_or_default() });
-        if let (Some(c), Some(o)) = (caption, attrs.as_object_mut()) {
-            o.insert("caption".into(), serde_json::Value::String(c));
-        }
-        out.push(block("image", attrs));
-    }
-}
-
-fn collect_list_items(handle: &Handle, items: &mut Vec<String>) {
-    if let NodeData::Element { name, .. } = &handle.data {
-        if &*name.local == "li" {
-            items.push(inline_html(handle));
+        if header.is_none() && body.is_empty() {
             return;
         }
+        let mut attrs = serde_json::json!({ "rows": body });
+        if let Some(header) = header {
+            attrs["header"] = header.into();
+        }
+        if !caption.is_empty() {
+            attrs["caption"] = caption.into();
+        }
+        self.push(block("table", attrs));
     }
-    for c in handle.children.borrow().iter() {
-        collect_list_items(c, items);
+
+    fn table_html(&mut self, handle: &Handle, figcaption: Option<String>) {
+        let mut html = sanitize_table(&serialize(handle));
+        if let Some(caption) = figcaption.filter(|c| !c.is_empty()) {
+            html = format!("<figure>{html}<figcaption>{caption}</figcaption></figure>");
+        }
+        self.warn("table converted to sanitized HTML");
+        self.push(block("html", serde_json::json!({ "html": html })));
     }
 }
 
-/// Serializes the node's children as inline HTML, keeping only the tags
-/// the block contract allows (`vyasa_core::block::INLINE_TAGS`).
-fn inline_html(handle: &Handle) -> String {
-    inner_html_filtered(handle, vyasa_core::block::INLINE_TAGS)
+fn tag_of(handle: &Handle) -> Option<String> {
+    match &handle.data {
+        NodeData::Element { name, .. } => Some(name.local.to_string()),
+        _ => None,
+    }
 }
 
-/// Unfiltered inner serialization (used by the html-block fallback after
-/// ammonia sanitization).
-fn inner_html(handle: &Handle) -> String {
-    serialize(handle, &BTreeSet::new(), true)
+fn child_named(handle: &Handle, tag: &str) -> Option<Handle> {
+    handle
+        .children
+        .borrow()
+        .iter()
+        .find(|c| tag_of(c).as_deref() == Some(tag))
+        .cloned()
 }
 
-fn inner_html_filtered(handle: &Handle, allow: &[&str]) -> String {
-    let set: BTreeSet<&str> = allow.iter().copied().collect();
-    serialize_children(handle, &set)
-}
-
-fn serialize_children(handle: &Handle, allow: &BTreeSet<&str>) -> String {
-    let mut out = String::new();
+fn descendants(handle: &Handle, tag: &str) -> Vec<Handle> {
+    let mut out = Vec::new();
     for c in handle.children.borrow().iter() {
-        out.push_str(&serialize(c, allow, false));
+        if tag_of(c).as_deref() == Some(tag) {
+            out.push(c.clone());
+        }
+        out.extend(descendants(c, tag));
     }
     out
 }
 
-fn serialize(handle: &Handle, allow: &BTreeSet<&str>, root: bool) -> String {
-    match &handle.data {
-        NodeData::Text { ref contents } => esc(&contents.borrow()),
-        NodeData::Element { name, attrs, .. } => {
-            let tag = &*name.local;
-            if !root && !allow.contains(tag) {
-                return serialize_children(handle, allow);
-            }
-            let open_attrs = attrs
-                .borrow()
-                .iter()
-                .filter(|a| matches!(&*a.name.local, "href" | "src" | "alt"))
-                .fold(String::new(), |mut out, a| {
-                    let _ = write!(out, " {}=\"{}\"", a.name.local, esc(&a.value));
-                    out
-                });
-            format!(
-                "<{tag}{open_attrs}>{}</{tag}>",
-                serialize_children(handle, allow)
-            )
-        }
-        _ => serialize_children(handle, allow),
+/// The image, when a link holds one image and no words.
+fn only_image(handle: &Handle) -> Option<Handle> {
+    let images = descendants(handle, "img");
+    match images.as_slice() {
+        [img] if raw_text(handle).trim().is_empty() => Some(img.clone()),
+        _ => None,
     }
 }
 
-fn inline_leaf(handle: &Handle) -> bool {
-    handle.children.borrow().iter().any(|c| {
-        matches!(
-            &c.data,
-            NodeData::Text { ref contents } if !contents.borrow().trim().is_empty()
-        )
+fn image_attrs(handle: &Handle) -> Option<serde_json::Value> {
+    let src = attr(handle, "src").filter(|s| !s.is_empty())?;
+    Some(serde_json::json!({ "url": src, "alt": attr(handle, "alt").unwrap_or_default() }))
+}
+
+fn is_merged(cell: &Handle) -> bool {
+    ["colspan", "rowspan"]
+        .iter()
+        .any(|a| attr(cell, a).is_some_and(|v| v.trim() != "1"))
+}
+
+fn has_class(handle: &Handle, class: &str) -> bool {
+    attr(handle, "class").is_some_and(|c| c.split_whitespace().any(|c| c == class))
+}
+
+fn is_script_url(url: &str) -> bool {
+    let scheme: String = url
+        .chars()
+        .filter(|c| !c.is_whitespace() && !c.is_control())
+        .take(11)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    ["javascript:", "vbscript:", "data:"]
+        .iter()
+        .any(|s| scheme.starts_with(s))
+}
+
+/// The addresses a button block accepts.
+fn is_link_url(url: &str) -> bool {
+    ["https://", "http://", "/", "#", "mailto:"]
+        .iter()
+        .any(|p| url.starts_with(p))
+}
+
+fn is_image_url(url: &str) -> bool {
+    let path = url.split(['?', '#']).next().unwrap_or(url);
+    path.rsplit_once('.').is_some_and(|(_, ext)| {
+        ["jpg", "jpeg", "png", "gif", "webp", "avif", "svg"]
+            .iter()
+            .any(|e| ext.eq_ignore_ascii_case(e))
     })
 }
 
-fn plain_text(handle: &Handle) -> String {
-    fn rec(handle: &Handle, out: &mut String) {
-        if let NodeData::Text { contents } = &handle.data {
-            out.push_str(&contents.borrow());
-        }
-        for c in handle.children.borrow().iter() {
-            rec(c, out);
-        }
-    }
+/// Text with every descendant's characters as written; `<br>` is a newline.
+fn raw_text(handle: &Handle) -> String {
     let mut out = String::new();
-    rec(handle, &mut out);
-    collapse_ws(&out)
+    if let NodeData::Text { contents } = &handle.data {
+        out.push_str(&contents.borrow());
+    }
+    if tag_of(handle).as_deref() == Some("br") {
+        out.push('\n');
+    }
+    for c in handle.children.borrow().iter() {
+        out.push_str(&raw_text(c));
+    }
+    out
+}
+
+/// The element and its content as HTML, for the sanitizer.
+fn serialize(handle: &Handle) -> String {
+    match &handle.data {
+        NodeData::Text { contents } => esc(&contents.borrow()),
+        NodeData::Element { name, attrs, .. } => {
+            let tag = &*name.local;
+            let mut out = format!("<{tag}");
+            for a in attrs.borrow().iter() {
+                let _ = write!(out, " {}=\"{}\"", a.name.local, esc_attr(&a.value));
+            }
+            out.push('>');
+            if matches!(tag, "br" | "img" | "hr" | "input" | "source" | "col") {
+                return out;
+            }
+            for c in handle.children.borrow().iter() {
+                out.push_str(&serialize(c));
+            }
+            let _ = write!(out, "</{tag}>");
+            out
+        }
+        _ => String::new(),
+    }
+}
+
+fn sanitize_table(html: &str) -> String {
+    use std::collections::{HashMap, HashSet};
+    ammonia::Builder::default()
+        .tags(HashSet::from([
+            "table", "caption", "thead", "tbody", "tfoot", "tr", "td", "th", "p", "br", "ul", "ol",
+            "li", "a", "img", "b", "i", "em", "strong", "code", "s", "u", "sub", "sup",
+        ]))
+        .tag_attributes(HashMap::from([
+            ("a", HashSet::from(["href", "title"])),
+            ("img", HashSet::from(["src", "alt"])),
+            ("td", HashSet::from(["colspan", "rowspan"])),
+            ("th", HashSet::from(["colspan", "rowspan"])),
+        ]))
+        .generic_attributes(HashSet::new())
+        .url_relative(ammonia::UrlRelative::PassThrough)
+        .link_rel(None)
+        .clean(html)
+        .to_string()
+}
+
+/// Drops the space and line breaks around a paragraph.
+fn trim_breaks(mut s: &str) -> &str {
+    loop {
+        let t = s.trim();
+        let t = t.strip_prefix("<br>").unwrap_or(t);
+        let t = t.strip_suffix("<br>").unwrap_or(t);
+        if t.len() == s.len() {
+            return s;
+        }
+        s = t;
+    }
+}
+
+/// Whether inline HTML shows anything: a character outside its tags.
+fn has_text(html: &str) -> bool {
+    let mut in_tag = false;
+    html.chars().any(|c| match c {
+        '<' => {
+            in_tag = true;
+            false
+        }
+        '>' => {
+            in_tag = false;
+            false
+        }
+        _ => !in_tag && !c.is_whitespace(),
+    })
 }
 
 fn attr(handle: &Handle, name: &str) -> Option<String> {
@@ -293,9 +765,17 @@ fn attr(handle: &Handle, name: &str) -> Option<String> {
     None
 }
 
+fn attr_str(b: &Block, name: &str) -> String {
+    b.attrs
+        .get(name)
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+        .to_owned()
+}
+
 fn block(kind: &str, attrs: serde_json::Value) -> Block {
     let parsed = serde_json::from_value(serde_json::Value::String(kind.to_owned()))
-        .unwrap_or(vyasa_core::block::BlockKind::Paragraph);
+        .unwrap_or(BlockKind::Paragraph);
     Block {
         kind: parsed,
         plugin_kind: None,
@@ -310,18 +790,188 @@ fn esc(s: &str) -> String {
         .replace('>', "&gt;")
 }
 
-fn collapse_ws(s: &str) -> String {
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
+fn esc_attr(s: &str) -> String {
+    esc(s).replace('"', "&quot;")
 }
 
-fn sanitize_fragment(html: &str) -> String {
-    // Local sanitizer mirrors themes::sanitize_raw_html without a crate
-    // dependency cycle risk: conservative allowlist.
-    use ammonia::Builder;
-    Builder::default()
-        .tags(std::collections::HashSet::from([
-            "p", "br", "strong", "em", "code", "a", "table", "tr", "td", "th",
-        ]))
-        .clean(html)
-        .to_string()
+#[cfg(test)]
+mod tests {
+    use super::convert;
+    use serde_json::{json, Value};
+
+    fn blocks(html: &str) -> Value {
+        let (doc, _) = convert(html);
+        vyasa_core::block::validate(&doc.blocks).expect("valid document");
+        serde_json::to_value(&doc.blocks).expect("json")
+    }
+
+    fn kinds(html: &str) -> Vec<String> {
+        convert(html)
+            .0
+            .blocks
+            .iter()
+            .map(|b| b.kind.as_str().to_owned())
+            .collect()
+    }
+
+    fn text(v: &Value, i: usize) -> &str {
+        v[i]["attrs"]["text"].as_str().unwrap_or("")
+    }
+
+    #[test]
+    fn links_and_bold_outside_a_paragraph_stay_in_one_paragraph() {
+        let v = blocks("Read <a href=\"https://example.com/a?b=1&amp;c=2\">the guide</a> and <strong>then</strong> go.");
+        assert_eq!(v.as_array().map(Vec::len), Some(1));
+        assert_eq!(
+            text(&v, 0),
+            "Read <a href=\"https://example.com/a?b=1&amp;c=2\">the guide</a> and <strong>then</strong> go."
+        );
+    }
+
+    #[test]
+    fn blank_lines_of_the_classic_editor_start_new_paragraphs() {
+        let v = blocks("First line\nsame paragraph.\r\n\r\nSecond <em>one</em>.\n\n\nThird.");
+        assert_eq!(v.as_array().map(Vec::len), Some(3));
+        assert_eq!(text(&v, 0), "First line<br>same paragraph.");
+        assert_eq!(text(&v, 1), "Second <em>one</em>.");
+        assert_eq!(text(&v, 2), "Third.");
+    }
+
+    #[test]
+    fn block_editor_newlines_are_only_whitespace() {
+        let v = blocks("<!-- wp:paragraph -->\n<p>a\nb</p>\n<!-- /wp:paragraph -->\n\n<!-- wp:paragraph -->\n<p>c</p>\n<!-- /wp:paragraph -->");
+        assert_eq!(v.as_array().map(Vec::len), Some(2));
+        assert_eq!(text(&v, 0), "a\nb");
+    }
+
+    #[test]
+    fn an_image_inside_a_paragraph_is_kept_between_its_text() {
+        let html =
+            "<p><strong>Before <img src=\"https://e.com/a.jpg\" alt=\"A\"> after</strong></p>";
+        let v = blocks(html);
+        assert_eq!(kinds(html), ["paragraph", "image", "paragraph"]);
+        assert_eq!(text(&v, 0), "<strong>Before </strong>");
+        assert_eq!(v[1]["attrs"]["url"], "https://e.com/a.jpg");
+        assert_eq!(v[1]["attrs"]["alt"], "A");
+        assert_eq!(text(&v, 2), "<strong> after</strong>");
+    }
+
+    #[test]
+    fn an_image_in_a_caption_shortcode_is_kept() {
+        let html = "[caption id=\"x\"]<img src=\"https://e.com/a.jpg\"> A cat[/caption]";
+        assert_eq!(kinds(html), ["paragraph", "image", "paragraph"]);
+    }
+
+    #[test]
+    fn a_gallery_keeps_every_image_in_order() {
+        let html = "<figure class=\"wp-block-gallery\">\
+            <figure class=\"wp-block-image\"><img src=\"https://e.com/1.jpg\" alt=\"1\"></figure>\
+            <figure class=\"wp-block-image\"><img src=\"https://e.com/2.jpg\" alt=\"2\"><figcaption>two</figcaption></figure>\
+            <figcaption>All</figcaption></figure>";
+        let v = blocks(html);
+        assert_eq!(kinds(html), ["gallery", "paragraph"]);
+        assert_eq!(v[0]["children"][0]["attrs"]["url"], "https://e.com/1.jpg");
+        assert_eq!(v[0]["children"][1]["attrs"]["url"], "https://e.com/2.jpg");
+        assert_eq!(v[0]["children"][1]["attrs"]["caption"], "two");
+        assert_eq!(v[0]["attrs"]["caption"], "All");
+        assert_eq!(text(&v, 1), "All");
+    }
+
+    #[test]
+    fn a_linked_image_keeps_its_link_unless_it_opens_the_picture() {
+        let linked = blocks(
+            "<a href=\"https://e.com/page\"><img src=\"https://e.com/a.jpg\" alt=\"A\"></a>",
+        );
+        assert_eq!(linked[0]["kind"], "html");
+        assert_eq!(
+            linked[0]["attrs"]["html"],
+            "<figure><a href=\"https://e.com/page\"><img src=\"https://e.com/a.jpg\" alt=\"A\"></a></figure>"
+        );
+        let full = blocks(
+            "<a href=\"https://e.com/a-full.JPG?v=2\"><img src=\"https://e.com/a.jpg\"></a>",
+        );
+        assert_eq!(full[0]["kind"], "image");
+        let bad = blocks("<a href=\"javascript:x()\"><img src=\"https://e.com/a.jpg\"></a>");
+        assert_eq!(bad[0]["kind"], "image");
+    }
+
+    #[test]
+    fn a_heading_keeps_its_link() {
+        let v = blocks("<h2><a href=\"/x\">Title</a></h2><h1>Top</h1>");
+        assert_eq!(text(&v, 0), "<a href=\"/x\">Title</a>");
+        assert_eq!(v[1]["attrs"]["level"], 2);
+    }
+
+    #[test]
+    fn buttons_keep_their_address() {
+        let html = "<div class=\"wp-block-buttons\">\
+            <div class=\"wp-block-button\"><a class=\"wp-block-button__link\" href=\"https://e.com/buy\">Buy</a></div>\
+            </div>";
+        let v = blocks(html);
+        assert_eq!(v[0]["kind"], "buttons");
+        assert_eq!(
+            v[0]["children"][0]["attrs"],
+            json!({"label": "Buy", "href": "https://e.com/buy"})
+        );
+    }
+
+    #[test]
+    fn preformatted_text_keeps_its_lines() {
+        let v = blocks("<pre class=\"wp-block-code\"><code>a  b\n  c &lt; d<br>e\n</code></pre>");
+        assert_eq!(v[0]["attrs"]["code"], "a  b\n  c < d\ne");
+    }
+
+    #[test]
+    fn a_plain_table_becomes_a_table_block() {
+        let html = "<figure class=\"wp-block-table\"><table><thead><tr><th>Day</th><th>Hours</th></tr></thead>\
+            <tbody><tr><td><a href=\"/mon\">Mon</a></td><td>9-5</td></tr></tbody></table>\
+            <figcaption>Opening</figcaption></figure>";
+        let v = blocks(html);
+        assert_eq!(kinds(html), ["table"]);
+        assert_eq!(
+            v[0]["attrs"],
+            json!({"caption": "Opening", "header": ["Day", "Hours"], "rows": [["<a href=\"/mon\">Mon</a>", "9-5"]]})
+        );
+    }
+
+    #[test]
+    fn a_table_with_merged_cells_stays_html_with_its_structure() {
+        let v = blocks("<table><caption>C</caption><tr><td colspan=\"2\">A</td></tr><tr><td>b</td><td><a href=\"/c\">c</a></td></tr></table>");
+        assert_eq!(v[0]["kind"], "html");
+        assert_eq!(
+            v[0]["attrs"]["html"],
+            "<table><caption>C</caption><tbody><tr><td colspan=\"2\">A</td></tr><tr><td>b</td><td><a href=\"/c\">c</a></td></tr></tbody></table>"
+        );
+    }
+
+    #[test]
+    fn nested_lists_and_quote_paragraphs_do_not_run_together() {
+        let v = blocks("<ul>\n<li>A\n<ul><li>Inner</li></ul></li>\n<li>B</li>\n</ul>");
+        let items = &v[0]["children"];
+        assert_eq!(items[0]["attrs"]["text"], "A");
+        assert_eq!(items[1]["kind"], "list");
+        assert_eq!(items[1]["children"][0]["attrs"]["text"], "Inner");
+        assert_eq!(items[2]["attrs"]["text"], "B");
+        let q = blocks("<blockquote><p>First.</p><p>Second.</p><cite>Me</cite></blockquote>");
+        assert_eq!(
+            q[0]["attrs"],
+            json!({"text": "First.<br><br>Second.", "citation": "Me"})
+        );
+    }
+
+    #[test]
+    fn rules_video_and_audio_are_kept() {
+        let v = blocks("<hr><video controls><source src=\"https://e.com/v.mp4\"></video><audio src=\"https://e.com/a.mp3\"></audio>");
+        assert_eq!(v[0]["kind"], "separator");
+        assert_eq!(v[1]["kind"], "video");
+        assert_eq!(v[1]["attrs"]["url"], "https://e.com/v.mp4");
+        assert_eq!(v[2]["kind"], "audio");
+    }
+
+    #[test]
+    fn scripts_are_left_out_and_said_so() {
+        let (doc, warnings) = convert("<p>ok</p><script>alert(1)</script>");
+        assert_eq!(doc.blocks.len(), 1);
+        assert_eq!(warnings, ["<script> dropped"]);
+    }
 }

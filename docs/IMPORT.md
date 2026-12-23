@@ -40,7 +40,7 @@ read-only.
 | WordPress | Vyasa |
 |---|---|
 | Users | Accounts with the Author role, matched by email address. An address that already has a confirmed account here is that account; an unconfirmed account with the same address is not used, and its posts go to the administrator. |
-| Posts and pages (not revisions, attachments, trash or auto-drafts) | Posts and pages. Published ones keep WordPress's publication date (`post_date_gmt`); every other status becomes a draft. Content is converted to blocks; anything the converter cannot place is reported as a warning. A post with no slug gets `wp-<id>`. |
+| Posts and pages (not revisions, attachments, trash or auto-drafts) | Posts and pages. Published ones keep WordPress's publication date (`post_date_gmt`); every other status becomes a draft. Content is converted to blocks (see [How content is converted](#how-content-is-converted)); anything the converter cannot place is reported as a warning. A post with no slug gets `wp-<id>`. |
 | Categories and tags | Categories and tags, attached to the posts that carried them. A category or tag whose slug already exists here is not created again: the posts get the existing one, and the summary counts it as matched by slug (on every run, as such a term carries no pointer to WordPress, so the number is not "new this run"). |
 | Approved comments | Approved comments with their dates and threads (a reply stays under its parent). Pending, spam and trashed comments, pingbacks and trackbacks are left out, and so are comments on a post that is not imported (the summary counts those). |
 | Media (with `--media-url`) | Media items, fetched from `--media-url` joined with each attachment's `_wp_attached_file` path. |
@@ -60,6 +60,17 @@ imported, and so is a redirect from https to http. Four files are fetched at a t
 are held in memory while they wait to be stored. A file over the media upload limit (10 MB) is skipped with a
 warning. A file whose exact bytes are already in the media library (from an earlier run) is not stored again and is
 counted as skipped. Without `--media-url` no media is fetched.
+
+### How content is converted
+
+- Text and inline markup (links, bold, italics and so on) become paragraphs. In classic-editor content, which has
+  no `<!-- wp:` comments, a blank line starts a new paragraph and a single newline becomes a line break.
+- Headings, lists, quotes, code, separators, images, galleries, videos, audio, embeds, buttons and tables become the
+  matching blocks. An image inside a paragraph splits it.
+- A picture that links to another page, and a table with merged cells or with images or lists in its cells, stay as
+  HTML blocks, each with a warning. A link to the picture's own file is left out.
+- A gallery's captions are kept on its image blocks, but the gallery block does not show them (a warning says so).
+- Shortcodes stay in the text as written. Scripts and styles are dropped with a warning.
 
 ### Dry runs, warnings and re-runs
 
