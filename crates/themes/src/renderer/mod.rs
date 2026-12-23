@@ -11,8 +11,8 @@ pub mod markdown;
 mod plugin_html;
 
 pub use blocks::{
-    render_block, render_blocks, render_blocks_with_media, timed_boundary_within, toc_from_blocks,
-    RenderError,
+    blocks_open_now, next_timed_boundary, render_block, render_blocks, render_blocks_with_media,
+    timed_boundary_within, toc_from_blocks, RenderError,
 };
 pub use plugin_html::{fill_child_slots, sanitize_docs_html, sanitize_plugin_html};
 
@@ -193,7 +193,8 @@ fn decode_inline_entities(text: &str) -> String {
 
 /// The readable prose of a block document, for excerpts and meta
 /// descriptions. Structure and markup are dropped; block text is joined
-/// with spaces in document order.
+/// with spaces in document order. A timed block is read whatever the time:
+/// give public outputs the result of [`blocks_open_now`].
 #[must_use]
 pub fn blocks_to_text(blocks: &[vyasa_core::block::Block]) -> String {
     fn walk(blocks: &[vyasa_core::block::Block], out: &mut String) {
