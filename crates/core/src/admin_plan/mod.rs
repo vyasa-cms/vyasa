@@ -902,16 +902,13 @@ impl<'a> Run<'a> {
         if post.status != PostStatus::Trash {
             return Ok(false);
         }
-        // Entries of a nested type may share the last part of an address, under
-        // other parents.
-        let taken = !post.post_type.is_hierarchical()
-            && (post.slug_taken
-                || self.posts.iter().any(|(other_id, other)| {
-                    *other_id != id
-                        && other.post_type == post.post_type
-                        && other.slug == post.slug
-                        && other.status != PostStatus::Trash
-                }));
+        let taken = post.slug_taken
+            || self.posts.iter().any(|(other_id, other)| {
+                *other_id != id
+                    && other.post_type == post.post_type
+                    && other.slug == post.slug
+                    && other.status != PostStatus::Trash
+            });
         if taken {
             let reason = format!(
                 "“{}” cannot be restored: another entry uses its address “{}”",
