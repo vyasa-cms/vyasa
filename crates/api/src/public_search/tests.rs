@@ -21,8 +21,8 @@ use crate::state::AppState;
 const EDITOR: i64 = 95_001;
 
 /// A site with its own database, search index and docs cache.
-struct Site {
-    state: AppState,
+pub(crate) struct Site {
+    pub(crate) state: AppState,
     db: TestDb,
     dir: tempfile::TempDir,
 }
@@ -62,7 +62,7 @@ fn config(dir: &std::path::Path) -> VyasaConfig {
     }
 }
 
-async fn site() -> Site {
+pub(crate) async fn site() -> Site {
     let db = TestDb::new().await;
     let dir = tempfile::tempdir().expect("tempdir");
     for sub in ["media", "index", "registry", "run", "docs"] {
@@ -85,7 +85,7 @@ async fn site() -> Site {
     Site { state, db, dir }
 }
 
-fn entry(id: i64, words: &str) -> NewPost {
+pub(crate) fn entry(id: i64, words: &str) -> NewPost {
     NewPost {
         id,
         post_type: PostType::Post,
@@ -112,7 +112,7 @@ fn entry(id: i64, words: &str) -> NewPost {
 impl Site {
     /// Stores `post` and puts `words` in the index for it, whatever its state: an index that is behind, or wrong,
     /// proposes what the rule has to refuse.
-    async fn add(&self, post: NewPost, words: &str) {
+    pub(crate) async fn add(&self, post: NewPost, words: &str) {
         self.index(&post, words);
         PostsRepo::new(self.db.pool().clone())
             .insert(&post)
@@ -153,7 +153,12 @@ impl Site {
 
     /// Stores a version of the engine docs whose front page says `word`; `latest` is `None` for one that is stored
     /// but not activated. Returns its bundle id.
-    async fn docs_version(&self, slug: &str, word: &str, latest: Option<bool>) -> String {
+    pub(crate) async fn docs_version(
+        &self,
+        slug: &str,
+        word: &str,
+        latest: Option<bool>,
+    ) -> String {
         use vyasa_core::media::StorageBackend as _;
         let docs = self.docs();
         let url = format!("/docs/engine/{slug}");
@@ -213,7 +218,7 @@ impl Site {
         id
     }
 
-    fn build(&self, bundle_id: &str) {
+    pub(crate) fn build(&self, bundle_id: &str) {
         let docs = self.docs();
         docs.search
             .ensure(&docs.cache, bundle_id)
@@ -232,7 +237,7 @@ fn ids(found: &Results) -> Vec<i64> {
         .collect()
 }
 
-fn docs_page(version: &str) -> PageRef {
+pub(crate) fn docs_page(version: &str) -> PageRef {
     PageRef::Docs {
         product: "engine".to_owned(),
         version: version.to_owned(),
