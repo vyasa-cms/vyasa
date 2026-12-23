@@ -29,6 +29,7 @@ plugin's own route, public, decided by the plugin.
 | GET | /api-keys | authenticated |
 | POST | /api-keys | authenticated |
 | DELETE | /api-keys/{id} | authenticated |
+| POST | /ask | public |
 | GET | /audience/submissions | edit_others |
 | DELETE | /audience/submissions/{id} | manage_options |
 | GET | /audience/subscribers | edit_others |

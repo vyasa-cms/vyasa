@@ -6,6 +6,7 @@ pub mod ai_features;
 pub mod ai_models;
 pub mod analytics;
 pub mod api_keys;
+pub mod ask;
 pub mod audience;
 pub mod auth;
 pub mod comments;
@@ -637,6 +638,11 @@ fn site_routes() -> Guarded {
         })
         .at("/audit-log", |r| r.get(Cap(ManageOptions), audit_log))
         .at("/search", |r| r.get(Public, search::search))
+        .at_layered(
+            "/ask",
+            |r| r.post(Public, ask::ask),
+            |methods| methods.layer(axum::extract::DefaultBodyLimit::max(8 * 1024)),
+        )
         .at("/search/reindex", |r| {
             r.post(Cap(ManageOptions), search::reindex)
         })
