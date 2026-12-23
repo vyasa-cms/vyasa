@@ -337,26 +337,41 @@ pub fn faults(doc: &BlockDocument) -> Vec<Fault> {
     out
 }
 
-/// The levels that put the headings of a page in order. Each heading keeps
-/// its level if it can and otherwise gets the nearest one that skips
-/// nothing. A heading can be among them that is no fault itself: when an
-/// `h4` becomes an `h3`, the `h5` below it becomes an `h4`.
+/// The levels that put the headings of a page in order and keep its outline.
+/// A heading goes at most one level below the one it stands under, and
+/// headings of one level under the same heading stay on one level. So a
+/// heading can be among them that is no fault itself: when an `h4` becomes an
+/// `h3`, the `h4` after it does too, and an `h5` below it becomes an `h4`.
+/// Headings that are in order already are left alone.
 #[must_use]
 pub fn heading_repairs(doc: &BlockDocument) -> Vec<Settled> {
     let mut out = Vec::new();
-    let mut last = 1;
+    // The headings the current one can stand under or beside, outermost
+    // first, each with its level before and after.
+    let mut open: Vec<(u8, u8)> = Vec::new();
     walk(doc, &mut |path, block| {
         if block.kind == BlockKind::Heading {
             let old = level(block);
-            last = old.min(last + 1);
-            if last != old {
+            while open.last().is_some_and(|&(before, _)| before > old) {
+                open.pop();
+            }
+            let new = match open.last() {
+                Some(&(before, after)) if before == old => after,
+                Some(&(_, after)) => old.min(after + 1),
+                // Under the title, the page's first level.
+                None => old.min(2),
+            };
+            if open.last().is_none_or(|&(before, _)| before < old) {
+                open.push((old, new));
+            }
+            if new != old {
                 out.push(Settled {
                     fault: Fault {
                         rule: Rule::SkippedHeading,
                         path: path.to_vec(),
                         link: None,
                     },
-                    answer: Answer::Level(last),
+                    answer: Answer::Level(new),
                 });
             }
         }

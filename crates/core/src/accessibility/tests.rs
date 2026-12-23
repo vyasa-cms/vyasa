@@ -119,7 +119,9 @@ fn a_layout_table_is_no_fault() {
 fn repaired_headings_are_in_order_and_change_no_words() {
     for (before, wanted) in [
         (vec![3, 3], vec![2, 2]),
-        (vec![2, 4, 4, 3], vec![2, 3, 4, 3]),
+        (vec![2, 4, 4, 3], vec![2, 3, 3, 3]),
+        (vec![4, 4, 3, 4], vec![2, 2, 2, 3]),
+        (vec![2, 3, 4, 4, 3, 2, 1, 2], vec![2, 3, 4, 4, 3, 2, 1, 2]),
         (vec![2, 4, 5], vec![2, 3, 4]),
         (vec![6, 2, 6], vec![2, 2, 3]),
     ] {
