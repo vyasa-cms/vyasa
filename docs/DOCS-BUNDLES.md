@@ -180,7 +180,8 @@ to render, else the error page.
 Each bundle gets a Tantivy index of its own, built from `search/docs.jsonl` once it is unpacked (on boot, the latest
 channels first, one at a time) into `docs_cache_dir/.search/v<schema>/<bundle_id>/` and opened read-only. A Vyasa
 with a new index schema finds no folder for it and builds one from the same corpus; no index is ever built while a
-query waits. A corpus whose document count is not the bundle's page count is refused, and the version's search
+query waits. A page whose metadata says `"noindex": true` is served but not in the index, so no search of this site
+offers it; it still has its line in the corpus. A corpus whose document count is not the bundle's page count is refused, and the version's search
 answers `503` until the node restarts; so does a version whose index is still being built (`Retry-After: 10`).
 
 - HTML by default: the active theme's page with a search form (it works without JS), the results and the version's

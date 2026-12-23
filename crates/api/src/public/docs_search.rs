@@ -125,8 +125,8 @@ impl DocsSearch {
     }
 
     /// Builds the index of the unpacked `bundle_id` from its `search/docs.jsonl` unless it is built or being built.
-    /// Blocking: call it off the async workers. A corpus whose document count is not the bundle's page count is
-    /// refused and its index removed.
+    /// Blocking: call it off the async workers. A page its author marked `noindex` is left
+    /// out. A corpus whose document count is not the bundle's page count is refused and its index removed.
     ///
     /// # Errors
     /// Not found when the bundle is not unpacked; the corpus refusal; an internal error when the index cannot be
@@ -145,15 +145,15 @@ impl DocsSearch {
             .join(bundle_id)
             .join("search")
             .join("docs.jsonl");
-        let result = DocsIndex::build(&corpus, &dir).and_then(|index| {
-            if index.doc_count() == manifest_pages {
+        let listed = |path: &str| cache.offers_page(bundle_id, path);
+        let result = DocsIndex::build(&corpus, &dir, &listed).and_then(|(index, documents)| {
+            if documents == manifest_pages {
                 Ok(index)
             } else {
                 drop(index);
                 let _ = std::fs::remove_dir_all(&dir);
                 Err(AppError::validation(format!(
-                    "docs search corpus of {bundle_id} has {} documents for {manifest_pages} pages",
-                    index_count(&corpus)
+                    "docs search corpus of {bundle_id} has {documents} documents for {manifest_pages} pages"
                 )))
             }
         });
@@ -201,19 +201,6 @@ fn on_site(found: Vec<DocsHit>, slug: &str) -> impl Iterator<Item = Hit> + '_ {
             version: slug.to_owned(),
             hit,
         })
-}
-
-/// The number of non-empty lines of a corpus, for the refusal message.
-fn index_count(corpus: &Path) -> usize {
-    use std::io::BufRead as _;
-    // Line by line: the corpus of a large bundle is tens of MB.
-    std::fs::File::open(corpus).map_or(0, |f| {
-        std::io::BufReader::new(f)
-            .lines()
-            .map_while(Result::ok)
-            .filter(|l| !l.trim().is_empty())
-            .count()
-    })
 }
 
 /// Builds the index of `bundle_id` in the background, logging a failure.

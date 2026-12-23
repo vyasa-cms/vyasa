@@ -384,10 +384,15 @@ fn a_30000_page_bundle_imports_serves_and_searches_within_the_targets() {
     assert_eq!(manifest.page_count, n as u64);
     drop(manifest);
     let corpus = cache_dir.join(&id).join("search/docs.jsonl");
-    let built =
-        DocsIndex::build(&corpus, &index_dir(&cache_dir.join(".search"), &id)).expect("index");
+    let cache = Cache::new(&cache_dir);
+    let (built, documents) = DocsIndex::build(
+        &corpus,
+        &index_dir(&cache_dir.join(".search"), &id),
+        &|path| cache.offers_page(&id, path),
+    )
+    .expect("index");
     let import_time = t.elapsed();
-    assert_eq!(built.doc_count(), n as u64);
+    assert_eq!((built.doc_count(), documents), (n as u64, n as u64));
     drop(built);
     println!(
         "unpack {:.1} s, import {:.1} s",

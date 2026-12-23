@@ -318,16 +318,13 @@ fn search_targets(
     for t in targets {
         let unpacked = docs.cache.is_unpacked(&t.bundle_id);
         let searched = if unpacked {
-            // Twice as many as asked for: some are dropped below.
-            search_version(docs, &t.version, &t.bundle_id, query, limit * 2)
+            search_version(docs, &t.version, &t.bundle_id, query, limit)
         } else {
             Err(NotSearched::Failed)
         };
         match (searched, docs.cache.index(&t.bundle_id)) {
             (Ok(hits), Ok(_)) => lists.push(
                 hits.into_iter()
-                    .filter(|h| offers_docs_page(docs, &t.bundle_id, &h.hit.path))
-                    .take(limit)
                     .map(|h| docs_found(&t.product, h))
                     .collect(),
             ),
@@ -349,24 +346,6 @@ fn search_targets(
         }
     }
     (lists, missing)
-}
-
-/// Whether the bundle has this page and its author did not ask search engines
-/// to leave it out. A page that cannot be read is not offered.
-fn offers_docs_page(docs: &DocsBundles, bundle_id: &str, path: &str) -> bool {
-    match docs.cache.lookup(bundle_id, path) {
-        Ok(Lookup::Page(page)) => {
-            page.meta
-                .get("noindex")
-                .and_then(serde_json::Value::as_bool)
-                != Some(true)
-        }
-        Ok(_) => false,
-        Err(e) => {
-            tracing::warn!(error = %e, bundle_id, path, "a docs page that was found cannot be read");
-            false
-        }
-    }
 }
 
 fn docs_found(product: &str, found: Hit) -> Found {

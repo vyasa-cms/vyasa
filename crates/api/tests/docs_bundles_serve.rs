@@ -308,7 +308,7 @@ async fn a_bundled_page_is_themed_versioned_and_revalidated() {
         .contains("docs-versions__link is-current\" href=\"/docs/engine/0-4/guides/install\""));
 }
 
-/// `files` of `engine/<slug>` with the search corpus the builder writes: one document per page.
+/// `files` of `engine/<slug>` with the search corpus the builder writes: one document per page. `guides` is `noindex`.
 async fn searchable(dirs: &Dirs, slug: &str) -> String {
     let base = format!("/docs/engine/{slug}");
     let corpus = [
@@ -322,6 +322,11 @@ async fn searchable(dirs: &Dirs, slug: &str) -> String {
     .collect::<String>();
     let mut owned = files(slug, true);
     owned.push(("search/docs.jsonl".to_owned(), corpus));
+    for (path, text) in &mut owned {
+        if path == "pages/guides.json" {
+            *text = json!({"title": "Guides", "noindex": true}).to_string();
+        }
+    }
     let borrowed: Vec<(&str, &str)> = owned
         .iter()
         .map(|(p, t)| (p.as_str(), t.as_str()))
@@ -401,6 +406,19 @@ async fn a_version_is_searched_alone_or_with_the_others_and_the_status_says_so()
     assert_eq!(results.len(), 1, "{found}");
     assert_eq!(results[0]["url"], "/docs/engine/0-4/guides/install");
     assert_eq!(results[0]["version"], "0-4");
+
+    // The author marked `guides` noindex: it is served, and no search offers it.
+    let hidden: Value = http(
+        ureq::get(&format!(
+            "{base}/docs/engine/0-4/_search?q=guides&format=json"
+        ))
+        .call(),
+    )
+    .into_json()
+    .expect("json");
+    assert_eq!(hidden["results"], json!([]), "{hidden}");
+    let served = http(ureq::get(&format!("{base}/docs/engine/0-4/guides")).call());
+    assert_eq!(served.status(), 200);
 
     let all: Value = http(
         ureq::get(&format!("{base}/docs/engine/0-4/_search?q=install&all=1"))
