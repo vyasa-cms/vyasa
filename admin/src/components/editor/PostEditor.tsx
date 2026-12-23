@@ -40,6 +40,7 @@ import { useMediaQuery } from "@/lib/use-media-query";
 import { BlockEditor } from "./BlockEditor";
 import { PageSections } from "./PageSections";
 import { useCanvasWidth, useEditorMode, CANVAS_MEASURE, type CanvasWidth } from "./canvas/useEditorMode";
+import { isDecorative } from "./marks";
 import { useAiAvailable } from "./useAiAvailable";
 import { usePostLock } from "./usePostLock";
 import { MOBILE_TOOLBAR_SLOT } from "./canvas/slot";
@@ -82,14 +83,14 @@ const DRAFT_DELAY_MS = 1500;
 const RETRY_DELAY_MS = 15000;
 const MAX_AUTOSAVE_FAILURES = 5;
 
-/** Images with a file but no alt text, anywhere in the document. */
+/** Images with a file but no alt text and no decorative mark, anywhere in the document. */
 export function imagesWithoutAlt(blocks: Block[]): number {
   let n = 0;
   const visit = (list: Block[]) => {
     for (const b of list ?? []) {
       if ((b.kind === "image" || b.kind === "media_text" || b.kind === "cover") && typeof b.attrs["url"] === "string" && b.attrs["url"] !== "") {
         const alt = b.attrs["alt"];
-        if (typeof alt !== "string" || alt.trim() === "") n += 1;
+        if ((typeof alt !== "string" || alt.trim() === "") && !isDecorative(b.attrs)) n += 1;
       }
       visit(b.children ?? []);
     }

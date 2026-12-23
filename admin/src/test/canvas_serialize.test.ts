@@ -237,3 +237,49 @@ describe("the FAQ group", () => {
     expect(docToBlocks(blocksToDoc(blocks))).toEqual(blocks);
   });
 });
+
+describe("the accessibility marks", () => {
+  const cell = (type: string, text: string) => ({
+    type,
+    content: [{ type: "paragraph", content: [{ type: "text", text }] }],
+  });
+
+  it("come back from the canvas as they went in", () => {
+    const blocks = [
+      b("image", { url: "/a.png", alt: "", caption: "", decorative: true }),
+      b("table", { rows: [["a", "b"]], layout: true }),
+      b("media_text", { url: "/b.png", alt: "", decorative: true }, [b("paragraph", { text: "x" })]),
+      b("gallery", {}, [b("image", { url: "/c.png", alt: "", decorative: true })]),
+    ];
+    expect(docToBlocks(blocksToDoc(blocks))).toEqual(blocks);
+  });
+
+  it("drops the layout mark from a table that has a header row", () => {
+    const doc = {
+      type: "doc",
+      content: [
+        {
+          type: "table",
+          attrs: { caption: "", extra: { layout: true } },
+          content: [
+            { type: "tableRow", content: [cell("tableHeader", "Name")] },
+            { type: "tableRow", content: [cell("tableCell", "Ada")] },
+          ],
+        },
+      ],
+    };
+    const [table] = docToBlocks(doc as never);
+    expect(table?.attrs["header"]).toEqual(["Name"]);
+    expect(table?.attrs).not.toHaveProperty("layout");
+  });
+
+  it("drops the decorative mark from an image that has alt text", () => {
+    const doc = {
+      type: "doc",
+      content: [{ type: "vyImage", attrs: { url: "/a.png", alt: "A bee", extra: { decorative: true } } }],
+    };
+    const [image] = docToBlocks(doc as never);
+    expect(image?.attrs["alt"]).toBe("A bee");
+    expect(image?.attrs).not.toHaveProperty("decorative");
+  });
+});

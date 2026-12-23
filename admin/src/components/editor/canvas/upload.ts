@@ -3,6 +3,7 @@ import type { Node as PMNode } from "@tiptap/pm/model";
 import { api } from "@/api/client";
 import { notify } from "@/components/ui/toast";
 import { mediaUrl } from "../blocks";
+import { altForFile } from "../marks";
 import { isImageFile, prepareImage } from "../prepareImage";
 export { isImageFile } from "../prepareImage";
 
@@ -51,11 +52,11 @@ async function upload(editor: Editor, uploadId: string, file: File, preview: str
   try {
     const media = await api.uploadMedia(await prepareImage(file));
     const hit = findByUploadId(editor.state.doc, uploadId);
-    const currentAlt = typeof hit?.node.attrs["alt"] === "string" ? hit.node.attrs["alt"] : "";
+    const extra = (hit?.node.attrs["extra"] ?? {}) as Record<string, unknown>;
     patch(editor, uploadId, {
       url: mediaUrl(media.id),
       pending: null,
-      alt: currentAlt !== "" ? currentAlt : (media.alt ?? ""),
+      alt: altForFile({ ...extra, alt: hit?.node.attrs["alt"] }, media.alt),
     });
   } catch (e) {
     notify.error(`Couldn't upload ${file.name}`, e);
