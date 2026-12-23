@@ -182,9 +182,9 @@ impl Walk<'_> {
             .flatten()
             .map(strings)
             .collect();
-        let first = self.report.edits.len();
+        let mut found = Vec::new();
         for cell in &header {
-            self.scan(cell, None, false);
+            found.extend(scan::scan(cell, None, false, &self.sheet));
         }
         for cells in &rows {
             // A label with a number in it is a value, not the name of a row.
@@ -199,48 +199,49 @@ impl Walk<'_> {
                         context.push_str(part);
                     }
                 }
-                self.scan(cell, Some(&context), false);
+                found.extend(scan::scan(cell, Some(&context), false, &self.sheet));
             }
         }
         // The words to find must be alone in the whole table, not only in a cell.
-        let mut index = first;
-        while index < self.report.edits.len() {
-            let find = &self.report.edits[index].find;
-            let cells = header.iter().chain(rows.iter().flatten());
-            if cells
-                .map(|c| c.matches(find.as_str()).count())
-                .sum::<usize>()
-                == 1
-            {
-                index += 1;
-            } else {
-                let edit = self.report.edits.remove(index);
-                self.report.check.push(Check {
-                    block: edit.block,
-                    words: edit.find,
-                });
+        for found in found {
+            match found {
+                scan::Found::Edit { find, .. }
+                    if header
+                        .iter()
+                        .chain(rows.iter().flatten())
+                        .map(|c| c.matches(find.as_str()).count())
+                        .sum::<usize>()
+                        != 1 =>
+                {
+                    self.push(scan::Found::Check { words: find });
+                }
+                found => self.push(found),
             }
         }
     }
 
     fn scan(&mut self, text: &str, context: Option<&str>, code: bool) {
         for found in scan::scan(text, context, code, &self.sheet) {
-            match found {
-                scan::Found::Edit {
-                    find,
-                    replace,
-                    fact,
-                } => self.report.edits.push(Edit {
-                    block: self.path.clone(),
-                    find,
-                    replace,
-                    fact,
-                }),
-                scan::Found::Check { words } => self.report.check.push(Check {
-                    block: self.path.clone(),
-                    words,
-                }),
-            }
+            self.push(found);
+        }
+    }
+
+    fn push(&mut self, found: scan::Found) {
+        match found {
+            scan::Found::Edit {
+                find,
+                replace,
+                fact,
+            } => self.report.edits.push(Edit {
+                block: self.path.clone(),
+                find,
+                replace,
+                fact,
+            }),
+            scan::Found::Check { words } => self.report.check.push(Check {
+                block: self.path.clone(),
+                words,
+            }),
         }
     }
 }

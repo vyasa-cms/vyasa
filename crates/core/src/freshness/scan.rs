@@ -25,7 +25,7 @@ pub(super) enum Found {
 }
 
 /// Words that make a sentence tell of the past.
-const HISTORY: [&str; 12] = [
+const HISTORY: [&str; 13] = [
     "added",
     "since",
     "introduced",
@@ -38,6 +38,7 @@ const HISTORY: [&str; 12] = [
     "back in",
     "originally",
     "replaced",
+    "renamed",
 ];
 
 /// Units after a number that show it is a measure and not a version.
@@ -52,10 +53,14 @@ const FUTURE: [&str; 5] = ["will", "soon", "upcoming", "next year", "from next"]
 /// Words after a value that make it an amount and not the value itself.
 const COMPARE: [&str; 5] = ["less", "more", "off", "cheaper", "extra"];
 
+/// How many characters on each side of a name are read for an address.
+const NEAR: usize = 256;
+
 /// How often a value is widened by one word, at most.
 const WIDEN: usize = 12;
 
-/// How many places of one text are edited, at most; more are listed.
+/// How many places of one text are edited, and how many values of one sentence
+/// are judged, at most; more are listed.
 const EDITS: usize = 20;
 
 const CURRENCY_SIGNS: [char; 3] = ['€', '$', '£'];
@@ -310,8 +315,15 @@ fn values(text: &str) -> Vec<Value> {
             marked: false,
         })
         .collect();
+    let mut spans: Vec<(usize, usize)> = dates.iter().map(|&(s, e, _)| (s, e)).collect();
+    spans.sort_unstable();
+    let mut spans = spans.into_iter().peekable();
+    let mut covered = 0;
     for (from, to) in numbers(&lower) {
-        if dates.iter().any(|&(s, e, _)| from >= s && from < e) {
+        while let Some((_, end)) = spans.next_if(|&(start, _)| start <= from) {
+            covered = covered.max(end);
+        }
+        if from < covered {
             continue;
         }
         let part = (from, to);
@@ -373,6 +385,15 @@ fn values(text: &str) -> Vec<Value> {
         });
     }
     out.sort_by_key(|v| v.start);
+    // A sign or a number belongs to one value only: the first one keeps it.
+    let mut end = 0;
+    out.retain(|v| {
+        let alone = v.start >= end;
+        if alone {
+            end = v.end;
+        }
+        alone
+    });
     out
 }
 
@@ -558,7 +579,10 @@ fn settle(text: &str, mut read: Read<'_>) -> Vec<Found> {
     }
     for ((start, end), hits) in groups {
         let id = &hits[0].fact.id;
-        if hits.iter().any(|h| &h.fact.id != id) {
+        // Two entries, or two changes of the same bytes: left to a person.
+        if hits.iter().any(|h| &h.fact.id != id)
+            || hits.windows(2).any(|w| w[1].part.0 < w[0].part.1)
+        {
             let words = text[start..end].to_owned();
             out.push((start, Found::Check { words }));
             continue;
@@ -594,14 +618,45 @@ fn within_name(text: &str, span: (usize, usize)) -> bool {
     let joins = |c: char| matches!(c, '-' | '_');
     let head = &text[..span.0];
     let tail = &text[span.1..];
-    let start = head.rfind(char::is_whitespace).map_or(0, |i| {
-        i + head[i..].chars().next().map_or(1, char::len_utf8)
-    });
-    let end = span.1 + tail.find(char::is_whitespace).unwrap_or(tail.len());
+    // Only so far to each side: a text without spaces would be read over and over.
+    let start = head
+        .char_indices()
+        .rev()
+        .take(NEAR)
+        .take_while(|(_, c)| !c.is_whitespace())
+        .last()
+        .map_or(span.0, |(i, _)| i);
+    let end = tail
+        .char_indices()
+        .take(NEAR)
+        .take_while(|(_, c)| !c.is_whitespace())
+        .last()
+        .map_or(span.1, |(i, c)| span.1 + i + c.len_utf8());
     let token = &text[start..end];
-    head.ends_with(joins)
+    let ending = tail
+        .strip_prefix('.')
+        .is_some_and(|rest| rest.starts_with(char::is_alphabetic));
+    ending
+        || head.ends_with(joins)
         || tail.starts_with(joins)
         || ["/", "@", "www."].iter().any(|mark| token.contains(mark))
+}
+
+/// Whether a sentence in lower case tells of the new name too, or of what is to
+/// come: then it may be about the renaming itself.
+fn tells_of_renaming(sentence: &str, former: &str, current: &str) -> bool {
+    let former = former.to_lowercase();
+    let current = current.to_lowercase();
+    let mut old = word_positions(sentence, &former).peekable();
+    let mut last_old = None;
+    // The new name may stand inside the old one, which says nothing.
+    let new_apart = word_positions(sentence, &current).any(|at| {
+        while let Some(start) = old.next_if(|&start| start <= at) {
+            last_old = Some(start);
+        }
+        !last_old.is_some_and(|start| at + current.len() <= start + former.len())
+    });
+    new_apart || FUTURE.iter().any(|cue| has_word(sentence, cue))
 }
 
 pub(super) fn scan(text: &str, context: Option<&str>, code: bool, sheet: &Sheet<'_>) -> Vec<Found> {
@@ -627,8 +682,18 @@ pub(super) fn scan(text: &str, context: Option<&str>, code: bool, sheet: &Sheet<
             let Some(former) = fact.former.as_deref() else {
                 continue;
             };
+            // A name without a letter or digit would match the blanked places.
+            if !former.chars().any(char::is_alphanumeric)
+                || (!code && tells_of_renaming(&lower, former, &fact.current))
+            {
+                continue;
+            }
             for at in word_positions(&named[from..to], former) {
                 let span = (from + at, from + at + former.len());
+                // Blanked bytes can make a match start inside a character.
+                if !text.is_char_boundary(span.0) || !text.is_char_boundary(span.1) {
+                    continue;
+                }
                 // The new name may hold the old one.
                 let window = span.0.saturating_sub(fact.current.len())
                     ..(span.1 + fact.current.len()).min(named.len());
@@ -656,21 +721,30 @@ pub(super) fn scan(text: &str, context: Option<&str>, code: bool, sheet: &Sheet<
         }
         let words = &spoken[from..to];
         let values = values(words);
-        let mut rest = words.to_owned();
-        for value in values.iter().rev() {
-            rest.replace_range(value.start..value.end, " ");
+        let mut rest = String::new();
+        let mut done = 0;
+        for value in &values {
+            rest.push_str(&words[done..value.start]);
+            rest.push(' ');
+            done = value.end;
         }
+        rest.push_str(&words[done..]);
         let place = Sentence {
             from,
             words,
+            lower: words.to_lowercase(),
             // A cell that is only a value is named by its column and row.
             cell: context
                 .as_deref()
                 .filter(|_| !rest.chars().any(char::is_alphabetic)),
             values,
         };
-        for value in &place.values {
-            judge(&place, value, sheet, &mut read);
+        for (i, value) in place.values.iter().enumerate() {
+            if i < EDITS {
+                judge(&place, value, sheet, &mut read);
+            } else if !is_known(value, place.words, sheet) {
+                read.list(&place, value);
+            }
         }
     }
     settle(text, read)
@@ -681,22 +755,36 @@ struct Sentence<'a> {
     /// Where the sentence starts in the text.
     from: usize,
     words: &'a str,
+    /// The words in lower case.
+    lower: String,
     /// What names the values, when the sentence itself has no words.
     cell: Option<&'a str>,
     values: Vec<Value>,
 }
 
+impl Read<'_> {
+    fn list(&mut self, place: &Sentence<'_>, value: &Value) {
+        let words = place.words[value.start..value.end].to_owned();
+        self.checks.push((place.from + value.start, words));
+    }
+}
+
+/// Whether the value is some entry's current one.
+fn is_known(value: &Value, text: &str, sheet: &Sheet<'_>) -> bool {
+    sheet
+        .active
+        .iter()
+        .chain(sheet.later)
+        .any(|f| f.kind == value.kind && is_current(f, value, text))
+}
+
 fn judge<'f>(place: &Sentence<'_>, value: &Value, sheet: &Sheet<'f>, read: &mut Read<'f>) {
     let of_kind = |facts: &'f [&'f Fact]| facts.iter().copied().filter(|f| f.kind == value.kind);
-    // The value is some entry's current one: nothing to do.
-    if of_kind(sheet.active)
-        .chain(of_kind(sheet.later))
-        .any(|f| is_current(f, value, place.words))
-    {
+    // Nothing to do.
+    if is_known(value, place.words, sheet) {
         return;
     }
-    let lower = place.words.to_lowercase();
-    let about = place.cell.unwrap_or(&lower);
+    let about = place.cell.unwrap_or(&place.lower);
     let before = place.words[..value.start].to_lowercase();
     let mut named = false;
     let mut sure: Vec<(usize, &Fact)> = Vec::new();
@@ -714,8 +802,8 @@ fn judge<'f>(place: &Sentence<'_>, value: &Value, sheet: &Sheet<'f>, read: &mut 
     sure.retain(|m| Some(m.0) == best);
 
     let alone = place.values.iter().filter(|v| v.kind == value.kind).count() == 1;
-    let unsure = FUTURE.iter().any(|cue| has_word(&lower, cue))
-        || COMPARE.contains(&next_word(&place.words[value.end..].to_lowercase()));
+    let unsure = FUTURE.iter().any(|cue| has_word(&place.lower, cue))
+        || COMPARE.contains(&next_word(&place.words[value.end..]).to_lowercase().as_str());
     if let [(_, fact)] = sure.as_slice() {
         if alone && !unsure {
             if let Some(new) = newer(fact, value, place.words) {
@@ -738,7 +826,6 @@ fn judge<'f>(place: &Sentence<'_>, value: &Value, sheet: &Sheet<'f>, read: &mut 
         _ => value.marked || named,
     };
     if list {
-        let words = place.words[value.start..value.end].to_owned();
-        read.checks.push((place.from + value.start, words));
+        read.list(place, value);
     }
 }

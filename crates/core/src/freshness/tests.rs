@@ -232,7 +232,7 @@ fn places_that_run_into_each_other_become_one_edit() {
     let report = run(&[para("Run lumctl. Run lumctl.")], &facts);
     assert_eq!(
         edits(&report),
-        [("Run lumctl. Run lumctl.", "Run lumen. Run lumen.", "cli")]
+        [("Run lumctl. Run lumctl", "Run lumen. Run lumen", "cli")]
     );
 }
 
@@ -310,4 +310,60 @@ fn a_history_heading_in_a_box_ends_with_it() {
         para("Use Lumen 2.4."),
     ];
     assert_eq!(edits(&run(&blocks, &facts)), [("2.4", "2.6", "app")]);
+}
+
+#[test]
+fn values_and_names_that_overlap_are_read_without_a_crash() {
+    let day_ticket = [fact("day", FactKind::Price, "day ticket", "€6")];
+    for text in ["Price 10€20.", "1 may 0005, 2026"] {
+        run(&[para(text)], &day_ticket);
+    }
+    // Two entries under one id, whose names share a word.
+    let shared = [rename("cli", "lumen go", "x"), rename("cli", "go far", "y")];
+    let report = run(&[para("lumen go far")], &shared);
+    assert!(report.edits.is_empty());
+    assert_eq!(listed(&report), ["lumen go far"]);
+    let blank = [rename("cli", " ", "x")];
+    assert_eq!(
+        run(&[para("<a title=\"é\">x</a> y")], &blank),
+        Report::default()
+    );
+}
+
+#[test]
+fn a_sentence_of_many_values_ends_quickly() {
+    let facts = [fact("app", FactKind::Version, "Lumen", "2.6")];
+    let started = std::time::Instant::now();
+    let report = run(&[para(&"v1.0 ".repeat(40_000))], &facts);
+    assert!(started.elapsed().as_secs() < 30);
+    assert_eq!(report.check.len(), 40_000);
+}
+
+#[test]
+fn a_sentence_about_the_renaming_is_left_alone() {
+    let facts = [rename("cli", "lumctl", "lumen")];
+    for text in [
+        "lumctl has been renamed to lumen.",
+        "lumctl will be renamed lumen in 2027.",
+        "lumctl is now lumen.",
+        "Docs live at lumctl.dev today.",
+    ] {
+        assert_eq!(run(&[para(text)], &facts), Report::default(), "{text}");
+    }
+    let longer = [rename("cloud", "Lumen Cloud", "Lumen")];
+    let report = run(&[para("Sign in to Lumen Cloud.")], &longer);
+    assert_eq!(edits(&report), [("Lumen Cloud", "Lumen", "cloud")]);
+}
+
+#[test]
+fn a_table_edit_that_is_listed_keeps_its_place() {
+    let facts = [fact("eve", FactKind::Price, "evening ticket", "€4")];
+    let table = Block::new(
+        BlockKind::Table,
+        json!({"header": ["Ticket", "Price"],
+            "rows": [["Evening", "€3"], ["Day", "€6"], ["Child", "€3"]]}),
+    );
+    let report = run(&[table], &facts);
+    assert!(report.edits.is_empty());
+    assert_eq!(listed(&report), ["€3", "€6", "€3"]);
 }
