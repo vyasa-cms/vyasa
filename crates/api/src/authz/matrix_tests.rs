@@ -243,6 +243,7 @@ const BLIND_ROUTES: &[(&str, &str)] = &[
     // The content assistant is off in the matrix (404). Each handler asks
     // `post_for_edit` once the flag is on, over the route's `edit_posts`.
     ("/posts/{id}/assistant", "GET"),
+    ("/posts/{id}/assistant/aeo", "POST"),
     ("/posts/{id}/assistant/requests/{request_id}", "GET"),
     ("/posts/{id}/assistant/seo", "POST"),
     ("/posts/{id}/assistant/writing", "POST"),
