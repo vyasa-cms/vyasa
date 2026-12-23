@@ -25,7 +25,7 @@ async fn start() -> Site {
 
 fn address(site: &Site, post: i64) -> String {
     let slug = site.read(post)["slug"].as_str().unwrap().to_owned();
-    format!("https://kitchen.example/{slug}")
+    format!("https://kitchen.example/post/{slug}")
 }
 
 /// A set that passes every check on [`Site::post`].
