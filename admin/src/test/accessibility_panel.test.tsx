@@ -1,6 +1,6 @@
 import * as React from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { render, screen, waitFor, within } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { api, type AccessibilityFault } from "@/api/client";
@@ -39,8 +39,11 @@ const start = [
 ] as unknown as Block[];
 
 let current: Block[] = [];
+let setUnsaved: (unsaved: boolean) => void = () => undefined;
 
-function Panel({ unsaved }: { unsaved: boolean }) {
+function Panel(props: { unsaved: boolean }) {
+  const [unsaved, set] = React.useState(props.unsaved);
+  setUnsaved = set;
   const [blocks, setBlocks] = React.useState(start);
   current = blocks;
   return <AccessibilityPanel postId="7" blocks={blocks} onBlocks={setBlocks} unsaved={unsaved} />;
@@ -139,6 +142,29 @@ describe("accessibility panel", () => {
     expect(await screen.findByRole("alert")).toHaveTextContent("the post changed");
     await userEvent.click(propose());
     await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent("no model is set up"));
+  });
+
+  it("does not call repairs proposed when no proposal was stored", async () => {
+    answers({ repairs: [{ ...heading, how: "level", before: 4, after: 2 }], left: [] }, { status: "failed", proposal_id: null, note: "the post changed" });
+    show();
+    await openCard();
+    await userEvent.click(propose());
+    expect(await screen.findByRole("list", { name: "Fixes that were not saved" })).toHaveTextContent("Heading 2");
+    expect(screen.queryByRole("list", { name: "Proposed fixes" })).toBeNull();
+    expect(screen.queryByRole("link", { name: "Review the proposal" })).toBeNull();
+  });
+
+  it("says when a result is about an earlier version", async () => {
+    answers({ repairs: [{ ...heading, how: "level", before: 4, after: 2 }], left: [] });
+    show();
+    await openCard();
+    await userEvent.click(propose());
+    await screen.findByRole("list", { name: "Proposed fixes" });
+    expect(screen.queryByText(/saved the entry since/)).toBeNull();
+    mocked.assistantPost.mockResolvedValue({ read_hash: "h2", faults: [link] });
+    act(() => setUnsaved(true));
+    act(() => setUnsaved(false));
+    expect(await screen.findByText(/saved the entry since/)).toBeInTheDocument();
   });
 
   describe("an image nothing speaks of", () => {

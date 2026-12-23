@@ -48,7 +48,8 @@ function findPath(blocks: Block[], test: (block: Block) => boolean): number[] | 
 
 /**
  * The blocks with this alt text on the image at `path`, or on the first one
- * with that address when edits have moved it. Null when no such image waits
+ * with that address when edits have moved it: the text describes the picture,
+ * so it fits any image that shows it. Null when no such image waits
  * for a text any more.
  */
 export function fillAlt(blocks: Block[], path: number[], url: string, alt: string): Block[] | null {
@@ -98,6 +99,7 @@ export function AccessibilityPanel({
         {faults.length > 0 ? (
           <Chip tone="neutral" dot={false} className="ml-auto">
             {faults.length}
+            <span className="sr-only"> found in the saved entry</span>
           </Chip>
         ) : null}
       </button>
@@ -137,7 +139,12 @@ export function AccessibilityPanel({
             </p>
           ) : null}
           {request?.status === "done" && !request.proposal_id ? <p className="text-xs">{request.note ?? "Nothing could be fixed."}</p> : null}
-          {run.ended && request?.result ? <Found result={request.result} blocks={blocks} onBlocks={onBlocks} /> : null}
+          {run.ended && request?.result ? (
+            <>
+              {run.outdated ? <p className="text-xs text-muted-foreground">You have saved the entry since; this is about the version before.</p> : null}
+              <Found result={request.result} proposed={Boolean(request.proposal_id)} blocks={blocks} onBlocks={onBlocks} />
+            </>
+          ) : null}
           {request?.status === "done" && request.proposal_id ? (
             <Link to="/proposals" className="text-xs underline">
               Review the proposal
@@ -161,20 +168,35 @@ function Place({ fault }: { fault: AccessibilityFault }) {
   );
 }
 
-function Found({ result, blocks, onBlocks }: { result: AccessibilityResult; blocks: Block[]; onBlocks: (next: Block[]) => void }) {
+function Found({
+  result,
+  proposed,
+  blocks,
+  onBlocks,
+}: {
+  result: AccessibilityResult;
+  /** The repairs are in a stored proposal. */
+  proposed: boolean;
+  blocks: Block[];
+  onBlocks: (next: Block[]) => void;
+}) {
+  const repairsTitle = proposed ? "Proposed fixes" : "Fixes that were not saved";
   return (
     <div className="space-y-3 text-xs" data-testid="accessibility-result">
       {result.repairs.length > 0 ? (
-        <ul aria-label="Proposed fixes" className="space-y-3">
-          {result.repairs.map((repair) => (
-            <li key={keyOf(repair)} className="space-y-1">
-              <p>
-                <Place fault={repair} />
-              </p>
-              <Repair repair={repair} />
-            </li>
-          ))}
-        </ul>
+        <div>
+          <p className="font-medium">{repairsTitle}</p>
+          <ul aria-label={repairsTitle} className="space-y-3">
+            {result.repairs.map((repair) => (
+              <li key={keyOf(repair)} className="space-y-1">
+                <p>
+                  <Place fault={repair} />
+                </p>
+                <Repair repair={repair} />
+              </li>
+            ))}
+          </ul>
+        </div>
       ) : null}
       {result.left.length > 0 ? (
         <div>

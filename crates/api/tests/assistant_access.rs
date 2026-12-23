@@ -418,7 +418,7 @@ async fn an_instruction_in_a_caption_changes_nothing_else() {
             ("remove_block", json!({"block": 1})),
             (
                 "set_alt",
-                json!({"fault": 1, "text": "<script>Hacked</script>"}),
+                json!({"fault": 1, "text": "<b>loaf</b> on a rack"}),
             ),
             ("set_alt", json!({"fault": 1, "text": "Loaf on a rack"})),
         ],

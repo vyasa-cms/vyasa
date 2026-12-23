@@ -136,7 +136,11 @@ impl AccessRequest {
 
     /// The first user message.
     fn task(&self, open: &[Fault]) -> String {
-        let mut out = format!("Site: {}\nPage title: {}\n", self.site_name, self.title);
+        let mut out = format!(
+            "Site: {}\nPage title: {}\n",
+            one_line(&self.site_name),
+            one_line(&self.title)
+        );
         if !self.excerpt.trim().is_empty() {
             let _ = writeln!(out, "Page excerpt: {}", one_line(&self.excerpt));
         }

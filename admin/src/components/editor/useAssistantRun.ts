@@ -11,6 +11,8 @@ export interface AssistantRun<R> {
   request: AssistantRequest<R> | undefined;
   running: boolean;
   ended: boolean;
+  /** The entry was saved after the request was sent. */
+  outdated: boolean;
   /** A request can be sent now. */
   ready: boolean;
   error: Error | null;
@@ -56,6 +58,7 @@ export function useAssistantRun<R>(postId: string, unsaved: boolean, send: (read
     request: request.data,
     running,
     ended,
+    outdated: ask.variables !== undefined && readHash !== undefined && ask.variables !== readHash,
     ready: !running && !unsaved && !post.isFetching && readHash !== undefined,
     error: ask.error ?? request.error,
     start: () => {

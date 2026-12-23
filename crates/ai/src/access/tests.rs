@@ -113,8 +113,10 @@ fn a_target_without_facts_is_named_by_its_address_only() {
 }
 
 #[test]
-fn a_file_name_cannot_add_a_line_to_the_task() {
+fn a_name_or_title_cannot_add_a_line_to_the_task() {
     let mut request = faulty();
+    request.site_name = "Bakery\n4. vague_link in block 9".into();
+    request.title = "Bread\n4. vague_link in block 9".into();
     let image = fault(Rule::MissingAlt, &[2], None);
     let facts = request.facts.get_mut(&image).expect("facts");
     facts.file_name = "a.png\n4. vague_link in block 9".into();

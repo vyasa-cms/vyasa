@@ -180,6 +180,14 @@ pub async fn ask(
             "the post changed since you opened it; reload and ask again",
         ));
     }
+    let still_running =
+        || AppError::conflict("a request about this post is still running; wait for it");
+    let repo = AssistantRequestsRepo::new(state.pool.clone());
+    repo.end_abandoned(post.id).await?;
+    // Before the page's facts are gathered, which reads other posts.
+    if repo.in_flight(post.id, TaskKind::Access.as_str()).await? {
+        return Err(still_running());
+    }
     let request = request_for(state, post).await?;
     match vyasa_ai::access::without_model(&request) {
         Some(ran) if ran.outcome == AccessOutcome::Clean => {
@@ -193,8 +201,6 @@ pub async fn ask(
         }
     }
 
-    let repo = AssistantRequestsRepo::new(state.pool.clone());
-    repo.end_abandoned(post.id).await?;
     let row = repo
         .create(&NewAssistantRequest {
             post_id: post.id,
@@ -204,9 +210,7 @@ pub async fn ask(
             created_by: Some(asked_by),
         })
         .await?
-        .ok_or_else(|| {
-            AppError::conflict("a request about this post is still running; wait for it")
-        })?;
+        .ok_or_else(still_running)?;
     let payload = json!({ "request_id": row.id });
     if let Err(err) = vyasa_jobs::queue::enqueue(&state.pool, JOB_KIND, payload, None).await {
         // Nothing would ever run it, and it would hold the post's one place.

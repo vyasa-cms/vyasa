@@ -97,6 +97,24 @@ impl AssistantRequestsRepo {
         .map_err(|err| AppError::db(format!("assistant request insert failed: {err}")))
     }
 
+    /// Whether a request of this task about the post has not ended.
+    /// [`Self::create`] is what holds the place; this only spares the work
+    /// before it.
+    ///
+    /// # Errors
+    /// Returns [`AppError::Db`] on database failure.
+    pub async fn in_flight(&self, post_id: i64, task_kind: &str) -> Result<bool, AppError> {
+        sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM assistant_requests
+             WHERE post_id = $1 AND task_kind = $2 AND status IN ('queued', 'running'))",
+        )
+        .bind(post_id)
+        .bind(task_kind)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|err| AppError::db(format!("assistant request lookup failed: {err}")))
+    }
+
     /// One request.
     ///
     /// # Errors
