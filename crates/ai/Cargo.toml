@@ -11,6 +11,7 @@ description = "Vyasa ai crate"
 workspace = true
 
 [dependencies]
+chrono = { version = "0.4", default-features = false, features = ["serde"] }
 reqwest = { version = "0.13.4", features = ["json", "multipart"] }
 base64 = "0.23"
 vyasa-common = { path = "../common" }
