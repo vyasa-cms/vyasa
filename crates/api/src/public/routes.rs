@@ -923,7 +923,8 @@ pub(super) async fn respond_cached_with_edge(
             Err(resp) => resp,
         };
     };
-    if let Some(key) = &key {
+    // A page may show somebody who may ask a box that the stored one lacks.
+    if let Some(key) = key.as_ref().filter(|_| !crate::public::asker::is_here()) {
         if let Some(page) = cache_svc.get(key) {
             return etag_response(headers, &page, &cache_control);
         }
@@ -932,7 +933,7 @@ pub(super) async fn respond_cached_with_edge(
     match rendered {
         Ok(html) => {
             let page = CachedPage::new(html);
-            if let Some(key) = key.filter(|_| !changes_soon) {
+            if let Some(key) = key.filter(|_| !changes_soon && !crate::public::asker::box_shown()) {
                 cache_svc.insert(&key, page.clone());
             }
             html_response(&page, &cache_control)

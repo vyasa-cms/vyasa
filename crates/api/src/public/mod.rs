@@ -5,6 +5,7 @@
 //! `/tag/{slug}` with `/page/{n}` suffixes for pagination. All public GETs
 //! go through the render cache (phase 23) and emit strong ETags.
 
+pub mod asker;
 pub mod cacheable;
 pub mod comment_form;
 pub mod docs_bundles;
@@ -120,6 +121,11 @@ pub fn router(state: &AppState) -> Router<AppState> {
             get(crate::registry::host::package),
         )
         .fallback(axum::routing::any(errors::themed_fallback))
+        // Inside the redirect layer, so that it covers the 404 page too.
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            asker::know_the_asker,
+        ))
         // A 404 from any public route — including `/post/{slug}`, whose
         // handler answers before the fallback ever runs — is answered
         // with the redirect written when that address changed.

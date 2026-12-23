@@ -525,6 +525,10 @@ fn build_page_tree(
 }
 
 impl ContentQueries for ApiContentQueries {
+    fn may_ask(&self) -> bool {
+        crate::public::asker::show_box()
+    }
+
     fn entries<'a>(
         &'a self,
         source: &'a str,
