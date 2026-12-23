@@ -468,6 +468,13 @@ impl<'a> SeoToolbox<'a> {
         if is_file_name(&text, url) {
             return Err("that is the file's name; say what the picture shows".into());
         }
+        // Only text the run itself wrote, or a file's name, is replaced.
+        let written = block.attrs.get("alt").and_then(Value::as_str);
+        if !self.repairs.contains_key(&Repaired::Alt(index))
+            && written.is_some_and(|a| !a.trim().is_empty() && !is_file_name(a, url))
+        {
+            return Err(format!("block {index} already has alt text; leave it"));
+        }
         let Some(attrs) = block.attrs.as_object_mut() else {
             return Err(format!("block {index} has no attributes"));
         };

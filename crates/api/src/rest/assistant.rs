@@ -11,7 +11,6 @@ use serde::{Deserialize, Serialize};
 
 use vyasa_ai::writing::{Span, WritingKind};
 use vyasa_common::AppError;
-use vyasa_core::user::Capability;
 use vyasa_db::content_models::PostRow;
 use vyasa_db::repo::content_proposals::post_base;
 use vyasa_db::repo::AssistantRequestsRepo;
@@ -170,7 +169,7 @@ pub async fn seo(
 ) -> ApiResult<(StatusCode, Json<AssistantQueuedResponse>)> {
     let post = askable(&state, &principal, id).await?;
     crate::rest::posts::refuse_managed(&state, &[id]).await?;
-    let input = SeoInput::new(body.text, principal.ensure(Capability::EditOthers).is_ok());
+    let input = SeoInput::new(body.text);
     let id = seo_assistant::ask(&state, &post, input, &body.read_hash, principal.user().id).await?;
     Ok((StatusCode::ACCEPTED, Json(AssistantQueuedResponse { id })))
 }

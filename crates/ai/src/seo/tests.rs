@@ -199,6 +199,28 @@ async fn alt_text_goes_only_on_an_image_and_is_not_its_file_name() {
 }
 
 #[tokio::test]
+async fn alt_text_the_writer_gave_is_left_alone() {
+    let request = request(json!([
+        {"kind": "image", "attrs": {"url": "/media/a.jpg", "alt": "Grandmother's loaf"}},
+        {"kind": "image", "attrs": {"url": "/media/rye-loaf.jpg", "alt": "rye-loaf.jpg"}},
+    ]));
+    let mut toolbox = SeoToolbox::new(&request);
+    let input = json!({"block": 0, "text": "A loaf of bread"});
+    let error = call(&mut toolbox, "set_alt", input)
+        .await
+        .expect_err("kept");
+    assert!(error.contains("already has alt text"), "{error}");
+    // A file's name is no description, and the run may correct its own text.
+    for text in ["A rye loaf", "A sliced rye loaf"] {
+        let input = json!({"block": 1, "text": text});
+        call(&mut toolbox, "set_alt", input).await.expect(text);
+    }
+    let blocks = changed(toolbox);
+    assert_eq!(blocks[0].attrs["alt"], "Grandmother's loaf");
+    assert_eq!(blocks[1].attrs["alt"], "A sliced rye loaf");
+}
+
+#[tokio::test]
 async fn heading_levels_left_out_of_order_are_put_back() {
     let request = request(json!([heading(2, "Flour"), heading(4, "Water")]));
     let mut toolbox = SeoToolbox::new(&request);

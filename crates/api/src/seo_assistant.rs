@@ -2,6 +2,8 @@
 //! and, when the run repairs something, one proposal a person reviews.
 //! Nothing here writes to the post.
 
+use std::collections::HashMap;
+
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use vyasa_ai::seo::{Linkable, Other, SeoOutcome, SeoPost, SeoRequest};
@@ -9,7 +11,6 @@ use vyasa_common::AppError;
 use vyasa_core::ai_models::ModelKind;
 use vyasa_core::block::{Block, BlockDocument, SCHEMA_VERSION};
 use vyasa_core::proposal::{ProposalService, Propose, Target, TaskKind};
-use vyasa_core::user::{can, Capability};
 use vyasa_db::content_models::{PostRow, PostStatus, PostType};
 use vyasa_db::repo::content_proposals::post_base;
 use vyasa_db::repo::posts::PostFilter;
@@ -32,7 +33,8 @@ const SEARCHED: usize = 200;
 /// What a person reads when the post changed under a queued request.
 const MOVED: &str = "the post changed after you asked; ask again";
 /// What a person reads when a proposed link no longer has a public target.
-const GONE: &str = "a post this links to is no longer public; reject this and ask again";
+const GONE: &str =
+    "a post this links to has moved or is no longer public; reject this and ask again";
 
 /// A link a run added, kept so that accepting it can look at the target again.
 #[derive(Debug, Serialize, Deserialize)]
@@ -46,9 +48,6 @@ struct Linked {
 pub struct SeoInput {
     /// In their own words, if they said anything.
     pub text: Option<String>,
-    /// Whether they may read other people's unpublished posts. The job runs
-    /// without them, and only names a draft they could read.
-    pub edit_others: bool,
     /// The links the run added.
     #[serde(default)]
     linked: Vec<Linked>,
@@ -57,10 +56,9 @@ pub struct SeoInput {
 impl SeoInput {
     /// What was asked, before any run.
     #[must_use]
-    pub fn new(text: Option<String>, edit_others: bool) -> Self {
+    pub fn new(text: Option<String>) -> Self {
         Self {
             text,
-            edit_others,
             linked: Vec::new(),
         }
     }
@@ -129,7 +127,7 @@ fn nearest<'a>(state: &AppState, post: &PostRow, mut open: Vec<&'a PostRow>) -> 
                 .map_err(|e| tracing::warn!(error = %e, "search assistant: search failed"))
                 .ok()
         });
-        let rank: std::collections::HashMap<i64, usize> = hits
+        let rank: HashMap<i64, usize> = hits
             .into_iter()
             .flatten()
             .enumerate()
@@ -147,7 +145,6 @@ async fn request_for(
     state: &AppState,
     post: &PostRow,
     input: &SeoInput,
-    asked_by: Option<i64>,
 ) -> Result<SeoRequest, AppError> {
     let identity = state.options_service.site_identity().await?;
     let permalinks = crate::permalinks::pattern(state).await;
@@ -174,9 +171,10 @@ async fn request_for(
             Other {
                 title: shown.title,
                 description: shown.description,
-                readable: open_to_readers(p, &types)
-                    || input.edit_others
-                    || Some(p.author_id) == asked_by,
+                // What a run writes is shown to everyone who may edit this
+                // post, so it is told only what the post's author may read,
+                // whoever asked.
+                readable: open_to_readers(p, &types) || p.author_id == post.author_id,
             }
         })
         .collect();
@@ -306,15 +304,13 @@ fn with_search_fields(meta: &Value, title: Option<String>, description: Option<S
 
 async fn run_started(state: &AppState, row: &AssistantRequestRow) -> Result<Done, AppError> {
     let post = state.posts.get(row.post_id).await?;
-    let asker = still_may_edit(state, &post, row.created_by).await?;
+    still_may_edit(state, &post, row.created_by).await?;
     if post_base(&post) != row.read_hash {
         return Err(AppError::conflict(MOVED));
     }
     let mut input = SeoInput::deserialize(&row.input)
         .map_err(|e| AppError::internal_msg(format!("stored request is unreadable: {e}")))?;
-    // Lost since asking: other people's drafts are no longer named.
-    input.edit_others &= can(&asker, Capability::EditOthers);
-    let request = request_for(state, &post, &input, row.created_by).await?;
+    let request = request_for(state, &post, &input).await?;
 
     let provider = ai_registry::chain(state, ModelKind::Text).await?;
     let sink = ai_registry::sink(state).await;
@@ -411,9 +407,10 @@ fn occurrences(value: &Value, needle: &str) -> usize {
     }
 }
 
-/// Refuses to accept a change that adds a link the search assistant made to a
-/// post a reader can no longer open: it may have been unpublished, trashed or
-/// given a password since the run.
+/// Refuses to accept a change that adds a link the search assistant made to an
+/// address where a reader can no longer open the post it was made for: that
+/// post may have been unpublished, trashed, given a password or moved since the
+/// run.
 ///
 /// # Errors
 /// [`AppError::Conflict`] for such a link.
@@ -425,7 +422,10 @@ pub async fn check_links(
     let requests = AssistantRequestsRepo::new(state.pool.clone())
         .for_post(post.id, TaskKind::Seo.as_str())
         .await?;
-    let mut types = None;
+    // Each added address, and whether some run's target still opens there: an
+    // address an old run used may since have passed to another post.
+    let mut added: HashMap<String, bool> = HashMap::new();
+    let mut site = None;
     for request in requests {
         let Ok(input) = SeoInput::deserialize(&request.input) else {
             continue;
@@ -435,20 +435,25 @@ pub async fn check_links(
             if occurrences(content, &tag) <= occurrences(&post.content, &tag) {
                 continue;
             }
-            if types.is_none() {
-                types = Some(PublicTypes::load(&state.plugin_surface, &state.pool).await);
+            if site.is_none() {
+                site = Some((
+                    PublicTypes::load(&state.plugin_surface, &state.pool).await,
+                    crate::permalinks::pattern(state).await,
+                ));
             }
             let open = match state.posts.get(link.id).await {
-                Ok(target) => types
-                    .as_ref()
-                    .is_some_and(|types| open_to_readers(&target, types)),
+                Ok(target) => site.as_ref().is_some_and(|(types, permalinks)| {
+                    open_to_readers(&target, types) && permalinks.path_for(&target) == link.address
+                }),
                 Err(AppError::NotFound { .. }) => false,
                 Err(other) => return Err(other),
             };
-            if !open {
-                return Err(AppError::conflict(GONE));
-            }
+            *added.entry(link.address).or_default() |= open;
         }
     }
-    Ok(())
+    if added.values().all(|open| *open) {
+        Ok(())
+    } else {
+        Err(AppError::conflict(GONE))
+    }
 }
