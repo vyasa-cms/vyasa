@@ -690,8 +690,9 @@ pub(super) fn scan(text: &str, context: Option<&str>, code: bool, sheet: &Sheet<
             }
             for at in word_positions(&named[from..to], former) {
                 let span = (from + at, from + at + former.len());
-                // Blanked bytes can make a match start inside a character.
-                if !text.is_char_boundary(span.0) || !text.is_char_boundary(span.1) {
+                // A former name with a space in it can match blanked bytes: a
+                // tag or a quotation that an edit would cut into.
+                if text.as_bytes()[span.0..span.1] != named.as_bytes()[span.0..span.1] {
                     continue;
                 }
                 // The new name may hold the old one.
@@ -705,7 +706,8 @@ pub(super) fn scan(text: &str, context: Option<&str>, code: bool, sheet: &Sheet<
                             && window.start + i <= span.0
                             && window.start + i + w.len() >= span.1
                     });
-                if !renamed && !within_name(text, span) {
+                // Read without the tags, whose slashes are not an address's.
+                if !renamed && !within_name(&named, span) {
                     read.hits.push(Hit {
                         at: span,
                         part: span,

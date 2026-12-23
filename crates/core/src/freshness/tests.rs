@@ -340,6 +340,15 @@ fn a_sentence_of_many_values_ends_quickly() {
 }
 
 #[test]
+fn a_rename_reads_inline_tags_as_no_part_of_the_name() {
+    let spaced = [rename("cli", " x", "z")];
+    assert_eq!(run(&[para("<br>x is fine")], &spaced), Report::default());
+    let facts = [rename("cli", "lumctl", "lumen")];
+    let report = run(&[para("Run <b>lumctl</b> now.")], &facts);
+    assert_eq!(edits(&report), [("lumctl", "lumen", "cli")]);
+}
+
+#[test]
 fn a_sentence_about_the_renaming_is_left_alone() {
     let facts = [rename("cli", "lumctl", "lumen")];
     for text in [
