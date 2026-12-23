@@ -110,6 +110,34 @@ mod tests {
     use vyasa_core::BlockDocument;
     use vyasa_db::content_models::{PostStatus, PostType};
 
+    async fn published(
+        state: &crate::state::AppState,
+        author_id: i64,
+        title: &str,
+        excerpt: &str,
+    ) -> i64 {
+        state
+            .posts
+            .create(CreatePost {
+                post_type: PostType::Post,
+                status: PostStatus::Published,
+                title: title.to_owned(),
+                slug: None,
+                content: BlockDocument::new(Vec::new()),
+                excerpt: Some(excerpt.to_owned()),
+                author_id,
+                parent_id: None,
+                scheduled_for: None,
+                password: None,
+                term_ids: None,
+                layout: None,
+                position: None,
+            })
+            .await
+            .unwrap()
+            .id
+    }
+
     #[tokio::test]
     async fn trashed_post_queues_no_digest_when_published_event_runs_late() {
         let db = vyasa_testkit::TestDb::new().await;
@@ -147,55 +175,19 @@ mod tests {
             .await
             .unwrap();
 
-        let trashed = state
-            .posts
-            .create(CreatePost {
-                post_type: PostType::Post,
-                status: PostStatus::Published,
-                title: "Withdrawn Post".to_owned(),
-                slug: Some("withdrawn-post".to_owned()),
-                content: BlockDocument::new(Vec::new()),
-                excerpt: Some("Gone before send".to_owned()),
-                author_id: author.id,
-                parent_id: None,
-                scheduled_for: None,
-                password: None,
-                term_ids: None,
-                layout: None,
-                position: None,
-            })
-            .await
-            .unwrap();
-        state.posts.trash(trashed.id).await.unwrap();
+        let trashed = published(&state, author.id, "Withdrawn Post", "Gone before send").await;
+        state.posts.trash(trashed).await.unwrap();
 
-        send_digest(&state, trashed.id).await;
+        send_digest(&state, trashed).await;
         let payloads: Vec<String> = sqlx::query_scalar("SELECT payload::text FROM jobs")
             .fetch_all(db.pool())
             .await
             .unwrap();
         assert!(payloads.is_empty(), "expected no mail queued: {payloads:?}");
 
-        let live = state
-            .posts
-            .create(CreatePost {
-                post_type: PostType::Post,
-                status: PostStatus::Published,
-                title: "Live Post".to_owned(),
-                slug: Some("live-post".to_owned()),
-                content: BlockDocument::new(Vec::new()),
-                excerpt: Some("Still live".to_owned()),
-                author_id: author.id,
-                parent_id: None,
-                scheduled_for: None,
-                password: None,
-                term_ids: None,
-                layout: None,
-                position: None,
-            })
-            .await
-            .unwrap();
+        let live = published(&state, author.id, "Live Post", "Still live").await;
 
-        send_digest(&state, live.id).await;
+        send_digest(&state, live).await;
         let payloads: Vec<String> = sqlx::query_scalar("SELECT payload::text FROM jobs")
             .fetch_all(db.pool())
             .await
@@ -207,7 +199,7 @@ mod tests {
 
         // The author's own words replace the title line and the excerpt.
         sqlx::query("UPDATE posts SET meta = $2 WHERE id = $1")
-            .bind(live.id)
+            .bind(live)
             .bind(serde_json::json!({
                 "newsletter_subject": "My subject",
                 "newsletter_preview": "My preview",
@@ -220,7 +212,7 @@ mod tests {
             .execute(db.pool())
             .await
             .unwrap();
-        send_digest(&state, live.id).await;
+        send_digest(&state, live).await;
         let (subject, body): (String, String) =
             sqlx::query_as("SELECT payload->>'subject', payload->>'body' FROM jobs")
                 .fetch_one(db.pool())
