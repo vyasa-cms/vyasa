@@ -428,7 +428,7 @@ async fn a_run_stops_when_its_time_is_over() {
     let reply = ask(QUESTION, &site, models, &Ledger::default()).await;
     assert_eq!(told(&reply.outcome), "unavailable: Time");
     assert_eq!(reply.results.len(), 2);
-    assert_eq!(started.elapsed().as_secs(), TIME_MAX.as_secs());
+    assert_eq!(started.elapsed().as_secs(), 20);
 
     let site = Site { slow: true, ..site };
     let reply = run(&site, &model(&[not_found()]), None).await;
@@ -445,7 +445,7 @@ async fn a_run_stops_after_its_turns() {
     let strong = model(&[answer("A day.", &[1])]);
     let reply = run(&site, &first, Some(&strong)).await;
     assert_eq!(told(&reply.outcome), "not found: OutOfTurns");
-    assert_eq!((reply.calls, reply.billed), (CALLS_MAX, CALLS_MAX));
+    assert_eq!((reply.calls, reply.billed), (4, 4));
     assert!(bodies(&strong).is_empty());
     // Together with the host's own search.
     assert_eq!(site.searches.lock().unwrap().len(), 4);

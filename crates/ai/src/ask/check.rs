@@ -201,8 +201,8 @@ mod tests {
     fn a_long_or_empty_answer_is_refused() {
         assert_eq!(answer(" \u{200B}\n", &[]), Err(EMPTY));
         assert_eq!(answer("\u{200D}", &[]), Err(EMPTY));
-        assert!(answer(&"word ".repeat(WORDS_MAX), &[]).is_ok());
-        assert_eq!(answer(&"word ".repeat(WORDS_MAX + 1), &[]), Err(TOO_LONG));
+        assert!(answer(&"word ".repeat(150), &[]).is_ok());
+        assert_eq!(answer(&"word ".repeat(151), &[]), Err(TOO_LONG));
         assert_eq!(answer(&"字".repeat(CHARS_MAX + 1), &[]), Err(TOO_LONG));
     }
 
