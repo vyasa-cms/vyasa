@@ -16,7 +16,7 @@ use vyasa_db::repo::{AssistantRequestRow, AssistantRequestsRepo, NewAssistantReq
 
 use crate::ai_registry;
 use crate::policy::PublicTypes;
-use crate::public::page_meta::{excerpt_for, PageMeta};
+use crate::public::page_meta::{excerpt_for, Head};
 use crate::state::AppState;
 
 /// The job kind.
@@ -168,7 +168,7 @@ async fn request_for(
     let others = rows
         .iter()
         .map(|p| {
-            let shown = PageMeta::entry(p, &permalinks.path_for(p), None);
+            let shown = Head::entry(p, &permalinks.path_for(p), None);
             Other {
                 title: shown.title,
                 description: shown.description,
@@ -179,7 +179,7 @@ async fn request_for(
         })
         .collect();
 
-    let shown = PageMeta::entry(post, &permalinks.path_for(post), None);
+    let shown = Head::entry(post, &permalinks.path_for(post), None);
     Ok(SeoRequest {
         site_name: identity.title,
         site_description: identity.tagline,
