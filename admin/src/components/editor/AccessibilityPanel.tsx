@@ -141,7 +141,7 @@ export function AccessibilityPanel({
           {request?.status === "done" && !request.proposal_id ? <p className="text-xs">{request.note ?? "Nothing could be fixed."}</p> : null}
           {run.ended && request?.result ? (
             <>
-              {run.outdated ? <p className="text-xs text-muted-foreground">You have saved the entry since; this is about the version before.</p> : null}
+              {run.outdated ? <p className="text-xs text-muted-foreground">The entry was saved since; this is about the version before.</p> : null}
               <Found result={request.result} proposed={Boolean(request.proposal_id)} blocks={blocks} onBlocks={onBlocks} />
             </>
           ) : null}

@@ -165,6 +165,19 @@ async fn a_refused_answer_changes_nothing_and_is_kept_as_the_reason() {
 }
 
 #[tokio::test]
+async fn an_answer_with_tags_is_refused_and_leaves_the_page() {
+    let request = faulty();
+    let mut toolbox = AccessToolbox::new(&request);
+    let input = json!({"fault": 3, "text": "<b>loaf</b> on a rack"});
+    let why = call(&mut toolbox, "set_alt", input).await.unwrap_err();
+    assert!(why.contains("plain words"), "{why}");
+    let run = finished(toolbox, None);
+    assert_eq!((run.total_ops, run.valid_ops), (1, 0));
+    assert_eq!(run.outcome, AccessOutcome::Nothing);
+    assert_eq!(run.left[2].why, Why::NotSettled(Some(why)));
+}
+
+#[tokio::test]
 async fn a_second_answer_replaces_the_first() {
     let request = faulty();
     let mut toolbox = AccessToolbox::new(&request);

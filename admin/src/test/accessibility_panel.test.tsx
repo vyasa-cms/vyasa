@@ -160,11 +160,11 @@ describe("accessibility panel", () => {
     await openCard();
     await userEvent.click(propose());
     await screen.findByRole("list", { name: "Proposed fixes" });
-    expect(screen.queryByText(/saved the entry since/)).toBeNull();
+    expect(screen.queryByText(/entry was saved since/)).toBeNull();
     mocked.assistantPost.mockResolvedValue({ read_hash: "h2", faults: [link] });
     act(() => setUnsaved(true));
     act(() => setUnsaved(false));
-    expect(await screen.findByText(/saved the entry since/)).toBeInTheDocument();
+    expect(await screen.findByText(/entry was saved since/)).toBeInTheDocument();
   });
 
   describe("an image nothing speaks of", () => {
