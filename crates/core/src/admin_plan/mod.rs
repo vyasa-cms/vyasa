@@ -853,7 +853,8 @@ impl<'a> Run<'a> {
         if post.status != PostStatus::Trash {
             return Ok(false);
         }
-        // Pages may share the last part of an address, under other parents.
+        // Entries of a nested type may share the last part of an address, under
+        // other parents.
         let taken = !post.post_type.is_hierarchical()
             && (post.slug_taken
                 || self.posts.iter().any(|(other_id, other)| {
