@@ -4,6 +4,7 @@
  * function takes the document and returns findings; the panel renders
  * them. Nothing here talks to the server.
  */
+import { isDecorative } from "./marks";
 import { stripTags, type Block } from "./blocks";
 
 export interface Finding {
@@ -63,7 +64,7 @@ export function keyphraseReport(input: {
   const alts: string[] = [];
   const visit = (list: Block[]) => {
     for (const b of list ?? []) {
-      if (typeof b.attrs["alt"] === "string") alts.push(b.attrs["alt"] as string);
+      if (typeof b.attrs["alt"] === "string" && !isDecorative(b.attrs)) alts.push(b.attrs["alt"] as string);
       visit(b.children ?? []);
     }
   };

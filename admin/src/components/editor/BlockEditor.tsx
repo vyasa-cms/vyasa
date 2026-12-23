@@ -10,6 +10,7 @@ import {
   createBlock,
   mediaUrl,
 } from "./blocks";
+import { altForFile, isDecorative, isLayoutTable, withAlt, withDecorative, withLayout } from "./marks";
 import { MediaPicker } from "./MediaPicker";
 import { MonacoPane } from "./MonacoPane";
 import { htmlToInlineMarkdown, inlineMarkdownToHtml } from "./inlineMarkdown";
@@ -180,10 +181,14 @@ function BlockFields({
       return (
         <div className="space-y-2">
           <Input value={str("url")} onChange={(e) => set("url", e.target.value)} placeholder="Image URL (https://… or /api/v1/media/{id}/raw)" />
-          <MediaPicker accept="image" onPick={(m) => onChange({ ...a, url: mediaUrl(m.id), alt: str("alt") || (m.alt ?? "") })} />
-          <Input value={str("alt")} onChange={(e) => set("alt", e.target.value)} placeholder="Alt text" aria-label="Alt text" />
-          {a.url && str("alt").trim() === "" ? (
-            <p className="text-[11px] text-amber-600 dark:text-amber-400">No alt text yet. Leave it empty only if the image is decorative.</p>
+          <MediaPicker accept="image" onPick={(m) => onChange({ ...a, url: mediaUrl(m.id), alt: altForFile(a, m.alt) })} />
+          <Input value={str("alt")} onChange={(e) => onChange(withAlt(a, e.target.value))} placeholder="Alt text" aria-label="Alt text" />
+          <label className="inline-flex items-center gap-1.5 text-xs">
+            <input type="checkbox" checked={isDecorative(a)} onChange={(e) => onChange(withDecorative(a, e.target.checked))} />
+            Decorative: a screen reader skips the picture
+          </label>
+          {a.url && str("alt").trim() === "" && !isDecorative(a) ? (
+            <p className="text-[11px] text-amber-600 dark:text-amber-400">No alt text yet. Describe the image, or mark it as decorative.</p>
           ) : null}
           <RichTextArea value={str("caption")} onChange={(v) => set("caption", v)} placeholder="Caption" rows={1} ariaLabel="Caption" />
           {a.url ? <img src={String(a.url)} alt={str("alt")} className="max-h-48 rounded border" loading="lazy" /> : null}
@@ -206,7 +211,7 @@ function BlockFields({
       const header = Array.isArray(a.header) ? (a.header as unknown[]).map((c) => (typeof c === "string" ? c : "")) : null;
       const width = Math.max(1, header?.length ?? 0, ...rows.map((r) => r.length));
       const write = (next: { header?: string[] | null; rows?: string[][] }) => {
-        const attrs = { ...a };
+        const attrs = next.header ? withLayout(a, false) : { ...a };
         if (next.rows !== undefined) attrs.rows = next.rows;
         if (next.header !== undefined) {
           if (next.header === null) delete attrs.header;
@@ -258,6 +263,11 @@ function BlockFields({
             <Button variant="outline" size="sm" aria-pressed={header !== null} onClick={() => write(header === null ? { header: rows[0] ?? Array<string>(width).fill(""), rows: rows.slice(1) } : { header: null, rows: [header, ...rows] })}>
               {header === null ? "Add header row" : "Remove header row"}
             </Button>
+            {header === null ? (
+              <Button variant="outline" size="sm" aria-pressed={isLayoutTable(a)} title="A screen reader reads the cells as plain text" onClick={() => onChange(withLayout(a, !isLayoutTable(a)))}>
+                Layout only
+              </Button>
+            ) : null}
           </div>
           <Input value={str("caption")} onChange={(e) => set("caption", e.target.value)} placeholder="Caption (optional)" />
         </div>
@@ -275,8 +285,12 @@ function BlockFields({
       return (
         <div className="space-y-2">
           <Input value={str("url")} onChange={(e) => set("url", e.target.value)} placeholder="Media URL" />
-          <MediaPicker accept="image" onPick={(m) => onChange({ ...a, url: mediaUrl(m.id), alt: str("alt") || (m.alt ?? "") })} />
-          <Input value={str("alt")} onChange={(e) => set("alt", e.target.value)} placeholder="Alt text" />
+          <MediaPicker accept="image" onPick={(m) => onChange({ ...a, url: mediaUrl(m.id), alt: altForFile(a, m.alt) })} />
+          <Input value={str("alt")} onChange={(e) => onChange(withAlt(a, e.target.value))} placeholder="Alt text" />
+          <label className="inline-flex items-center gap-1.5 text-xs">
+            <input type="checkbox" checked={isDecorative(a)} onChange={(e) => onChange(withDecorative(a, e.target.checked))} />
+            Decorative: a screen reader skips the picture
+          </label>
           <RichTextArea value={str("text")} onChange={(v) => set("text", v)} placeholder="Text…" ariaLabel="Media text" />
         </div>
       );

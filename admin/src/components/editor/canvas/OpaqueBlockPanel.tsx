@@ -5,6 +5,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Field } from "@/components/ui/primitives";
 import { BLOCK_KINDS, isPluginKind, mediaUrl, type Block } from "../blocks";
+import { isDecorative, libraryIdOf, withAlt, withDecorative } from "../marks";
 import { MediaPicker } from "../MediaPicker";
 import { api } from "@/api/client";
 import { notify } from "@/components/ui/toast";
@@ -184,7 +185,12 @@ export function OpaqueBlockPanel({
       .run();
   };
   const set = (key: string, value: unknown) =>
-    write({ attrs: { ...attrs, [key]: value } });
+    write({
+      attrs:
+        key === "alt" && typeof value === "string"
+          ? withAlt(attrs, value)
+          : { ...attrs, [key]: value },
+    });
   const setChildren = (next: Block[]) => write({ children: next });
   // A region's panes are real content: replace them in place.
   const replaceRegionChildren = (next: Block[]) => {
@@ -289,9 +295,9 @@ export function OpaqueBlockPanel({
           <EmbedPreview url={String(attrs["url"] ?? "")} title={String(attrs["title"] ?? "")} onTitle={(t) => set("title", t)} />
         ) : null}
 
-        {(kind === "audio" || kind === "video") && mediaIdOf(attrs["url"]) !== null ? (
+        {(kind === "audio" || kind === "video") && libraryIdOf(attrs["url"]) !== null ? (
           <TranscriptTools
-            mediaId={mediaIdOf(attrs["url"]) as string}
+            mediaId={libraryIdOf(attrs["url"]) as string}
             onInsert={(text) => {
               const current = editor.state.doc.nodeAt(pos);
               if (current === null) return;
@@ -349,6 +355,16 @@ export function OpaqueBlockPanel({
                 ) : null}
               </div>
             )}
+            {kind === "media_text" && f.key === "alt" ? (
+              <label className="inline-flex items-center gap-1.5 text-xs">
+                <input
+                  type="checkbox"
+                  checked={isDecorative(attrs)}
+                  onChange={(e) => write({ attrs: withDecorative(attrs, e.target.checked) })}
+                />
+                Decorative: a screen reader skips the picture
+              </label>
+            ) : null}
             {f.media !== undefined && mediaFor === f.key ? (
               <MediaPicker
                 accept={f.media}
@@ -374,10 +390,8 @@ function GalleryFields({
   images: Block[];
   onChange: (next: Block[]) => void;
 }) {
-  const update = (index: number, patch: Record<string, unknown>) =>
-    onChange(
-      images.map((im, i) => (i === index ? { ...im, attrs: { ...im.attrs, ...patch } } : im)),
-    );
+  const replace = (index: number, attrs: Record<string, unknown>) =>
+    onChange(images.map((im, i) => (i === index ? { ...im, attrs } : im)));
   const removeAt = (index: number) => onChange(images.filter((_, i) => i !== index));
   const move = (index: number, dir: -1 | 1) => {
     const j = index + dir;
@@ -405,11 +419,20 @@ function GalleryFields({
                 </span>
                 <Input
                   value={String(im.attrs["alt"] ?? "")}
-                  onChange={(e) => update(i, { alt: e.target.value })}
+                  onChange={(e) => replace(i, withAlt(im.attrs, e.target.value))}
                   placeholder="Alt text"
                   aria-label={`Alt text for image ${i + 1}`}
                   className="h-8"
                 />
+                <label className="inline-flex shrink-0 items-center gap-1 text-xs">
+                  <input
+                    type="checkbox"
+                    checked={isDecorative(im.attrs)}
+                    aria-label={`Image ${i + 1} is decorative`}
+                    onChange={(e) => replace(i, withDecorative(im.attrs, e.target.checked))}
+                  />
+                  Decorative
+                </label>
                 <Button variant="ghost" size="sm" className="h-8 px-2" aria-label="Move earlier" disabled={i === 0} onClick={() => move(i, -1)}>
                   ↑
                 </Button>
@@ -470,12 +493,6 @@ function EmbedPreview({ url, title, onTitle }: { url: string; title: string; onT
 }
 
 /** The library id inside `/api/v1/media/{id}/raw`, or null for other URLs. */
-function mediaIdOf(url: unknown): string | null {
-  if (typeof url !== "string") return null;
-  const m = /\/api\/v1\/media\/(\d+)\/raw/.exec(url);
-  return m?.[1] ?? null;
-}
-
 /** Transcribe a library audio/video file and drop the text in as a block. */
 function TranscriptTools({ mediaId, onInsert }: { mediaId: string; onInsert: (text: string) => void }) {
   const [transcript, setTranscript] = React.useState<string | null | undefined>(undefined);

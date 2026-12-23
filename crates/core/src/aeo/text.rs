@@ -4,7 +4,7 @@ use crate::block::Block;
 
 /// All text of a block and its children: prose, titles, captions, code and
 /// table cells, one piece per line.
-pub(super) fn block_text(block: &Block) -> String {
+pub(crate) fn block_text(block: &Block) -> String {
     let mut out = String::new();
     collect(block, &mut out);
     out
@@ -44,7 +44,7 @@ fn push(text: &str, out: &mut String) {
 }
 
 /// Inline HTML as plain text. A `<` that opens no tag stays.
-pub(super) fn plain(html: &str) -> String {
+pub(crate) fn plain(html: &str) -> String {
     let mut out = String::with_capacity(html.len());
     let mut rest = html;
     while let Some(at) = rest.find('<') {
@@ -61,22 +61,30 @@ pub(super) fn plain(html: &str) -> String {
         }
     }
     out.push_str(rest);
-    // `&amp;` last, or `&amp;lt;` would come out as a tag.
-    [
-        ("&lt;", "<"),
-        ("&gt;", ">"),
-        ("&quot;", "\""),
-        ("&#39;", "'"),
-        ("&#x27;", "'"),
-        ("&nbsp;", "\u{a0}"),
-        ("&amp;", "&"),
-    ]
-    .iter()
-    .fold(out, |text, (entity, c)| text.replace(entity, c))
+    decode(&out)
+}
+
+/// The entities stored inline HTML uses, and what they stand for.
+/// `&amp;` is last, or `&amp;lt;` would come out as a tag.
+pub(crate) const ENTITIES: [(&str, &str); 7] = [
+    ("&lt;", "<"),
+    ("&gt;", ">"),
+    ("&quot;", "\""),
+    ("&#39;", "'"),
+    ("&#x27;", "'"),
+    ("&nbsp;", "\u{a0}"),
+    ("&amp;", "&"),
+];
+
+/// Text with its entities replaced.
+pub(crate) fn decode(text: &str) -> String {
+    ENTITIES
+        .iter()
+        .fold(text.to_owned(), |text, (entity, c)| text.replace(entity, c))
 }
 
 /// Whether stored inline HTML holds a tag.
-pub(super) fn has_markup(html: &str) -> bool {
+pub(crate) fn has_markup(html: &str) -> bool {
     html.match_indices('<')
         .any(|(at, _)| tag_len(&html[at..]).is_some())
 }

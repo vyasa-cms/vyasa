@@ -146,6 +146,44 @@ fn str_field<'a>(attrs: &'a serde_json::Value, name: &str) -> Option<&'a str> {
     attrs.get(name).and_then(|v| v.as_str())
 }
 
+/// The two marks an author sets so that an empty field reads as a decision:
+/// `decorative` on a picture without alt text, `layout` on a table without a
+/// header row. A mark is `true` or absent, and never contradicts the field.
+fn check_marks(block: &Block, path: &str) -> Result<(), AppError> {
+    let filled = |v: &serde_json::Value| v.as_str().is_some_and(|s| !s.trim().is_empty());
+    let (mark, field, contradicted) = match block.kind {
+        BlockKind::Image | BlockKind::MediaText => (
+            "decorative",
+            "alt",
+            block.attrs.get("alt").is_some_and(filled),
+        ),
+        BlockKind::Table => (
+            "layout",
+            "header",
+            block
+                .attrs
+                .get("header")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|cells| cells.iter().any(filled)),
+        ),
+        _ => return Ok(()),
+    };
+    let Some(value) = block.attrs.get(mark) else {
+        return Ok(());
+    };
+    if value != &serde_json::Value::Bool(true) {
+        return Err(AppError::validation(format!(
+            "blocks[{path}]: attrs.{mark} must be true or left out"
+        )));
+    }
+    if contradicted {
+        return Err(AppError::validation(format!(
+            "blocks[{path}]: attrs.{mark} and attrs.{field} cannot both be set"
+        )));
+    }
+    Ok(())
+}
+
 /// Enforces text-length and shape rules per kind; unknown attr keys are
 /// preserved (forward compatibility) but typed fields are checked.
 #[allow(clippy::too_many_lines)]
@@ -168,6 +206,7 @@ fn validate_attrs(block: &Block, path: &str, state: &mut State) -> Result<(), Ap
             Ok(())
         }
     };
+    check_marks(block, path)?;
     match block.kind {
         BlockKind::Form => {
             if str_field(attrs, "form_slug").is_none_or(str::is_empty) {
@@ -445,6 +484,49 @@ mod tests {
 
     fn block(kind: BlockKind, attrs: serde_json::Value) -> Block {
         Block::new(kind, attrs)
+    }
+
+    #[test]
+    fn a_mark_is_true_and_never_contradicts_its_field() {
+        let rows = json!([["a", "b"]]);
+        for (kind, attrs) in [
+            (
+                BlockKind::Image,
+                json!({"url": "/a.png", "decorative": true}),
+            ),
+            (
+                BlockKind::Image,
+                json!({"url": "/a.png", "alt": "", "decorative": true}),
+            ),
+            (
+                BlockKind::MediaText,
+                json!({"url": "/a.png", "text": "x", "decorative": true}),
+            ),
+            (BlockKind::Table, json!({"rows": rows, "layout": true})),
+        ] {
+            assert!(validate(&[block(kind, attrs.clone())]).is_ok(), "{attrs}");
+        }
+        for (kind, attrs) in [
+            (
+                BlockKind::Image,
+                json!({"url": "/a.png", "decorative": false}),
+            ),
+            (
+                BlockKind::Image,
+                json!({"url": "/a.png", "alt": "A dam", "decorative": true}),
+            ),
+            (
+                BlockKind::MediaText,
+                json!({"url": "/a.png", "alt": "A dam", "decorative": true}),
+            ),
+            (BlockKind::Table, json!({"rows": rows, "layout": "true"})),
+            (
+                BlockKind::Table,
+                json!({"rows": rows, "header": ["H", "I"], "layout": true}),
+            ),
+        ] {
+            assert!(validate(&[block(kind, attrs.clone())]).is_err(), "{attrs}");
+        }
     }
 
     #[test]
