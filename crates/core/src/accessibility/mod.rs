@@ -26,7 +26,7 @@ use std::fmt;
 use serde_json::Value;
 
 use crate::aeo::facts;
-use crate::aeo::text::{block_text, plain};
+use crate::aeo::text::{block_text, has_markup, plain};
 use crate::block::{Block, BlockDocument, BlockKind};
 
 /// Characters in an alternative text. Some screen readers cut a longer one.
@@ -165,6 +165,8 @@ pub enum Problem {
     Blank,
     /// The text holds a line break or another control character.
     NotOneLine,
+    /// The text holds a tag; these places take words only.
+    Markup,
     /// A number, version or name that is not in the sources.
     UnknownFact(String),
     /// The new link words are vague too.
@@ -224,6 +226,7 @@ impl fmt::Display for Problem {
             Self::AlreadySettled => f.write_str("this fault already has an answer"),
             Self::Blank => f.write_str("the text is empty"),
             Self::NotOneLine => f.write_str("the text must be one line"),
+            Self::Markup => f.write_str("the text must be plain words, without HTML tags"),
             Self::UnknownFact(fact) => write!(
                 f,
                 "`{fact}` is not in the page or the facts given for this fault; use only what \
@@ -775,6 +778,9 @@ fn check_line(text: &str) -> Option<Problem> {
 
 fn check_text(text: &str, known: &HashSet<String>) -> Vec<Problem> {
     let mut out: Vec<Problem> = check_line(text).into_iter().collect();
+    if has_markup(text) {
+        out.push(Problem::Markup);
+    }
     out.extend(
         facts::facts(text)
             .into_iter()
