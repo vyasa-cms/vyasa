@@ -306,7 +306,7 @@ impl std::error::Error for Problem {}
 pub fn faults(doc: &BlockDocument) -> Vec<Fault> {
     let mut out = Vec::new();
     // The title is the page's first level.
-    let mut last = 1;
+    let mut last = 1_u8;
     walk(doc, &mut |path, block| {
         let mut add = |rule, link| {
             out.push(Fault {
