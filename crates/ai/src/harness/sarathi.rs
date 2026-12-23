@@ -1132,7 +1132,7 @@ pub(crate) mod tests {
         };
         let base = |t: Target| match t {
             Target::Provider { kind, base_url, .. } => (kind.as_str(), base_url),
-            Target::Gateway { .. } => unreachable!("no gateway targets"),
+            _ => unreachable!("only provider targets"),
         };
         assert_eq!(
             base(model(Wire::Anthropic, "https://api.anthropic.com/v1").target()),
