@@ -76,6 +76,9 @@ pub struct AdminPlanResult {
     pub kind: &'static str,
     /// The item's id. Missing for a term the plan was to create.
     pub id: Option<String>,
+    /// The step of the plan that creates the term, from 1. With `kind` and
+    /// `id` it names the line of the preview this belongs to.
+    pub new_in_step: Option<usize>,
     /// `waiting`, `changing`, `changed`, `failed`, `not_tried` or `unsure`
     /// (the run was cut off during it, so it may have been made).
     #[schema(value_type = String)]
@@ -111,12 +114,20 @@ pub struct AdminPlanResponse {
     pub question: Option<AdminPlanQuestion>,
     /// Every change the plan would make.
     pub preview: Vec<AdminPlanLine>,
-    /// What became of every change, once accepted.
+    /// Every change by step, `waiting` until accepted, then what became of it.
+    /// An item changed in several steps is here once for each.
     pub results: Vec<AdminPlanResult>,
     /// When you asked.
     pub created_at: DateTime<Utc>,
     /// Until when the plan can be accepted.
     pub expires_at: DateTime<Utc>,
+}
+
+/// Your newest request.
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub struct AdminPlanLatestResponse {
+    /// Missing when you never asked for anything.
+    pub latest: Option<AdminPlanResponse>,
 }
 
 /// Kind, id, and the step that creates it. Ids are strings: they can be
@@ -148,11 +159,12 @@ impl From<Line> for AdminPlanLine {
 
 impl From<Entry> for AdminPlanResult {
     fn from(entry: Entry) -> Self {
-        let (kind, id, _) = item(entry.item);
+        let (kind, id, new_in_step) = item(entry.item);
         Self {
             step: entry.step,
             kind,
             id,
+            new_in_step,
             outcome: entry.outcome,
             error: entry.error,
         }
@@ -217,6 +229,24 @@ pub async fn ask(
     let id = job::ask(&state, &principal, &body.request).await?;
     let queued = AdminPlanQueuedResponse { id: id.to_string() };
     Ok((StatusCode::ACCEPTED, Json(queued)))
+}
+
+/// Your newest request, to go on with it after leaving the page.
+///
+/// `404` when the site has the assistant switched off.
+#[utoipa::path(get, path = "/api/v1/admin-plans", tag = "assistant",
+    security(("session_cookie" = []), ("api_key" = [])),
+    responses(
+        (status = 200, body = AdminPlanLatestResponse),
+        (status = 403, body = ApiErrorBody),
+        (status = 404, body = ApiErrorBody)))]
+pub async fn latest(
+    State(state): State<AppState>,
+    principal: Principal,
+) -> ApiResult<Json<AdminPlanLatestResponse>> {
+    switched_on(&state)?;
+    let latest = run::latest(&state, &principal).await?.map(Into::into);
+    Ok(Json(AdminPlanLatestResponse { latest }))
 }
 
 /// Your request: where it stands, its preview, and what became of it.

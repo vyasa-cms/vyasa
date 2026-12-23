@@ -209,6 +209,17 @@ pub async fn view(state: &AppState, principal: &Principal, id: i64) -> ApiResult
     Ok(view_of(row)?)
 }
 
+/// The newest plan of `principal`, if they ever asked for one.
+///
+/// # Errors
+/// When it cannot be read.
+pub async fn latest(state: &AppState, principal: &Principal) -> ApiResult<Option<View>> {
+    let row = AdminPlansRepo::new(state.pool.clone())
+        .latest(principal.user().id)
+        .await?;
+    Ok(row.map(view_of).transpose()?)
+}
+
 /// Puts the plan `id` of `principal` aside, so it can no longer be accepted.
 ///
 /// # Errors

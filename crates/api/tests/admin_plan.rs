@@ -432,8 +432,71 @@ async fn only_its_owner_sees_or_accepts_a_plan() {
     assert_eq!(site.accept(&other, &plan, json!({})).0, 404);
     site.send(&other, "POST", &format!("{path}/discard"), None);
     assert_eq!(site.status_of(post).await, "draft");
+    assert_eq!(
+        site.send(&other, "GET", PLANS, None),
+        (200, json!({"latest": null}))
+    );
     // Still there for the person who asked.
     assert_eq!(site.ok("GET", &path, None)["status"], "ready");
+    assert_eq!(site.ok("GET", PLANS, None)["latest"]["id"], plan["id"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_newest_request_is_the_latest() {
+    let site = Site::start(true).await;
+    assert_eq!(site.ok("GET", PLANS, None), json!({"latest": null}));
+    for request in ["Delete the server", "Send everybody a letter"] {
+        let refusal = vyasa_step("refuse", &json!({"reason": "Not something I can do."}), "");
+        let plan = site.run(&site.admin, request, vec![refusal]);
+        let latest = &site.ok("GET", PLANS, None)["latest"];
+        assert_eq!(latest["id"], plan["id"]);
+        assert_eq!(latest["request"], request);
+        assert_eq!(latest["status"], "refused", "{latest}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn every_change_names_its_line_of_the_preview() {
+    let site = Site::start(true).await;
+    let post = site.post(&site.admin, "Sports day", "draft").await;
+    let plan = site.run(
+        &site.admin,
+        "File the sports day post under a new tag Events and put it online",
+        vec![
+            find("find_posts", &json!({"text": "sports"})),
+            propose(&json!([
+                {"action": "create_term", "kind": "tag", "name": "Events"},
+                {"action": "add_terms", "posts": [post], "terms": [{"step": 1}]},
+                {"action": "publish", "posts": [post]},
+            ])),
+        ],
+    );
+    assert_eq!(plan["status"], "ready", "{plan}");
+    let key = |of: &Value| {
+        (
+            of["kind"].clone(),
+            of["id"].clone(),
+            of["new_in_step"].clone(),
+        )
+    };
+    let lines: Vec<_> = plan["preview"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(key)
+        .collect();
+    let results = plan["results"].as_array().unwrap();
+    // The new tag has no id yet; the step that makes it stands in for one.
+    assert!(
+        lines.contains(&(json!("term"), json!(null), json!(1))),
+        "{plan}"
+    );
+    let steps: Vec<_> = results.iter().map(|one| one["step"].clone()).collect();
+    assert_eq!(steps, [json!(1), json!(2), json!(3)], "{plan}");
+    for result in results {
+        assert!(lines.contains(&key(result)), "{result} in {plan}");
+        assert_eq!(result["outcome"], "waiting");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -492,6 +555,7 @@ async fn off_is_404() {
     let ask = Some(json!({"request": "Pin the sports day post"}));
     for (method, path, body) in [
         ("POST", PLANS.to_owned(), ask),
+        ("GET", PLANS.to_owned(), None),
         ("GET", format!("{PLANS}/1"), None),
         ("POST", format!("{PLANS}/1/accept"), Some(json!({}))),
         ("POST", format!("{PLANS}/1/discard"), None),

@@ -140,6 +140,7 @@ const BLIND_ROUTES: &[(&str, &str)] = &[
     // The assistant is off in the matrix (404). Once it is on, each handler
     // shows a plan to its owner alone (404 to everyone else), and asking and
     // accepting refuse an API key (403).
+    ("/admin-plans", "GET"),
     ("/admin-plans", "POST"),
     ("/admin-plans/{id}", "GET"),
     ("/admin-plans/{id}/accept", "POST"),

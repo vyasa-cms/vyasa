@@ -235,6 +235,21 @@ impl AdminPlansRepo {
         .map_err(|e| AppError::db(format!("read admin plan: {e}")))
     }
 
+    /// The newest request of `owner_id`, whatever became of it.
+    ///
+    /// # Errors
+    /// [`AppError::Db`] on failure.
+    pub async fn latest(&self, owner_id: i64) -> Result<Option<AdminPlanRow>, AppError> {
+        sqlx::query_as::<_, AdminPlanRow>(sqlx::AssertSqlSafe(format!(
+            "SELECT {COLUMNS} FROM admin_plans WHERE owner_id = $1
+             ORDER BY created_at DESC, id DESC LIMIT 1"
+        )))
+        .bind(owner_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| AppError::db(format!("read latest admin plan: {e}")))
+    }
+
     /// Takes a ready plan for its run. `None` when it is not ready any more,
     /// is past its time, or is somebody else's.
     ///

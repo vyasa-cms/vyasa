@@ -254,7 +254,10 @@ fn admin_plan_routes() -> Guarded {
     use crate::policy::PLANNERS;
     use Access::AnyOf;
     Guarded::new()
-        .at("/admin-plans", |r| r.post(AnyOf(PLANNERS), admin_plan::ask))
+        .at("/admin-plans", |r| {
+            r.get(AnyOf(PLANNERS), admin_plan::latest)
+                .post(AnyOf(PLANNERS), admin_plan::ask)
+        })
         .at("/admin-plans/{id}", |r| {
             r.get(AnyOf(PLANNERS), admin_plan::get)
         })
