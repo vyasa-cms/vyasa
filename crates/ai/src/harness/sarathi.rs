@@ -585,7 +585,7 @@ fn driver_error(e: &DriverError) -> AppError {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #![allow(clippy::expect_used, clippy::unwrap_used)]
     use super::*;
     use crate::agent::ToolDef;
@@ -599,26 +599,35 @@ mod tests {
     use std::sync::Mutex;
 
     /// A model that answers from a script, in either wire format.
-    struct Scripted {
+    pub(crate) struct Scripted {
         wire: Wire,
         replies: Mutex<VecDeque<Option<String>>>,
-        bodies: Mutex<Vec<String>>,
+        /// What a failed call says.
+        outage: String,
+        pub(crate) bodies: Mutex<Vec<String>>,
     }
 
     impl Scripted {
-        fn new(wire: Wire, replies: &[String]) -> Self {
+        pub(crate) fn new(wire: Wire, replies: &[String]) -> Self {
             Self {
                 wire,
                 replies: Mutex::new(replies.iter().cloned().map(Some).collect()),
+                outage: "scripted outage".to_owned(),
                 bodies: Mutex::new(Vec::new()),
             }
         }
 
         /// A model whose one call fails as an outage.
         fn unreachable(wire: Wire) -> Self {
+            Self::failing(wire, "scripted outage")
+        }
+
+        /// A model whose one call fails, saying `outage`.
+        pub(crate) fn failing(wire: Wire, outage: &str) -> Self {
             Self {
                 wire,
                 replies: Mutex::new(VecDeque::from([None])),
+                outage: outage.to_owned(),
                 bodies: Mutex::new(Vec::new()),
             }
         }
@@ -686,7 +695,7 @@ mod tests {
             let reply = self.replies.lock().unwrap().pop_front();
             let out = match reply {
                 Some(Some(b)) => self.answer(&RawJson::from_text(&b).unwrap()),
-                Some(None) => Err(CallFailure::new(ErrorKind::Upstream, "scripted outage")),
+                Some(None) => Err(CallFailure::new(ErrorKind::Upstream, self.outage.as_str())),
                 None => Err(CallFailure::new(ErrorKind::Upstream, "script exhausted")),
             };
             Box::pin(std::future::ready(out))
@@ -700,7 +709,7 @@ mod tests {
     }
 
     /// An answer that calls `calls` (`(id, tool, input)`) after `text`.
-    fn anthropic(text: Option<&str>, calls: &[(&str, &str, Value)]) -> String {
+    pub(crate) fn anthropic(text: Option<&str>, calls: &[(&str, &str, Value)]) -> String {
         let mut blocks = Vec::new();
         if let Some(t) = text {
             blocks.push(json!({"type": "text", "text": t}));
