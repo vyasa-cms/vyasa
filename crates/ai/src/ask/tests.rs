@@ -119,25 +119,6 @@ impl AskModel for Scripted {
     }
 }
 
-/// A model that never replies.
-struct Silent;
-
-impl AskModel for Silent {
-    fn name(&self) -> &'static str {
-        "silent"
-    }
-
-    async fn run<W: WrapCaller + Send>(
-        &self,
-        _wrap: W,
-        _sink: &dyn AiUsageSink,
-        _spec: &AgentSpec<'_>,
-        _toolbox: &mut dyn Toolbox,
-    ) -> Result<AgentOutcome, AppError> {
-        std::future::pending().await
-    }
-}
-
 /// Every value a sink was given.
 #[derive(Default)]
 struct Ledger(Mutex<Vec<String>>);
@@ -422,13 +403,15 @@ async fn a_run_stops_when_its_time_is_over() {
     let site = Site::many(2);
     let started = tokio::time::Instant::now();
     let models = Some(Models {
-        first: &Silent,
+        first: &Scripted::silent(Wire::Anthropic),
         strong: None,
     });
     let reply = ask(QUESTION, &site, models, &Ledger::default()).await;
     assert_eq!(told(&reply.outcome), "unavailable: Time");
     assert_eq!(reply.results.len(), 2);
     assert_eq!(started.elapsed().as_secs(), 20);
+    // The call was sent, and its usage never came.
+    assert_eq!((reply.calls, reply.billed), (1, 0));
 
     let site = Site { slow: true, ..site };
     let reply = run(&site, &model(&[not_found()]), None).await;
@@ -545,6 +528,7 @@ impl Write for Traces {
 #[tokio::test]
 async fn the_question_is_in_no_log() {
     const MARK: &str = "zebrafinch";
+    const PAGE_MARK: &str = "goldcrest";
     let traces = Traces::default();
     let writer = traces.clone();
     let subscriber = tracing_subscriber::fmt()
@@ -556,7 +540,9 @@ async fn the_question_is_in_no_log() {
 
     let ledger = Ledger::default();
     let question = format!("Is {MARK} delivered?");
-    let site = Site::many(2);
+    let mut site = Site::many(2);
+    site.pages[0].1.push_str(" Ask for ");
+    site.pages[0].1.push_str(PAGE_MARK);
     let down = Site {
         down: true,
         ..Site::many(1)
@@ -583,11 +569,18 @@ async fn the_question_is_in_no_log() {
         assert_eq!(told(&reply.outcome), end);
     }
 
+    // The model did get the page's text.
+    assert!(bodies(&looking)
+        .iter()
+        .any(|body| body.to_string().contains(PAGE_MARK)));
     let rows = ledger.text();
     assert!(rows.contains("failure anthropic scripted ask_site"));
     assert!(rows.contains("billed anthropic scripted ask_site"));
-    assert!(!rows.contains(MARK), "{rows}");
+    assert!(!rows.contains(MARK) && !rows.contains(PAGE_MARK), "{rows}");
     let traces = String::from_utf8(traces.0.lock().unwrap().clone()).unwrap();
     assert!(traces.contains("capture works"));
-    assert!(!traces.contains(MARK), "{traces}");
+    assert!(
+        !traces.contains(MARK) && !traces.contains(PAGE_MARK),
+        "{traces}"
+    );
 }

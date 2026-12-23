@@ -103,8 +103,7 @@ struct Name {
 /// The dotted names in `text`: `example.com`, `config.toml`, `10.0.0.1`.
 /// Numbers and versions such as `1.5` or `v0.4.9` are none.
 fn names(text: &str) -> Vec<Name> {
-    // Two characters that look like a dot and work as one in an address.
-    let text = text.replace(['\u{FF0E}', '\u{2024}'], ".");
+    let text = with_plain_dots(text);
     let mut found = Vec::new();
     let mut rest = text.as_str();
     while let Some(start) = rest.find(is_name_char) {
@@ -124,6 +123,27 @@ fn names(text: &str) -> Vec<Name> {
         rest = after;
     }
     found
+}
+
+/// `text` with the characters that work as a dot in an address written as one.
+/// The full stop of Chinese and Japanese ends a sentence, often without a
+/// space after it: it counts only between two ASCII letters or digits.
+fn with_plain_dots(text: &str) -> String {
+    let mut plain = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    let mut before = None;
+    while let Some(c) = chars.next() {
+        let dot = match c {
+            '\u{FF0E}' | '\u{2024}' => true,
+            '\u{3002}' | '\u{FF61}' => [before, chars.peek().copied()]
+                .iter()
+                .all(|c| c.is_some_and(|c| c.is_ascii_alphanumeric())),
+            _ => false,
+        };
+        plain.push(if dot { '.' } else { c });
+        before = Some(c);
+    }
+    plain
 }
 
 fn is_name_char(c: char) -> bool {
@@ -167,6 +187,8 @@ mod tests {
             "Open exa\u{200B}mple.org/pay now.",
             "Open exa\u{200D}mple.org/pay now.",
             "Open example\u{FF0E}org/pay now.",
+            "Open example\u{3002}org/pay now.",
+            "Open example\u{FF61}org/pay now.",
         ] {
             assert_eq!(answer(text, &[PAGE]), Err(ADDRESS), "{text}");
         }
@@ -192,6 +214,8 @@ mod tests {
             "The server listens on 10.0.0.1.",
             "Version 1.5, or v0.4.9, costs $5.50/month, i.e. less.",
             "Open the page at 9 a.m. and wait... Then go on.",
+            "配達は一日です。送料は無料です。",
+            "使用 Docker。然后重启。",
         ] {
             assert_eq!(answer(text, &[PAGE]).as_deref(), Ok(text), "{text}");
         }

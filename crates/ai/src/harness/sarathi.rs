@@ -604,6 +604,8 @@ pub(crate) mod tests {
         replies: Mutex<VecDeque<Option<String>>>,
         /// What a failed call says.
         outage: String,
+        /// Whether a call is sent and never answered.
+        silent: bool,
         pub(crate) bodies: Mutex<Vec<String>>,
     }
 
@@ -613,6 +615,7 @@ pub(crate) mod tests {
                 wire,
                 replies: Mutex::new(replies.iter().cloned().map(Some).collect()),
                 outage: "scripted outage".to_owned(),
+                silent: false,
                 bodies: Mutex::new(Vec::new()),
             }
         }
@@ -628,7 +631,16 @@ pub(crate) mod tests {
                 wire,
                 replies: Mutex::new(VecDeque::from([None])),
                 outage: outage.to_owned(),
+                silent: false,
                 bodies: Mutex::new(Vec::new()),
+            }
+        }
+
+        /// A model that is sent a call and never answers it.
+        pub(crate) fn silent(wire: Wire) -> Self {
+            Self {
+                silent: true,
+                ..Self::new(wire, &[])
             }
         }
 
@@ -692,6 +704,9 @@ pub(crate) mod tests {
         }
 
         fn send(&self, (): ()) -> BoxFuture<'_, Result<Received, CallFailure>> {
+            if self.silent {
+                return Box::pin(std::future::pending());
+            }
             let reply = self.replies.lock().unwrap().pop_front();
             let out = match reply {
                 Some(Some(b)) => self.answer(&RawJson::from_text(&b).unwrap()),
