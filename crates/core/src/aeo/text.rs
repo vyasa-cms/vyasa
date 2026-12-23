@@ -50,15 +50,18 @@ pub(super) fn plain(html: &str) -> String {
     while let Some(at) = rest.find('<') {
         out.push_str(&rest[..at]);
         rest = &rest[at..];
-        if let Some(len) = tag_len(rest) {
-            if rest[1..].to_ascii_lowercase().starts_with("br") {
-                out.push(' ');
-            }
-            rest = &rest[len..];
-        } else {
+        if !opens_tag(rest) {
             out.push('<');
             rest = &rest[1..];
+            continue;
         }
+        // Without a `>` no later `<` is a tag either: the rest is text.
+        let Some(end) = rest.find('>') else { break };
+        let name = rest.as_bytes().get(1..3);
+        if name.is_some_and(|n| n.eq_ignore_ascii_case(b"br")) {
+            out.push(' ');
+        }
+        rest = &rest[end + 1..];
     }
     out.push_str(rest);
     // `&amp;` last, or `&amp;lt;` would come out as a tag.
@@ -77,16 +80,19 @@ pub(super) fn plain(html: &str) -> String {
 
 /// Whether stored inline HTML holds a tag.
 pub(super) fn has_markup(html: &str) -> bool {
-    html.match_indices('<')
-        .any(|(at, _)| tag_len(&html[at..]).is_some())
+    // Only a `<` with a `>` after it can open a tag.
+    html.rfind('>').is_some_and(|last| {
+        html[..last]
+            .match_indices('<')
+            .any(|(at, _)| opens_tag(&html[at..]))
+    })
 }
 
-/// Length of the tag `html` starts with, if it starts with one.
-fn tag_len(html: &str) -> Option<usize> {
-    let name = html[1..].trim_start_matches('/');
-    name.starts_with(|c: char| c.is_ascii_alphabetic())
-        .then(|| html.find('>').map(|end| end + 1))
-        .flatten()
+/// Whether the `<` that `html` starts with is followed by a tag name.
+fn opens_tag(html: &str) -> bool {
+    html[1..]
+        .trim_start_matches('/')
+        .starts_with(|c: char| c.is_ascii_alphabetic())
 }
 
 #[cfg(test)]
@@ -100,6 +106,17 @@ mod tests {
         assert_eq!(plain("1 < 2 &amp;lt; <b"), "1 < 2 &lt; <b");
         assert!(has_markup("see <a href=\"/x\">this</a>"));
         assert!(!has_markup("1 < 2 and a &lt;b&gt;"));
+        assert_eq!(plain("a<BR/>b</p>é<é>"), "a bé<é>");
+        assert!(!has_markup("a > b <c"));
+    }
+
+    #[test]
+    fn long_text_is_read_in_one_pass() {
+        // Tags without an end, and many short tags: both were quadratic.
+        let open = "<b".repeat(200_000);
+        assert_eq!(plain(&open), open);
+        assert!(!has_markup(&open));
+        assert_eq!(plain(&"<b>x</b>".repeat(100_000)), "x".repeat(100_000));
     }
 
     #[test]
