@@ -55,6 +55,7 @@ import { PostChromeSidebar, type ChromeValue } from "./PostChromeSidebar";
 import { FieldsPanel } from "./FieldsPanel";
 import { AssistPanel, type LinkSuggestion } from "./AssistPanel";
 import { SerpPreview } from "./SerpPreview";
+import { AccessibilityPanel } from "./AccessibilityPanel";
 import { SeoPanel } from "./SeoPanel";
 import { appendFurtherReading, linkPhrase } from "./linking";
 import { RevisionCompare, type RevisionSummary } from "./RevisionCompare";
@@ -2011,6 +2012,10 @@ export function PostEditor({ mode }: { mode: Mode }) {
                 </div>
               ) : null}
             </div>
+
+            {!isNew && postId !== undefined ? (
+              <AccessibilityPanel key={postId} postId={postId} blocks={blocks} onBlocks={setBlocks} unsaved={dirty} />
+            ) : null}
 
             {!isNew && postId !== undefined ? (
               <LanguageCard postId={postId} />

@@ -132,13 +132,48 @@ export interface AnswerEngineResult {
   left: string[];
 }
 
+/** A place in the saved post that breaks an accessibility rule. */
+export interface AccessibilityFault {
+  rule: "skipped_heading" | "vague_link" | "table_without_header" | "missing_alt";
+  /** The indexes that lead to the block, counted from 0. */
+  path: number[];
+  /** Which link of the block, counted from 0. */
+  link: number | null;
+  /** The heading's text, or the address of the link or the image. */
+  subject: string;
+  media_id: string | null;
+}
+
+export interface AccessibilityRepair extends AccessibilityFault {
+  how: "words" | "moved" | "level" | "first_row" | "header" | "alt" | "decorative" | "layout";
+  before: string | number | string[] | null;
+  after: string | number | string[] | null;
+}
+
+export interface AccessibilityLeft extends AccessibilityFault {
+  why: "no_facts" | "not_settled" | "next_run";
+  reason: string | null;
+}
+
+/** What an accessibility run repaired, and the faults that stay. */
+export interface AccessibilityResult {
+  repairs: AccessibilityRepair[];
+  left: AccessibilityLeft[];
+}
+
+/** The post as its assistant sees it. */
+export interface AssistantPost {
+  read_hash: string;
+  faults: AccessibilityFault[];
+}
+
 /** Where a request to the post's assistant stands. */
-export interface AssistantRequest {
+export interface AssistantRequest<R = AnswerEngineResult> {
   id: string;
   status: "queued" | "running" | "done" | "failed";
   proposal_id: string | null;
   note: string | null;
-  result: AnswerEngineResult | null;
+  result: R | null;
 }
 
 export type ProposalResponse = IdAsString<components["schemas"]["ProposalResponse"]>;
@@ -1536,14 +1571,17 @@ export const api = {
   },
 
   /* -------------------------------------------------------- assistant */
-  /** The post's fingerprint, sent back with a request. 404 when the assistant is off. */
-  assistantPost(postId: string): Promise<{ read_hash: string }> {
+  /** The post's fingerprint, sent back with a request, and its accessibility faults. 404 when the assistant is off. */
+  assistantPost(postId: string): Promise<AssistantPost> {
     return request(`/api/v1/posts/${postId}/assistant`);
   },
   askAnswerEngines(postId: string, body: { read_hash: string; text?: string }): Promise<{ id: string }> {
     return request(`/api/v1/posts/${postId}/assistant/aeo`, { method: "POST", body: JSON.stringify(body) });
   },
-  assistantRequest(postId: string, id: string): Promise<AssistantRequest> {
+  askAccessibility(postId: string, body: { read_hash: string }): Promise<{ id: string }> {
+    return request(`/api/v1/posts/${postId}/assistant/access`, { method: "POST", body: JSON.stringify(body) });
+  },
+  assistantRequest<R = AnswerEngineResult>(postId: string, id: string): Promise<AssistantRequest<R>> {
     return request(`/api/v1/posts/${postId}/assistant/requests/${id}`);
   },
 

@@ -39,7 +39,7 @@ const button = () => screen.findByRole("button", { name: "Write the missing part
 describe("answer engine panel", () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    mocked.assistantPost.mockResolvedValue({ read_hash: "h1" });
+    mocked.assistantPost.mockResolvedValue({ read_hash: "h1", faults: [] });
     mocked.askAnswerEngines.mockResolvedValue({ id: "42" });
   });
 
@@ -107,7 +107,7 @@ describe("answer engine panel", () => {
     const { rerender } = render(<Panel unsaved client={client} />);
     expect(await button()).toBeDisabled();
     expect(screen.getByText(/Save the entry first/)).toBeInTheDocument();
-    mocked.assistantPost.mockResolvedValue({ read_hash: "h2" });
+    mocked.assistantPost.mockResolvedValue({ read_hash: "h2", faults: [] });
     mocked.assistantRequest.mockResolvedValue({ id: "42", status: "running", proposal_id: null, note: null, result: null });
     rerender(<Panel client={client} />);
     await waitFor(() => expect(mocked.assistantPost).toHaveBeenCalledTimes(2));

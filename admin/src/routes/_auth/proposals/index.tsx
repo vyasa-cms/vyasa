@@ -32,6 +32,7 @@ const TASKS: Record<string, string> = {
   writing: "Writing",
   seo: "SEO",
   aeo: "Answer engines",
+  access: "Accessibility",
   audit: "Audit",
   docs_sync: "Docs sync",
   analytics: "Analytics",

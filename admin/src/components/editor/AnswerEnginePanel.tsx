@@ -1,12 +1,10 @@
 import * as React from "react";
 import { Link } from "@tanstack/react-router";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, type AnswerEngineResult } from "@/api/client";
 import { Button } from "@/components/ui/button";
 import { plainTextOf, type Block } from "./blocks";
+import { useAssistantRun } from "./useAssistantRun";
 
-/** The server limits how often one address may read. */
-const POLL_MS = 1000;
 const SOURCE_CHARS = 140;
 
 /**
@@ -16,45 +14,13 @@ const SOURCE_CHARS = 140;
  * accepts the proposal.
  */
 export function AnswerEnginePanel({ postId, blocks, unsaved }: { postId: string; blocks: Block[]; unsaved: boolean }) {
-  const client = useQueryClient();
-  const post = useQuery({
-    queryKey: ["post-assistant", postId],
-    queryFn: () => api.assistantPost(postId),
-    retry: false,
-  });
-
-  // A save changes the fingerprint a request must carry.
-  const wasUnsaved = React.useRef(unsaved);
-  React.useEffect(() => {
-    if (wasUnsaved.current && !unsaved) void client.invalidateQueries({ queryKey: ["post-assistant", postId] });
-    wasUnsaved.current = unsaved;
-  }, [unsaved, client, postId]);
-
-  const ask = useMutation({
-    mutationFn: async (input: { readHash: string; blocks: Block[] }) => {
-      const queued = await api.askAnswerEngines(postId, { read_hash: input.readHash });
-      // The run numbers the blocks as they are now; later edits move them.
-      return { id: queued.id, blocks: input.blocks };
-    },
-  });
-  const request = useQuery({
-    queryKey: ["assistant-request", postId, ask.data?.id],
-    queryFn: () => api.assistantRequest(postId, ask.data?.id ?? ""),
-    enabled: ask.data !== undefined,
-    refetchInterval: (query) => {
-      if (query.state.status === "error") return false;
-      const status = query.state.data?.status;
-      return status === "done" || status === "failed" ? false : POLL_MS;
-    },
-  });
+  const run = useAssistantRun<AnswerEngineResult>(postId, unsaved, (readHash) => api.askAnswerEngines(postId, { read_hash: readHash }));
+  // The run numbers the blocks as they were when it was asked; later edits move them.
+  const [asked, setAsked] = React.useState<Block[]>([]);
 
   // Off for this site, or not this person's entry to edit: nothing to offer.
-  if (!post.data) return null;
-
-  const ended = request.data?.status === "done" || request.data?.status === "failed";
-  const running = ask.isPending || (ask.data !== undefined && !ended && !request.isError);
-  const error = ask.error ?? request.error;
-  const readHash = post.data.read_hash;
+  if (!run.post) return null;
+  const { request, running, ended, error } = run;
 
   return (
     <div className="space-y-2 border-t pt-2" data-testid="answer-engine-panel">
@@ -65,8 +31,11 @@ export function AnswerEnginePanel({ postId, blocks, unsaved }: { postId: string;
         type="button"
         size="sm"
         variant="outline"
-        disabled={running || unsaved || post.isFetching}
-        onClick={() => ask.mutate({ readHash, blocks })}
+        disabled={!run.ready}
+        onClick={() => {
+          setAsked(blocks);
+          run.start();
+        }}
       >
         {running ? "Writing…" : "Write the missing parts"}
       </Button>
@@ -79,25 +48,25 @@ export function AnswerEnginePanel({ postId, blocks, unsaved }: { postId: string;
           {error.message}
         </p>
       ) : null}
-      {request.data?.status === "failed" ? (
+      {request?.status === "failed" ? (
         <p role="alert" className="text-xs text-destructive">
-          {request.data.note ?? "The assistant could not finish."}
+          {request.note ?? "The assistant could not finish."}
         </p>
       ) : null}
       {/* Written, but no proposal could be stored: the texts are still there to copy. */}
-      {request.data?.status === "failed" && request.data.result ? <Written result={request.data.result} blocks={ask.data?.blocks ?? []} /> : null}
-      {request.data?.status === "done" ? (
+      {request?.status === "failed" && request.result ? <Written result={request.result} blocks={asked} /> : null}
+      {request?.status === "done" ? (
         <>
-          {request.data.proposal_id ? (
+          {request.proposal_id ? (
             <>
-              {request.data.result ? <Written result={request.data.result} blocks={ask.data?.blocks ?? []} /> : null}
+              {request.result ? <Written result={request.result} blocks={asked} /> : null}
               <Link to="/proposals" className="text-xs underline">
                 Review the proposal
               </Link>
             </>
           ) : (
             <p className="whitespace-pre-line text-xs" data-testid="answer-engine-note">
-              {request.data.note ?? "Nothing to add."}
+              {request.note ?? "Nothing to add."}
             </p>
           )}
         </>
