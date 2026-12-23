@@ -189,3 +189,125 @@ fn an_unknown_field_of_an_entry_is_refused() {
         "source": "s", "checked": "2026-12-01", "until": "2027-01-01"});
     assert!(serde_json::from_value::<Fact>(entry).is_err());
 }
+
+#[test]
+fn only_the_subject_right_before_a_value_is_edited() {
+    let facts = [
+        fact("app", FactKind::Version, "Lumen", "2.6"),
+        fact("plugin", FactKind::Version, "Lumen sync plugin", "1.9"),
+        fact("day", FactKind::Price, "day ticket", "€6"),
+    ];
+    for text in [
+        "Lumen needs Postgres 14.2.",
+        "Lumen is 3.5 times faster.",
+        "The Lumen sync plugin works with Lumen 2.6.",
+        "A day ticket saves you 24 euros a year.",
+        "With a day ticket, parking is €3.",
+        "Lumen 3.0 will add sync.",
+        "Lumen 2.6.1 is out.",
+        "A day ticket costs $5.",
+        "The sign said “Lumen 2.4”.",
+        "Run <code>pip install lumen==2.4</code> now.",
+        "A day ticket costs €5 less.",
+    ] {
+        let report = run(&[para(text)], &facts);
+        assert!(report.edits.is_empty(), "{text}: {:?}", report.edits);
+    }
+}
+
+#[test]
+fn a_value_not_yet_in_force_is_left_and_later_replaces() {
+    let mut next = fact("next", FactKind::Price, "day ticket", "€8");
+    next.from = Some(day(2027, 1, 1));
+    let facts = [fact("day", FactKind::Price, "day ticket", "€6"), next];
+    let soon = [para("From January a day ticket costs €8.")];
+    assert_eq!(run(&soon, &facts), Report::default());
+    let then = find(&[para("A day ticket costs €6.")], &facts, day(2027, 2, 1));
+    assert_eq!(edits(&then), [("€6", "€8", "next")]);
+}
+
+#[test]
+fn places_that_run_into_each_other_become_one_edit() {
+    let facts = [rename("cli", "lumctl", "lumen")];
+    let report = run(&[para("Run lumctl. Run lumctl.")], &facts);
+    assert_eq!(
+        edits(&report),
+        [("Run lumctl. Run lumctl.", "Run lumen. Run lumen.", "cli")]
+    );
+}
+
+#[test]
+fn a_very_repetitive_text_ends_quickly_and_lists_the_rest() {
+    let facts = [rename("cli", "lumctl", "lumen")];
+    let started = std::time::Instant::now();
+    let report = run(&[para(&"lumctl ".repeat(400))], &facts);
+    assert!(started.elapsed().as_secs() < 5);
+    assert_eq!(report.check.len(), 400);
+}
+
+#[test]
+fn addresses_and_longer_names_keep_the_old_name() {
+    let facts = [rename("cli", "lumctl", "lumen")];
+    let text = "See https://example.org/lumctl/docs, lumctl-sync and me@lumctl.org.";
+    assert_eq!(run(&[para(text)], &facts), Report::default());
+}
+
+#[test]
+fn a_table_find_is_alone_in_the_whole_table() {
+    let facts = [fact("eve", FactKind::Price, "evening ticket", "€4")];
+    let table = Block::new(
+        BlockKind::Table,
+        json!({"header": ["Ticket", "Price"], "rows": [["Evening", "€3"], ["Child", "€3"]]}),
+    );
+    let report = run(&[table], &facts);
+    assert!(report.edits.is_empty());
+    assert_eq!(listed(&report), ["€3", "€3"]);
+}
+
+#[test]
+fn a_column_of_another_product_is_not_edited() {
+    let facts = [fact("app", FactKind::Version, "Lumen", "2.6")];
+    let table = Block::new(
+        BlockKind::Table,
+        json!({"header": ["Lumen", "Postgres"], "rows": [["2.6", "1.2"]]}),
+    );
+    assert!(run(&[table], &facts).edits.is_empty());
+}
+
+#[test]
+fn a_date_edit_writes_only_the_date() {
+    let facts = [fact(
+        "open",
+        FactKind::Date,
+        "pool opens",
+        "1 May 2027 at noon",
+    )];
+    let report = run(&[para("The pool opens on 2026-05-01.")], &facts);
+    assert_eq!(edits(&report), [("2026-05-01", "1 May 2027", "open")]);
+}
+
+#[test]
+fn text_outside_ascii_and_unclosed_marks_are_read() {
+    let facts = [fact("day", FactKind::Price, "day ticket", "€6")];
+    let report = run(&[para("Ünïcode — a day ticket €5 <b and “open")], &facts);
+    assert_eq!(edits(&report), [("€5", "€6", "day")]);
+}
+
+#[test]
+fn a_history_heading_in_a_box_ends_with_it() {
+    let facts = [fact("app", FactKind::Version, "Lumen", "2.6")];
+    let mut list = Block::new(BlockKind::List, json!({}));
+    list.children = vec![Block::new(
+        BlockKind::Heading,
+        json!({"level": 3, "text": "Changelog"}),
+    )];
+    let blocks = [
+        Block::new(
+            BlockKind::Heading,
+            json!({"level": 2, "text": "A short history of the pool"}),
+        ),
+        list,
+        para("Use Lumen 2.4."),
+    ];
+    assert_eq!(edits(&run(&blocks, &facts)), [("2.4", "2.6", "app")]);
+}

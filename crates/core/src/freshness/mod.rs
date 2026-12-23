@@ -82,16 +82,28 @@ pub struct Report {
 
 /// Compares `blocks` with `facts` on the day `today`.
 ///
-/// An entry whose `from` is after `today` is not used. With an empty sheet the
-/// report can only list values.
+/// An entry whose `from` is after `today` changes nothing yet, though its value
+/// is not taken for an old one. From that day it replaces the entry of the same
+/// kind and subject. With an empty sheet the report can only list values.
 #[must_use]
 pub fn find(blocks: &[Block], facts: &[Fact], today: NaiveDate) -> Report {
-    let facts: Vec<&Fact> = facts
+    let (later, started): (Vec<&Fact>, Vec<&Fact>) = facts
         .iter()
-        .filter(|f| f.from.is_none_or(|from| from <= today))
+        .partition(|f| f.from.is_some_and(|from| from > today));
+    let active: Vec<&Fact> = started
+        .iter()
+        .copied()
+        .filter(|old| {
+            !started.iter().any(|new| {
+                new.kind == old.kind && new.subject == old.subject && new.from > old.from
+            })
+        })
         .collect();
     let mut walk = Walk {
-        facts: &facts,
+        sheet: scan::Sheet {
+            active: &active,
+            later: &later,
+        },
         report: Report::default(),
         path: Vec::new(),
         history_level: None,
@@ -101,7 +113,7 @@ pub fn find(blocks: &[Block], facts: &[Fact], today: NaiveDate) -> Report {
 }
 
 struct Walk<'a> {
-    facts: &'a [&'a Fact],
+    sheet: scan::Sheet<'a>,
     report: Report,
     path: Vec<usize>,
     /// Level of the changelog heading whose section is being read.
@@ -137,7 +149,10 @@ impl Walk<'_> {
         if self.history_level.is_none() {
             self.texts(block);
         }
+        // A heading inside a list or a box ends with it.
+        let open = self.history_level;
         self.blocks(&block.children);
+        self.history_level = open;
     }
 
     fn texts(&mut self, block: &Block) {
@@ -148,33 +163,68 @@ impl Walk<'_> {
         if let Some(code) = attrs["code"].as_str() {
             self.scan(code, None, true);
         }
-        let header = attrs["header"].as_array();
-        let header_words: String = header
-            .into_iter()
-            .flatten()
-            .filter_map(|c| c.as_str())
-            .collect::<Vec<_>>()
-            .join(" ");
-        for cell in header.into_iter().flatten().filter_map(|c| c.as_str()) {
-            self.scan(cell, None, false);
-        }
-        for row in attrs["rows"].as_array().into_iter().flatten() {
-            let cells: Vec<&str> = row
+        self.table(block);
+    }
+
+    fn table(&mut self, block: &Block) {
+        let strings = |value: &serde_json::Value| -> Vec<String> {
+            value
                 .as_array()
                 .into_iter()
                 .flatten()
-                .filter_map(|c| c.as_str())
-                .collect();
-            // A cell means what its row and its column say.
-            let context = format!("{header_words} {}", cells.join(" "));
-            for cell in cells {
+                .map(|c| c.as_str().unwrap_or_default().to_owned())
+                .collect()
+        };
+        let header = strings(&block.attrs["header"]);
+        let rows: Vec<Vec<String>> = block.attrs["rows"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(strings)
+            .collect();
+        let first = self.report.edits.len();
+        for cell in &header {
+            self.scan(cell, None, false);
+        }
+        for cells in &rows {
+            // A label with a number in it is a value, not the name of a row.
+            let label = cells
+                .first()
+                .filter(|c| !c.chars().any(|c| c.is_ascii_digit()));
+            for (column, cell) in cells.iter().enumerate() {
+                let mut context = header.get(column).cloned().unwrap_or_default();
+                if let Some(label) = label {
+                    for part in [Some(label), header.first()].into_iter().flatten() {
+                        context.push(' ');
+                        context.push_str(part);
+                    }
+                }
                 self.scan(cell, Some(&context), false);
+            }
+        }
+        // The words to find must be alone in the whole table, not only in a cell.
+        let mut index = first;
+        while index < self.report.edits.len() {
+            let find = &self.report.edits[index].find;
+            let cells = header.iter().chain(rows.iter().flatten());
+            if cells
+                .map(|c| c.matches(find.as_str()).count())
+                .sum::<usize>()
+                == 1
+            {
+                index += 1;
+            } else {
+                let edit = self.report.edits.remove(index);
+                self.report.check.push(Check {
+                    block: edit.block,
+                    words: edit.find,
+                });
             }
         }
     }
 
     fn scan(&mut self, text: &str, context: Option<&str>, code: bool) {
-        for found in scan::scan(text, context, code, self.facts) {
+        for found in scan::scan(text, context, code, &self.sheet) {
             match found {
                 scan::Found::Edit {
                     find,

@@ -4,6 +4,14 @@ use chrono::NaiveDate;
 
 use super::{Fact, FactKind};
 
+/// The entries of the sheet as they stand today.
+pub(super) struct Sheet<'a> {
+    /// In force, and so able to show that a value is old.
+    pub(super) active: &'a [&'a Fact],
+    /// Start later: their values are known, but not yet to be written.
+    pub(super) later: &'a [&'a Fact],
+}
+
 /// What one value in the text led to.
 pub(super) enum Found {
     Edit {
@@ -33,9 +41,22 @@ const HISTORY: [&str; 12] = [
 ];
 
 /// Units after a number that show it is a measure and not a version.
-const UNITS: [&str; 14] = [
-    "km", "m", "cm", "mm", "kg", "g", "l", "kb", "mb", "gb", "hours", "hour", "metres", "miles",
+const UNITS: [&str; 16] = [
+    "times", "x", "km", "m", "cm", "mm", "kg", "g", "l", "kb", "mb", "gb", "hours", "hour",
+    "metres", "miles",
 ];
+
+/// Words that make a sentence tell of what is to come.
+const FUTURE: [&str; 5] = ["will", "soon", "upcoming", "next year", "from next"];
+
+/// Words after a value that make it an amount and not the value itself.
+const COMPARE: [&str; 5] = ["less", "more", "off", "cheaper", "extra"];
+
+/// How often a value is widened by one word, at most.
+const WIDEN: usize = 12;
+
+/// How many places of one text are edited, at most; more are listed.
+const EDITS: usize = 20;
 
 const CURRENCY_SIGNS: [char; 3] = ['€', '$', '£'];
 const CURRENCY_WORDS: [&str; 7] = ["euros", "euro", "eur", "usd", "dollars", "gbp", "pounds"];
@@ -56,16 +77,16 @@ const MONTHS: [&str; 12] = [
 
 pub(super) fn is_history_heading(text: &str) -> bool {
     let text = mask_tags(text).to_lowercase();
-    [
-        "changelog",
-        "change log",
-        "release history",
-        "release notes",
-        "version history",
-        "history",
-    ]
-    .iter()
-    .any(|cue| has_word(&text, cue))
+    text.trim() == "history"
+        || [
+            "changelog",
+            "change log",
+            "release history",
+            "release notes",
+            "version history",
+        ]
+        .iter()
+        .any(|cue| has_word(&text, cue))
 }
 
 /// The text with every byte of a tag turned into a space, so that addresses
@@ -90,6 +111,43 @@ fn mask_tags(text: &str) -> String {
         }
     }
     out
+}
+
+/// Turns every byte of the ranges from `open` to `close` into a space.
+fn blank(text: &mut String, open: &str, close: &str) {
+    let mut at = 0;
+    while let Some(start) = text[at..].find(open).map(|i| at + i) {
+        let inner = start + open.len();
+        let Some(end) = text[inner..].find(close).map(|i| inner + i + close.len()) else {
+            return;
+        };
+        text.replace_range(start..end, &" ".repeat(end - start));
+        at = end;
+    }
+}
+
+/// The text as renames and as values are read: without tags and quotations,
+/// and for values also without inline code.
+fn readable(text: &str) -> (String, String) {
+    let mut quoted = text.to_owned();
+    blank(&mut quoted, "<q>", "</q>");
+    let mut plain = mask_tags(&quoted);
+    for (open, close) in [("\"", "\""), ("“", "”"), ("«", "»")] {
+        blank(&mut plain, open, close);
+    }
+    let mut spoken = text.to_owned();
+    blank(&mut spoken, "<code", "</code>");
+    let spoken = plain
+        .char_indices()
+        .map(|(i, c)| {
+            if spoken.as_bytes()[i] == b' ' {
+                " ".repeat(c.len_utf8())
+            } else {
+                c.to_string()
+            }
+        })
+        .collect();
+    (plain, spoken)
 }
 
 /// Byte positions where `word` stands as a whole word in `text`.
@@ -327,34 +385,137 @@ fn day_of(written: &str) -> Option<NaiveDate> {
     dates(&written.to_ascii_lowercase()).first().map(|d| d.2)
 }
 
+fn currency(written: &str) -> Option<&'static str> {
+    let lower = written.to_ascii_lowercase();
+    [
+        ("eur", ["€", "eur"]),
+        ("usd", ["$", "usd"]),
+        ("usd", ["dollar", "usd"]),
+        ("gbp", ["£", "gbp"]),
+        ("gbp", ["pound", "gbp"]),
+    ]
+    .into_iter()
+    .find(|(_, marks)| marks.iter().any(|m| lower.contains(m)))
+    .map(|(code, _)| code)
+}
+
 /// Whether `value`, written in `text`, is what the entry calls current.
 fn is_current(fact: &Fact, value: &Value, text: &str) -> bool {
+    let written = &text[value.start..value.end];
     match value.kind {
-        FactKind::Date => day_of(&fact.current) == day_of(&text[value.start..value.end]),
-        _ => number_of(&fact.current) == Some(&text[value.part.0..value.part.1]),
+        FactKind::Date => day_of(&fact.current) == day_of(written),
+        kind => {
+            number_of(&fact.current) == Some(&text[value.part.0..value.part.1])
+                && (kind != FactKind::Price || currency(&fact.current) == currency(written))
+        }
     }
 }
 
-/// How many words of the subject the context holds, when it holds all of them.
-fn subject_match(subject: &str, context: &str) -> Option<usize> {
-    let subject = subject.to_lowercase();
-    let words: Vec<&str> = subject
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|w| !w.is_empty() && !matches!(*w, "the" | "a" | "an" | "of" | "for"))
-        .collect();
-    (!words.is_empty() && words.iter().all(|w| has_word(context, w))).then_some(words.len())
+fn components(number: &str) -> Option<Vec<u64>> {
+    number.split(['.', ',']).map(|n| n.parse().ok()).collect()
+}
+
+/// What to write over which part of `value`, when the entry shows it to be old.
+fn newer<'f>(fact: &'f Fact, value: &Value, text: &str) -> Option<&'f str> {
+    let written = &text[value.start..value.end];
+    match value.kind {
+        FactKind::Date => {
+            let lower = fact.current.to_ascii_lowercase();
+            let &(start, end, day) = dates(&lower).first()?;
+            (day_of(written)? < day).then(|| &fact.current[start..end])
+        }
+        FactKind::Price => {
+            (currency(written) == currency(&fact.current)).then(|| number_of(&fact.current))?
+        }
+        _ => {
+            let new = number_of(&fact.current)?;
+            let old = components(&text[value.part.0..value.part.1])?;
+            let now = components(new)?;
+            // `2` stands for every `2.x`.
+            (old < now && !now.starts_with(&old)).then_some(new)
+        }
+    }
+}
+
+fn words_of(text: &str) -> Vec<&str> {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect()
+}
+
+fn is_article(word: &str) -> bool {
+    matches!(word, "the" | "a" | "an" | "of" | "for")
+}
+
+/// The words of a subject, in lower case.
+fn subject_words(subject: &str) -> Vec<String> {
+    words_of(&subject.to_lowercase())
+        .into_iter()
+        .filter(|w| !is_article(w))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Whether the last words of `before` are the subject, in its order.
+fn ends_with_subject(before: &[&str], subject: &[String]) -> bool {
+    let mut rest = before.iter().rev();
+    subject.iter().rev().enumerate().all(|(i, word)| {
+        rest.by_ref()
+            .find(|w| i == 0 || !is_article(w))
+            .is_some_and(|w| w == word)
+    })
+}
+
+/// Whether the subject stands right before the value, with at most the words
+/// between that only join the two.
+fn beside(subject: &[String], before: &str, value: &Value) -> bool {
+    let joining: &[&str] = match value.kind {
+        FactKind::Price => &[
+            "costs", "cost", "is", "now", "at", "for", "price", "priced", "just", "only",
+        ],
+        FactKind::Date => &["on", "is", "from", "at", "now"],
+        _ if value.marked => &["version", "release", "is", "at", "now"],
+        // A bare `2.4` belongs to the name it directly follows, or to nothing.
+        _ => &[],
+    };
+    let mut words = words_of(before);
+    loop {
+        if ends_with_subject(&words, subject) {
+            return true;
+        }
+        if !words.pop().is_some_and(|w| joining.contains(&w)) {
+            return false;
+        }
+    }
+}
+
+/// A place to change, before its words are made unique.
+struct Hit<'f> {
+    at: (usize, usize),
+    part: (usize, usize),
+    new: &'f str,
+    fact: &'f Fact,
+}
+
+/// What was read in one text, in the order it was met.
+#[derive(Default)]
+struct Read<'f> {
+    hits: Vec<Hit<'f>>,
+    checks: Vec<(usize, String)>,
 }
 
 /// `text[start..end]`, widened by whole words until it occurs once in `text`.
-fn unique_span(text: &str, mut start: usize, mut end: usize) -> (usize, usize) {
+fn unique_span(text: &str, mut start: usize, mut end: usize) -> Option<(usize, usize)> {
     let once = |s: usize, e: usize| {
         let needle = &text[s..e];
-        text.char_indices()
-            .filter(|(i, _)| text[*i..].starts_with(needle))
-            .count()
-            == 1
+        let step = needle.chars().next().map_or(1, char::len_utf8);
+        text.find(needle)
+            .is_some_and(|first| !text[first + step..].contains(needle))
     };
-    while !once(start, end) && (start > 0 || end < text.len()) {
+    for _ in 0..WIDEN {
+        if once(start, end) {
+            break;
+        }
         if start > 0 {
             let head = text[..start].trim_end();
             start = head.rfind(char::is_whitespace).map_or(0, |i| {
@@ -367,50 +528,125 @@ fn unique_span(text: &str, mut start: usize, mut end: usize) -> (usize, usize) {
             end += skipped + rest.find(char::is_whitespace).unwrap_or(rest.len());
         }
     }
-    (start, end)
+    once(start, end).then_some((start, end))
 }
 
-fn edit(text: &str, at: (usize, usize), part: (usize, usize), new: &str, fact: &Fact) -> Found {
-    let (start, end) = unique_span(text, at.0, at.1);
-    Found::Edit {
-        find: text[start..end].to_owned(),
-        replace: format!("{}{new}{}", &text[start..part.0], &text[part.1..end]),
-        fact: fact.id.clone(),
+/// Edits and checks of one text, in reading order. Places whose words run into
+/// each other become one edit.
+fn settle(text: &str, mut read: Read<'_>) -> Vec<Found> {
+    read.hits.sort_by_key(|h| h.at.0);
+    let mut groups: Vec<((usize, usize), Vec<Hit<'_>>)> = Vec::new();
+    let mut out: Vec<(usize, Found)> = Vec::new();
+    for (i, hit) in read.hits.into_iter().enumerate() {
+        let span = if i < EDITS {
+            unique_span(text, hit.at.0, hit.at.1)
+        } else {
+            None
+        };
+        let Some(span) = span else {
+            let words = text[hit.at.0..hit.at.1].to_owned();
+            out.push((hit.at.0, Found::Check { words }));
+            continue;
+        };
+        match groups.last_mut() {
+            Some((open, hits)) if span.0 < open.1 => {
+                *open = (open.0.min(span.0), open.1.max(span.1));
+                hits.push(hit);
+            }
+            _ => groups.push((span, vec![hit])),
+        }
     }
+    for ((start, end), hits) in groups {
+        let id = &hits[0].fact.id;
+        if hits.iter().any(|h| &h.fact.id != id) {
+            let words = text[start..end].to_owned();
+            out.push((start, Found::Check { words }));
+            continue;
+        }
+        let mut replace = String::new();
+        let mut done = start;
+        for hit in &hits {
+            replace.push_str(&text[done..hit.part.0]);
+            replace.push_str(hit.new);
+            done = hit.part.1;
+        }
+        replace.push_str(&text[done..end]);
+        out.push((
+            start,
+            Found::Edit {
+                find: text[start..end].to_owned(),
+                replace,
+                fact: id.clone(),
+            },
+        ));
+    }
+    out.extend(
+        read.checks
+            .into_iter()
+            .map(|(at, words)| (at, Found::Check { words })),
+    );
+    out.sort_by_key(|f| f.0);
+    out.into_iter().map(|f| f.1).collect()
 }
 
-pub(super) fn scan(text: &str, context: Option<&str>, code: bool, facts: &[&Fact]) -> Vec<Found> {
-    let masked = if code {
-        text.to_owned()
+/// Whether the name at `span` is part of an address or of a longer name.
+fn within_name(text: &str, span: (usize, usize)) -> bool {
+    let joins = |c: char| matches!(c, '-' | '_');
+    let head = &text[..span.0];
+    let tail = &text[span.1..];
+    let start = head.rfind(char::is_whitespace).map_or(0, |i| {
+        i + head[i..].chars().next().map_or(1, char::len_utf8)
+    });
+    let end = span.1 + tail.find(char::is_whitespace).unwrap_or(tail.len());
+    let token = &text[start..end];
+    head.ends_with(joins)
+        || tail.starts_with(joins)
+        || ["/", "@", "www."].iter().any(|mark| token.contains(mark))
+}
+
+pub(super) fn scan(text: &str, context: Option<&str>, code: bool, sheet: &Sheet<'_>) -> Vec<Found> {
+    let (named, spoken) = if code {
+        (text.to_owned(), String::new())
     } else {
-        mask_tags(text)
+        readable(text)
     };
     let context = context.map(|c| mask_tags(c).to_lowercase());
-    let mut out = Vec::new();
+    let mut read = Read::default();
     // Code is one piece: it has no sentences and no past.
     let pieces = if code {
         vec![(0, text.len())]
     } else {
-        sentences(&masked)
+        sentences(&mask_tags(text))
     };
     for (from, to) in pieces {
-        let sentence = &masked[from..to];
-        let lower = sentence.to_lowercase();
+        let lower = named[from..to].to_lowercase();
         if !code && HISTORY.iter().any(|cue| has_word(&lower, cue)) {
             continue;
         }
-        for fact in facts.iter().filter(|f| f.kind == FactKind::Rename) {
+        for fact in sheet.active.iter().filter(|f| f.kind == FactKind::Rename) {
             let Some(former) = fact.former.as_deref() else {
                 continue;
             };
-            for at in word_positions(sentence, former) {
+            for at in word_positions(&named[from..to], former) {
                 let span = (from + at, from + at + former.len());
                 // The new name may hold the old one.
-                let renamed = masked
-                    .match_indices(&fact.current)
-                    .any(|(i, _)| i <= span.0 && i + fact.current.len() >= span.1);
-                if !renamed {
-                    out.push(edit(text, span, span, &fact.current, fact));
+                let window = span.0.saturating_sub(fact.current.len())
+                    ..(span.1 + fact.current.len()).min(named.len());
+                let renamed = named.as_bytes()[window.clone()]
+                    .windows(fact.current.len().max(1))
+                    .enumerate()
+                    .any(|(i, w)| {
+                        w == fact.current.as_bytes()
+                            && window.start + i <= span.0
+                            && window.start + i + w.len() >= span.1
+                    });
+                if !renamed && !within_name(text, span) {
+                    read.hits.push(Hit {
+                        at: span,
+                        part: span,
+                        new: &fact.current,
+                        fact,
+                    });
                 }
             }
         }
@@ -418,76 +654,91 @@ pub(super) fn scan(text: &str, context: Option<&str>, code: bool, facts: &[&Fact
         if code {
             continue;
         }
-        let about = context.as_deref().unwrap_or(&lower);
+        let words = &spoken[from..to];
+        let values = values(words);
+        let mut rest = words.to_owned();
+        for value in values.iter().rev() {
+            rest.replace_range(value.start..value.end, " ");
+        }
         let place = Sentence {
-            text,
             from,
-            words: sentence,
-            about,
-            values: values(sentence),
+            words,
+            // A cell that is only a value is named by its column and row.
+            cell: context
+                .as_deref()
+                .filter(|_| !rest.chars().any(char::is_alphabetic)),
+            values,
         };
         for value in &place.values {
-            judge(&place, value, facts, &mut out);
+            judge(&place, value, sheet, &mut read);
         }
     }
-    out
+    settle(text, read)
 }
 
 /// One sentence of a text and the values read in it.
 struct Sentence<'a> {
-    text: &'a str,
-    /// Where the sentence starts in `text`.
+    /// Where the sentence starts in the text.
     from: usize,
     words: &'a str,
-    /// The text that names a value's subject.
-    about: &'a str,
+    /// What names the values, when the sentence itself has no words.
+    cell: Option<&'a str>,
     values: Vec<Value>,
 }
 
-fn judge(place: &Sentence<'_>, value: &Value, facts: &[&Fact], out: &mut Vec<Found>) {
-    let matches: Vec<(usize, &Fact)> = facts
-        .iter()
-        .filter(|f| f.kind == value.kind)
-        .filter_map(|&f| subject_match(&f.subject, place.about).map(|score| (score, f)))
-        .collect();
+fn judge<'f>(place: &Sentence<'_>, value: &Value, sheet: &Sheet<'f>, read: &mut Read<'f>) {
+    let of_kind = |facts: &'f [&'f Fact]| facts.iter().copied().filter(|f| f.kind == value.kind);
     // The value is some entry's current one: nothing to do.
-    let best = matches.iter().map(|m| m.0).max();
-    let closest: Vec<&Fact> = matches
-        .iter()
-        .filter(|m| Some(m.0) == best)
-        .map(|m| m.1)
-        .collect();
-    if closest.iter().any(|f| is_current(f, value, place.words)) {
+    if of_kind(sheet.active)
+        .chain(of_kind(sheet.later))
+        .any(|f| is_current(f, value, place.words))
+    {
         return;
     }
-    let words = place.words[value.start..value.end].to_owned();
+    let lower = place.words.to_lowercase();
+    let about = place.cell.unwrap_or(&lower);
+    let before = place.words[..value.start].to_lowercase();
+    let mut named = false;
+    let mut sure: Vec<(usize, &Fact)> = Vec::new();
+    for fact in of_kind(sheet.active) {
+        let subject = subject_words(&fact.subject);
+        if subject.is_empty() || !subject.iter().all(|w| has_word(about, w)) {
+            continue;
+        }
+        named = true;
+        if place.cell.is_some() || beside(&subject, &before, value) {
+            sure.push((subject.len(), fact));
+        }
+    }
+    let best = sure.iter().map(|m| m.0).max();
+    sure.retain(|m| Some(m.0) == best);
+
     let alone = place.values.iter().filter(|v| v.kind == value.kind).count() == 1;
-    match closest.as_slice() {
-        // One entry and one value: the sheet shows which is old.
-        [fact] if alone => {
-            let at = (place.from + value.start, place.from + value.end);
-            match value.kind {
-                FactKind::Date => out.push(edit(place.text, at, at, &fact.current, fact)),
-                _ => match number_of(&fact.current) {
-                    Some(new) => {
-                        let part = (place.from + value.part.0, place.from + value.part.1);
-                        out.push(edit(place.text, at, part, new, fact));
-                    }
-                    None => out.push(Found::Check { words }),
-                },
+    let unsure = FUTURE.iter().any(|cue| has_word(&lower, cue))
+        || COMPARE.contains(&next_word(&place.words[value.end..].to_lowercase()));
+    if let [(_, fact)] = sure.as_slice() {
+        if alone && !unsure {
+            if let Some(new) = newer(fact, value, place.words) {
+                let span = |(s, e): (usize, usize)| (place.from + s, place.from + e);
+                read.hits.push(Hit {
+                    at: span((value.start, value.end)),
+                    part: span(value.part),
+                    new,
+                    fact,
+                });
+                return;
             }
         }
+    }
+    let list = match value.kind {
         // Past dates without an entry belong to the site audit.
-        _ if value.kind == FactKind::Date => {}
+        FactKind::Date => !sure.is_empty(),
+        FactKind::Price => true,
         // A bare `2.4` that no entry speaks of may be any number.
-        [] if value.kind == FactKind::Version && !value.marked => {}
-        _ => {
-            let listed_elsewhere = facts
-                .iter()
-                .any(|f| f.kind == value.kind && is_current(f, value, place.words));
-            if !listed_elsewhere {
-                out.push(Found::Check { words });
-            }
-        }
+        _ => value.marked || named,
+    };
+    if list {
+        let words = place.words[value.start..value.end].to_owned();
+        read.checks.push((place.from + value.start, words));
     }
 }
