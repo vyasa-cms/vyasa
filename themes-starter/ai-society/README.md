@@ -13,9 +13,9 @@ It makes no third-party requests; the fonts are bundled.
 - A page at `/events`.
 - The site logo, if any, is set in site settings; the package carries none.
 
-The newsletter signup uses double opt-in and needs outgoing mail configured.
-New posts are emailed only when the site URL is set and newsletter emails are
-turned on (`newsletter_enabled`, off by default).
+The newsletter signup uses double opt-in and needs outgoing mail configured
+and the site URL set. New posts are emailed only when newsletter emails are
+also turned on (`newsletter_enabled`, off by default).
 
 The search page shows the search box after the results.
 

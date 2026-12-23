@@ -113,9 +113,10 @@ pub fn tokens_to_css(tokens: &TokenSet) -> String {
         if let Some(src) = &face.src {
             let _ = write!(
                 out,
-                "@font-face {{\n  font-family: \"{}\";\n  src: url(\"{}\") format(\"woff2\");\n",
+                "@font-face {{\n  font-family: \"{}\";\n  src: url(\"{}\") format(\"{}\");\n",
                 css_string(&face.family),
-                css_string(src)
+                css_string(src),
+                font_format(src)
             );
             // Closed vocabularies: the accessors drop anything else, so no
             // theme text reaches the stylesheet through these three.
@@ -132,6 +133,20 @@ pub fn tokens_to_css(tokens: &TokenSet) -> String {
         }
     }
     out
+}
+
+/// The `format()` hint for a font source, from its file extension. The query
+/// and fragment are not part of the name. Without a known extension the hint
+/// is `woff2`, the usual web font.
+fn font_format(src: &str) -> &'static str {
+    let path = src.split(['?', '#']).next().unwrap_or(src);
+    let extension = path.rsplit_once('.').map_or("", |(_, e)| e);
+    match extension.to_ascii_lowercase().as_str() {
+        "ttf" => "truetype",
+        "otf" => "opentype",
+        "woff" => "woff",
+        _ => "woff2",
+    }
 }
 
 /// Custom properties (`--vy-code-*`) for the tokens a theme sets.
@@ -361,7 +376,21 @@ fn push_scope(out: &mut String, id: &str, scope: &crate::scope::StyleScope, toke
 
 #[cfg(test)]
 mod font_src_tests {
-    use super::css_string;
+    use super::{css_string, font_format};
+
+    #[test]
+    fn a_font_format_follows_the_file_extension() {
+        for (src, format) in [
+            ("/assets/fonts/a.ttf", "truetype"),
+            ("/assets/fonts/a.OTF", "opentype"),
+            ("/assets/fonts/a.woff", "woff"),
+            ("/assets/fonts/a.woff2", "woff2"),
+            ("https://fonts.example/a.ttf?v=3.woff2#x.woff", "truetype"),
+            ("https://fonts.example/css?family=a.ttf", "woff2"),
+        ] {
+            assert_eq!(font_format(src), format, "{src}");
+        }
+    }
 
     #[test]
     fn a_font_source_cannot_break_out_of_the_stylesheet() {
