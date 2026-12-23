@@ -178,6 +178,20 @@ pub async fn post_for_edit(state: &AppState, principal: &Principal, id: i64) -> 
     Ok(post)
 }
 
+/// What `principal` may do in an administration plan, beyond editing the
+/// entries [`post_for_edit`] gives them.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the routes that use it are not written yet")
+)]
+pub fn plan_rights(principal: &Principal) -> vyasa_core::admin_plan::Rights {
+    vyasa_core::admin_plan::Rights {
+        publish: principal.ensure(Capability::PublishPosts).is_ok(),
+        manage_terms: principal.ensure(Capability::ManageCategories).is_ok(),
+        moderate: principal.ensure(Capability::ModerateComments).is_ok(),
+    }
+}
+
 /// The entry `id`, if `principal` may trash it (the editing rule) or, with
 /// `force`, delete it for good (the editing rule and `DeletePosts`).
 ///
