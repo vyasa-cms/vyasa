@@ -478,9 +478,15 @@ fn a_restored_post_needs_its_address() {
     assert_eq!(no(&site, &[restore(&[5])]).kind, RefusalKind::State);
     plan(&site, &[trash(&[2]), restore(&[5])]);
 
-    // Pages may share it.
+    // Pages may not share it either; entries of a nested type may.
     for id in [2, 5] {
         site.posts.get_mut(&id).unwrap().post_type = PostType::Page;
+    }
+    assert_eq!(no(&site, &[restore(&[5])]).kind, RefusalKind::State);
+    let nested = PostType::register("plan-guide").unwrap();
+    PostType::set_traits("plan-guide", true, None).unwrap();
+    for id in [2, 5] {
+        site.posts.get_mut(&id).unwrap().post_type = nested;
     }
     plan(&site, &[restore(&[5])]);
 }
