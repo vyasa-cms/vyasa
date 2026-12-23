@@ -126,6 +126,8 @@ export type ProposalList = Omit<components["schemas"]["ProposalList"], "proposal
   proposals: ProposalResponse[];
   next?: string | number | null;
 };
+/** A change asked for in plain words, with its preview and results. */
+export type AdminPlan = components["schemas"]["AdminPlanResponse"];
 export type ApiErrorBody = components["schemas"]["ApiErrorBody"];
 /** A role as `GET /roles` returns it — built-in or custom. */
 export type RoleResponse = components["schemas"]["RoleResponse"];
@@ -1524,6 +1526,23 @@ export const api = {
   },
   rejectProposal(id: string, reason: string): Promise<ProposalResponse> {
     return request(`/api/v1/proposals/${id}/reject`, { method: "POST", body: JSON.stringify({ reason }) });
+  },
+
+  /* ----------------------------------------------------- admin plans */
+  /** The caller's newest request. 404 when the assistant is off. */
+  latestAdminPlan(): Promise<components["schemas"]["AdminPlanLatestResponse"]> {
+    return request("/api/v1/admin-plans");
+  },
+  askAdminPlan(text: string): Promise<{ id: string }> {
+    return request("/api/v1/admin-plans", { method: "POST", body: JSON.stringify({ request: text }) });
+  },
+  acceptAdminPlan(id: string, confirmPermanent: boolean): Promise<AdminPlan> {
+    return request(`/api/v1/admin-plans/${id}/accept`, {
+      method: "POST", body: JSON.stringify({ confirm_permanent: confirmPermanent }),
+    });
+  },
+  discardAdminPlan(id: string): Promise<void> {
+    return request(`/api/v1/admin-plans/${id}/discard`, { method: "POST" });
   },
 
   /* -------------------------------------------------------- patterns */

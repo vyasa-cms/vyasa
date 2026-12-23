@@ -38,6 +38,7 @@ import {
   Bookmark,
   ClipboardList,
   ListChecks,
+  MessageSquareText,
   ShieldCheck,
 } from "lucide-react";
 import { useMe, useLogout } from "@/components/auth";
@@ -48,6 +49,7 @@ import { Toaster } from "@/components/ui/toast";
 import { ThemeToggle, ThemeCycleButton } from "@/components/ui/theme-toggle";
 import { Mark } from "@/components/ui/logo";
 import { api, type UserResponse } from "@/api/client";
+import { LATEST_PLAN } from "@/lib/admin-plans";
 import { cn } from "@/lib/utils";
 import { DemoBanner } from "@/components/DemoNotice";
 import { safeRedirect, useSessionExpired } from "@/lib/session";
@@ -86,6 +88,7 @@ const NAV_GROUPS: { heading: string; items: NavItem[] }[] = [
       { to: "/media", label: "nav.media", icon: Image },
       { to: "/comments", label: "nav.comments", icon: MessageSquare },
       { to: "/proposals", label: "nav.proposals", icon: ListChecks },
+      { to: "/admin-plans", label: "nav.admin_plans", icon: MessageSquareText },
       { to: "/forms", label: "nav.forms", icon: ClipboardList },
       { to: "/audience", label: "nav.audience", icon: BarChart3 },
       { to: "/taxonomy", label: "nav.categories", icon: Tags },
@@ -293,17 +296,31 @@ function AuthLayout() {
     staleTime: 60_000,
     enabled: caps.can("edit_posts"),
   });
+  // The assistant is off on most sites, and then its routes answer 404:
+  // the entry shows only once the server has answered.
+  const canAskPlans = canVisit("/admin-plans", caps.data ?? []);
+  const adminPlans = useQuery({
+    queryKey: LATEST_PLAN,
+    queryFn: () => api.latestAdminPlan(),
+    staleTime: 60_000,
+    retry: false,
+    enabled: canAskPlans,
+  });
+  const plansOn = canAskPlans && adminPlans.data !== undefined;
   const navGroups = React.useMemo(() => {
+    const base = plansOn
+      ? NAV_GROUPS
+      : NAV_GROUPS.map((group) => ({ ...group, items: group.items.filter((item) => item.to !== "/admin-plans") }));
     const custom: NavItem[] = (contentTypes.data ?? [])
       .filter((t) => t.owner !== "builtin")
       .map((t) => ({ to: `/entries/${t.slug}`, label: t.plural, icon: Boxes, type: { slug: t.slug, singular: t.singular } }));
-    if (custom.length === 0) return NAV_GROUPS;
-    return NAV_GROUPS.map((group) => {
+    if (custom.length === 0) return base;
+    return base.map((group) => {
       const at = group.items.findIndex((item) => item.to === "/pages");
       if (at < 0) return group;
       return { ...group, items: [...group.items.slice(0, at + 1), ...custom, ...group.items.slice(at + 1)] };
     });
-  }, [contentTypes.data]);
+  }, [contentTypes.data, plansOn]);
 
   // Close the drawer on Escape, and lock the page behind it.
   React.useEffect(() => {

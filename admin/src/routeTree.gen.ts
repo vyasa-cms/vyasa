@@ -17,6 +17,7 @@ import { Route as ResetRouteImport } from './routes/reset'
 import { Route as SetupRouteImport } from './routes/setup'
 import { Route as VerifyRouteImport } from './routes/verify'
 import { Route as AuthIndexRouteImport } from './routes/_auth/index'
+import { Route as AuthAdminPlansIndexRouteImport } from './routes/_auth/admin-plans/index'
 import { Route as AuthAppearanceIndexRouteImport } from './routes/_auth/appearance/index'
 import { Route as AuthAudienceIndexRouteImport } from './routes/_auth/audience/index'
 import { Route as AuthCommentsIndexRouteImport } from './routes/_auth/comments/index'
@@ -80,6 +81,11 @@ const VerifyRoute = VerifyRouteImport.update({
 const AuthIndexRoute = AuthIndexRouteImport.update({
   id: '/',
   path: '/',
+  getParentRoute: () => AuthRoute,
+} as any)
+const AuthAdminPlansIndexRoute = AuthAdminPlansIndexRouteImport.update({
+  id: '/admin-plans/',
+  path: '/admin-plans/',
   getParentRoute: () => AuthRoute,
 } as any)
 const AuthAppearanceIndexRoute = AuthAppearanceIndexRouteImport.update({
@@ -220,6 +226,7 @@ export interface FileRoutesByFullPath {
   '/content-types/$slug': typeof AuthContentTypesSlugRoute
   '/entries/$type': typeof AuthEntriesTypeRoute
   '/posts/$postId': typeof AuthPostsPostIdRoute
+  '/admin-plans/': typeof AuthAdminPlansIndexRoute
   '/appearance/': typeof AuthAppearanceIndexRoute
   '/audience/': typeof AuthAudienceIndexRoute
   '/comments/': typeof AuthCommentsIndexRoute
@@ -254,6 +261,7 @@ export interface FileRoutesByTo {
   '/content-types/$slug': typeof AuthContentTypesSlugRoute
   '/entries/$type': typeof AuthEntriesTypeRoute
   '/posts/$postId': typeof AuthPostsPostIdRoute
+  '/admin-plans': typeof AuthAdminPlansIndexRoute
   '/appearance': typeof AuthAppearanceIndexRoute
   '/audience': typeof AuthAudienceIndexRoute
   '/comments': typeof AuthCommentsIndexRoute
@@ -290,6 +298,7 @@ export interface FileRoutesById {
   '/_auth/content-types/$slug': typeof AuthContentTypesSlugRoute
   '/_auth/entries/$type': typeof AuthEntriesTypeRoute
   '/_auth/posts/$postId': typeof AuthPostsPostIdRoute
+  '/_auth/admin-plans/': typeof AuthAdminPlansIndexRoute
   '/_auth/appearance/': typeof AuthAppearanceIndexRoute
   '/_auth/audience/': typeof AuthAudienceIndexRoute
   '/_auth/comments/': typeof AuthCommentsIndexRoute
@@ -326,6 +335,7 @@ export interface FileRouteTypes {
     | '/content-types/$slug'
     | '/entries/$type'
     | '/posts/$postId'
+    | '/admin-plans/'
     | '/appearance/'
     | '/audience/'
     | '/comments/'
@@ -360,6 +370,7 @@ export interface FileRouteTypes {
     | '/content-types/$slug'
     | '/entries/$type'
     | '/posts/$postId'
+    | '/admin-plans'
     | '/appearance'
     | '/audience'
     | '/comments'
@@ -395,6 +406,7 @@ export interface FileRouteTypes {
     | '/_auth/content-types/$slug'
     | '/_auth/entries/$type'
     | '/_auth/posts/$postId'
+    | '/_auth/admin-plans/'
     | '/_auth/appearance/'
     | '/_auth/audience/'
     | '/_auth/comments/'
@@ -485,6 +497,13 @@ declare module '@tanstack/react-router' {
       path: '/'
       fullPath: '/'
       preLoaderRoute: typeof AuthIndexRouteImport
+      parentRoute: typeof AuthRoute
+    }
+    '/_auth/admin-plans/': {
+      id: '/_auth/admin-plans/'
+      path: '/admin-plans'
+      fullPath: '/admin-plans/'
+      preLoaderRoute: typeof AuthAdminPlansIndexRouteImport
       parentRoute: typeof AuthRoute
     }
     '/_auth/appearance/': {
@@ -670,6 +689,7 @@ interface AuthRouteChildren {
   AuthContentTypesSlugRoute: typeof AuthContentTypesSlugRoute
   AuthEntriesTypeRoute: typeof AuthEntriesTypeRoute
   AuthPostsPostIdRoute: typeof AuthPostsPostIdRoute
+  AuthAdminPlansIndexRoute: typeof AuthAdminPlansIndexRoute
   AuthAppearanceIndexRoute: typeof AuthAppearanceIndexRoute
   AuthAudienceIndexRoute: typeof AuthAudienceIndexRoute
   AuthCommentsIndexRoute: typeof AuthCommentsIndexRoute
@@ -699,6 +719,7 @@ const AuthRouteChildren: AuthRouteChildren = {
   AuthContentTypesSlugRoute: AuthContentTypesSlugRoute,
   AuthEntriesTypeRoute: AuthEntriesTypeRoute,
   AuthPostsPostIdRoute: AuthPostsPostIdRoute,
+  AuthAdminPlansIndexRoute: AuthAdminPlansIndexRoute,
   AuthAppearanceIndexRoute: AuthAppearanceIndexRoute,
   AuthAudienceIndexRoute: AuthAudienceIndexRoute,
   AuthCommentsIndexRoute: AuthCommentsIndexRoute,
