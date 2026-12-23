@@ -346,6 +346,16 @@ fn a_rename_reads_inline_tags_as_no_part_of_the_name() {
     let facts = [rename("cli", "lumctl", "lumen")];
     let report = run(&[para("Run <b>lumctl</b> now.")], &facts);
     assert_eq!(edits(&report), [("lumctl", "lumen", "cli")]);
+    let report = run(&[para("Download<br>lumctl today.")], &facts);
+    assert_eq!(edits(&report), [("lumctl", "lumen", "cli")]);
+    for text in [
+        "Run <b>lumctl</b>-server now.",
+        "Open <code>lumctl</code>.yaml first.",
+        "See https://example.org/<wbr>lumctl today.",
+        "Ask my<b>lumctl</b> now.",
+    ] {
+        assert_eq!(run(&[para(text)], &facts), Report::default(), "{text}");
+    }
 }
 
 #[test]

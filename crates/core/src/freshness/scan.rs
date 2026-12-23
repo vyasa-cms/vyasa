@@ -94,28 +94,74 @@ pub(super) fn is_history_heading(text: &str) -> bool {
         .any(|cue| has_word(&text, cue))
 }
 
-/// The text with every byte of a tag turned into a space, so that addresses
-/// and attribute values are not read, and byte positions stay the same.
-fn mask_tags(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut in_tag = false;
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
+/// The byte ranges of the tags in `text`, in order.
+fn tags(text: &str) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut open = None;
+    let mut chars = text.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
         if c == '<'
             && chars
                 .peek()
-                .is_some_and(|n| n.is_ascii_alphabetic() || *n == '/')
+                .is_some_and(|&(_, n)| n.is_ascii_alphabetic() || n == '/')
         {
-            in_tag = true;
+            open.get_or_insert(i);
         }
-        if in_tag {
-            out.extend(std::iter::repeat_n(' ', c.len_utf8()));
-            in_tag = c != '>';
-        } else {
-            out.push(c);
+        if c == '>' {
+            out.extend(open.take().map(|start| (start, i + 1)));
         }
     }
+    // A tag that never closes runs to the end.
+    out.extend(open.map(|start| (start, text.len())));
     out
+}
+
+/// The text with every byte of a tag turned into a space, so that addresses
+/// and attribute values are not read, and byte positions stay the same.
+fn mask_tags(text: &str) -> String {
+    let mut out = text.to_owned();
+    for (start, end) in tags(text) {
+        out.replace_range(start..end, &" ".repeat(end - start));
+    }
+    out
+}
+
+/// The text as a reader sees its words run: without the tags, except that a
+/// line break stays a space.
+struct Seen {
+    text: String,
+    /// Where each tag ends in the source, and by how many bytes the source is
+    /// ahead of `text` from there on.
+    ahead: Vec<(usize, usize)>,
+}
+
+impl Seen {
+    fn new(source: &str, tags: &[(usize, usize)]) -> Self {
+        let mut text = String::with_capacity(source.len());
+        let mut ahead = Vec::with_capacity(tags.len());
+        let (mut done, mut dropped) = (0, 0);
+        for &(start, end) in tags {
+            text.push_str(&source[done..start]);
+            let breaks = source[start..end]
+                .strip_prefix("<br")
+                .is_some_and(|rest| !rest.starts_with(char::is_alphanumeric));
+            if breaks {
+                text.push(' ');
+            }
+            dropped += end - start - usize::from(breaks);
+            ahead.push((end, dropped));
+            done = end;
+        }
+        text.push_str(&source[done..]);
+        Self { text, ahead }
+    }
+
+    /// Where a span of the source that holds no tag stands in `text`.
+    fn span(&self, span: (usize, usize)) -> (usize, usize) {
+        let before = self.ahead.partition_point(|&(end, _)| end <= span.0);
+        let dropped = before.checked_sub(1).map_or(0, |i| self.ahead[i].1);
+        (span.0 - dropped, span.1 - dropped)
+    }
 }
 
 /// Turns every byte of the ranges from `open` to `close` into a space.
@@ -637,6 +683,8 @@ fn within_name(text: &str, span: (usize, usize)) -> bool {
         .strip_prefix('.')
         .is_some_and(|rest| rest.starts_with(char::is_alphabetic));
     ending
+        || head.ends_with(char::is_alphanumeric)
+        || tail.starts_with(char::is_alphanumeric)
         || head.ends_with(joins)
         || tail.starts_with(joins)
         || ["/", "@", "www."].iter().any(|mark| token.contains(mark))
@@ -667,6 +715,8 @@ pub(super) fn scan(text: &str, context: Option<&str>, code: bool, sheet: &Sheet<
     };
     let context = context.map(|c| mask_tags(c).to_lowercase());
     let mut read = Read::default();
+    // In code a `<` is what it says, not a tag.
+    let seen = Seen::new(text, &if code { Vec::new() } else { tags(text) });
     // Code is one piece: it has no sentences and no past.
     let pieces = if code {
         vec![(0, text.len())]
@@ -706,8 +756,9 @@ pub(super) fn scan(text: &str, context: Option<&str>, code: bool, sheet: &Sheet<
                             && window.start + i <= span.0
                             && window.start + i + w.len() >= span.1
                     });
-                // Read without the tags, whose slashes are not an address's.
-                if !renamed && !within_name(&named, span) {
+                // A tag neither parts a name from what touches it nor lends
+                // it the slash of an address.
+                if !renamed && !within_name(&seen.text, seen.span(span)) {
                     read.hits.push(Hit {
                         at: span,
                         part: span,
