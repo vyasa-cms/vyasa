@@ -145,27 +145,32 @@ pub async fn erase(state: &AppState, email: &str) -> Result<Erasure, AppError> {
     let pool = &state.pool;
     // Looked up first, so a failure stops the erasure before any change.
     let account = account_for(pool, &email).await?;
+    // One transaction: a failure leaves nothing half erased, so a retry
+    // reports the real counts.
+    let db = |e: sqlx::Error| AppError::db(format!("privacy erase: {e}"));
+    let mut tx = pool.begin().await.map_err(db)?;
     let comments_anonymised = sqlx::query(
         "UPDATE comments SET author_name = 'Anonymous', author_email = '', author_user_id = NULL
          WHERE lower(author_email) = $1",
     )
     .bind(&email)
-    .execute(pool)
+    .execute(&mut *tx)
     .await
     .map_err(|e| AppError::db(format!("privacy comments: {e}")))?
     .rows_affected();
     let submissions_deleted = sqlx::query("DELETE FROM form_submissions WHERE lower(email) = $1")
         .bind(&email)
-        .execute(pool)
+        .execute(&mut *tx)
         .await
         .map_err(|e| AppError::db(format!("privacy submissions: {e}")))?
         .rows_affected();
     let subscriptions_deleted = sqlx::query("DELETE FROM subscribers WHERE lower(email) = $1")
         .bind(&email)
-        .execute(pool)
+        .execute(&mut *tx)
         .await
         .map_err(|e| AppError::db(format!("privacy subscriptions: {e}")))?
         .rows_affected();
+    tx.commit().await.map_err(db)?;
     let (account_deleted, note) = match account {
         Some(u) => match state.users.delete(u.id).await {
             Ok(()) => (true, String::new()),
