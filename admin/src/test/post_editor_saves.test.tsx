@@ -113,6 +113,7 @@ describe("announcement texts", () => {
     } as never);
     const update = vi.spyOn(api, "updatePost").mockResolvedValue({ ...post, updated_at: "2026-09-02T00:00:00Z" } as never);
     mount();
+    await user.click(await screen.findByRole("button", { name: "Show settings" }));
     await user.click(await screen.findByRole("button", { name: /^Announcement texts/ }));
     await user.click(await screen.findByRole("button", { name: "Write the texts" }));
     await user.click(await screen.findByRole("button", { name: "Use: Newsletter subject" }));
@@ -124,7 +125,11 @@ describe("announcement texts", () => {
     expect(screen.queryByTestId("social-outdated")).toBeNull();
     await user.click(screen.getAllByRole("button", { name: "Save draft" })[0]!);
     await waitFor(() => expect(update).toHaveBeenCalledTimes(1));
-    expect(update.mock.calls[0]?.[1]?.meta).toEqual({ newsletter_subject: "Drafted subject" });
+    expect(update.mock.calls[0]?.[1]?.meta).toEqual({
+      newsletter_subject: "Drafted subject",
+      seo_title: "",
+      seo_description: "",
+    });
     await user.type(screen.getByPlaceholderText("Post title"), " again");
     expect(await screen.findByTestId("social-outdated")).toBeInTheDocument();
   });
