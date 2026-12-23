@@ -259,7 +259,11 @@ impl SocialCards {
 
     fn record_served(&self, path: String, id: i64, ty: &'static str) {
         let generation = self.generation.fetch_add(1, Ordering::Relaxed);
-        self.served.insert(path, (id, ty, generation));
+        // Upsert under the per-key lock `forget_urls` takes, so a removal
+        // there cannot drop a record made after it read the entry.
+        self.served
+            .entry(path)
+            .and_upsert_with(|_| (id, ty, generation));
     }
 
     /// Returns the served card paths for `id` (and every entry of its type
