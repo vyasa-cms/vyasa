@@ -357,7 +357,7 @@ pub fn heading_repairs(doc: &BlockDocument) -> Vec<Settled> {
             }
             let new = match open.last() {
                 Some(&(before, after)) if before == old => after,
-                Some(&(_, after)) => old.min(after + 1),
+                Some(&(_, after)) => old.min(after.saturating_add(1)),
                 // Under the title, the page's first level.
                 None => old.min(2),
             };

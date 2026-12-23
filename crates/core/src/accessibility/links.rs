@@ -229,18 +229,17 @@ enum Piece {
 /// Inline HTML as tags and the text between them.
 fn pieces(html: &str) -> Vec<Piece> {
     let mut out = Vec::new();
-    let (mut text, mut from) = (0, 0);
-    while let Some(at) = html[from..].find('<').map(|i| from + i) {
-        if let Some(len) = tag_len(&html[at..]) {
-            if text < at {
-                out.push(Piece::Text(text..at));
-            }
-            out.push(Piece::Tag(at..at + len));
-            text = at + len;
-            from = text;
-        } else {
-            from = at + 1;
+    let mut text = 0;
+    for tag in tags(html).into_iter().rev() {
+        // A `<` inside the attribute of the tag before it.
+        if tag.start < text {
+            continue;
         }
+        if text < tag.start {
+            out.push(Piece::Text(text..tag.start));
+        }
+        text = tag.end;
+        out.push(Piece::Tag(tag));
     }
     if text < html.len() {
         out.push(Piece::Text(text..html.len()));
@@ -248,23 +247,32 @@ fn pieces(html: &str) -> Vec<Piece> {
     out
 }
 
-/// Length of the tag `html` starts with, if it starts with one. A `>` inside
-/// a quoted attribute does not end it.
-fn tag_len(html: &str) -> Option<usize> {
-    let name = html[1..].strip_prefix('/').unwrap_or(&html[1..]);
-    if !name.starts_with(|c: char| c.is_ascii_alphabetic()) {
-        return None;
-    }
-    let mut quote = None;
-    for (at, c) in html.char_indices() {
-        match (quote, c) {
-            (None, '>') => return Some(at + 1),
-            (None, '"' | '\'') => quote = Some(c),
-            (Some(open), _) if open == c => quote = None,
+/// Every `<` that starts a tag, up to the end of that tag, the last one first.
+/// A `>` inside a quoted attribute does not end a tag. One pass from the end,
+/// so that a text full of tags that never end is not read again for each.
+fn tags(html: &str) -> Vec<Range<usize>> {
+    let mut out = Vec::new();
+    // Where a tag ends that is read from here on: outside quotes, inside
+    // double quotes and inside single quotes.
+    let (mut plain, mut double, mut single) = (None, None, None);
+    for (at, c) in html.char_indices().rev() {
+        match c {
+            '>' => plain = Some(at + 1),
+            '"' => std::mem::swap(&mut plain, &mut double),
+            '\'' => std::mem::swap(&mut plain, &mut single),
+            '<' => {
+                let rest = &html[at + 1..];
+                let name = rest.strip_prefix('/').unwrap_or(rest);
+                if let Some(end) =
+                    plain.filter(|_| name.starts_with(|c: char| c.is_ascii_alphabetic()))
+                {
+                    out.push(at..end);
+                }
+            }
             _ => {}
         }
     }
-    None
+    out
 }
 
 /// `a` for `<a href="/x">`, `/a` for `</a>`.
@@ -385,6 +393,32 @@ mod tests {
         );
         assert_eq!(href("<a =\"x\" / hidden>"), None);
         assert!(links(&paragraph("<a href=\"/x\">open")).is_empty());
+    }
+
+    #[test]
+    fn a_tag_that_never_ends_is_text() {
+        let read = |html: &str| -> Vec<String> {
+            pieces(html)
+                .into_iter()
+                .map(|piece| match piece {
+                    Piece::Tag(at) => format!("tag {}", &html[at]),
+                    Piece::Text(at) => format!("text {}", &html[at]),
+                })
+                .collect()
+        };
+        assert_eq!(
+            read("<b>x</b> <a"),
+            ["tag <b>", "text x", "tag </b>", "text  <a"]
+        );
+        // The quote of the first `<a` never closes, the tag after it does.
+        assert_eq!(read("<a \"<b>x"), ["text <a \"", "tag <b>", "text x"]);
+        assert_eq!(read("<a t='<b>'>x"), ["tag <a t='<b>'>", "text x"]);
+        assert_eq!(read("1 < 2 > <3>"), ["text 1 < 2 > <3>"]);
+        // Reading on to the end for each of these would take minutes.
+        for end in ["", "\">"] {
+            let html = "<a".repeat(500_000) + end;
+            assert_eq!(pieces(&html).len(), 1);
+        }
     }
 
     #[test]

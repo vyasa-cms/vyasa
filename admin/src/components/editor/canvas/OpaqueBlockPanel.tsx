@@ -492,7 +492,6 @@ function EmbedPreview({ url, title, onTitle }: { url: string; title: string; onT
   );
 }
 
-/** The library id inside `/api/v1/media/{id}/raw`, or null for other URLs. */
 /** Transcribe a library audio/video file and drop the text in as a block. */
 function TranscriptTools({ mediaId, onInsert }: { mediaId: string; onInsert: (text: string) => void }) {
   const [transcript, setTranscript] = React.useState<string | null | undefined>(undefined);
