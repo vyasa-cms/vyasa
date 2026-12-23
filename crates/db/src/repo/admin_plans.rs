@@ -19,9 +19,13 @@ pub const READY_MINUTES: i32 = 60;
 /// How long a run may be silent before it counts as interrupted, in seconds.
 pub const SILENT_SECS: i32 = 120;
 
-/// How long a request may wait for its answer, in minutes. Longer than any
-/// run of the model takes.
+/// How long a started request may be without an answer, in minutes. Longer
+/// than a run may take.
 pub const ANSWER_MINUTES: i32 = 30;
+
+/// How long a request may wait in the queue, in minutes. Other jobs can keep
+/// it there for long, and it still runs after that: only a lost one is ended.
+pub const QUEUE_MINUTES: i32 = 24 * 60;
 
 /// How long a plan is kept, in days.
 pub const KEEP_DAYS: i32 = 30;
@@ -328,8 +332,10 @@ impl AdminPlansRepo {
     }
 
     /// Marks silent runs as stopped with `reason`, requests without an answer
-    /// as failed with `unanswered`, plans past their time as expired, and deletes plans past their keeping time. Safe with several
-    /// servers on one database: a live run writes its progress.
+    /// as failed with `unanswered`, plans past their time as expired, and
+    /// deletes plans past their keeping time. Safe with several servers on one
+    /// database: a live run writes its progress, and a request that waits in
+    /// the queue has far longer than one that was started.
     ///
     /// # Errors
     /// [`AppError::Db`] on failure.
@@ -348,11 +354,13 @@ impl AdminPlansRepo {
         .rows_affected();
         let unanswered = sqlx::query(
             "UPDATE admin_plans SET status = 'failed', reason = $1
-             WHERE status IN ('queued', 'asking')
-               AND COALESCE(progress_at, created_at) < now() - make_interval(mins => $2)",
+             WHERE (status = 'asking'
+                    AND COALESCE(progress_at, created_at) < now() - make_interval(mins => $2))
+                OR (status = 'queued' AND created_at < now() - make_interval(mins => $3))",
         )
         .bind(unanswered)
         .bind(ANSWER_MINUTES)
+        .bind(QUEUE_MINUTES)
         .execute(&self.pool)
         .await
         .map_err(failed)?

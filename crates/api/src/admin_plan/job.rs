@@ -5,12 +5,15 @@
 //! The request is kept in the plan's row and nowhere else: no error and no
 //! trace of this module holds it.
 
+use std::time::Duration;
+
 use serde_json::json;
 use vyasa_ai::admin::{AdminOutcome, AdminRequest};
 use vyasa_ai::harness::sarathi::ERROR_SOURCE;
 use vyasa_common::AppError;
 use vyasa_core::ai_models::ModelKind;
 use vyasa_db::models::UserRow;
+use vyasa_db::repo::admin_plans::ANSWER_MINUTES;
 use vyasa_db::repo::{AdminPlanEnd, AdminPlanRow, AdminPlansRepo};
 
 use super::host::Host;
@@ -24,11 +27,19 @@ use crate::{ai_registry, policy};
 /// The job kind.
 pub const JOB_KIND: &str = "ai_admin_plan";
 
+/// How long one run may take. After it nobody waits for the answer any more,
+/// and each further turn of the model costs money.
+const RUN_LIMIT: Duration = Duration::from_mins(20);
+// The sweep must not end a run that may still answer.
+const _: () = assert!(RUN_LIMIT.as_secs() < ANSWER_MINUTES.unsigned_abs() as u64 * 60);
+
 const NOT_QUEUED: &str = "Your request could not be queued. Please ask again.";
 const NOT_WORKING: &str = "Something went wrong on the site before there was an answer. \
     Nothing was changed. Please ask again.";
 const MODEL_FAILED: &str = "The AI model did not answer. \
     Nothing was changed. Please try again in a few minutes.";
+const TOO_LONG: &str = "The assistant took too long. \
+    Nothing was changed. Please ask again, perhaps for less at once.";
 const NO_ANSWER: &str = "The assistant stopped without an answer. \
     Nothing was changed. Please ask again, perhaps for less at once.";
 
@@ -111,10 +122,17 @@ pub async fn run(state: &AppState, id: i64) -> Result<(), AppError> {
     let Some(row) = repo.start(id).await? else {
         return Ok(());
     };
-    if let Err(ApiError(err)) = run_started(state, &repo, &row).await {
-        // The code only: a provider's message can repeat what it was sent.
-        tracing::warn!(plan_id = id, code = %err.error_code(), "administration request failed");
-        repo.end(id, AdminPlanEnd::Failed(&told(&err))).await?;
+    match tokio::time::timeout(RUN_LIMIT, run_started(state, &repo, &row)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(ApiError(err))) => {
+            // The code only: a provider's message can repeat what it was sent.
+            tracing::warn!(plan_id = id, code = %err.error_code(), "administration request failed");
+            repo.end(id, AdminPlanEnd::Failed(&told(&err))).await?;
+        }
+        Err(_) => {
+            tracing::warn!(plan_id = id, "administration request took too long");
+            repo.end(id, AdminPlanEnd::Failed(TOO_LONG)).await?;
+        }
     }
     Ok(())
 }

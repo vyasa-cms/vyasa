@@ -1101,6 +1101,43 @@ async fn an_interrupted_run_is_not_continued() {
     assert_eq!(site(&db).await, before);
 }
 
+#[tokio::test]
+async fn a_request_still_in_the_queue_is_not_ended_as_one_without_an_answer() {
+    async fn aged(db: &TestDb, interval: &str) {
+        sql(
+            db,
+            format!(
+                "UPDATE admin_plans SET created_at = now() - interval '{interval}',
+                 progress_at = progress_at - interval '{interval}'"
+            ),
+        )
+        .await;
+    }
+    let db = TestDb::new().await;
+    let state = seeded(&db).await;
+    let editor = person(&state, EDITOR).await;
+    let repo = AdminPlansRepo::new(state.pool.clone());
+    let started = repo.ask(EDITOR, "first").await.unwrap();
+    let waiting = repo.ask(EDITOR, "second").await.unwrap();
+    assert!(repo.start(started).await.unwrap().is_some());
+
+    // Both are 40 minutes old: only the one that was started is given up.
+    aged(&db, "40 minutes").await;
+    let swept = repo.sweep(INTERRUPTED, UNANSWERED).await.unwrap();
+    assert_eq!(swept.unanswered, 1);
+    let failed = shown(&state, &editor, started).await;
+    assert_eq!(failed.status, "failed");
+    assert_eq!(failed.reason.as_deref(), Some(UNANSWERED));
+    assert_eq!(shown(&state, &editor, waiting).await.status, "queued");
+
+    // After a day its job is lost.
+    aged(&db, "25 hours").await;
+    let swept = repo.sweep(INTERRUPTED, UNANSWERED).await.unwrap();
+    assert_eq!(swept.unanswered, 1);
+    assert_eq!(shown(&state, &editor, waiting).await.status, "failed");
+    assert!(repo.start(waiting).await.unwrap().is_none());
+}
+
 // ------------------------------------------------------------- side effects
 
 #[tokio::test]
