@@ -890,11 +890,12 @@ mod tests {
         );
     }
 
-    /// Waits up to 30 s for the background sync to mark `cache/<id>`.
-    fn wait_for_marker(cache: &Path, id: &str) {
+    /// Waits up to 30 s for the background sync to end: it writes the marker of `cache/<id>`, then removes the
+    /// boot record.
+    fn wait_until_durable(cache: &Path, id: &str) {
         let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        while !marker_path(cache, id).is_file() {
-            assert!(std::time::Instant::now() < until, "no marker for {id}");
+        while !marker_path(cache, id).is_file() || boot_record_path(cache, id).exists() {
+            assert!(std::time::Instant::now() < until, "{id} is not durable");
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
     }
@@ -913,11 +914,10 @@ mod tests {
         .expect("unpacks");
         // Trusted in this boot at once, through its boot record or its marker.
         assert!(is_proven(dir.path(), &id, Some("boot-a")));
-        wait_for_marker(dir.path(), &id);
+        wait_until_durable(dir.path(), &id);
         // The marker vouches for it in any boot; the boot record is gone.
         assert!(is_proven(dir.path(), &id, Some("boot-b")));
         assert!(is_proven(dir.path(), &id, None));
-        assert!(!boot_record_path(dir.path(), &id).exists());
     }
 
     #[test]
@@ -986,7 +986,7 @@ mod tests {
         let html = std::fs::read_to_string(dir.path().join(&id).join("pages/guides/install.html"))
             .expect("page");
         assert_eq!(html, "<p>install</p>");
-        wait_for_marker(dir.path(), &id);
+        wait_until_durable(dir.path(), &id);
     }
 
     /// A bundle-id folder name (64 hex digits) from a short label.
