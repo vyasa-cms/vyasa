@@ -32,7 +32,17 @@ impl Pending {
         let keys = env.kv_list(PREFIX)?;
         let hint = match keys.as_slice() {
             [] => None,
-            [one] => env.kv_get(one)?.filter(|v| !v.is_empty()),
+            [one] => {
+                let value = env.kv_get(one)?.filter(|v| !v.is_empty());
+                let last_run = env.kv_get(LAST_RUN_KEY)?;
+                // A hint the last run already saw is there again because that
+                // run did not finish or could not clear it. Newer commits may
+                // have been imported since, so its own commit is not trusted.
+                let seen = last_run
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .is_some_and(|run| recorded_ms(one).is_none_or(|at| at <= run));
+                value.map(|v| if seen { REFRESH.to_owned() } else { v })
+            }
             // Pushes can arrive out of order, so none of several commits is
             // known to be the newest.
             _ => Some(REFRESH.to_owned()),
@@ -61,6 +71,15 @@ impl Pending {
         }
         result
     }
+}
+
+/// When the hint under `key` was recorded; `None` for a key without a time.
+fn recorded_ms(key: &str) -> Option<u64> {
+    let (at, _) = key
+        .strip_prefix(PREFIX)?
+        .strip_prefix('/')?
+        .split_once('-')?;
+    at.parse().ok()
 }
 
 /// Keeps the hint `value` of one verified push with body `delivery`.
@@ -102,6 +121,8 @@ mod tests {
         now: u64,
         refuse_reads: bool,
         refuse_deletes: bool,
+        /// The one key whose delete is refused.
+        keep: Option<String>,
     }
 
     impl Env for Store {
@@ -122,7 +143,7 @@ mod tests {
             Ok(())
         }
         fn kv_delete(&mut self, key: &str) -> Result<(), String> {
-            if self.refuse_deletes {
+            if self.refuse_deletes || self.keep.as_deref() == Some(key) {
                 return Err(crate::sync::QUOTA_EXCEEDED.to_owned());
             }
             self.kv.remove(key);
@@ -231,6 +252,29 @@ mod tests {
         let run = Pending::read(&mut s).unwrap();
         s.refuse_deletes = true;
         assert!(run.done(&mut s).is_err());
+    }
+
+    #[test]
+    fn a_hint_left_by_a_partly_failed_cleanup_asks_for_the_newest_commit() {
+        let mut s = Store::default();
+        record(&mut s, "push one", A).unwrap();
+        s.now += 1_000;
+        record(&mut s, "push two", B).unwrap();
+        let run = Pending::read(&mut s).unwrap();
+        s.now += 1_000;
+        let now = s.now.to_string();
+        s.kv_set(LAST_RUN_KEY, &now).unwrap();
+        s.keep = s.kv.keys().find(|k| k.starts_with(PREFIX)).cloned();
+        assert!(run.done(&mut s).is_err());
+        // The older commit is what is left; importing it would undo B.
+        let next = Pending::read(&mut s).unwrap();
+        assert_eq!(next.hint(), Some(REFRESH));
+        s.keep = None;
+        next.done(&mut s).unwrap();
+        // A push after that run still names its own commit.
+        s.now += 1_000;
+        record(&mut s, "push three", B).unwrap();
+        assert_eq!(Pending::read(&mut s).unwrap().hint(), Some(B));
     }
 
     #[test]

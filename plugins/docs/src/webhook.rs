@@ -102,11 +102,15 @@ pub struct Target<'a> {
     pub direct_hint: bool,
 }
 
-/// Interprets a verified delivery against the configured main repository.
+/// Interprets a verified delivery for one branch, whichever repository it names.
 #[must_use]
 pub fn interpret(event: &str, body: &str, branch: &str, others: &[String]) -> Delivery {
+    let pushed: Option<PushBody<'_>> = serde_json::from_str(body).ok();
     let target = Target {
-        repo: None,
+        repo: pushed
+            .as_ref()
+            .and_then(|p| p.repository.as_ref())
+            .and_then(|r| r.full_name.as_deref()),
         branch,
         others,
         direct_hint: true,
@@ -252,6 +256,30 @@ mod tests {
             interpret("push", "not json", "main", &[]),
             Delivery::Ignored
         );
+    }
+
+    #[test]
+    fn a_push_that_names_its_repository_is_read_too() {
+        let body = r#"{"ref":"refs/heads/main","after":"0123456789abcdef0123456789abcdef01234567","repository":{"full_name":"acme/docs"}}"#;
+        assert_eq!(
+            interpret("push", body, "main", &[]),
+            Delivery::Push {
+                sha: "0123456789abcdef0123456789abcdef01234567".into()
+            }
+        );
+        // A target list still ignores a repository it does not name.
+        for repo in [None, Some("acme/other")] {
+            let target = Target {
+                repo,
+                branch: "main",
+                others: &[],
+                direct_hint: true,
+            };
+            assert_eq!(
+                interpret_targets("push", body, &[target]),
+                (Delivery::Ignored, None)
+            );
+        }
     }
 
     #[test]
