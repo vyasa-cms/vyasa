@@ -91,6 +91,9 @@ describe("newsletter texts", () => {
       kept: "yes",
       newsletter_subject: "New subject",
       newsletter_summary: "One.\nTwo.",
+      // These two are always sent, empty or not.
+      seo_title: "",
+      seo_description: "",
     });
   });
 });
