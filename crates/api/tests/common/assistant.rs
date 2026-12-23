@@ -90,10 +90,16 @@ impl Site {
             Some(json!({
                 "title": "How long to bake a loaf of bread",
                 "content": {"schema_version": 1, "blocks": blocks},
-                "meta": {"seo_title": "Bread"},
             })),
         );
-        post["id"].as_i64().unwrap()
+        let id = post["id"].as_i64().unwrap();
+        // Creating a post takes no meta; an update does.
+        self.ok(
+            "PUT",
+            &format!("/api/v1/posts/{id}"),
+            Some(json!({"meta": {"seo_title": "Bread"}})),
+        );
+        id
     }
 
     /// A post of three paragraphs with a meta field of its own.
