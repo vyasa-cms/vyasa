@@ -76,6 +76,7 @@ describe("newsletter texts", () => {
     } as never);
     const update = vi.spyOn(api, "updatePost").mockResolvedValue({ ...post, updated_at: "2026-09-02T00:00:00Z" } as never);
     mount();
+    await user.click(await screen.findByRole("button", { name: "Show settings" }));
     await user.click(await screen.findByRole("button", { name: /^Newsletter/ }));
     const subject = await screen.findByLabelText("Subject");
     await waitFor(() => expect(subject).toHaveValue("Old subject"));
