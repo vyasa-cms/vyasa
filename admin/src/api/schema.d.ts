@@ -279,6 +279,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/ask": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Answers a question from the site's public pages. */
+        post: operations["ask"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/audience/submissions": {
         parameters: {
             query?: never;
@@ -4265,6 +4282,37 @@ export interface components {
             /** @description Tarball holding the binary and the matching admin bundle. */
             url: string;
         };
+        /** @description A public page. */
+        AskSiteLink: {
+            /** @description Its path on this site. */
+            path: string;
+            /** @description Its title. */
+            title: string;
+        };
+        /**
+         * @description How a question ended.
+         * @enum {string}
+         */
+        AskSiteOutcome: "answered" | "not_found" | "unavailable";
+        /**
+         * @description A question to the site. Without `Debug`, so that it is not logged by
+         *     accident.
+         */
+        AskSiteRequest: {
+            /** @description The question, 1 to 500 characters. */
+            question: string;
+        };
+        /** @description The answer to a question, with the pages the search found. */
+        AskSiteResponse: {
+            /** @description The pages the answer was taken from; empty without an answer. */
+            links: components["schemas"]["AskSiteLink"][];
+            /** @description How it ended. */
+            outcome: components["schemas"]["AskSiteOutcome"];
+            /** @description The pages the search found, best first. */
+            results: components["schemas"]["AskSiteLink"][];
+            /** @description The answer, or a line that says why there is none. Plain text. */
+            text: string;
+        };
         /** @description What to ask about a post first. */
         AssistantPostResponse: {
             /** @description Fingerprint of the post as it is now; send it back with a request. */
@@ -7313,6 +7361,64 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["ApiErrorBody"];
                 };
+            };
+        };
+    };
+    ask: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AskSiteRequest"];
+            };
+        };
+        responses: {
+            /** @description An answer, or the pages found when there is none */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AskSiteResponse"];
+                };
+            };
+            /** @description The question is empty or too long */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Asked from another site's page */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Asking is off, or not open to the caller */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Too many questions from this address */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };

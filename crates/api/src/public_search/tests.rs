@@ -59,6 +59,7 @@ fn config(dir: &std::path::Path) -> VyasaConfig {
         docs_bundles: Some(dir.join("docs")),
         docs_release_prefixes: Vec::new(),
         demo: vyasa_common::config::DemoConfig::default(),
+        cms_assistant: false,
     }
 }
 

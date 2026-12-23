@@ -41,6 +41,11 @@ pub const SITE_OPTION_KEYS: &[&str] = &[
     "ai_read_aloud",
     // Which agent harness runs the assistants: "vyasa" (default) or "sarathi".
     "ai_harness",
+    // Who may ask the site a question that a model answers from its public
+    // pages: "off" (default) or "editors". And what those answers may cost
+    // in one UTC day, in dollars.
+    "ask_site",
+    "ask_site_day_cap_usd",
     // Theme Studio's model ladder (a cheaper model first, the default one
     // when its result fails): on unless set false.
     "ai_ladder",
@@ -445,6 +450,21 @@ pub fn brand_kit_prompt_of(value: Option<&serde_json::Value>) -> String {
     out
 }
 
+/// The options of the public "Ask this site" route.
+fn ask_site_option(key: &str, value: &serde_json::Value) -> Result<(), AppError> {
+    match key {
+        "ask_site" if !matches!(value.as_str(), Some("off" | "editors")) => {
+            Err(AppError::validation("ask_site must be off|editors"))
+        }
+        "ask_site_day_cap_usd" if !value.is_null() && !value.as_f64().is_some_and(|n| n >= 0.0) => {
+            Err(AppError::validation(
+                "ask_site_day_cap_usd must be a non-negative number, or null for the default",
+            ))
+        }
+        _ => Ok(()),
+    }
+}
+
 fn validate_site_url(raw: &str) -> Result<(), AppError> {
     let rest = raw
         .strip_prefix("https://")
@@ -589,6 +609,7 @@ impl OptionsService {
             "ai_harness" if !matches!(value.as_str(), Some("vyasa" | "sarathi")) => {
                 return Err(AppError::validation("ai_harness must be vyasa|sarathi"));
             }
+            "ask_site" | "ask_site_day_cap_usd" => return ask_site_option(key, value),
             k if k.starts_with("registration_") => return registration_option(k, value),
             "footer_credit" | "discourage_indexing" | "ai_ladder" if !value.is_boolean() => {
                 return Err(AppError::validation(format!("{key} must be true or false")));
@@ -1001,6 +1022,43 @@ mod tests {
             updated_at: now,
             path: None,
             position: 0,
+        }
+    }
+
+    #[test]
+    fn visitors_is_not_a_value_yet() {
+        for value in ["off", "editors"] {
+            assert!(
+                ask_site_option("ask_site", &value.into()).is_ok(),
+                "{value}"
+            );
+        }
+        for value in [
+            serde_json::json!("visitors"),
+            serde_json::json!(true),
+            serde_json::Value::Null,
+        ] {
+            assert!(ask_site_option("ask_site", &value).is_err(), "{value}");
+        }
+    }
+
+    #[test]
+    fn the_ask_site_day_cap_is_an_amount_or_nothing() {
+        for value in [
+            serde_json::Value::Null,
+            serde_json::json!(0),
+            serde_json::json!(2.5),
+        ] {
+            assert!(
+                ask_site_option("ask_site_day_cap_usd", &value).is_ok(),
+                "{value}"
+            );
+        }
+        for value in [serde_json::json!(-1), serde_json::json!("2")] {
+            assert!(
+                ask_site_option("ask_site_day_cap_usd", &value).is_err(),
+                "{value}"
+            );
         }
     }
 

@@ -33,7 +33,7 @@ the page reports this and asks for the key again.
 
 | Kind | Used by |
 |---|---|
-| `text` | Writing assistant (`/ai/assist/*`), excerpt/SEO suggestions and autofill, theme builder, `/ai/generate`, plugins (`ai-complete`) |
+| `text` | Writing assistant (`/ai/assist/*`), excerpt/SEO suggestions and autofill, theme builder, `/ai/generate`, plugins (`ai-complete`), [Ask this site](#ask-this-site) |
 | `vision` | Alt text for uploaded images |
 | `image` | Image generation from the editor |
 | `embedding` | Semantic search, the `related-posts` block |
@@ -124,7 +124,39 @@ switches. Storage is migration 0023.
 | Image generation | `ai_images` | **Generate** in the editor's image block; `POST /ai/images` | a media item, capped at 50 a day site-wide |
 | Transcription | `ai_transcription` | **Transcribe** in the media library and on audio/video blocks | `media.transcript`; insertable as a Details block |
 | Read aloud | `ai_read_aloud` | publish; **Generate audio** in the sidebar | an MP3 media item + `post_audio`, rendered by the `read-aloud` block |
+| Ask this site | `ask_site` = `editors` | `POST /ask` | an answer with links to the pages it used; neither the question nor the answer is stored |
 | Theme studio assistant | Text (Vision for images) | Appearance → studio → Assistant | Edits a theme draft through validated operations; never writes CSS |
+
+### Ask this site
+
+`POST /api/v1/ask` with `{ "question": "…" }` (1 to 500 characters) answers
+from the site's public pages and names the pages it used. It reads only what
+a visitor who is not signed in can open, whoever asks.
+
+- **Who may ask.** `ask_site` is `off` (the default; the route answers 404)
+  or `editors`: signed-in people who can edit posts. It cannot be opened to
+  visitors yet.
+- **Models.** The default `text` model answers. When a cheaper `text` model
+  is registered it is tried first, unless `ai_ladder` is off. A model
+  without a price on the Models page is not used, because its cost could not
+  be held to the cap.
+- **Cost.** `ask_site_day_cap_usd` (1 when empty) is the most that answers
+  may cost in one UTC day, and the monthly cap counts too. Past either, the
+  reply holds search results and a line that answers are paused. The day's
+  cost is read before an answer starts, so answers already being written can
+  pass the cap: at most four on one server. When a provider does not report
+  what a call used, an upper estimate is counted, so an outage at the
+  provider can pause answers until the next UTC day.
+- **Limits.** Each address may ask 5 questions a minute and 30 a day. Four
+  answers are written at once on one server; the next question gets search
+  results at once. These counts are kept per server and start again when it
+  restarts.
+- **Privacy.** The question, and parts of the public pages that may answer
+  it, are sent to the AI provider of the chosen model, under that provider's
+  terms. Vyasa stores neither the question nor the answer; it records the
+  model, the tokens and the cost. The asker's address is kept in memory for
+  up to a day, for the limits above. The route sets no cookie. If your site
+  has a privacy notice, name the provider there before you turn this on.
 
 Costs: usage rows are priced from the registry's per-model costs when set
 (falling back to the built-in table); images, transcription and speech log

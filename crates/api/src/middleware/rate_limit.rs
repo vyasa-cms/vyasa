@@ -133,6 +133,12 @@ pub const CONFIRMATION_MAIL: &str = "confirmation-mail";
 /// [`address_key`].
 pub const RESET_MAIL: &str = "reset-mail";
 
+/// Questions one client address may ask the site (`/api/v1/ask`) a minute.
+pub const ASK_SITE: &str = "ask-site";
+
+/// Questions one client address may ask the site a day.
+pub const ASK_SITE_DAY: &str = "ask-site-day";
+
 /// The key an email address is counted under by every per-address bucket:
 /// [`address_digest`] in hex, so 64 bytes whatever was typed. `None` for
 /// anything that is not an address by registration's rule
@@ -197,9 +203,12 @@ impl RateLimiter {
 /// far more tightly than ordinary reads.
 ///
 /// `(bucket, max requests, window seconds)`. [`REGISTER`],
-/// [`REGISTER_RESEND`], [`CONFIRMATION_MAIL`] and [`RESET_MAIL`] are not
-/// picked by [`bucket_for`]: handlers check them where the key is known.
-pub const DEFAULT_LIMITS: [(&str, u32, u64); 9] = [
+/// [`REGISTER_RESEND`], [`CONFIRMATION_MAIL`], [`RESET_MAIL`],
+/// [`ASK_SITE`] and [`ASK_SITE_DAY`] are not picked by [`bucket_for`]:
+/// handlers check them where the key is known.
+pub const DEFAULT_LIMITS: [(&str, u32, u64); 11] = [
+    (ASK_SITE, 5, 60),
+    (ASK_SITE_DAY, 30, 86_400),
     // Credential endpoints: enough for a person who mistypes, not enough to
     // grind through a password list.
     ("auth", 10, 60),

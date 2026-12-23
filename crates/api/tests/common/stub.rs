@@ -2,6 +2,7 @@
 //! agent through the server.
 
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -60,6 +61,8 @@ pub async fn stub() -> (String, Script, Arc<Mutex<Vec<Value>>>) {
                         ),
                     }
                 };
+                let (wait, answer) = split_wait(&answer);
+                tokio::time::sleep(wait).await;
                 let resp = format!(
                     "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{answer}",
                     answer.len()
@@ -69,6 +72,22 @@ pub async fn stub() -> (String, Script, Arc<Mutex<Vec<Value>>>) {
         }
     });
     (url, script, bodies)
+}
+
+const WAIT: &str = "wait-ms:";
+
+/// `answer`, sent only after `ms` milliseconds.
+pub fn slow(ms: u64, answer: &str) -> String {
+    format!("{WAIT}{ms}\n{answer}")
+}
+
+fn split_wait(scripted: &str) -> (Duration, &str) {
+    scripted
+        .strip_prefix(WAIT)
+        .and_then(|rest| rest.split_once('\n'))
+        .map_or((Duration::ZERO, scripted), |(ms, answer)| {
+            (Duration::from_millis(ms.parse().unwrap()), answer)
+        })
 }
 
 /// A Messages answer: optional text, then tool calls `(id, name, input)`.

@@ -8,13 +8,14 @@ follows [semantic versioning](https://semver.org) as described in
 ## [Unreleased]
 
 ### Added
+- Ask this site (off by default; Settings > Assistants): people who can edit posts can ask `POST /api/v1/ask` a question and get an answer from the site's public pages, with links to them. Answers have a daily cap (`ask_site_day_cap_usd`, $1 unless set) next to the monthly one, and a limit per address; past a cap the reply holds search results. The question goes to the AI provider the site chose and is not stored. See docs/AI-MODELS.md.
 - Proposals: a suggested change to a post, page, term or setting is stored for review and written only when a person accepts it. New admin page **Proposals** and `/api/v1/proposals` routes. An accept is refused when the target changed after the proposal was made; a rejection keeps the proposal and its reason. Nothing creates proposals on its own yet.
 - Writing assistant (API only, off by default; turn it on with `VYASA_CMS_ASSISTANT=true`): ask for a draft, rewrite, shorten, expand, continue or fix of some blocks of a post. The answer is a proposal to review; the post is not written. An edit that drops a link, media, form, pattern or code block, adds a form, pattern, plugin or code block, or adds an address nobody wrote, is refused. A post has one request running at a time.
 - `ai-eval replay DIR` replays recorded writing, SEO, audit, docs sync and analytics briefs offline.
 
 ### Changed
 - Search: `/api/v1/search`, the docs search and the Markdown mirror of an entry share their rules with a new internal module that searches and reads only what a visitor who is not signed in can open (posts, pages and docs in one list). Search answers are unchanged, and no route is added.
-- AI: the core of "Ask this site" is in the tree: it answers a question only from the site's public pages, and names the pages it read. No route or block uses it yet.
+- AI: the core of "Ask this site" is in the tree: it answers a question only from the site's public pages, and names the pages it read.
 - The page composer follows the `ai_harness` option (Settings > AI "Agent harness"), as Theme Studio does: with `sarathi` it runs on Sarathi, calling the registry's primary text model with native tool use, and must `look` at the rendered page after its last edit before it may finish. A site that already set the option to `sarathi` for Theme Studio switches its page composer too. The default, `vyasa`, is unchanged, and so is the response.
 
 ### Fixed

@@ -656,6 +656,7 @@ fn demo_refusal(what: &str) -> AppError {
 /// two-factor), re-running setup, importing a site, and actions that would
 /// lock the next visitor out of the shared account.
 pub const DEMO_REFUSED_ROUTES: &[(&str, &str, &str)] = &[
+    ("POST", "/api/v1/ask", "Asking the site"),
     ("POST", "/api/v1/updates/apply", "Updating the site"),
     ("PUT", "/api/v1/media/storage", "Changing media storage"),
     (

@@ -114,6 +114,8 @@ pub struct AppState {
     pub indexing_flag: std::sync::Arc<crate::middleware::demo::IndexingFlag>,
     /// Per-IP rate limiter shared across requests.
     pub rate_limiter: std::sync::Arc<crate::middleware::rate_limit::RateLimiter>,
+    /// The places for questions to the site, and usage still to be written.
+    pub ask_desk: std::sync::Arc<crate::rest::ask::AskDesk>,
     /// Progressive lockout tracker for repeated failed logins.
     pub lockout: std::sync::Arc<crate::middleware::lockout::Lockout>,
     /// Edge-cache purger; a no-op when no CDN is configured.
@@ -320,6 +322,7 @@ impl AppState {
             rate_limiter: std::sync::Arc::new(crate::middleware::rate_limit::RateLimiter::new(
                 crate::middleware::rate_limit::DEFAULT_LIMITS.to_vec(),
             )),
+            ask_desk: std::sync::Arc::default(),
             lockout: std::sync::Arc::new(crate::middleware::lockout::Lockout::new()),
             metrics: std::sync::Arc::new(crate::metrics::Metrics::new()),
             private_token_secret: secret,
