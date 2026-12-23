@@ -50,7 +50,7 @@ fn task_state() -> Result<TaskState, String> {
         prev: Status::parse(host::kv_get(status::STATUS_KEY)?.as_deref()),
         pending: Pending::read(&mut HostEnv)?,
         incomplete: host::kv_get("sync/complete")?.as_deref() != Some("1"),
-        last_run_ms: host::kv_get("sync/last-run-ms")?
+        last_run_ms: host::kv_get(pending::LAST_RUN_KEY)?
             .and_then(|v| v.parse().ok())
             .unwrap_or(0),
     })
@@ -92,8 +92,8 @@ impl Env for HostEnv {
         host::kv_set(key, value)
     }
 
-    fn kv_delete(&mut self, key: &str) {
-        let _ = host::kv_delete(key);
+    fn kv_delete(&mut self, key: &str) -> Result<(), String> {
+        host::kv_delete(key)
     }
 
     fn kv_list(&mut self, prefix: &str) -> Result<Vec<String>, String> {
@@ -315,7 +315,7 @@ impl Guest for Docs {
         if !due {
             return Ok(());
         }
-        match host::kv_set("sync/last-run-ms", &now.to_string()) {
+        match host::kv_set(pending::LAST_RUN_KEY, &now.to_string()) {
             Err(e) if e.starts_with(sync::QUOTA_EXCEEDED) => return Ok(()),
             other => other?,
         }
@@ -345,7 +345,13 @@ impl Guest for Docs {
         }
         record_status(&Status::after(&prev, now, Ok(&report)), &prev);
         if report.finished {
-            pending.done(&mut HostEnv);
+            // The sync itself is done; a hint left behind costs one more check.
+            if let Err(e) = pending.done(&mut HostEnv) {
+                host::log(
+                    host::LogLevel::Warn,
+                    &format!("docs sync: a webhook hint could not be cleared: {e}"),
+                );
+            }
         }
         let note = format!(
             "docs sync {}: {} created, {} updated, {} unchanged, {} removed, {} requests{}",

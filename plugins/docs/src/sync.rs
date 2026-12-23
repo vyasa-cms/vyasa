@@ -151,7 +151,7 @@ impl ScanCache {
         }
         for old in &self.packs {
             if !keys.contains(old) {
-                env.kv_delete(old);
+                let _ = env.kv_delete(old);
             }
         }
         self.packs = keys;
@@ -273,7 +273,10 @@ pub trait Env {
     /// Quota or size.
     fn kv_set(&mut self, key: &str, value: &str) -> Result<(), String>;
     /// Removes a value.
-    fn kv_delete(&mut self, key: &str);
+    ///
+    /// # Errors
+    /// Quota or storage.
+    fn kv_delete(&mut self, key: &str) -> Result<(), String>;
     /// Keys under a prefix.
     ///
     /// # Errors
@@ -523,7 +526,7 @@ impl Problems {
             return Ok(());
         }
         if self.map.is_empty() && !self.full {
-            env.kv_delete(PROBLEMS_KEY);
+            let _ = env.kv_delete(PROBLEMS_KEY);
         } else {
             env.kv_set(PROBLEMS_KEY, &self.serialized())?;
         }
@@ -629,7 +632,7 @@ impl Refused {
             return;
         }
         if keep.is_empty() {
-            env.kv_delete(self.key);
+            let _ = env.kv_delete(self.key);
         } else if let Ok(t) = serde_json::to_string(&keep) {
             let _ = env.kv_set(self.key, &t);
         }
@@ -842,7 +845,7 @@ pub fn run<E: Env>(
     if cx.env.now_ms() < until
         || matches!(cx.env.kv_get(LEASE_KEY), Ok(Some(v)) if v == until.to_string())
     {
-        cx.env.kv_delete(LEASE_KEY);
+        let _ = cx.env.kv_delete(LEASE_KEY);
     }
     match outcome {
         Ok(()) => {
@@ -856,6 +859,19 @@ pub fn run<E: Env>(
         }
         Err(Stop::Fail(m)) => Err(m),
     }
+}
+
+/// The commit kept under `prefix` for the ref `i`, and its etag if one is known.
+fn kept_head<E: Env>(
+    env: &mut E,
+    prefix: &str,
+    i: usize,
+) -> Result<Option<(String, Option<String>)>, String> {
+    Ok(env.kv_get(&format!("{prefix}{i}"))?.and_then(|v| {
+        let (sha, etag) = v.split_once('\n')?;
+        let etag = (!etag.is_empty()).then(|| etag.to_owned());
+        Some((sha.to_owned(), etag))
+    }))
 }
 
 fn sync<E: Env>(cx: &mut Ctx<E>, hint: Option<&str>) -> Result<(), Stop> {
@@ -889,8 +905,14 @@ fn sync<E: Env>(cx: &mut Ctx<E>, hint: Option<&str>) -> Result<(), Stop> {
     for (i, (repo, r)) in refs.iter().enumerate() {
         let (sha, etag) = match hint {
             Some(h) if i == 0 && !has_section_repo && h.len() >= 40 => {
-                all_unchanged = false;
-                (h.to_owned(), None)
+                // A redelivery, or a push that a poll was quicker to import.
+                let imported = if done {
+                    kept_head(cx.env, DONE_PREFIX, i)?.filter(|(sha, _)| sha == h)
+                } else {
+                    None
+                };
+                all_unchanged &= imported.is_some();
+                (h.to_owned(), imported.and_then(|(_, etag)| etag))
             }
             _ => {
                 let url = format!(
@@ -907,25 +929,25 @@ fn sync<E: Env>(cx: &mut Ctx<E>, hint: Option<&str>) -> Result<(), Stop> {
                 // long import failed with 403 before it could finish. Commit
                 // and etag are one value, so a 304 names the right commit.
                 let prefix = if done { DONE_PREFIX } else { WORKING_PREFIX };
-                let kept = cx.env.kv_get(&format!("{prefix}{i}"))?.and_then(|v| {
-                    v.split_once('\n')
-                        .filter(|(_, e)| !e.is_empty())
-                        .map(|(sha, e)| (sha.to_owned(), e.to_owned()))
-                });
-                let reply = cx.get(
-                    &url,
-                    "application/vnd.github.sha",
-                    kept.as_ref().map(|(_, e)| e.as_str()),
-                )?;
+                let kept = kept_head(cx.env, prefix, i)?;
+                let kept_etag = kept.as_ref().and_then(|(_, e)| e.as_deref());
+                let reply = cx.get(&url, "application/vnd.github.sha", kept_etag)?;
                 match kept {
-                    Some((sha, e)) if reply.status == 304 => (sha, Some(e)),
-                    _ => {
-                        all_unchanged = false;
+                    Some((sha, Some(e))) if reply.status == 304 => (sha, Some(e)),
+                    kept => {
                         let sha = reply.body.trim().to_owned();
+                        // The imported commit itself, whose etag was not known.
+                        let imported = done && kept.is_some_and(|(k, _)| k == sha);
+                        all_unchanged &= imported;
                         if let Some(e) = &reply.etag {
+                            let prefix = if imported {
+                                DONE_PREFIX
+                            } else {
+                                WORKING_PREFIX
+                            };
                             let _ = cx
                                 .env
-                                .kv_set(&format!("{WORKING_PREFIX}{i}"), &format!("{sha}\n{e}"));
+                                .kv_set(&format!("{prefix}{i}"), &format!("{sha}\n{e}"));
                         }
                         (sha, reply.etag)
                     }
@@ -1134,7 +1156,7 @@ fn sync<E: Env>(cx: &mut Ctx<E>, hint: Option<&str>) -> Result<(), Stop> {
             return Err(stop);
         }
         cx.env.kv_set("sync/pruned", &sig)?;
-        cx.env.kv_delete("sync/prune-cursor");
+        let _ = cx.env.kv_delete("sync/prune-cursor");
     }
     let today = civil_date(cx.env.now_ms());
     let mut problems = Problems::load(cx.env)?;
@@ -1374,7 +1396,7 @@ fn sync<E: Env>(cx: &mut Ctx<E>, hint: Option<&str>) -> Result<(), Stop> {
         refused.save(cx.env, wrote.is_ok());
         due.save(cx.env, wrote.is_ok());
         if retry && wrote.is_ok() {
-            cx.env.kv_delete(RETRY_SIMPLER_KEY);
+            let _ = cx.env.kv_delete(RETRY_SIMPLER_KEY);
         } else if retry {
             retried.save(cx.env, false);
         }
@@ -1396,7 +1418,7 @@ fn sync<E: Env>(cx: &mut Ctx<E>, hint: Option<&str>) -> Result<(), Stop> {
         .into_iter()
         .take(LEGACY_SCAN_DELETES)
     {
-        cx.env.kv_delete(&k);
+        let _ = cx.env.kv_delete(&k);
     }
     // The commits this run imported, each with its own etag: one that an
     // earlier run saw, or that a webhook did not give, belongs to another
@@ -1407,14 +1429,15 @@ fn sync<E: Env>(cx: &mut Ctx<E>, hint: Option<&str>) -> Result<(), Stop> {
             .kv_set(&format!("{DONE_PREFIX}{i}"), &format!("{sha}\n{etag}"))?;
     }
     for prefix in OLD_HEAD_PREFIXES {
-        for k in cx.env.kv_list(prefix)? {
-            cx.env.kv_delete(&k);
+        // Only tidying: a refused list must not fail a sync that is done.
+        for k in cx.env.kv_list(prefix).unwrap_or_default() {
+            let _ = cx.env.kv_delete(&k);
         }
     }
     // The working commits of the unfinished sync: a finished one asks with
     // `sync/done/`, and the next unfinished one starts afresh.
     for k in cx.env.kv_list(WORKING_PREFIX)? {
-        cx.env.kv_delete(&k);
+        let _ = cx.env.kv_delete(&k);
     }
     // Listings of commits no longer in use.
     for k in cx.env.kv_list(TREE_PREFIX)? {
@@ -1422,7 +1445,7 @@ fn sync<E: Env>(cx: &mut Ctx<E>, hint: Option<&str>) -> Result<(), Stop> {
             .iter()
             .any(|h| k.starts_with(&format!("{TREE_PREFIX}{h}/")))
         {
-            cx.env.kv_delete(&k);
+            let _ = cx.env.kv_delete(&k);
         }
     }
     cx.env.kv_set("sync/complete", "1")?;
@@ -2541,8 +2564,9 @@ mod tests {
                 .insert(key.to_owned(), value.to_owned());
             Ok(())
         }
-        fn kv_delete(&mut self, key: &str) {
+        fn kv_delete(&mut self, key: &str) -> Result<(), String> {
             self.0.borrow().kv.borrow_mut().remove(key);
+            Ok(())
         }
         fn kv_list(&mut self, prefix: &str) -> Result<Vec<String>, String> {
             let f = self.0.borrow();
@@ -2780,6 +2804,37 @@ mod tests {
         let b = budget(&f);
         assert!(run(&mut Wrap(&f), &cfg(), None, b).unwrap().up_to_date);
         assert_eq!(f.borrow().requests.len() - before, 1);
+    }
+
+    #[test]
+    fn a_hint_for_the_imported_commit_plans_nothing_and_keeps_its_etag() {
+        let f = fake_with(repo_one());
+        let b = budget(&f);
+        assert!(run(&mut Wrap(&f), &cfg(), None, b).unwrap().finished);
+        let before = f.borrow().requests.len();
+        let b = budget(&f);
+        let r = run(&mut Wrap(&f), &cfg(), Some(SHA1), b).unwrap();
+        assert!(r.finished && r.up_to_date, "{r:?}");
+        assert_eq!(f.borrow().requests.len(), before);
+        let kept = f.borrow().kv.borrow()["sync/done/0"].clone();
+        assert!(!kept.ends_with('\n'), "the etag was dropped: {kept:?}");
+    }
+
+    #[test]
+    fn the_poll_after_a_hint_learns_the_etag_without_a_new_plan() {
+        let f = fake_with(repo_one());
+        let b = budget(&f);
+        assert!(run(&mut Wrap(&f), &cfg(), Some(SHA1), b).unwrap().finished);
+        // The first poll has no etag to send, the second one has.
+        for _ in 0..2 {
+            let before = f.borrow().requests.len();
+            let b = budget(&f);
+            let r = run(&mut Wrap(&f), &cfg(), None, b).unwrap();
+            assert!(r.finished && r.up_to_date, "{r:?}");
+            assert_eq!(f.borrow().requests.len() - before, 1);
+        }
+        let kept = f.borrow().kv.borrow()["sync/done/0"].clone();
+        assert!(!kept.ends_with('\n'), "no etag was stored: {kept:?}");
     }
 
     #[test]
@@ -5198,7 +5253,9 @@ mod tests {
             fn kv_set(&mut self, _: &str, _: &str) -> Result<(), String> {
                 Ok(())
             }
-            fn kv_delete(&mut self, _: &str) {}
+            fn kv_delete(&mut self, _: &str) -> Result<(), String> {
+                Ok(())
+            }
             fn kv_list(&mut self, _: &str) -> Result<Vec<String>, String> {
                 Ok(vec![])
             }
