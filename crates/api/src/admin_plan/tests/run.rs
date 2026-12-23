@@ -218,107 +218,124 @@ async fn runs(
     assert!(audited.iter().all(|(actor, ..)| *actor == Some(EDITOR)));
 }
 
+/// Entries and a comment that no plan names: a run must leave them alone.
+async fn unnamed(state: &TestState) {
+    let other = entries(state, SOMEONE_ELSE).await;
+    comment(state, other.published).await;
+}
+
+/// Two entries for one action, by different people.
+async fn pair(state: &TestState, name: &str, status: PostStatus) -> [i64; 2] {
+    let a = post(state, AUTHOR, &format!("{name}-a"), status).await;
+    let b = post(state, EDITOR, &format!("{name}-b"), status).await;
+    [a, b]
+}
+
+fn items(ids: [i64; 2]) -> [Item; 2] {
+    ids.map(Item::Post)
+}
+
+fn status(ids: [i64; 2], status: &'static str) -> impl FnOnce(&mut Site) {
+    move |site| {
+        for id in ids {
+            status.clone_into(&mut site.post(id).status);
+        }
+    }
+}
+
+fn pinned(ids: [i64; 2], pinned: bool) -> impl FnOnce(&mut Site) {
+    move |site| {
+        for id in ids {
+            site.post(id).pinned = pinned;
+        }
+    }
+}
+
+fn with_terms(ids: [i64; 2], terms: Vec<i64>) -> impl FnOnce(&mut Site) {
+    move |site| {
+        for id in ids {
+            site.post(id).terms.clone_from(&terms);
+        }
+    }
+}
+
 #[tokio::test]
-async fn an_accept_changes_exactly_what_the_preview_named() {
+async fn an_accept_moves_exactly_the_named_entries() {
     let db = TestDb::new().await;
     let state = seeded(&db).await;
-    // Never named by a plan.
-    let other = entries(&state, SOMEONE_ELSE).await;
-    comment(&state, other.published).await;
-
-    // Actions on entries: two at a time.
-    let mut pairs = Vec::new();
-    for (name, status) in [
-        ("publish", PostStatus::Draft),
-        ("schedule", PostStatus::Draft),
-        ("draft", PostStatus::Published),
-        ("trash", PostStatus::Published),
-        ("restore", PostStatus::Draft),
-        ("pin", PostStatus::Published),
-        ("unpin", PostStatus::Published),
-        ("add", PostStatus::Draft),
-        ("remove", PostStatus::Draft),
-    ] {
-        let a = post(&state, AUTHOR, &format!("{name}-a"), status).await;
-        let b = post(&state, EDITOR, &format!("{name}-b"), status).await;
-        for id in [a, b] {
-            if name == "restore" {
-                state.posts.trash(id).await.unwrap();
-            }
-            if name == "unpin" {
-                let repo = PostsRepo::new(state.pool.clone());
-                repo.set_sticky(id, true).await.unwrap();
-            }
-        }
-        pairs.push([a, b]);
-    }
-    let status = |ids: [i64; 2], status: &'static str| {
-        move |site: &mut Site| {
-            for id in ids {
-                status.clone_into(&mut site.post(id).status);
-            }
-        }
-    };
-    let pinned = |ids: [i64; 2], pinned: bool| {
-        move |site: &mut Site| ids.iter().for_each(|id| site.post(*id).pinned = pinned)
-    };
-    let terms = |ids: [i64; 2], terms: Vec<i64>| {
-        move |site: &mut Site| {
-            for id in ids {
-                site.post(id).terms.clone_from(&terms);
-            }
-        }
-    };
-    let items = |ids: [i64; 2]| ids.map(Item::Post);
+    unnamed(&state).await;
     let at = next_week().date().and_hms_opt(9, 0, 0).unwrap();
 
-    let ids = pairs[0];
+    let ids = pair(&state, "publish", PostStatus::Draft).await;
     let step = publish(&ids);
     runs(&db, &state, step, &items(ids), status(ids, "published")).await;
-    let ids = pairs[1];
+    let ids = pair(&state, "schedule", PostStatus::Draft).await;
     let posts = ids.to_vec();
     let step = Action::Schedule { posts, at };
     runs(&db, &state, step, &items(ids), |site| {
         status(ids, "scheduled")(site);
-        ids.iter()
-            .for_each(|id| site.post(*id).at = Some(at.and_utc()));
+        for id in ids {
+            site.post(id).at = Some(at.and_utc());
+        }
     })
     .await;
-    let ids = pairs[2];
+    let ids = pair(&state, "draft", PostStatus::Published).await;
     let posts = ids.to_vec();
     let step = Action::Draft { posts };
     runs(&db, &state, step, &items(ids), status(ids, "draft")).await;
-    let ids = pairs[3];
+    let ids = pair(&state, "trash", PostStatus::Published).await;
     let posts = ids.to_vec();
     let step = Action::Trash { posts };
     runs(&db, &state, step, &items(ids), status(ids, "trash")).await;
-    let ids = pairs[4];
+    let ids = pair(&state, "restore", PostStatus::Draft).await;
+    for id in ids {
+        state.posts.trash(id).await.unwrap();
+    }
     let posts = ids.to_vec();
     let step = Action::Restore { posts };
     runs(&db, &state, step, &items(ids), status(ids, "draft")).await;
-    let ids = pairs[5];
+}
+
+#[tokio::test]
+async fn an_accept_pins_and_files_exactly_the_named_entries() {
+    let db = TestDb::new().await;
+    let state = seeded(&db).await;
+    unnamed(&state).await;
+
+    let ids = pair(&state, "pin", PostStatus::Published).await;
     let posts = ids.to_vec();
     let step = Action::Pin { posts };
     runs(&db, &state, step, &items(ids), pinned(ids, true)).await;
-    let ids = pairs[6];
+    let ids = pair(&state, "unpin", PostStatus::Published).await;
+    let repo = PostsRepo::new(state.pool.clone());
+    for id in ids {
+        repo.set_sticky(id, true).await.unwrap();
+    }
     let posts = ids.to_vec();
     let step = Action::Unpin { posts };
     runs(&db, &state, step, &items(ids), pinned(ids, false)).await;
-    let ids = pairs[7];
+    let ids = pair(&state, "add", PostStatus::Draft).await;
     let step = Action::AddTerms {
         posts: ids.to_vec(),
         terms: vec![TermRef::Id(EVENTS)],
     };
-    let both = terms(ids, vec![NEWS, EVENTS]);
+    let both = with_terms(ids, vec![NEWS, EVENTS]);
     runs(&db, &state, step, &items(ids), both).await;
-    let ids = pairs[8];
+    let ids = pair(&state, "remove", PostStatus::Draft).await;
     let step = Action::RemoveTerms {
         posts: ids.to_vec(),
         terms: vec![TermRef::Id(NEWS)],
     };
-    runs(&db, &state, step, &items(ids), terms(ids, Vec::new())).await;
+    runs(&db, &state, step, &items(ids), with_terms(ids, Vec::new())).await;
+}
 
-    // Comments: one after the other on the same one.
+#[tokio::test]
+async fn an_accept_moderates_exactly_the_named_comment() {
+    let db = TestDb::new().await;
+    let state = seeded(&db).await;
+    unnamed(&state).await;
+
+    // One after the other on the same one.
     let comments = vec![COMMENT];
     let named = [Item::Comment(COMMENT)];
     let becomes = |status: &'static str| {
@@ -336,8 +353,15 @@ async fn an_accept_changes_exactly_what_the_preview_named() {
     runs(&db, &state, step, &named, becomes("spam")).await;
     let step = Action::TrashComment { comments };
     runs(&db, &state, step, &named, becomes("trash")).await;
+}
 
-    // Terms. The new one gets an id nobody knows before.
+#[tokio::test]
+async fn an_accept_creates_exactly_the_named_term() {
+    let db = TestDb::new().await;
+    let state = seeded(&db).await;
+    unnamed(&state).await;
+
+    // The new one gets an id nobody knows before.
     let editor = person(&state, EDITOR).await;
     let before = site(&db).await;
     let create = Action::CreateTerm {
@@ -361,6 +385,21 @@ async fn an_accept_changes_exactly_what_the_preview_named() {
     assert_eq!(after, before);
     let target = &audited(&db, plan.id).await[0].1;
     assert_eq!(*target, format!("term:{}", new[0]));
+}
+
+#[tokio::test]
+async fn an_accept_renames_and_merges_exactly_the_named_term() {
+    let db = TestDb::new().await;
+    let state = seeded(&db).await;
+    unnamed(&state).await;
+    // Filed under both terms: the merge must not file them twice.
+    let ids = pair(&state, "both", PostStatus::Draft).await;
+    let step = Action::AddTerms {
+        posts: ids.to_vec(),
+        terms: vec![TermRef::Id(EVENTS)],
+    };
+    let both = with_terms(ids, vec![NEWS, EVENTS]);
+    runs(&db, &state, step, &items(ids), both).await;
 
     let step = Action::RenameTerm {
         term: TermRef::Id(NEWS),
