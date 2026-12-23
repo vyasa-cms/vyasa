@@ -7,6 +7,7 @@
 //! protects the site from an order hidden in a title or a comment.
 
 use std::collections::BTreeSet;
+use std::fmt::Write as _;
 use std::future::{poll_fn, Future};
 use std::pin::{pin, Pin};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -583,14 +584,14 @@ impl<'h, H: AdminHost> AdminToolbox<'h, H> {
             Ok(propose) => propose.steps,
             Err(err) => {
                 return Ok(self.again(
-                    err,
+                    &err,
                     "The request could not be put into steps the site can do.".into(),
                 ));
             }
         };
         if let Some(what) = self.unseen(&steps) {
             return Ok(self.again(
-                format!("{what} is not an id a find tool gave you in this run; look it up first"),
+                &format!("{what} is not an id a find tool gave you in this run; look it up first"),
                 "The steps named an item that was not looked up.".into(),
             ));
         }
@@ -604,12 +605,12 @@ impl<'h, H: AdminHost> AdminToolbox<'h, H> {
             Verdict::Refused {
                 right: false,
                 reason,
-            } => self.again(reason.clone(), reason),
+            } => self.again(&reason.clone(), reason),
         })
     }
 
     /// Steps that fail go back to the model once; after that the run ends.
-    fn again(&mut self, tell: String, reason: String) -> Next {
+    fn again(&mut self, tell: &str, reason: String) -> Next {
         if std::mem::replace(&mut self.corrected, true) {
             Next::End(AdminOutcome::Refused { reason })
         } else {
@@ -733,11 +734,11 @@ fn rows<T: Row>(found: Found<T>, skip: u32, seen: &mut BTreeSet<i64>) -> String 
     }
     let mut head = format!("total {}, shown {shown}", found.total);
     if skip > 0 {
-        head.push_str(&format!(" after the first {skip}"));
+        let _ = write!(head, " after the first {skip}");
     }
     let next = i64::from(skip) + i64::from(shown);
     if shown > 0 && next < found.total {
-        head.push_str(&format!("; for more, call again with skip {next}"));
+        let _ = write!(head, "; for more, call again with skip {next}");
     }
     if let Some(note) = found.note {
         head.push_str("\nnote: ");
