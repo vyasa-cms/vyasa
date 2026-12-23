@@ -8,7 +8,7 @@ follows [semantic versioning](https://semver.org) as described in
 ## [Unreleased]
 
 ### Added
-- `POST /api/v1/social-cards/draft` draws the active theme's social card from a title and an optional subtitle and returns the PNG. It refuses text the card would cut, and publishes nothing.
+- `POST /api/v1/social-cards/draft` draws the active theme's social card from a title and an optional subtitle and returns the PNG. It refuses text the card would cut, answers 429 while another draft is being drawn, and publishes nothing.
 
 ### Changed
 - The page composer follows the `ai_harness` option (Settings > AI "Agent harness"), as Theme Studio does: with `sarathi` it runs on Sarathi, calling the registry's primary text model with native tool use, and must `look` at the rendered page after its last edit before it may finish. A site that already set the option to `sarathi` for Theme Studio switches its page composer too. The default, `vyasa`, is unchanged, and so is the response.

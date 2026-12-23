@@ -188,7 +188,7 @@ mod redirect_path_tests {
 pub struct SocialCardDraft {
     /// The large text.
     pub title: String,
-    /// The small line above the title.
+    /// The label line; the theme places it. Empty for none.
     #[serde(default)]
     pub subtitle: String,
 }
@@ -201,8 +201,10 @@ pub struct SocialCardDraft {
     security(("session_cookie" = [])),
     request_body = SocialCardDraft,
     responses(
-        (status = 200, description = "The card", content_type = "image/png", body = Vec<u8>),
-        (status = 400, description = "The text does not fit, or the theme has no usable card layout", body = crate::error::ApiErrorBody)))]
+        (status = 200, description = "The card", content_type = "image/png", body = crate::rest::upload_schema::RawBytes),
+        (status = 400, description = "The text does not fit, or the theme has no usable card layout", body = crate::error::ApiErrorBody),
+        (status = 429, description = "Another draft card is being drawn: try again", body = crate::error::ApiErrorBody),
+        (status = 500, description = "The card could not be drawn", body = crate::error::ApiErrorBody)))]
 pub async fn draft_social_card(
     State(state): State<AppState>,
     Json(draft): Json<SocialCardDraft>,
@@ -224,7 +226,16 @@ pub async fn draft_social_card(
         .social_cards
         .draft_png(source, title, label)
         .await
-        .map_err(|()| ApiError(AppError::internal_msg("the card could not be drawn")))?;
+        .map_err(|e| {
+            ApiError(match e {
+                crate::social_card::DraftError::Busy => AppError::RateLimited {
+                    message: "another card is being drawn: try again in a moment".to_owned(),
+                },
+                crate::social_card::DraftError::Failed => {
+                    AppError::internal_msg("the card could not be drawn")
+                }
+            })
+        })?;
     Ok(([(header::CONTENT_TYPE, "image/png")], png))
 }
 

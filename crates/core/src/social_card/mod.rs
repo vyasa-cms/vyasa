@@ -249,7 +249,9 @@ impl std::fmt::Display for Misfit {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::EmptyTitle => "the title is empty",
-            Self::Unsupported => "the card's font cannot draw a character in the text",
+            Self::Unsupported => {
+                "the card cannot draw a character in the text (unsupported script or symbol)"
+            }
             Self::TitleTooLong => "the title does not fit on the card: shorten it",
             Self::LabelTooLong => "the subtitle does not fit on the card: shorten it",
             Self::NoLabelBox => "this theme's card has no subtitle line",
