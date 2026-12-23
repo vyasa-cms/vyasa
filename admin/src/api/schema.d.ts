@@ -12790,7 +12790,7 @@ export interface operations {
                     "application/json": components["schemas"]["ApiErrorBody"];
                 };
             };
-            /** @description Needs edit_posts, or the request is from another origin (plain text) */
+            /** @description Needs edit_posts, or the request is from another origin (that answer is plain text) */
             403: {
                 headers: {
                     [name: string]: unknown;
