@@ -190,11 +190,8 @@ async fn answer(
     if !from_this_site(headers) {
         return Err(AppError::forbidden("questions are asked from this site"));
     }
-    if !state.rate_limiter.check(rate_limit::ASK_SITE, client) {
-        return Ok(rate_limit::too_many_requests());
-    }
-    if !state.rate_limiter.check(rate_limit::ASK_SITE_DAY, client) {
-        return Ok(too_many_today());
+    if let Some(refusal) = over_a_limit(&state.rate_limiter, client) {
+        return Ok(refusal);
     }
     let question = request.question.trim().to_owned();
     if question.is_empty() || question.chars().count() > QUESTION_MAX_CHARS {
@@ -242,6 +239,18 @@ fn from_this_site(headers: &HeaderMap) -> bool {
         (Ok(origin), Some(host)) => csrf::same_origin(origin, host),
         _ => false,
     }
+}
+
+/// Counts a question from `client`: the refusal when it is one too many for
+/// the minute or for the day.
+fn over_a_limit(limiter: &rate_limit::RateLimiter, client: &str) -> Option<Response> {
+    if !limiter.check(rate_limit::ASK_SITE, client) {
+        return Some(rate_limit::too_many_requests());
+    }
+    if !limiter.check(rate_limit::ASK_SITE_DAY, client) {
+        return Some(too_many_today());
+    }
+    None
 }
 
 /// 429 for an address that has asked its questions for the day.

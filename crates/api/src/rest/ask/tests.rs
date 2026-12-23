@@ -194,3 +194,23 @@ fn a_paused_answer_says_so_without_an_amount() {
     );
     assert_eq!(reply.text, "There is no answer right now.");
 }
+
+#[test]
+fn an_address_has_its_questions_for_the_day() {
+    // The limits of the server, with a minute that lets the day fill up.
+    let limits = rate_limit::DEFAULT_LIMITS
+        .into_iter()
+        .map(|(bucket, max, window)| match bucket {
+            rate_limit::ASK_SITE => (bucket, 1_000, window),
+            _ => (bucket, max, window),
+        })
+        .collect();
+    let limiter = rate_limit::RateLimiter::new(limits);
+    for i in 0..30 {
+        assert!(over_a_limit(&limiter, "198.51.100.1").is_none(), "{i}");
+    }
+    let refusal = over_a_limit(&limiter, "198.51.100.1").unwrap();
+    assert_eq!(refusal.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(refusal.headers()[header::RETRY_AFTER], "86400");
+    assert!(over_a_limit(&limiter, "198.51.100.2").is_none());
+}
