@@ -203,6 +203,9 @@ pub struct SocialCardDraft {
     responses(
         (status = 200, description = "The card", content_type = "image/png", body = crate::rest::upload_schema::RawBytes),
         (status = 400, description = "The text does not fit, or the theme has no usable card layout", body = crate::error::ApiErrorBody),
+        (status = 401, description = "Not signed in", body = crate::error::ApiErrorBody),
+        (status = 403, description = "Needs edit_posts, or the request is from another origin", body = crate::error::ApiErrorBody),
+        (status = 413, description = "The body is over 8 KiB", body = crate::error::ApiErrorBody),
         (status = 429, description = "Another draft card is being drawn: try again", body = crate::error::ApiErrorBody),
         (status = 500, description = "The card could not be drawn", body = crate::error::ApiErrorBody)))]
 pub async fn draft_social_card(
