@@ -1620,6 +1620,9 @@ async fn cmd_serve(config: &VyasaConfig) -> ExitCode {
     // Accounts that registered and never confirmed their address go after
     // a week (phase 98).
     let _registration_purge = vyasa_jobs::registration::spawn(pg_pool.clone());
+    // Administration plans: a run that fell silent is marked as stopped,
+    // plans nobody accepted expire, and old ones go.
+    let _admin_plan_sweep = admin_plan::run::spawn_sweep(pg_pool.clone());
     // Spawn the job queue workers for media derivatives etc.
     let _jobs = vyasa_jobs::runner::spawn(
         pg_pool.clone(),

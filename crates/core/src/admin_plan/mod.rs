@@ -14,6 +14,7 @@ use std::fmt;
 
 use chrono::{DateTime, LocalResult, NaiveDateTime, TimeZone, Utc};
 use chrono_tz::Tz;
+use serde::{Deserialize, Serialize};
 use vyasa_db::content_models::{CommentStatus, PostStatus, PostType};
 
 use crate::post::status::ensure_transition;
@@ -32,7 +33,8 @@ pub const ITEMS_MAX: usize = 200;
 // ------------------------------------------------------------------- the plan
 
 /// A category or a tag: one the site has, or one an earlier step makes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum TermRef {
     /// The id of a term the site has.
     Id(i64),
@@ -41,7 +43,8 @@ pub enum TermRef {
 }
 
 /// The two kinds of term a plan may change.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Kind {
     /// A category.
     Category,
@@ -66,7 +69,8 @@ impl Kind {
 }
 
 /// One step of a plan. A step names items by id, never by search words.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Action {
     /// Makes drafts and private entries public.
     Publish {
@@ -328,7 +332,8 @@ pub struct Step {
 }
 
 /// Something a plan changes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Item {
     /// An entry.
     Post(i64),
@@ -340,7 +345,7 @@ pub enum Item {
 
 /// One line of the preview. All of it is plain text, and titles, names and
 /// comments in it were written by others: never show it as HTML.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Line {
     /// The item.
     pub item: Item,
@@ -426,7 +431,51 @@ pub fn comment_ids(steps: &[Action]) -> BTreeSet<i64> {
         .collect::<BTreeSet<_>>()
 }
 
+/// The categories and tags of the site that `steps` name, each once.
+#[must_use]
+pub fn term_ids(steps: &[Action]) -> BTreeSet<i64> {
+    steps
+        .iter()
+        .flat_map(Action::terms)
+        .filter_map(|term| match term {
+            TermRef::Id(id) => Some(id),
+            TermRef::Step(_) => None,
+        })
+        .collect()
+}
+
+/// The moment that `at` is in `zone`. A time that a clock change repeats is
+/// the first of the two; `None` is a time that a clock change skips.
+#[must_use]
+pub fn instant(zone: Tz, at: NaiveDateTime) -> Option<DateTime<Utc>> {
+    match zone.from_local_datetime(&at) {
+        LocalResult::Single(time) | LocalResult::Ambiguous(time, _) => Some(time.to_utc()),
+        LocalResult::None => None,
+    }
+}
+
 impl Action {
+    /// The terms this step names.
+    #[must_use]
+    pub fn terms(&self) -> Vec<TermRef> {
+        match self {
+            Self::AddTerms { terms, .. } | Self::RemoveTerms { terms, .. } => terms.clone(),
+            Self::RenameTerm { term, .. } => vec![*term],
+            Self::MergeTerms { term, into } => vec![*term, *into],
+            Self::Publish { .. }
+            | Self::Schedule { .. }
+            | Self::Draft { .. }
+            | Self::Trash { .. }
+            | Self::Restore { .. }
+            | Self::Pin { .. }
+            | Self::Unpin { .. }
+            | Self::CreateTerm { .. }
+            | Self::Approve { .. }
+            | Self::Spam { .. }
+            | Self::TrashComment { .. } => Vec::new(),
+        }
+    }
+
     /// The entries this step names.
     #[must_use]
     pub fn posts(&self) -> &[i64] {
@@ -915,18 +964,14 @@ impl<'a> Run<'a> {
         }
     }
 
-    /// `at` in the site's zone. A time that a clock change repeats is the
-    /// first of the two.
+    /// `at` in the site's zone, if it is a time to come.
     fn instant(&self, number: usize, at: NaiveDateTime) -> Result<DateTime<Utc>, Refusal> {
         let shown = at.format("%Y-%m-%d %H:%M");
         let zone = self.site.zone;
-        let time = match zone.from_local_datetime(&at) {
-            LocalResult::Single(time) | LocalResult::Ambiguous(time, _) => time.to_utc(),
-            LocalResult::None => {
-                let reason = format!("{shown} does not exist in {zone}: the clocks skip it");
-                return Err(refused(number, RefusalKind::Time, reason));
-            }
-        };
+        let time = instant(zone, at).ok_or_else(|| {
+            let reason = format!("{shown} does not exist in {zone}: the clocks skip it");
+            refused(number, RefusalKind::Time, reason)
+        })?;
         if time <= self.site.now {
             let reason = format!("{shown} ({zone}) is in the past");
             return Err(refused(number, RefusalKind::Time, reason));

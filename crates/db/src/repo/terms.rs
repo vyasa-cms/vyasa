@@ -331,6 +331,45 @@ impl TermsRepo {
         Ok(())
     }
 
+    /// Files a post under `add` and takes it out of `remove`, in one
+    /// transaction. Its other terms are neither read nor written, so a term
+    /// somebody else adds at the same moment stays.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::Db`] for database failures.
+    pub async fn change_post_terms(
+        &self,
+        post_id: i64,
+        add: &[i64],
+        remove: &[i64],
+    ) -> Result<(), AppError> {
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|err| AppError::db(format!("begin change post terms failed: {err}")))?;
+        sqlx::query("DELETE FROM term_relationships WHERE post_id = $1 AND term_id = ANY($2)")
+            .bind(post_id)
+            .bind(remove)
+            .execute(&mut *tx)
+            .await
+            .map_err(|err| AppError::db(format!("remove post terms failed: {err}")))?;
+        sqlx::query(
+            "INSERT INTO term_relationships (post_id, term_id)
+             SELECT $1, t FROM UNNEST($2::bigint[]) AS t
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(post_id)
+        .bind(add)
+        .execute(&mut *tx)
+        .await
+        .map_err(|err| AppError::db(format!("add post terms failed: {err}")))?;
+        tx.commit()
+            .await
+            .map_err(|err| AppError::db(format!("commit change post terms failed: {err}")))
+    }
+
     /// Lists term ids for a post.
     ///
     /// # Errors

@@ -27,6 +27,8 @@ use crate::middleware::api_key::ApiKeyPrincipal;
 use crate::middleware::auth::CurrentUser;
 use crate::middleware::Principal;
 
+mod run;
+
 const EDITOR: i64 = 97_501;
 const AUTHOR: i64 = 97_502;
 const CONTRIBUTOR: i64 = 97_503;

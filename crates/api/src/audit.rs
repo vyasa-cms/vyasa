@@ -7,7 +7,9 @@
 //! What counts as worth recording is "hard to undo, and someone may later
 //! ask who did it" — user creation, deletion and role changes, theme and plugin
 //! lifecycle, option writes, webhook and API-key removal. Ordinary content
-//! edits are not audited here: revisions already carry that history.
+//! edits are not audited here: revisions already carry that history. The
+//! exception is a plan the assistant wrote and a user accepted: every item
+//! it changed is recorded, with the plan's id.
 
 use crate::state::AppState;
 
@@ -25,26 +27,50 @@ pub fn record(
     target: impl Into<String>,
     detail: serde_json::Value,
 ) {
-    let repo = vyasa_db::repo::AuditRepo::new(state.pool.clone());
+    let pool = state.pool.clone();
     let actor_id = actor.id;
     let actor_name = actor.display_name.clone();
     let action = action.to_owned();
     let target = target.into();
     tokio::spawn(async move {
-        if let Err(err) = repo
-            .record(Some(actor_id), &actor_name, &action, &target, detail, "")
-            .await
-        {
-            tracing::warn!(action = %action, "audit write failed: {err}");
-        }
+        write(pool, actor_id, &actor_name, &action, &target, detail).await;
     });
+}
+
+/// The same write, awaited: for work that no response waits for, where the
+/// order of the entries matters.
+pub async fn record_now(
+    state: &AppState,
+    actor: &vyasa_db::models::UserRow,
+    action: &str,
+    target: &str,
+    detail: serde_json::Value,
+) {
+    let pool = state.pool.clone();
+    write(pool, actor.id, &actor.display_name, action, target, detail).await;
+}
+
+async fn write(
+    pool: sqlx::PgPool,
+    actor_id: i64,
+    actor_name: &str,
+    action: &str,
+    target: &str,
+    detail: serde_json::Value,
+) {
+    let written = vyasa_db::repo::AuditRepo::new(pool)
+        .record(Some(actor_id), actor_name, action, target, detail, "")
+        .await;
+    if let Err(err) = written {
+        tracing::warn!(action = %action, "audit write failed: {err}");
+    }
 }
 
 #[cfg(test)]
 mod tests {
     /// The action vocabulary, kept in one place so a reader of the log can
     /// know what they might encounter.
-    const ACTIONS: [&str; 19] = [
+    const ACTIONS: [&str; 20] = [
         "user.create",
         "user.register",
         "user.confirm",
@@ -64,6 +90,7 @@ mod tests {
         "docs.check",
         "docs.activate",
         "docs.rollback",
+        "admin_plan.change",
     ];
 
     #[test]

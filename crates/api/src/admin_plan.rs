@@ -1,8 +1,9 @@
 //! Checks an administration plan against the site as it is now, for the person
-//! who asks for it. Reads only what the plan names; changes nothing.
+//! who asks for it. It reads only what the plan names and changes nothing.
 //!
 //! The rules are in [`vyasa_core::admin_plan`]. This module loads what they
-//! need, and asks `policy` which entries the person may edit.
+//! need, and asks `policy` which entries the person may edit. [`run`] carries
+//! out a plan its owner has accepted.
 
 #![cfg_attr(
     not(test),
@@ -25,6 +26,7 @@ use crate::middleware::Principal;
 use crate::policy;
 use crate::state::AppState;
 
+pub mod run;
 #[cfg(test)]
 mod tests;
 
@@ -76,12 +78,6 @@ async fn load(state: &AppState, principal: &Principal, steps: &[Action]) -> ApiR
         }
     }
 
-    let zone = OptionsService::new(state.options.clone())
-        .string_option("timezone")
-        .await?
-        .parse()
-        .unwrap_or(chrono_tz::UTC);
-
     Ok(Site {
         posts: posts(state, steps, rows).await?,
         forbidden_posts,
@@ -89,8 +85,17 @@ async fn load(state: &AppState, principal: &Principal, steps: &[Action]) -> ApiR
         comments,
         rights: policy::plan_rights(principal),
         now: chrono::Utc::now(),
-        zone,
+        zone: zone(state).await?,
     })
+}
+
+/// The time zone of the site.
+async fn zone(state: &AppState) -> Result<chrono_tz::Tz, AppError> {
+    Ok(OptionsService::new(state.options.clone())
+        .string_option("timezone")
+        .await?
+        .parse()
+        .unwrap_or(chrono_tz::UTC))
 }
 
 /// The entries of a plan with everything the rules ask about them.

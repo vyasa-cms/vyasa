@@ -9,6 +9,7 @@ follows [semantic versioning](https://semver.org) as described in
 
 ### Changed
 - Admin: the core of plain-language admin is in the tree: a closed list of 15 site changes (status, schedule, pin, categories and tags, comments), the check of a plan against the rights of the user, and a preview that names every item that changes. It writes nothing, and no route or page uses it yet.
+- Admin: a checked plan can be stored and carried out (migration 0063). Nothing changes before its owner accepts it. The accept checks the rights, every named item and open editors again, and then makes the changes one by one through the same calls as a change by hand, with an audit entry for each; the first failure stops the run and the result names what was changed, what failed and what was not tried. A plan can be accepted for one hour and is deleted after 30 days. No route or page uses it yet.
 - The page composer follows the `ai_harness` option (Settings > AI "Agent harness"), as Theme Studio does: with `sarathi` it runs on Sarathi, calling the registry's primary text model with native tool use, and must `look` at the rendered page after its last edit before it may finish. A site that already set the option to `sarathi` for Theme Studio switches its page composer too. The default, `vyasa`, is unchanged, and so is the response.
 
 ### Fixed
