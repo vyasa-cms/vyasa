@@ -462,7 +462,7 @@ async fn a_term_named_twice_is_added_once() {
         .await
         .expect_err("a term that is not there");
     assert!(matches!(err, AppError::NotFound { .. }), "{err:?}");
-    assert_eq!(filed().await, []);
+    assert!(filed().await.is_empty());
 
     terms
         .change_post_terms(post.id, &[term.id, term.id], &[])

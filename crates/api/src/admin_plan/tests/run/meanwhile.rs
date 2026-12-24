@@ -203,7 +203,7 @@ async fn an_accept_uses_the_rights_and_the_session_of_now() {
     assert_eq!(waiting.status, "ready");
     assert_eq!(waiting.reason.as_deref(), Some(SIGNED_OUT_BEFORE));
     assert_eq!(site(&db).await, before);
-    assert_eq!(audited(&db, plan.id).await, []);
+    assert!(audited(&db, plan.id).await.is_empty());
 
     // Signed in again, the same plan can be accepted.
     let done = run(&state, &person(&state, EDITOR).await, plan.id).await;
@@ -301,7 +301,7 @@ async fn a_change_that_cannot_be_logged_is_the_last_one() {
     assert_eq!(stopped.reason.as_deref(), Some(NOT_LOGGED));
     assert_eq!(outcomes(&stopped), [Outcome::Changed, Outcome::NotTried]);
     assert_eq!(site(&db).await, wanted);
-    assert_eq!(audited(&db, plan.id).await, []);
+    assert!(audited(&db, plan.id).await.is_empty());
     let tries: i64 = sqlx::query_scalar("SELECT last_value FROM tries")
         .fetch_one(db.pool())
         .await
