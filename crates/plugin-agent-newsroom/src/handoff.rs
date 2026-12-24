@@ -432,17 +432,15 @@ impl Assignment {
         self.spent_micros = self.spent_micros.saturating_add(actual_micros);
     }
 
-    /// Stops because an agent cannot do its step. Returns false, and changes
-    /// nothing, when it has ended or already waits for a person.
-    pub(crate) fn give_up(&mut self) -> bool {
-        let working = matches!(
+    /// Stops because an agent cannot do its step. Changes nothing when it has
+    /// ended or already waits for a person.
+    pub(crate) fn give_up(&mut self) {
+        if matches!(
             self.state,
             State::Assigned | State::Drafted | State::Checked
-        );
-        if working {
+        ) {
             self.state = State::Stopped(StopReason::AgentFailed);
         }
-        working
     }
 
     fn expect(&self, state: State, round: u32) -> Result<(), HandoffError> {

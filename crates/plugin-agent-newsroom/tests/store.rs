@@ -121,10 +121,10 @@ async fn notices(pool: &PgPool) -> Vec<i64> {
 /// Makes the running runs look as old as a lost one.
 async fn age_runs(pool: &PgPool) {
     sqlx::query(
-        "UPDATE newsroom_runs SET started_at = started_at - make_interval(secs => $1)
+        "UPDATE newsroom_runs SET started_at = started_at - $1::bigint * interval '1 second'
          WHERE status = 'running'",
     )
-    .bind(RUN_LOST_AFTER_SECONDS as f64)
+    .bind(RUN_LOST_AFTER_SECONDS)
     .execute(pool)
     .await
     .unwrap();
@@ -181,6 +181,8 @@ async fn the_database_refuses_an_unchecked_or_unapproved_release() {
         "state = 'released', released_at = now(), released_by = 7",
         "state = 'released', released_at = now(), released_by = 7,
          released_hash = repeat('0', 64)",
+        "state = 'released', released_at = now(), released_by = 7,
+         released_hash = draft_hash, checked_hash = NULL",
         "checked_hash = NULL",
         "draft_hash = repeat('0', 64)",
         "state = 'stopped'",
@@ -189,7 +191,9 @@ async fn the_database_refuses_an_unchecked_or_unapproved_release() {
         let refused = sqlx::query(sqlx::AssertSqlSafe(sql))
             .execute(db.pool())
             .await;
-        let error = refused.expect_err(change);
+        let Err(error) = refused else {
+            panic!("not refused: {change}");
+        };
         assert!(
             error
                 .as_database_error()
@@ -255,6 +259,63 @@ async fn the_cost_limit_stops_the_chain_and_tells_a_person_once() {
     assert_eq!(state(&store, ID).await, State::Stopped(StopReason::Cost));
     assert_eq!(begin(&store, ID, RunStep::Draft, 1).await, RunStart::Ended);
     assert_eq!(notices(db.pool()).await, [ID]);
+}
+
+/// What earlier runs spent and what running ones may still spend both count.
+#[tokio::test]
+async fn the_cost_limit_adds_up_over_the_runs() {
+    let db = TestDb::new().await;
+    let store = store(&db);
+    let settings = Settings {
+        post_cost_cap_micros: 1_000,
+        ..on()
+    };
+    let start = async |step, max| store.begin_run(ID, step, 1, max, &settings).await.unwrap();
+    assign(&store, ID).await;
+    let RunStart::Started(run) = start(RunStep::Draft, 600).await else {
+        panic!("no draft");
+    };
+    store
+        .finish_run(&run, 300, |a| {
+            a.submit_draft(RESEARCHER, 1, draft("one"), &on())
+        })
+        .await
+        .unwrap();
+    let RunStart::Started(failed) = start(RunStep::FactCheck, 600).await else {
+        panic!("300 spent and 600 more fit");
+    };
+    store.fail_run(&failed, 0).await.unwrap();
+    let RunStart::Started(running) = start(RunStep::FactCheck, 600).await else {
+        panic!("the failed run still holds its reservation");
+    };
+    // 200 fits beside the 300 spent, and beside the 600 reserved, not both.
+    assert_eq!(start(RunStep::Edit, 200).await, RunStart::OverLimit);
+    let stopped = State::Stopped(StopReason::Cost);
+    assert_eq!(state(&store, ID).await, stopped);
+
+    // Whatever comes afterwards is paid, but tells nobody again.
+    store.fail_run(&running, 50).await.unwrap();
+    let rejected = store.apply(ID, |a| a.reject(PERSON, &on())).await;
+    assert!(matches!(rejected, Err(StoreError::Refused(_))));
+    assert_eq!(state(&store, ID).await, stopped);
+    assert_eq!(store.load(ID).await.unwrap().spent_micros(), 350);
+    assert_eq!(notices(db.pool()).await, [ID]);
+}
+
+#[tokio::test]
+async fn a_cost_that_cannot_be_stored_is_refused() {
+    let db = TestDb::new().await;
+    let store = store(&db);
+    let settings = Settings {
+        post_cost_cap_micros: u64::MAX,
+        ..on()
+    };
+    assign(&store, ID).await;
+    let refused = store
+        .begin_run(ID, RunStep::Draft, 1, u64::MAX, &settings)
+        .await;
+    assert!(matches!(refused, Err(StoreError::CostTooLarge)));
+    assert_eq!(state(&store, ID).await, State::Assigned);
 }
 
 #[tokio::test]
@@ -356,6 +417,23 @@ async fn a_lost_run_stops_the_chain_and_a_late_result_is_only_paid() {
 }
 
 #[tokio::test]
+async fn a_run_lost_beside_a_proposal_leaves_it_with_the_person() {
+    let db = TestDb::new().await;
+    let store = store(&db);
+    propose(&store, ID).await;
+    let run = started(&store, ID, RunStep::Edit, 1).await;
+    age_runs(db.pool()).await;
+    for _ in 0..2 {
+        assert_eq!(begin(&store, ID, RunStep::Edit, 1).await, RunStart::Ended);
+    }
+    assert_eq!(state(&store, ID).await, State::Proposed);
+    // Its worker was alive after all: the cost counts.
+    store.fail_run(&run, 100).await.unwrap();
+    assert_eq!(store.load(ID).await.unwrap().spent_micros(), 400);
+    assert!(notices(db.pool()).await.is_empty());
+}
+
+#[tokio::test]
 async fn a_failure_after_a_persons_edit_stops_nothing() {
     let db = TestDb::new().await;
     let store = store(&db);
@@ -373,6 +451,24 @@ async fn a_failure_after_a_persons_edit_stops_nothing() {
     store.fail_run(&last, 0).await.unwrap();
     assert_eq!(state(&store, ID).await, State::Drafted);
     assert!(notices(db.pool()).await.is_empty());
+}
+
+/// Only `approve` counts the posts of today, so no other way may release.
+#[tokio::test]
+async fn no_other_step_can_release_a_post() {
+    let db = TestDb::new().await;
+    let store = store(&db);
+    propose(&store, ID).await;
+    let hash = draft("one").text_hash();
+    let release = |a: &mut Assignment| a.approve(PERSON, &hash, 0, &on()).map(|_| ());
+    let refused = store.apply(ID, release).await;
+    assert!(matches!(refused, Err(StoreError::ReleaseWithoutCount)));
+    let run = started(&store, ID, RunStep::Edit, 1).await;
+    let refused = store.finish_run(&run, 100, release).await;
+    assert!(matches!(refused, Err(StoreError::ReleaseWithoutCount)));
+    let kept = store.load(ID).await.unwrap();
+    assert_eq!(kept.state(), State::Proposed);
+    assert_eq!(kept.spent_micros(), 400);
 }
 
 #[tokio::test]

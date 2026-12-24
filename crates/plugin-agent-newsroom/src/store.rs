@@ -98,8 +98,9 @@ pub enum RunStart {
     /// The call could exceed the cost limit and must not be made. The
     /// assignment has stopped, unless it already waits for a person.
     OverLimit,
-    /// The assignment has ended, or does so now because an earlier start was
-    /// lost. The job is done.
+    /// The assignment has ended, or an earlier start was lost and is not
+    /// repeated. The second ends the assignment, unless it already waits for
+    /// a person. The job is done.
     Ended,
 }
 
@@ -116,6 +117,13 @@ pub enum StoreError {
     /// The topic is blank or too long.
     #[error("a topic needs 1 to {MAX_TOPIC_CHARS} characters")]
     Topic,
+    /// The step would release the post outside [`NewsroomStore::approve`],
+    /// which counts the posts of today.
+    #[error("only an approval may release a post")]
+    ReleaseWithoutCount,
+    /// The highest possible cost of a run is too large to store.
+    #[error("the highest possible cost is too large")]
+    CostTooLarge,
     /// The run has already ended.
     #[error("this run has already ended")]
     RunEnded,
@@ -177,14 +185,15 @@ impl NewsroomStore {
     /// rejection. For a release use [`NewsroomStore::approve`].
     ///
     /// # Errors
-    /// When the rules refuse it, or on database failure.
+    /// When the rules refuse it, when it would release the post, or on
+    /// database failure.
     pub async fn apply<T>(
         &self,
         id: i64,
         step: impl FnOnce(&mut Assignment) -> Result<T, HandoffError> + Send,
     ) -> Result<T, StoreError> {
         let mut held = self.hold(id).await?;
-        let out = step(&mut held.assignment)?;
+        let out = held.step(step)?;
         held.save().await?;
         Ok(out)
     }
@@ -214,8 +223,8 @@ impl NewsroomStore {
     /// [`RunStart::Started`].
     ///
     /// # Errors
-    /// When the step does not fit the state or round or its agent is switched
-    /// off, or on database failure.
+    /// When the step does not fit the state or round, its agent is switched
+    /// off or the cost is too large to store, or on database failure.
     pub async fn begin_run(
         &self,
         id: i64,
@@ -249,22 +258,18 @@ impl NewsroomStore {
             }
             // What the lost run spent is unknown, so its amount stays
             // reserved. If its worker is alive after all, it settles then.
-            if !held.assignment.give_up() {
-                // Already with a person, who does not need this agent.
-                held.locked
-                    .end_run(step.name(), db_round(round), run.attempts, true)
-                    .await?;
-            }
+            held.assignment.give_up();
             held.save().await?;
             return Ok(RunStart::Ended);
         }
+        let reserved = i64::try_from(max_micros).map_err(|_| StoreError::CostTooLarge)?;
         if !held.assignment.reserve(step.role(), max_micros, settings)? {
             held.save().await?;
             return Ok(RunStart::OverLimit);
         }
         let Some(attempt) = held
             .locked
-            .start_run(step.name(), db_round(round), db_micros(max_micros))
+            .start_run(step.name(), db_round(round), reserved)
             .await?
         else {
             return Ok(RunStart::Running);
@@ -292,10 +297,10 @@ impl NewsroomStore {
         result: impl FnOnce(&mut Assignment) -> Result<T, HandoffError> + Send,
     ) -> Result<T, StoreError> {
         let mut held = self.hold(run.assignment).await?;
-        let out = result(&mut held.assignment);
+        let out = held.step(result);
         held.end(run, actual_micros, out.is_ok()).await?;
         held.save().await?;
-        Ok(out?)
+        out
     }
 
     /// Ends a run that brought no result. After [`MAX_RUN_ATTEMPTS`] starts
@@ -329,6 +334,20 @@ struct Held {
 }
 
 impl Held {
+    /// Takes a step, or leaves the assignment as it was.
+    fn step<T>(
+        &mut self,
+        step: impl FnOnce(&mut Assignment) -> Result<T, HandoffError>,
+    ) -> Result<T, StoreError> {
+        let mut next = self.assignment.clone();
+        let out = step(&mut next)?;
+        if next.state() == State::Released {
+            return Err(StoreError::ReleaseWithoutCount);
+        }
+        self.assignment = next;
+        Ok(out)
+    }
+
     async fn end(&mut self, run: &Run, actual_micros: u64, done: bool) -> Result<(), StoreError> {
         let reserved = self
             .locked
