@@ -73,7 +73,7 @@ pub async fn know_the_asker(
             header::CACHE_CONTROL,
             HeaderValue::from_static("private, no-store"),
         );
-        headers.insert(header::VARY, HeaderValue::from_static("Cookie"));
+        headers.append(header::VARY, HeaderValue::from_static("Cookie"));
         headers.remove(header::ETAG);
     }
     response

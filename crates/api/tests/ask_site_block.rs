@@ -146,6 +146,29 @@ async fn a_page_kept_for_visitors_never_holds_the_box() {
     }
 }
 
+/// Somebody who read the page before they signed in still holds the
+/// visitors' page and its tag.
+#[tokio::test(flavor = "multi_thread")]
+async fn signing_in_brings_the_box_to_a_page_read_before() {
+    let site = Site::open().await;
+    let etag = site.visit("/").etag.expect("a visitor's page has a tag");
+    let ask = |method: &str, cookie: &str| {
+        ureq::request(method, &format!("{}/", site.server.base()))
+            .set("Cookie", cookie)
+            .set("If-None-Match", &etag)
+            .call()
+            .unwrap()
+    };
+    assert_eq!(ask("GET", "").status(), 304);
+    for method in ["GET", "HEAD"] {
+        let page = ask(method, &site.admin);
+        assert_eq!(page.status(), 200, "{method}");
+        assert_eq!(page.header("Cache-Control"), Some("private, no-store"));
+        assert_eq!(page.header("ETag"), None, "{method}");
+        assert_eq!(page.into_string().unwrap().contains(BOX), method == "GET");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn an_editors_page_is_not_kept_when_it_comes_first() {
     let site = Site::open().await;
