@@ -73,6 +73,7 @@ counted as skipped. Without `--media-url` no media is fetched.
   as HTML, with a warning.
 - A gallery's captions are kept on its image blocks, but the gallery block does not show them (a warning says so).
 - Shortcodes stay in the text as written. Scripts and styles are dropped with a warning.
+- Links written inside a video or audio player (a download or a transcript) are kept after it.
 - Pictures, players and embeds need an `http(s)` address or a path from the site root (`//host` becomes
   `https://host`). Others, such as `data:` or relative ones, are left out with a warning.
 - Elements nested more than 128 deep are read as their text. A post the editor would not save again (for example,

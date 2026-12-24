@@ -262,6 +262,8 @@ fn extract(blocks: &[Block], budget: usize, everything: bool) -> String {
         let mut in_tag = false;
         let mut tag = String::new();
         let mut words = String::with_capacity(html.len());
+        // Inside <script> or <style>, which a reader does not see.
+        let mut hidden = false;
         for c in html.chars() {
             match c {
                 '<' => {
@@ -270,17 +272,46 @@ fn extract(blocks: &[Block], budget: usize, everything: bool) -> String {
                 }
                 '>' if in_tag => {
                     in_tag = false;
-                    // A line break separates words: `a<br>b` is two tokens.
-                    if tag
+                    let name = tag
                         .trim_start_matches('/')
-                        .trim()
-                        .to_ascii_lowercase()
-                        .starts_with("br")
-                    {
+                        .split(|c: char| !c.is_ascii_alphanumeric())
+                        .next()
+                        .unwrap_or_default()
+                        .to_ascii_lowercase();
+                    if matches!(name.as_str(), "script" | "style") {
+                        hidden = !tag.starts_with('/');
+                    }
+                    // These separate words: `a<br>b` is two tokens.
+                    if matches!(
+                        name.as_str(),
+                        "br" | "p"
+                            | "div"
+                            | "li"
+                            | "ul"
+                            | "ol"
+                            | "tr"
+                            | "td"
+                            | "th"
+                            | "table"
+                            | "caption"
+                            | "blockquote"
+                            | "cite"
+                            | "pre"
+                            | "hr"
+                            | "figure"
+                            | "figcaption"
+                            | "h1"
+                            | "h2"
+                            | "h3"
+                            | "h4"
+                            | "h5"
+                            | "h6"
+                    ) {
                         words.push(' ');
                     }
                 }
-                _ if !in_tag => words.push(c),
+                _ if !in_tag && !hidden => words.push(c),
+                _ if !in_tag => {}
                 _ => tag.push(c),
             }
         }
@@ -300,6 +331,12 @@ fn extract(blocks: &[Block], budget: usize, everything: bool) -> String {
             if kind == "paragraph" || kind == "heading" || (everything && kind == "quote") {
                 if let Some(text) = b.attrs.get("text").and_then(serde_json::Value::as_str) {
                     push_plain(text, out);
+                    out.push('\n');
+                }
+            }
+            if everything && kind == "html" {
+                if let Some(html) = b.attrs.get("html").and_then(serde_json::Value::as_str) {
+                    push_plain(html, out);
                     out.push('\n');
                 }
             }
@@ -370,6 +407,17 @@ pub fn enough_passage(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn search_reads_the_words_of_an_html_block() {
+        let blocks: Vec<Block> = serde_json::from_value(serde_json::json!([
+            {"kind": "html", "attrs": {"html": "<style>p{}</style><ul><li>one</li><li>two</li></ul>"}, "children": []}
+        ]))
+        .unwrap();
+        let found = extract_search_text(&blocks, 1000);
+        assert_eq!(found.split_whitespace().collect::<Vec<_>>(), ["one", "two"]);
+        assert_eq!(extract_text(&blocks, 1000), "");
+    }
 
     #[test]
     fn extracted_text_is_what_a_reader_sees_not_inline_markup() {

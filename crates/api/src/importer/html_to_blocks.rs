@@ -10,6 +10,7 @@
 
 #![cfg(feature = "importer")]
 
+use std::borrow::Cow;
 use std::fmt::Write as _;
 
 use super::rcdom::{Handle, NodeData, RcDom};
@@ -231,7 +232,10 @@ impl<'w> Flow<'w> {
                 self.after_br = true;
             }
             "hr" => self.push(block("separator", serde_json::json!({}))),
-            "video" | "audio" => self.player(handle, &tag),
+            "video" | "audio" => {
+                self.player(handle, &tag);
+                self.fallback_links(handle);
+            }
             "iframe" => self.iframe(handle),
             "table" => self.table(handle, None),
             "script" | "style" | "noscript" | "template" => {
@@ -321,6 +325,9 @@ impl<'w> Flow<'w> {
         // A list block shows an item's nested list last, and holds nothing
         // outside its items.
         if has_stray_content(handle)
+            || ["ul", "ol"]
+                .iter()
+                .any(|tag| descendants(handle, tag).iter().any(has_stray_content))
             || descendants(handle, "li")
                 .iter()
                 .any(|li| text_follows_list(li, &mut false))
@@ -405,6 +412,7 @@ impl<'w> Flow<'w> {
     /// Keeps an element whose order or nesting no block can say.
     fn kept_html(&mut self, handle: &Handle, what: &str) {
         self.warn(format!("{what} converted to sanitized HTML"));
+        self.warn_unshowable_images(handle);
         let html = sanitize_kept(&serialize(handle));
         self.push(block("html", serde_json::json!({ "html": html })));
         self.kept_media(handle);
@@ -412,9 +420,21 @@ impl<'w> Flow<'w> {
 
     /// The sanitizer keeps no players or frames: they follow as blocks.
     fn kept_media(&mut self, handle: &Handle) {
-        for tag in ["iframe", "video", "audio"] {
+        for frame in descendants(handle, "iframe") {
+            self.iframe(&frame);
+        }
+        // The sanitized HTML already holds a player's fallback content.
+        for tag in ["video", "audio"] {
             for media in descendants(handle, tag) {
-                self.node(&media);
+                self.player(&media, tag);
+            }
+        }
+    }
+
+    fn warn_unshowable_images(&mut self, handle: &Handle) {
+        for img in descendants(handle, "img") {
+            if attr(&img, "src").and_then(|s| media_url(&s)).is_none() {
+                self.warn(NO_IMAGE);
             }
         }
     }
@@ -622,6 +642,17 @@ impl<'w> Flow<'w> {
         }
     }
 
+    /// Keeps the download or transcript links written inside a player.
+    fn fallback_links(&mut self, handle: &Handle) {
+        for child in handle.children.borrow().iter() {
+            let tag = tag_of(child);
+            if tag.as_deref() == Some("a") || !descendants(child, "a").is_empty() {
+                self.node(child);
+            }
+        }
+        self.flush();
+    }
+
     /// A table block, or sanitized HTML when cells are merged or hold more
     /// than text (the table block cannot say either).
     fn table(&mut self, handle: &Handle, figcaption: Option<String>) {
@@ -702,6 +733,7 @@ impl<'w> Flow<'w> {
     }
 
     fn table_html(&mut self, handle: &Handle, figcaption: Option<String>) {
+        self.warn_unshowable_images(handle);
         let mut html = sanitize_kept(&serialize(handle));
         if let Some(caption) = figcaption.filter(|c| !c.is_empty()) {
             html = format!("<figure>{html}<figcaption>{caption}</figcaption></figure>");
@@ -803,7 +835,21 @@ fn is_link_url(url: &str) -> bool {
 /// WordPress shows a resized copy (`name-300x200.jpg`, `name-scaled.jpg`)
 /// and links the full file beside it.
 fn is_same_picture(href: &str, src: &str) -> bool {
+    if let (Some(a), Some(b)) = (host_of(href), host_of(src)) {
+        if !a.eq_ignore_ascii_case(b) {
+            return false;
+        }
+    }
     picture_of(href).is_some_and(|p| picture_of(src) == Some(p))
+}
+
+/// The host of an absolute address.
+fn host_of(url: &str) -> Option<&str> {
+    let rest = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .or_else(|| url.strip_prefix("//"))?;
+    rest.split(['/', '?', '#']).next()
 }
 
 /// An image address without host, query, extension and size suffix.
@@ -840,10 +886,10 @@ fn has_stray_content(list: &Handle) -> bool {
         let tag = tag_of(c);
         match tag.as_deref() {
             Some("li" | "ul" | "ol" | "script" | "style") => false,
-            Some("img" | "iframe" | "video" | "audio") => true,
+            Some("img" | "iframe" | "video" | "audio" | "hr") => true,
             _ => {
                 !raw_text(c).trim().is_empty()
-                    || ["img", "iframe", "video", "audio"]
+                    || ["img", "iframe", "video", "audio", "hr"]
                         .iter()
                         .any(|t| !descendants(c, t).is_empty())
             }
@@ -972,10 +1018,20 @@ fn sanitize_kept(html: &str) -> String {
             ("th", HashSet::from(["colspan", "rowspan"])),
         ]))
         .generic_attributes(HashSet::new())
+        .attribute_filter(kept_attribute)
         .url_relative(ammonia::UrlRelative::PassThrough)
         .link_rel(None)
         .clean(html)
         .to_string()
+}
+
+/// Holds pictures in kept HTML to the addresses an image block takes.
+fn kept_attribute<'a>(element: &str, attribute: &str, value: &'a str) -> Option<Cow<'a, str>> {
+    if element == "img" && attribute == "src" {
+        media_url(value).map(Cow::Owned)
+    } else {
+        Some(Cow::Borrowed(value))
+    }
 }
 
 /// Drops the space and line breaks around a paragraph.
@@ -1394,6 +1450,52 @@ mod tests {
     fn a_picture_after_a_nested_list_keeps_its_place() {
         let v = blocks(r#"<ul><li>A<ul><li>B</li></ul><img src="/a.png"></li></ul>"#);
         let kept = v[0]["attrs"]["html"].as_str().unwrap_or_default();
-        assert!(kept.find("<li>B") < kept.find("/a.png"), "{v:?}");
+        let inner = kept.find("<li>B").expect("the inner item is kept");
+        let picture = kept.find("/a.png").expect("the picture is kept");
+        assert!(inner < picture, "{v:?}");
+    }
+
+    #[test]
+    fn stray_content_in_an_inner_list_keeps_the_whole_list_as_html() {
+        let v = blocks("<ul><li>A<ul><li>B</li>C</ul></li><li>D</li></ul>");
+        assert_eq!(v.as_array().map(Vec::len), Some(1), "{v:?}");
+        let kept = v[0]["attrs"]["html"].as_str().unwrap_or_default();
+        let c = kept.find('C').expect("the stray words are kept");
+        assert!(
+            c < kept.find("<li>D").expect("the last item is kept"),
+            "{v:?}"
+        );
+        assert_eq!(kinds("<ul><li>A</li><hr><li>B</li></ul>"), ["html"]);
+    }
+
+    #[test]
+    fn a_picture_link_to_another_host_is_kept() {
+        let v = blocks(
+            r#"<a href="https://other.example/a.jpg"><img src="https://site.example/a.jpg"></a>"#,
+        );
+        assert!(v.to_string().contains("other.example"), "{v:?}");
+    }
+
+    #[test]
+    fn kept_html_takes_only_picture_addresses_the_site_can_show() {
+        let (doc, warnings) =
+            convert(r#"<ul><li>A</li><img src="clip.png"><img src="//cdn.example/b.png"></ul>"#);
+        let v = serde_json::to_value(&doc.blocks).unwrap();
+        let kept = v[0]["attrs"]["html"].as_str().unwrap_or_default();
+        assert!(!kept.contains("clip.png"), "{kept}");
+        assert!(kept.contains("https://cdn.example/b.png"), "{kept}");
+        assert!(warnings.iter().any(|w| w == NO_IMAGE), "{warnings:?}");
+    }
+
+    #[test]
+    fn a_player_keeps_its_fallback_links_once() {
+        let v = blocks(
+            r#"<video src="/a.mp4"><p><a href="/transcript.txt">Transcript</a></p></video>"#,
+        );
+        assert_eq!(v.to_string().matches("/transcript.txt").count(), 1, "{v:?}");
+        let v = blocks(
+            r#"<ul><li>A</li><video src="/a.mp4"><a href="/transcript.txt">T</a></video></ul>"#,
+        );
+        assert_eq!(v.to_string().matches("/transcript.txt").count(), 1, "{v:?}");
     }
 }
