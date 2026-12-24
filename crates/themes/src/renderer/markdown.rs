@@ -175,7 +175,8 @@ fn list_md(block: &Block, depth: usize, _nested: bool) -> String {
     let indent = "  ".repeat(depth.min(6));
     let mut out = String::new();
     let mut n = 0usize;
-    for item in &block.children {
+    // The closed timed blocks are gone by now: those left are open.
+    for item in super::blocks::items_of(&block.children, &|_| true) {
         if item.kind == BlockKind::List {
             out.push_str(&list_md(item, depth + 1, true));
             continue;
@@ -373,6 +374,28 @@ mod tests {
             vec![item("one"), timed(Some(1), None, vec![hidden]), item("two")],
         )];
         assert_eq!(blocks_to_markdown(&doc), "- one\n- two\n");
+    }
+
+    #[test]
+    fn an_open_timed_block_gives_a_list_its_items() {
+        let item = |t: &str| block("paragraph", &serde_json::json!({"text": t}));
+        let none = serde_json::json!({});
+        let open = |children| timed(Some(-1), Some(1), children);
+        let nested = with_children("list", &none, vec![item("nested")]);
+        let doc = vec![with_children(
+            "list",
+            &serde_json::json!({"ordered": true}),
+            vec![
+                item("one"),
+                open(vec![item("two"), open(vec![item("three")])]),
+                open(vec![nested]),
+                item("four"),
+            ],
+        )];
+        assert_eq!(
+            blocks_to_markdown(&doc),
+            "1. one\n2. two\n3. three\n  - nested\n4. four\n"
+        );
     }
 
     #[test]
