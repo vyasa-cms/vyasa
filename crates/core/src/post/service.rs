@@ -2,6 +2,7 @@
 
 use vyasa_common::{slugify, AppError};
 use vyasa_db::content_models::{PostRow, PostStatus, PostType};
+use vyasa_db::repo::ProposalGuard;
 use vyasa_db::repo::{NewPost, PostFilter, PostUpdate, PostsRepo};
 
 use crate::block::BlockDocument;
@@ -854,8 +855,70 @@ impl PostService {
     /// Returns [`AppError::Validation`] on rule violations (with the
     /// offending transition named, or each refused or missing field value
     /// as `fields.<key>: …`), [`AppError::NotFound`] when missing.
-    #[allow(clippy::too_many_lines)]
     pub async fn update(&self, id: i64, input: UpdatePost) -> Result<PostRow, AppError> {
+        self.update_guarded(id, input, None).await
+    }
+
+    /// [`PostService::update`] that accepts a proposal with the write.
+    ///
+    /// # Errors
+    ///
+    /// As [`PostService::update`], and [`AppError::Conflict`] when the post
+    /// moved since the proposal's base or it was already decided.
+    pub async fn update_for_proposal(
+        &self,
+        id: i64,
+        input: UpdatePost,
+        guard: &ProposalGuard,
+    ) -> Result<PostRow, AppError> {
+        self.update_guarded(id, input, Some(guard)).await
+    }
+
+    /// Checks field values a proposal would set on `current` as the update
+    /// that accepts it will.
+    ///
+    /// # Errors
+    ///
+    /// [`AppError::Validation`] for values the post cannot take.
+    pub async fn check_proposed_fields(
+        &self,
+        current: &PostRow,
+        raw: &serde_json::Value,
+    ) -> Result<(), AppError> {
+        let values = self.new_field_values(current, raw).await?;
+        if publishes(current.status) {
+            self.fields
+                .check_required(current.post_type, &values)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// The values `fields: raw` would store on `current`: it replaces the
+    /// values of the defined fields; what a deleted field left behind stays
+    /// until its clean-up.
+    async fn new_field_values(
+        &self,
+        current: &PostRow,
+        raw: &serde_json::Value,
+    ) -> Result<serde_json::Map<String, serde_json::Value>, AppError> {
+        let stored = current.meta.get("fields");
+        let checked = self
+            .fields
+            .validate_values(current.post_type, raw, stored)
+            .await?;
+        self.fields
+            .keep_orphans(current.post_type, checked, stored)
+            .await
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn update_guarded(
+        &self,
+        id: i64,
+        input: UpdatePost,
+        guard: Option<&ProposalGuard>,
+    ) -> Result<PostRow, AppError> {
         let current = self.posts.get(id).await?;
         if let Some(content) = &input.content {
             content.validate()?;
@@ -891,6 +954,14 @@ impl PostService {
         if !hier && input.position.is_some() {
             return Err(AppError::validation("this type is not hierarchical"));
         }
+        // A tree's paths are rewritten outside the write's transaction, so
+        // a refused accept would leave them moved. The type may have become
+        // hierarchical since the proposal was made.
+        if guard.is_some() && hier && slug.is_some() {
+            return Err(AppError::validation(
+                "a proposal does not change the address of a page in a tree",
+            ));
+        }
         let wanted_slug = slug.as_deref().unwrap_or(&current.slug);
         if !hier
             && (slug.is_some() || leaving_trash)
@@ -913,20 +984,8 @@ impl PostService {
         // whenever the values of an entry that is (or stays) published or
         // scheduled are written.
         let stored_fields = current.meta.get("fields");
-        // `fields` replaces the values of the defined fields; what a
-        // deleted field left behind stays until its clean-up.
         let new_fields = match &input.fields {
-            Some(raw) => {
-                let checked = self
-                    .fields
-                    .validate_values(current.post_type, raw, stored_fields)
-                    .await?;
-                Some(
-                    self.fields
-                        .keep_orphans(current.post_type, checked, stored_fields)
-                        .await?,
-                )
-            }
+            Some(raw) => Some(self.new_field_values(&current, raw).await?),
             None => None,
         };
         let resulting = input.status.unwrap_or(current.status);
@@ -1015,25 +1074,28 @@ impl PostService {
         }
         let updated = self
             .posts
-            .update(&PostUpdate {
-                id,
-                status: input.status,
-                slug,
-                title: input.title,
-                content: input.content.map(|c| c.to_json()),
-                excerpt: input.excerpt,
-                parent_id: if hier { None } else { input.parent_id },
-                position: None,
-                meta: input.meta,
-                fields: new_fields.map(serde_json::Value::Object),
-                scheduled_for: input.scheduled_for,
-                clear_schedule: input.clear_schedule,
-                password_hash,
-                term_ids,
-                expect_status: Some(current.status),
-                touch_updated_at: touched,
-                layout: input.layout,
-            })
+            .update_guarded(
+                &PostUpdate {
+                    id,
+                    status: input.status,
+                    slug,
+                    title: input.title,
+                    content: input.content.map(|c| c.to_json()),
+                    excerpt: input.excerpt,
+                    parent_id: if hier { None } else { input.parent_id },
+                    position: None,
+                    meta: input.meta,
+                    fields: new_fields.map(serde_json::Value::Object),
+                    scheduled_for: input.scheduled_for,
+                    clear_schedule: input.clear_schedule,
+                    password_hash,
+                    term_ids,
+                    expect_status: Some(current.status),
+                    touch_updated_at: touched,
+                    layout: input.layout,
+                },
+                guard,
+            )
             .await?;
 
         // Exactly one event per save.
