@@ -640,6 +640,25 @@ async fn a_docs_page_marked_noindex_is_not_found_but_can_be_read() {
 }
 
 #[tokio::test]
+async fn docs_pages_that_are_not_offered_do_not_take_the_place_of_one_that_is() {
+    let site = site().await;
+    let id = site.docs_version("0-3", "sameword", Some(true)).await;
+    site.build(&id);
+    // The titles of the two that are not offered match, so they rank first.
+    let found = search(
+        &site.state,
+        "sameword gone unlisted",
+        DocsVersions::Default,
+        1,
+    )
+    .await
+    .expect("search");
+    assert_eq!(found.missing, []);
+    let pages: Vec<_> = found.pages.iter().map(|p| p.page.clone()).collect();
+    assert_eq!(pages, [docs_page("0-3")]);
+}
+
+#[tokio::test]
 async fn a_docs_version_that_is_not_on_disk_is_not_there_to_read() {
     let site = site().await;
     let id = site.docs_version("0-3", "sameword", Some(true)).await;
