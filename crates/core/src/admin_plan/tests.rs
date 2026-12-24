@@ -301,6 +301,21 @@ fn a_plan_that_is_too_long_is_refused_with_the_number() {
     let refusal = no(&site, &steps);
     assert_eq!(refusal.kind, RefusalKind::TooLong);
     assert!(refusal.reason.contains("201 items"), "{refusal}");
+
+    // The terms given to an entry are items too, each once; one made in the
+    // plan is counted where it is made.
+    let give = |last: i64| Action::AddTerms {
+        posts: vec![1],
+        terms: (1001..=last)
+            .map(TermRef::Id)
+            .chain([TermRef::Step(1)])
+            .collect(),
+    };
+    let mut steps = vec![create("Food", Kind::Tag), give(1198), give(1198)];
+    limits(&steps).unwrap();
+    steps.push(give(1199));
+    let refusal = limits(&steps).unwrap_err();
+    assert!(refusal.reason.contains("201 items"), "{refusal}");
 }
 
 // ------------------------------------------------------------------ preview

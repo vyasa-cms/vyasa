@@ -1,5 +1,6 @@
 //! Terms repository.
 
+use crate::repo::content_proposals::{self, ProposalGuard};
 use sqlx::PgPool;
 use vyasa_common::AppError;
 
@@ -177,11 +178,43 @@ impl TermsRepo {
         update: &TermUpdate<'_>,
         parent: Option<Option<i64>>,
     ) -> Result<TermRow, AppError> {
+        self.update_guarded(id, update, parent, None).await
+    }
+
+    /// [`TermsRepo::update_with_parent`], which also accepts the proposal
+    /// of `guard` when one is given: in one transaction, and only while
+    /// the term still matches the proposal's base.
+    ///
+    /// # Errors
+    ///
+    /// As [`TermsRepo::update_with_parent`], and [`AppError::Conflict`]
+    /// when the term moved or the proposal was already decided.
+    pub async fn update_guarded(
+        &self,
+        id: i64,
+        update: &TermUpdate<'_>,
+        parent: Option<Option<i64>>,
+        guard: Option<&ProposalGuard>,
+    ) -> Result<TermRow, AppError> {
         let mut tx = self
             .pool
             .begin()
             .await
             .map_err(|err| AppError::db(format!("tx begin failed: {err}")))?;
+        if let Some(guard) = guard {
+            content_proposals::claim(&mut tx, guard).await?;
+            let current: TermRow = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+                "SELECT {TERM_COLUMNS} FROM terms WHERE id = $1 FOR UPDATE"
+            )))
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|err| AppError::db(format!("term lock failed: {err}")))?
+            .ok_or_else(|| AppError::not_found("term", id))?;
+            if content_proposals::term_base(&current) != guard.base {
+                return Err(content_proposals::moved_base());
+            }
+        }
         if let Some(parent_id) = parent {
             if let Some(pid) = parent_id {
                 sqlx::query("SELECT id FROM terms WHERE id = ANY($1) FOR UPDATE")

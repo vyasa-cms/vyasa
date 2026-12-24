@@ -720,6 +720,24 @@ impl OptionsService {
         Ok(())
     }
 
+    /// Validates `value` and writes it together with accepting the
+    /// proposal of `guard`. Only for keys [`Self::put`] stores as given.
+    ///
+    /// # Errors
+    /// As [`Self::put`], and [`AppError::Conflict`] when the option moved
+    /// since the proposal's base or it was already decided.
+    pub async fn put_for_proposal(
+        &self,
+        key: &str,
+        value: serde_json::Value,
+        guard: &vyasa_db::repo::ProposalGuard,
+    ) -> Result<(), AppError> {
+        self.validate_with_lookups(key, &value).await?;
+        self.repo.set_for_proposal(key, &value, guard).await?;
+        events::emit_option_changed(key);
+        Ok(())
+    }
+
     /// Default permalink pattern constant for callers that need it.
     pub const DEFAULT_PATTERN: &'static str = PermalinkPattern::DEFAULT;
 

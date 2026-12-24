@@ -383,8 +383,16 @@ pub fn limits(steps: &[Action]) -> Result<(), Refusal> {
         ));
     }
     let mut term_changes = 0;
+    let mut given_terms = BTreeSet::new();
     for step in steps {
         match step {
+            // A term made in the same plan already counts as a change.
+            Action::AddTerms { terms, .. } | Action::RemoveTerms { terms, .. } => {
+                given_terms.extend(terms.iter().filter_map(|term| match term {
+                    TermRef::Id(id) => Some(*id),
+                    TermRef::Step(_) => None,
+                }));
+            }
             Action::CreateTerm { .. } | Action::RenameTerm { .. } | Action::MergeTerms { .. } => {
                 term_changes += 1;
             }
@@ -395,14 +403,12 @@ pub fn limits(steps: &[Action]) -> Result<(), Refusal> {
             | Action::Restore { .. }
             | Action::Pin { .. }
             | Action::Unpin { .. }
-            | Action::AddTerms { .. }
-            | Action::RemoveTerms { .. }
             | Action::Approve { .. }
             | Action::Spam { .. }
             | Action::TrashComment { .. } => {}
         }
     }
-    let items = post_ids(steps).len() + comment_ids(steps).len() + term_changes;
+    let items = post_ids(steps).len() + comment_ids(steps).len() + given_terms.len() + term_changes;
     if items > ITEMS_MAX {
         return too_long(format!(
             "the plan names {items} items; at most {ITEMS_MAX} are allowed"

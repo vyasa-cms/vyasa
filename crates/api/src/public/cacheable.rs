@@ -15,6 +15,7 @@ use std::cell::Cell;
 
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
+use chrono::{DateTime, Utc};
 use vyasa_themes::cache::{evaluate_if_none_match, ConditionalGet};
 
 /// Responds with `body` plus an ETag and a lifetime, or `304` when the
@@ -77,7 +78,7 @@ pub const CRAWLER_MAX_AGE: u32 = 3600;
 
 /// `max_age_secs`, or less when what a document shows changes before then:
 /// `boundary` is when the next timed block in it opens or closes.
-pub fn max_age_until(max_age_secs: u32, boundary: Option<chrono::DateTime<chrono::Utc>>) -> u32 {
+pub fn max_age_until(max_age_secs: u32, boundary: Option<DateTime<Utc>>) -> u32 {
     let Some(boundary) = boundary else {
         return max_age_secs;
     };
@@ -85,37 +86,31 @@ pub fn max_age_until(max_age_secs: u32, boundary: Option<chrono::DateTime<chrono
     u32::try_from(left).map_or(max_age_secs, |left| left.min(max_age_secs))
 }
 
-/// A page whose timed blocks change within this many seconds is not kept in
-/// the render cache. Longer than the cache holds a page.
-const CHANGES_SOON_SECS: i64 = 3600;
-
-/// Whether a timed block in `blocks` opens or closes so soon that a page
-/// showing them must not be kept in the render cache.
-pub fn timed_block_changes_soon(blocks: &[vyasa_core::Block]) -> bool {
-    vyasa_themes::timed_boundary_within(blocks, CHANGES_SOON_SECS)
-}
-
 tokio::task_local! {
-    static CHANGES_SOON: Cell<bool>;
+    static CHANGES_AT: Cell<Option<DateTime<Utc>>>;
 }
 
-/// Runs `render`, and says whether it took text from blocks that change soon
-/// (see [`note_timed_text`]). A listing shows such text in its excerpts and
-/// is keyed by nothing that says so.
-pub async fn noting_timed_text<F: std::future::Future>(render: F) -> (F::Output, bool) {
-    CHANGES_SOON
-        .scope(Cell::new(false), async {
+/// Runs `render`, and says when the first of the timed blocks it showed opens
+/// or closes (see [`note_timed_text`]): the page holds until then.
+pub async fn noting_timed_text<F: std::future::Future>(
+    render: F,
+) -> (F::Output, Option<DateTime<Utc>>) {
+    CHANGES_AT
+        .scope(Cell::new(None), async {
             let out = render.await;
-            (out, CHANGES_SOON.with(Cell::get))
+            (out, CHANGES_AT.with(Cell::get))
         })
         .await
 }
 
-/// Notes that the page being rendered shows text taken from `blocks`. Call it
-/// before taking the text. Outside a render it does nothing.
+/// Notes that the page being rendered shows `blocks`, or text taken from
+/// them. Call it before rendering them or taking the text, so that a block
+/// that changes meanwhile is not missed. Outside a render it does nothing.
 pub fn note_timed_text(blocks: &[vyasa_core::Block]) {
-    if timed_block_changes_soon(blocks) {
-        let _ = CHANGES_SOON.try_with(|soon| soon.set(true));
+    if let Some(at) = vyasa_themes::next_timed_boundary(blocks) {
+        let _ = CHANGES_AT.try_with(|first| {
+            first.set(Some(first.get().map_or(at, |noted| noted.min(at))));
+        });
     }
 }
 
@@ -146,19 +141,23 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_render_notes_text_that_changes_soon() {
+    async fn a_render_notes_when_its_text_first_changes() {
         let soon = timed_until(chrono::Duration::minutes(5));
         let later = timed_until(chrono::Duration::days(2));
-        assert_eq!(
-            noting_timed_text(async { note_timed_text(&soon) }).await,
-            ((), true)
-        );
+        let soon_at = vyasa_themes::next_timed_boundary(&soon);
+        let later_at = vyasa_themes::next_timed_boundary(&later);
+        assert!(soon_at.is_some() && soon_at < later_at);
         assert_eq!(
             noting_timed_text(async { note_timed_text(&later) }).await,
-            ((), false)
+            ((), later_at)
         );
+        // The first change counts, whichever block was noted first.
+        for pair in [[&soon, &later], [&later, &soon]] {
+            let noted = noting_timed_text(async { pair.map(|b| note_timed_text(b)) }).await;
+            assert_eq!(noted.1, soon_at);
+        }
         // Outside a render there is nothing to note it on.
         note_timed_text(&soon);
-        assert_eq!(noting_timed_text(async { 7 }).await, (7, false));
+        assert_eq!(noting_timed_text(async { 7 }).await, (7, None));
     }
 }
