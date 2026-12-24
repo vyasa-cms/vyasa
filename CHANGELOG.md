@@ -15,6 +15,12 @@ follows [semantic versioning](https://semver.org) as described in
 ### Changed
 - A page has at most one `FAQPage` in its structured data. The entry's questions and the questions of the FAQ sections on the page go into it together; before, each FAQ section wrote its own next to the entry's.
 
+### Changed
+- Search: the words of HTML blocks are now searchable (an entry is indexed again when it is next saved).
+
+### Fixed
+- WordPress and HTML import: content the converter used to lose or change is kept (headings and rules inside lists and tables, stray text in nested lists, links on pictures that point to another host, a player's fallback links); what no block can hold stays as an HTML block. A picture in kept HTML whose address the site cannot show loses that address, and the import warns about it.
+
 ## [0.4.10] - 2026-12-25
 
 ### Security
