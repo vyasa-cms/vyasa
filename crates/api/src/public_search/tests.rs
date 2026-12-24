@@ -62,6 +62,7 @@ fn config(dir: &std::path::Path) -> VyasaConfig {
         social_card_cache_bytes: vyasa_common::config::DEFAULT_SOCIAL_CARD_CACHE_BYTES,
         docs_bundles: Some(dir.join("docs")),
         docs_release_prefixes: Vec::new(),
+        cms_assistant: false,
         demo: vyasa_common::config::DemoConfig::default(),
     }
 }
@@ -699,4 +700,14 @@ async fn an_entry_index_that_is_still_empty_is_reported() {
     let found = site.find("openword").await;
     assert_eq!(ids(&found), [101]);
     assert_eq!(found.missing, []);
+}
+
+#[tokio::test]
+async fn an_empty_entry_index_is_reported_when_the_entries_cannot_be_counted() {
+    let site = site().await;
+    assert_eq!(site.find("openword").await.missing, []);
+    site.sql("ALTER TABLE posts RENAME TO posts_away").await;
+    let found = site.find("openword").await;
+    assert_eq!(found.pages, []);
+    assert_eq!(found.missing, [Missing::Entries]);
 }

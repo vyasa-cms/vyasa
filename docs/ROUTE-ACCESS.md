@@ -144,6 +144,9 @@ plugin's own route, public, decided by the plugin.
 | DELETE | /posts/{id} | edit_posts |
 | GET | /posts/{id} | authenticated |
 | PUT | /posts/{id} | edit_posts |
+| GET | /posts/{id}/assistant | edit_posts |
+| GET | /posts/{id}/assistant/requests/{request_id} | edit_posts |
+| POST | /posts/{id}/assistant/writing | edit_posts |
 | GET | /posts/{id}/audio | view_admin |
 | POST | /posts/{id}/autofill | edit_posts |
 | PUT | /posts/{id}/autosave | edit_posts |
