@@ -405,6 +405,12 @@ impl<'w> Flow<'w> {
         self.warn(format!("{what} converted to sanitized HTML"));
         let html = sanitize_kept(&serialize(handle));
         self.push(block("html", serde_json::json!({ "html": html })));
+        // The sanitizer keeps no players or frames: they follow as blocks.
+        for tag in ["iframe", "video", "audio"] {
+            for media in descendants(handle, tag) {
+                self.node(&media);
+            }
+        }
     }
 
     fn code(&mut self, handle: &Handle) {
@@ -1273,6 +1279,13 @@ mod tests {
             let out = serde_json::to_string(&blocks(html)).expect("json");
             assert!(out.contains("Intro") && out.contains("Outro"), "{out}");
         }
+    }
+
+    #[test]
+    fn a_frame_in_kept_html_becomes_an_embed_after_it() {
+        let html =
+            "<ul><li>A<ul><li>B</li></ul>C<iframe src=\"https://e.com/x\"></iframe></li></ul>";
+        assert_eq!(kinds(html), ["html", "embed"]);
     }
 
     #[test]
