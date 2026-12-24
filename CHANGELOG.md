@@ -19,6 +19,7 @@ follows [semantic versioning](https://semver.org) as described in
 - Admin build: `semver` 6.3.2 and 7.8.6 or later (GHSA-rfgr-cjwv-66j6, slow matching of a crafted version range). Only the tools that build the admin use it.
 
 ### Added
+- Theme `themes-starter/community`: a dark, reading-first theme for a community site (daily brief timeline, staff articles, house rules, events, newsletter signup) with its fonts bundled and no third-party requests. It is not installed automatically.
 - Watched feeds: the server can poll RSS, Atom and JSON feeds, arXiv API queries and the releases feeds of GitHub repositories, and stores new links in a suggestion queue (migration 0063). A suggestion is never shown to visitors and never becomes content by itself. Requests go through the guard for public addresses, are conditional, and are limited to 2 MB and 15 seconds; arXiv queries are paced as arXiv asks. There is no screen for feeds or suggestions yet, so without a row in `newsroom_feed_sources` nothing is polled.
 - Proposals: a suggested change to a post, page, term or setting is stored for review and written only when a person accepts it. New admin page **Proposals** and `/api/v1/proposals` routes (migration 0061). An accept is refused when the target changed after the proposal was made; a rejection keeps the proposal and its reason. Nothing creates proposals on its own yet.
 - `ai-eval replay DIR` replays recorded writing, SEO, audit, docs sync and analytics briefs offline.
