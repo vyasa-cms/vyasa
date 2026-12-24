@@ -17,7 +17,7 @@ use vyasa_db::content_models::{CommentStatus, PostStatus, PostType, Taxonomy};
 use vyasa_db::models::Role;
 use vyasa_db::repo::{
     ApiKeysRepo, CommentsRepo, ManagedRepo, NewComment, NewTerm, NewUser, OptionsRepo, PluginsRepo,
-    PostsRepo, TermsRepo, UsersRepo,
+    PostsRepo, SessionsRepo, TermsRepo, UsersRepo,
 };
 use vyasa_testkit::TestDb;
 
@@ -26,6 +26,8 @@ use crate::authz::tests::{test_state, TestState};
 use crate::middleware::api_key::ApiKeyPrincipal;
 use crate::middleware::auth::CurrentUser;
 use crate::middleware::Principal;
+
+mod run;
 
 const EDITOR: i64 = 97_501;
 const AUTHOR: i64 = 97_502;
@@ -145,10 +147,16 @@ async fn comment(state: &TestState, on: i64) {
 
 async fn person(state: &TestState, id: i64) -> Principal {
     let user = UsersRepo::new(state.pool.clone()).get(id).await.unwrap();
-    Principal::Session(CurrentUser {
-        token: "tok".to_string(),
-        user,
-    })
+    // A real session: a run reads it again before every change.
+    let sessions = SessionsRepo::new(state.pool.clone());
+    let token = format!("tok-{id}");
+    if sessions.get_live(&token).await.is_err() {
+        sessions
+            .insert(&token, id, Duration::hours(1), None, None)
+            .await
+            .unwrap();
+    }
+    Principal::Session(CurrentUser { token, user })
 }
 
 fn next_week() -> NaiveDateTime {

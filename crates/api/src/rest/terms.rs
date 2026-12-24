@@ -4,7 +4,8 @@ use axum::extract::{Path, Query, State};
 use axum::Json;
 use serde::{Deserialize, Serialize};
 
-use vyasa_db::content_models::Taxonomy;
+use vyasa_common::AppError;
+use vyasa_db::content_models::{Taxonomy, TermRow};
 
 use crate::error::{ApiError, ApiErrorBody, ApiResult};
 use crate::middleware::Principal;
@@ -118,6 +119,35 @@ pub struct SetPostTermsRequest {
     pub term_ids: Vec<i64>,
 }
 
+/// Makes a term and tells the plugins.
+///
+/// # Errors
+///
+/// `Validation` for a bad name or parent, `Conflict` for an address in use.
+pub(crate) async fn create_term(
+    state: &AppState,
+    taxonomy: Taxonomy,
+    name: &str,
+    slug: Option<&str>,
+    parent_id: Option<i64>,
+    meta: Option<serde_json::Value>,
+) -> Result<TermRow, AppError> {
+    let term = state
+        .terms
+        .create(taxonomy, name, slug, parent_id, meta)
+        .await?;
+    crate::plugin_hooks::emit(
+        state,
+        crate::plugin_hooks::events::TERM_CREATED,
+        serde_json::json!({
+            "term_id": term.id,
+            "taxonomy": term.taxonomy.as_str(),
+            "slug": term.slug,
+        }),
+    );
+    Ok(term)
+}
+
 /// `POST /api/v1/terms` — create a term.
 ///
 /// # Errors
@@ -140,25 +170,15 @@ pub async fn create(
     Json(body): Json<CreateTermRequest>,
 ) -> ApiResult<(axum::http::StatusCode, Json<TermResponse>)> {
     let taxonomy = Taxonomy::parse(&body.taxonomy).map_err(ApiError)?;
-    let term = state
-        .terms
-        .create(
-            taxonomy,
-            &body.name,
-            body.slug.as_deref(),
-            body.parent_id,
-            body.meta,
-        )
-        .await?;
-    crate::plugin_hooks::emit(
+    let term = create_term(
         &state,
-        crate::plugin_hooks::events::TERM_CREATED,
-        serde_json::json!({
-            "term_id": term.id,
-            "taxonomy": term.taxonomy.as_str(),
-            "slug": term.slug,
-        }),
-    );
+        taxonomy,
+        &body.name,
+        body.slug.as_deref(),
+        body.parent_id,
+        body.meta,
+    )
+    .await?;
     Ok((
         axum::http::StatusCode::CREATED,
         Json(TermResponse::from(term)),
