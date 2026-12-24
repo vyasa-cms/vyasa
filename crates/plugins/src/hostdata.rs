@@ -450,17 +450,6 @@ pub async fn update_post(ctx: &Ctx<'_>, id: u64, patch: PostPatch) -> Result<(),
     }
     ctx.allow_write(&Capability::DbWritePosts, &format!("update-post {id}"))
         .await?;
-    // Ownership, not just capability: `db:write:posts` is a licence to
-    // manage the plugin's own rows, never to rewrite a person's post.
-    let owned: Option<i64> =
-        sqlx::query_scalar("SELECT plugin_id FROM plugin_posts WHERE post_id = $1")
-            .bind(id)
-            .fetch_optional(ctx.pool)
-            .await
-            .map_err(|_| db_err("update-post"))?;
-    if owned != Some(ctx.plugin_id) {
-        return Err(String::from("not your post"));
-    }
     let title = match patch.title.as_deref().map(str::trim) {
         Some(t) if t.is_empty() || t.chars().count() > TITLE_MAX => {
             return Err(format!("title must be 1..={TITLE_MAX} characters"))
@@ -468,27 +457,37 @@ pub async fn update_post(ctx: &Ctx<'_>, id: u64, patch: PostPatch) -> Result<(),
         other => other.map(str::to_owned),
     };
     let content = patch.body_html.as_deref().map(body_document).transpose()?;
-    sqlx::query(
-        "UPDATE posts SET
-            title = COALESCE($2, title),
-            content = COALESCE($3, content),
-            excerpt = COALESCE($4, excerpt),
-            status = COALESCE($5, status),
-            published_at = CASE WHEN $5 = 'published' AND published_at IS NULL
-                                THEN now() ELSE published_at END,
-            updated_at = now()
-         WHERE id = $1",
-    )
-    .bind(id)
-    .bind(&title)
-    .bind(&content)
-    .bind(&patch.excerpt)
-    .bind(status)
-    .execute(ctx.pool)
-    .await
-    .map_err(|_| db_err("update-post"))?;
+
+    // Verify ownership, lock the post row, capture its prior status, and write
+    // the update in one transaction so a concurrent publish cannot slip
+    // between reading `was_public` and writing the new status.
+    // Ownership, not just capability: `db:write:posts` is a licence to
+    // manage the plugin's own rows, never to rewrite a person's post.
+    let repo = vyasa_db::repo::PostsRepo::new(ctx.pool.clone());
+    let Some(prior) = repo
+        .update_plugin_owned(&vyasa_db::repo::PluginPostPatch {
+            post_id: id,
+            plugin_id: ctx.plugin_id,
+            title: title.as_deref(),
+            content: content.as_ref(),
+            excerpt: patch.excerpt.as_deref(),
+            status,
+        })
+        .await
+        .map_err(|_| db_err("update-post"))?
+    else {
+        return Err(String::from("not your post"));
+    };
+    let was_public = prior.status == "published";
+    let prior_public_path = was_public.then(|| prior.path.unwrap_or(prior.slug));
+
     vyasa_core::events::emit(vyasa_core::events::Event::Updated(
-        vyasa_core::events::PostUpdated { post_id: id },
+        vyasa_core::events::PostUpdated {
+            post_id: id,
+            was_public,
+            prior_public_path,
+            listing_changed: prior.listing_changed,
+        },
     ));
     Ok(())
 }
@@ -848,6 +847,15 @@ pub async fn put_entry(ctx: &Ctx<'_>, input: EntryInput) -> Result<PutResult, St
                 outcome: String::from("detached"),
             });
         }
+        let existing_post = PostsRepo::get_in(&mut tx, row.post_id)
+            .await
+            .map_err(|e| e.to_string())?;
+        if existing_post.post_type.is_hierarchical() {
+            // Preserve global lock order: tree lock before post row lock.
+            PostsRepo::lock_tree_in(&mut tx, existing_post.post_type)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
         let current = PostsRepo::get_for_update_in(&mut tx, row.post_id)
             .await
             .map_err(|e| e.to_string())?;
@@ -1121,6 +1129,15 @@ pub async fn delete_entry(ctx: &Ctx<'_>, key: String) -> Result<(), String> {
     if row.detached {
         tx.commit().await.map_err(|_| db_err("delete-entry"))?;
         return Ok(());
+    }
+    let current_meta = PostsRepo::get_in(&mut tx, row.post_id)
+        .await
+        .map_err(|e| e.to_string())?;
+    if current_meta.post_type.is_hierarchical() {
+        // Preserve global lock order: tree lock before post row lock.
+        PostsRepo::lock_tree_in(&mut tx, current_meta.post_type)
+            .await
+            .map_err(|e| e.to_string())?;
     }
     let current = PostsRepo::get_for_update_in(&mut tx, row.post_id)
         .await

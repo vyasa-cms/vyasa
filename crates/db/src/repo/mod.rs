@@ -60,7 +60,8 @@ pub use newsroom_feeds::{
 pub use options::OptionsRepo;
 pub use plugins::{PluginAuditRow, PluginRow, PluginsRepo};
 pub use posts::{
-    BoundQuery, NewPost, PostFilter, PostSort, PostUpdate, PostsRepo, TreeChange, TreeRow,
+    BoundQuery, NewPost, PluginPostPatch, PluginPostPrior, PostFilter, PostPrior, PostSort,
+    PostUpdate, PostsRepo, TreeChange, TreePathPrior, TreeRow, TreeSnapshot, UpdatedPost,
 };
 pub use revisions::{NewRevision, RevisionsRepo};
 pub use roles::{NewRole, RoleUpdate, RolesRepo};
