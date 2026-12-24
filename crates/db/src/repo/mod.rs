@@ -8,6 +8,7 @@ pub mod audience;
 pub mod audit;
 pub mod comments;
 pub mod content_fields;
+pub mod content_proposals;
 pub mod content_types;
 pub mod docs_bundles;
 pub mod managed;
@@ -36,6 +37,9 @@ pub use audience::{AudienceRepo, FormSubmissionRow, SubscriberRow, ViewRow};
 pub use audit::{AuditRepo, AuditRow};
 pub use comments::{CommentsRepo, NewComment};
 pub use content_fields::{ContentFieldRow, ContentFieldUpdate, ContentFieldsRepo, NewContentField};
+pub use content_proposals::{
+    ContentProposalRow, ContentProposalsRepo, NewContentProposal, ProposalGuard,
+};
 pub use content_types::{
     ContentTypeRow, ContentTypeUpdate, ContentTypesRepo, NewContentType, TypeDeletion,
 };
