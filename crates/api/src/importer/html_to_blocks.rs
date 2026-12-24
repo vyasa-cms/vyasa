@@ -924,7 +924,7 @@ fn has_other_content(handle: &Handle) -> bool {
         NodeData::Text { contents } => !contents.borrow().trim().is_empty(),
         _ => match tag_of(c).as_deref() {
             Some("figcaption" | "dd" | "table" | "script" | "style") => false,
-            Some("iframe" | "video" | "audio" | "object" | "embed" | "svg") => true,
+            Some("iframe" | "video" | "audio") => true,
             _ => has_other_content(c),
         },
     })
@@ -1383,6 +1383,12 @@ mod tests {
             let out = serde_json::to_string(&blocks(html)).expect("json");
             assert!(out.contains("Intro") && out.contains("Outro"), "{out}");
         }
+    }
+
+    #[test]
+    fn a_lightbox_button_leaves_a_picture_an_image_block() {
+        let html = "<figure><img src=\"https://e.com/a.jpg\"><button><svg></svg></button><figcaption>C</figcaption></figure>";
+        assert_eq!(kinds(html), ["image"]);
     }
 
     #[test]
