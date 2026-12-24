@@ -10,6 +10,7 @@ use vyasa_common::VyasaConfig;
 use vyasa_db::{health, pool, run_migrations};
 
 mod admin_assets;
+mod admin_plan;
 mod agent_eyes;
 mod ai_events;
 mod ai_features;
