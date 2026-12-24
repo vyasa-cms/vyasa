@@ -72,7 +72,7 @@ which is how the library serves files: `/api/v1/media/{id}/raw`) or a numeric
 | kind | attrs | children |
 |---|---|---|
 | `group`, `row`, `columns`, `grid` | `caption` inline; `group` also `role`: `faq` | any |
-| `buttons` | — | `button` blocks only |
+| `buttons` | — | `button` blocks only, also inside a `timed` block |
 | `button` | `label` **(required)** inline, `href` **(required)** http(s), root-relative, `#anchor` or `mailto:` | — |
 | `details` | `summary` inline | any |
 | `separator` | — | — |

@@ -1,6 +1,7 @@
 //! Repositories: data access with sqlx. Domain rules live in
 //! `vyasa-core`; these types only move rows.
 
+pub mod admin_plans;
 pub mod ai_data;
 pub mod ai_models;
 pub mod api_keys;
@@ -29,6 +30,7 @@ pub mod translations;
 pub mod users;
 pub mod webhooks;
 
+pub use admin_plans::{AdminPlanRow, AdminPlansRepo, NewAdminPlan};
 pub use ai_data::{AiDataRepo, EmbeddingRow, PostAudioRow};
 pub use ai_logs::AiLogRepo;
 pub use ai_models::{AiModelRow, AiModelUpdate, AiModelsRepo, AiProviderRow, NewAiModel};

@@ -908,6 +908,87 @@ fn timed_block_renders_only_inside_its_window() {
     assert!(!html.contains("Gone") && !html.contains("Later"), "{html}");
 }
 
+/// A timed block holding `children`, open now or over.
+fn timed(open: bool, children: Vec<Block>) -> Block {
+    let until = if open {
+        "2999-01-01T00:00:00Z"
+    } else {
+        "2000-01-01T00:00:00Z"
+    };
+    with_children(
+        block(BlockKind::Timed, serde_json::json!({"until": until})),
+        children,
+    )
+}
+
+#[test]
+fn a_timed_block_in_a_list_gives_the_list_its_items() {
+    let none = || serde_json::json!({});
+    let item = |t: &str| block(BlockKind::Paragraph, serde_json::json!({"text": t}));
+    let list = |children| with_children(block(BlockKind::List, none()), children);
+    let html = render_blocks(&[list(vec![
+        item("one"),
+        timed(false, vec![item("over")]),
+        timed(true, vec![item("two"), timed(false, vec![item("inner")])]),
+        timed(true, vec![list(vec![item("nested")])]),
+        timed(false, vec![list(vec![item("gone")])]),
+        item("three"),
+    ])])
+    .expect("renders");
+    assert_eq!(
+        html.replace('\n', ""),
+        "<ul class=\"vy-list\"><li>one</li><li>two\
+         <ul class=\"vy-list\"><li>nested</li></ul></li><li>three</li></ul>"
+    );
+}
+
+#[test]
+fn a_timed_block_in_footnotes_or_buttons_gives_them_its_items() {
+    let none = || serde_json::json!({});
+    let note = |t: &str| block(BlockKind::Paragraph, serde_json::json!({"text": t}));
+    let html = render_blocks(&[with_children(
+        block(BlockKind::Footnotes, none()),
+        vec![
+            timed(false, vec![note("over")]),
+            timed(true, vec![note("now")]),
+        ],
+    )])
+    .expect("renders");
+    assert!(html.contains("<ol><li>now</li></ol>"), "{html}");
+
+    let button = |t: &str| {
+        block(
+            BlockKind::Button,
+            serde_json::json!({"label": t, "href": "/go"}),
+        )
+    };
+    let buttons = |children| with_children(block(BlockKind::Buttons, none()), children);
+    let html = render_blocks(&[buttons(vec![
+        timed(false, vec![button("Over")]),
+        timed(true, vec![button("Now")]),
+    ])])
+    .expect("renders");
+    assert!(html.contains("Now") && !html.contains("Over"), "{html}");
+}
+
+/// The hour its last item closes must not fail the page, or leave an empty
+/// list a screen reader still announces.
+#[test]
+fn a_list_whose_items_are_all_closed_renders_nothing() {
+    let none = || serde_json::json!({});
+    for (kind, child) in [
+        (BlockKind::List, BlockKind::Paragraph),
+        (BlockKind::Footnotes, BlockKind::Paragraph),
+        (BlockKind::Buttons, BlockKind::Button),
+    ] {
+        let attrs = serde_json::json!({"text": "Over", "label": "Over", "href": "/go"});
+        let closed = timed(false, vec![block(child, attrs)]);
+        let html = render_blocks(&[with_children(block(kind, none()), vec![closed])])
+            .expect("the page still renders");
+        assert_eq!(html.trim(), "", "{kind:?}");
+    }
+}
+
 #[test]
 fn footer_credit_shows_by_default_and_follows_the_option() {
     let engine = Engine::builtin().expect("engine");
