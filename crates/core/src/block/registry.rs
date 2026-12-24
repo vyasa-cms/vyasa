@@ -160,7 +160,7 @@ pub fn registry_v1() -> &'static [BlockTypeV1] {
         },
         BlockTypeV1 {
             kind: Footnotes,
-            container: false,
+            container: true,
             inline_text: false,
             label: "Footnotes",
         },

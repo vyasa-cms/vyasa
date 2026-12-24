@@ -22,7 +22,9 @@ pub(crate) fn packed(files: &[(&str, &str)], title: &str) -> (String, Vec<u8>) {
     let corpus: String = pages
         .iter()
         .map(|p| {
-            json!({"id": p, "url": format!("/docs/engine/0-3/{p}"), "title": title, "body": "text"})
+            // The root page's path is empty, as the builder writes it.
+            let id = if *p == "_root" { "" } else { p };
+            json!({"id": id, "url": format!("/docs/engine/0-3/{p}"), "title": title, "body": "text"})
                 .to_string()
                 + "\n"
         })

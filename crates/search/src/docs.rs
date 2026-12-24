@@ -19,7 +19,7 @@ use vyasa_common::AppError;
 use crate::query::{escape_query, highlight_as_mark};
 
 /// The index schema's version, part of the folder name.
-pub const SCHEMA: u32 = 1;
+pub const SCHEMA: u32 = 2;
 
 /// The longest query, in bytes; a longer one is refused by the routes.
 pub const MAX_QUERY_BYTES: usize = 256;
@@ -106,13 +106,18 @@ impl std::fmt::Debug for DocsIndex {
 }
 
 impl DocsIndex {
-    /// Builds the index of `corpus` (a `search/docs.jsonl`) into `dir`, which must not exist, and opens it. Returns
-    /// the index; its [`DocsIndex::doc_count`] is the number of corpus lines.
+    /// Builds the index of `corpus` (a `search/docs.jsonl`) into `dir`, which must not exist, and opens it. Only the
+    /// documents whose path and URL `listed` accepts go in. Returns the index and the number of documents in the corpus,
+    /// those left out included.
     ///
     /// # Errors
     /// A validation error for a corpus line that is not a document; an internal error when the folder cannot be
-    /// written. Nothing is left at `dir` on error.
-    pub fn build(corpus: &Path, dir: &Path) -> Result<Self, AppError> {
+    /// written; any error of `listed`. Nothing is left at `dir` on error.
+    pub fn build(
+        corpus: &Path,
+        dir: &Path,
+        listed: &dyn Fn(&str, &str) -> Result<bool, AppError>,
+    ) -> Result<(Self, u64), AppError> {
         let parent = dir
             .parent()
             .ok_or_else(|| internal("index folder", dir.display()))?;
@@ -125,10 +130,13 @@ impl DocsIndex {
         let tmp = parent.join(format!(".build-{name}-{}-{n}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).map_err(|e| internal("create", e))?;
-        if let Err(e) = write_index(corpus, &tmp) {
-            let _ = std::fs::remove_dir_all(&tmp);
-            return Err(e);
-        }
+        let documents = match write_index(corpus, &tmp, listed) {
+            Ok(n) => n,
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&tmp);
+                return Err(e);
+            }
+        };
         if let Err(e) = std::fs::rename(&tmp, dir) {
             let _ = std::fs::remove_dir_all(&tmp);
             // Another build of the same bundle won the race: its index is as good as ours.
@@ -136,7 +144,7 @@ impl DocsIndex {
                 return Err(internal("rename", e));
             }
         }
-        Self::open(dir)
+        Ok((Self::open(dir)?, documents))
     }
 
     /// Opens the index at `dir` read-only.
@@ -216,7 +224,13 @@ impl DocsIndex {
     }
 }
 
-fn write_index(corpus: &Path, dir: &Path) -> Result<(), AppError> {
+/// Writes the listed documents of `corpus` into `dir` and returns how many documents the corpus has.
+fn write_index(
+    corpus: &Path,
+    dir: &Path,
+    listed: &dyn Fn(&str, &str) -> Result<bool, AppError>,
+) -> Result<u64, AppError> {
+    let mut documents = 0;
     let (schema, f) = schema();
     let index = Index::create_in_dir(dir, schema).map_err(|e| internal("create", e))?;
     let mut writer = index
@@ -230,6 +244,10 @@ fn write_index(corpus: &Path, dir: &Path) -> Result<(), AppError> {
         }
         let d: CorpusDoc = serde_json::from_str(&line)
             .map_err(|e| AppError::validation(format!("docs search corpus line {}: {e}", n + 1)))?;
+        documents += 1;
+        if !listed(&d.id, &d.url)? {
+            continue;
+        }
         let mut doc = TantivyDocument::default();
         doc.add_text(f.path, &d.id);
         doc.add_text(f.url, &d.url);
@@ -244,7 +262,7 @@ fn write_index(corpus: &Path, dir: &Path) -> Result<(), AppError> {
     writer
         .wait_merging_threads()
         .map_err(|e| internal("merge", e))?;
-    Ok(())
+    Ok(documents)
 }
 
 #[cfg(test)]
@@ -256,6 +274,11 @@ mod tests {
         let text: String = lines.iter().map(|l| l.to_string() + "\n").collect();
         std::fs::write(&path, text).expect("write corpus");
         path
+    }
+
+    #[allow(clippy::unnecessary_wraps)] // the shape `build` asks for
+    fn all(_path: &str, _url: &str) -> Result<bool, AppError> {
+        Ok(true)
     }
 
     fn sample(dir: &Path) -> PathBuf {
@@ -273,8 +296,8 @@ mod tests {
     fn builds_opens_and_ranks_the_title_first() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let dir = index_dir(&tmp.path().join(".search"), &"a".repeat(64));
-        let built = DocsIndex::build(&sample(tmp.path()), &dir).expect("build");
-        assert_eq!(built.doc_count(), 3);
+        let (built, documents) = DocsIndex::build(&sample(tmp.path()), &dir, &all).expect("build");
+        assert_eq!((built.doc_count(), documents), (3, 3));
         drop(built);
         let index = DocsIndex::open(&dir).expect("open");
         let hits = index.search("install", 10).expect("search");
@@ -300,7 +323,7 @@ mod tests {
     fn body_html_is_escaped_in_snippets_and_syntax_is_plain_words() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let dir = tmp.path().join("ix");
-        let index = DocsIndex::build(&sample(tmp.path()), &dir).expect("build");
+        let (index, _) = DocsIndex::build(&sample(tmp.path()), &dir, &all).expect("build");
         let hits = index.search("memory", 10).expect("search");
         assert_eq!(hits.len(), 1);
         assert!(
@@ -321,7 +344,7 @@ mod tests {
         let path = tmp.path().join("bad.jsonl");
         std::fs::write(&path, "{\"id\": \"x\"}\n").expect("write");
         let dir = tmp.path().join("root").join("ix");
-        let err = DocsIndex::build(&path, &dir).expect_err("refused");
+        let err = DocsIndex::build(&path, &dir, &all).expect_err("refused");
         assert!(err.to_string().contains("line 1"), "{err}");
         assert!(!dir.exists());
         assert_eq!(
@@ -337,12 +360,55 @@ mod tests {
     }
 
     #[test]
+    fn a_document_that_is_not_listed_is_counted_but_not_found() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let corpus = sample(tmp.path());
+        let (index, documents) = DocsIndex::build(&corpus, &tmp.path().join("ix"), &|path, url| {
+            assert!(url.ends_with(path), "{url} is the URL of {path}");
+            Ok(path != "guides/install")
+        })
+        .expect("build");
+        assert_eq!((index.doc_count(), documents), (2, 3));
+        let hits = index.search("install", 10).expect("search");
+        let paths: Vec<&str> = hits.iter().map(|h| h.path.as_str()).collect();
+        assert_eq!(paths, ["guides/joins"]);
+
+        // A page that could not be checked fails the build instead of being left out for good.
+        let dir = tmp.path().join("failed");
+        let err = DocsIndex::build(&corpus, &dir, &|_, _| Err(internal("page", "disk")))
+            .expect_err("the error is passed on");
+        assert!(!matches!(err, AppError::Validation { .. }), "{err}");
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn a_document_refused_for_its_url_takes_no_place_under_the_limit() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let document = |id: &str, url: &str, title: &str| serde_json::json!({"id": id, "url": url, "title": title, "headings": [], "body": "How to install it."});
+        let corpus = corpus(
+            tmp.path(),
+            &[
+                document("away", "https://elsewhere.example/install", "Install"),
+                document("here", "/docs/engine/0-3/here", "Here"),
+            ],
+        );
+        let first = |name: &str, listed: &dyn Fn(&str, &str) -> Result<bool, AppError>| {
+            let (index, _) =
+                DocsIndex::build(&corpus, &tmp.path().join(name), listed).expect("build");
+            let hits = index.search("install", 1).expect("search");
+            hits.into_iter().map(|h| h.path).collect::<Vec<_>>()
+        };
+        assert_eq!(first("all", &all), ["away"], "it ranks first");
+        assert_eq!(first("ix", &|_, url| Ok(url.starts_with('/'))), ["here"]);
+    }
+
+    #[test]
     fn a_second_build_of_the_same_bundle_keeps_the_first() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let dir = tmp.path().join("ix");
         let corpus = sample(tmp.path());
-        DocsIndex::build(&corpus, &dir).expect("first");
-        let again = DocsIndex::build(&corpus, &dir).expect("second");
+        DocsIndex::build(&corpus, &dir, &all).expect("first");
+        let (again, _) = DocsIndex::build(&corpus, &dir, &all).expect("second");
         assert_eq!(again.doc_count(), 3);
     }
 }

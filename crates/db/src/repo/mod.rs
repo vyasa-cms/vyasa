@@ -1,6 +1,7 @@
 //! Repositories: data access with sqlx. Domain rules live in
 //! `vyasa-core`; these types only move rows.
 
+pub mod admin_plans;
 pub mod ai_data;
 pub mod ai_models;
 pub mod api_keys;
@@ -15,6 +16,7 @@ pub mod docs_bundles;
 pub mod managed;
 pub mod media;
 pub mod menus;
+pub mod newsroom_feeds;
 pub mod options;
 pub mod plugins;
 pub mod posts;
@@ -29,6 +31,7 @@ pub mod translations;
 pub mod users;
 pub mod webhooks;
 
+pub use admin_plans::{AdminPlanRow, AdminPlansRepo, NewAdminPlan};
 pub use ai_data::{AiDataRepo, EmbeddingRow, PostAudioRow};
 pub use ai_logs::AiLogRepo;
 pub use ai_models::{AiModelRow, AiModelUpdate, AiModelsRepo, AiProviderRow, NewAiModel};
@@ -51,6 +54,9 @@ pub use docs_bundles::{
 pub use managed::{ManagedInfoRow, ManagedKeyLock, ManagedPostSnapshot, ManagedRepo, ManagedRow};
 pub use media::{MediaFilter, MediaRepo, MediaStats, NewMedia};
 pub use menus::{MenuItemPatch, MenuItemRow, MenuRow, MenusRepo, NewMenuItem};
+pub use newsroom_feeds::{
+    FeedSourceRow, FeedSuggestionRow, NewFeedSource, NewFeedSuggestion, NewsroomFeedsRepo,
+};
 pub use options::OptionsRepo;
 pub use plugins::{PluginAuditRow, PluginRow, PluginsRepo};
 pub use posts::{
