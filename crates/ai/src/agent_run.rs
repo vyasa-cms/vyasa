@@ -37,7 +37,7 @@ use crate::usage::{AiUsageSink, Billed};
 
 /// How long a run may take. The job queue hands a job to another worker
 /// after ten minutes, so a run ends before that.
-pub const RUN_TIME_LIMIT: Duration = Duration::from_secs(8 * 60);
+pub const RUN_TIME_LIMIT: Duration = Duration::from_mins(8);
 
 /// Prompt tokens a provider adds that are not in the request body (its own
 /// instructions for tool use).
