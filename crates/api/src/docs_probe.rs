@@ -5,7 +5,7 @@
 //! list, so a rerun asks the same ones) and one search for the first word of the pages it lists
 //! ([`crate::docs_verify::probe_word`]). Each address must be routed to the bundle just activated (not handed off, not
 //! cold, not another bundle) and its handler must answer `200` (a page's body is not read); the search must answer
-//! JSON, with at least one hit unless every page of the bundle is `noindex`. A failure switches the channel back to the bundle it
+//! a search result, with at least one hit unless the bundle offers the search nothing. A failure switches the channel back to the bundle it
 //! served before ([`crate::docs_activate::activate`] does that), counts `vyasa_docs_probe_failures_total` (the
 //! `VyasaDocsProbeFailed` alert) and logs at error level.
 //!
@@ -48,7 +48,7 @@ pub enum Ask {
 pub struct Probe {
     /// Pages asked, the root included.
     pub pages: usize,
-    /// Whether the search answered with a hit (without one when every page is `noindex`).
+    /// Whether the search answered with a hit (without one when the bundle offers it nothing).
     pub search: bool,
     /// The first problems found; empty when the channel serves the bundle.
     pub problems: Vec<String>,
@@ -134,7 +134,7 @@ where
             out.problem(format!("{shown} answered {}", status.as_u16()));
         }
     }
-    // A bundle whose pages are all `noindex` has nothing to find: its search must still answer.
+    // A bundle that offers the search nothing (every page `noindex`, say) must still answer a search result.
     let must_find = word.is_some();
     let word = word.unwrap_or_else(|| "docs".to_owned());
     let shown = format!("/docs/{product}/{slug}/_search?q={word}");
@@ -142,10 +142,9 @@ where
         Ok(Some(id)) if id == bundle_id => {
             let (status, body) = get(Ask::Search(word)).await;
             if status == StatusCode::OK {
-                match hits(&body) {
-                    None => out.problem(format!("{shown} did not answer a search result")),
-                    Some(0) if must_find => out.problem(format!("{shown} found nothing")),
-                    Some(_) => out.search = true,
+                match search_problem(&body, must_find) {
+                    Some(problem) => out.problem(format!("{shown} {problem}")),
+                    None => out.search = true,
                 }
             } else {
                 out.problem(format!("{shown} answered {}", status.as_u16()));
@@ -233,6 +232,15 @@ async fn routed(
         Decision::Page { bundle_id, .. } | Decision::Search { bundle_id, .. } => Some(bundle_id),
         _ => None,
     })
+}
+
+/// What is wrong with the body of a `200` search answer, `None` when nothing is; `must_find` asks for a hit.
+fn search_problem(body: &[u8], must_find: bool) -> Option<&'static str> {
+    match hits(body) {
+        None => Some("did not answer a search result"),
+        Some(0) if must_find => Some("found nothing"),
+        Some(_) => None,
+    }
 }
 
 /// The number of results in a `vyasa-docs-search/1` answer; `None` for a body that is not one.
@@ -335,5 +343,19 @@ mod tests {
         for other in [&b"<html>"[..], b"", b"{}", br#"{"results":3}"#] {
             assert_eq!(hits(other), None, "not a search answer");
         }
+    }
+
+    #[test]
+    fn a_search_answer_must_be_one_and_hold_a_hit_when_there_is_something_to_find() {
+        let (hit, empty) = (&br#"{"results":[{"t":1}]}"#[..], &br#"{"results":[]}"#[..]);
+        for must_find in [true, false] {
+            assert_eq!(search_problem(hit, must_find), None);
+            assert_eq!(
+                search_problem(b"<html>", must_find),
+                Some("did not answer a search result")
+            );
+        }
+        assert_eq!(search_problem(empty, true), Some("found nothing"));
+        assert_eq!(search_problem(empty, false), None);
     }
 }

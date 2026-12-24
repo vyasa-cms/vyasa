@@ -106,10 +106,15 @@ fn validate_block(
     // Child kind restrictions for containers.
     if block.kind == BlockKind::Buttons {
         for (index, child) in block.children.iter().enumerate() {
-            if let Some(child) = not_a_button(child) {
+            if let Some(found) = not_a_button(child) {
+                let verb = if std::ptr::eq(found, child) {
+                    "is"
+                } else {
+                    "holds"
+                };
                 return Err(AppError::validation(format!(
-                    "blocks[{path}]: buttons may only contain button children (child {index} is {})",
-                    child.kind.as_str()
+                    "blocks[{path}]: buttons may only contain button children (child {index} {verb} {})",
+                    found.kind.as_str()
                 )));
             }
         }
@@ -574,7 +579,7 @@ mod tests {
             let err = validate(&[within(BlockKind::Buttons, vec![button(), bad])])
                 .unwrap_err()
                 .to_string();
-            assert!(err.contains("child 1 is paragraph"), "{err}");
+            assert!(err.contains("child 1 holds paragraph"), "{err}");
         }
 
         let notes = within(BlockKind::Footnotes, vec![text(), timed(vec![text()])]);

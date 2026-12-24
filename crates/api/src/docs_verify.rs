@@ -147,7 +147,8 @@ pub(crate) fn search_probe(docs: &DocsBundles, bundle_id: &str) -> Result<(), Ap
 
 /// The probe query, which the index must find: the first word of the pages the search offers (documents in corpus
 /// order; in each its title, headings, then body). A page its author marked `noindex` is not in the index, so its
-/// words are passed over; `None` when every page is marked so, since such a bundle is valid and has nothing to find. A
+/// words are passed over, and so is a document whose URL is not on this site; `None` when that leaves no document, since
+/// such a bundle is valid and has nothing to find. A
 /// word is a run of alphanumeric characters, as the index's default tokenizer cuts them, shorter than 40 bytes (the
 /// tokenizer's `RemoveLongFilter` drops a token of 40 bytes or more), so a one-letter title (`R 1.0`) probes `r`. Only
 /// ASCII letters are lowercased here: `AND`, `OR`, `NOT` and `IN` become plain words the query parser does not read as
@@ -167,10 +168,10 @@ pub(crate) fn probe_word(docs: &DocsBundles, bundle_id: &str) -> Result<Option<S
         .map_err(|e| internal(format!("{}: {e}", corpus.display())))?;
     let pages = docs.cache.index(bundle_id)?;
     let indexed = |w: &&str| !w.is_empty() && w.len() < 40;
-    let mut all_hidden = true;
+    let mut none_offered = true;
     for line in text.lines().filter(|l| !l.trim().is_empty()) {
         let Ok(doc) = serde_json::from_str::<serde_json::Value>(line) else {
-            all_hidden = false;
+            none_offered = false;
             continue;
         };
         let path = doc["id"].as_str().unwrap_or_default();
@@ -182,12 +183,12 @@ pub(crate) fn probe_word(docs: &DocsBundles, bundle_id: &str) -> Result<Option<S
         if !docs.cache.offers_page(bundle_id, path)? {
             continue;
         }
-        all_hidden = false;
         // Not in the index either (see `DocsSearch::ensure`).
         let url = doc["url"].as_str().unwrap_or_default();
         if vyasa_core::docs_bundles::chrome::site_path(url).is_none() {
             continue;
         }
+        none_offered = false;
         let headings = doc["headings"].as_array().into_iter().flatten();
         let fields = std::iter::once(&doc["title"])
             .chain(headings)
@@ -198,7 +199,7 @@ pub(crate) fn probe_word(docs: &DocsBundles, bundle_id: &str) -> Result<Option<S
             }
         }
     }
-    if all_hidden {
+    if none_offered {
         return Ok(None);
     }
     Err(AppError::validation(
@@ -388,6 +389,29 @@ mod tests {
             probe_word(&site.docs, &id).expect("word").as_deref(),
             Some("guides")
         );
+    }
+
+    #[tokio::test]
+    async fn a_bundle_of_off_site_documents_only_is_verified_without_a_probe() {
+        let site = site().await;
+        let page = clean("<p>x</p>");
+        let corpus = concat!(
+            r#"{"id":"","url":"https://elsewhere.example/docs","title":"Elsewhere","headings":[],"body":"away"}"#,
+            "\n"
+        );
+        let (id, archive) = packed(
+            &[
+                ("pages/_root.html", page.as_str()),
+                ("search/docs.jsonl", corpus),
+            ],
+            "—",
+        );
+        uploaded(&site, &id, &archive).await;
+        let outcome = verify(&site.docs, &site.storage, &id)
+            .await
+            .expect("verify");
+        assert_eq!(outcome, Outcome::Verified);
+        assert_eq!(probe_word(&site.docs, &id).expect("read"), None);
     }
 
     #[tokio::test]

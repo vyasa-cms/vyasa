@@ -178,12 +178,12 @@ to render, else the error page.
 
 `/docs/<product>/<slug>/_search?q=` searches that version: the title weighs most, then the headings, then the body.
 Each bundle gets a Tantivy index of its own, built from `search/docs.jsonl` once it is unpacked (on boot, the latest
-channels first, one at a time) into `docs_cache_dir/.search/v<schema>/<bundle_id>/` and opened read-only. A Vyasa
-with a new index schema finds no folder for it and builds one from the same corpus; no index is ever built while a
-query waits. A page whose metadata says `"noindex": true` is served but not in the index, so no search of this site
-offers it; it still has its line in the corpus. A document whose `url` is not a path on this site is left out too. A corpus whose document count is not the bundle's
-page count is refused, and the version's search answers `503` until the node restarts; so does a version whose index
-is still being built (`Retry-After: 10`).
+channels first, one at a time) into `docs_cache_dir/.search/v<schema>/<bundle_id>/` and opened read-only. A Vyasa with
+a new index schema finds no folder for it and builds one from the same corpus; no index is ever built while a query
+waits. A page whose metadata says `"noindex": true` is served but not in the index, so no search of this site offers
+it; it still has its line in the corpus. A document whose `url` is not a path on this site is left out too. A corpus
+whose document count is not the bundle's page count is refused, and the version's search answers `503` until the node
+restarts; so does a version whose index is still being built (`Retry-After: 10`).
 
 - HTML by default: the active theme's page with a search form (it works without JS), the results and the version's
   sidebar, `noindex`.
@@ -258,30 +258,31 @@ The bundle the channel served becomes its previous bundle, the last-good one.
 
 Right after a switch the route probes the live channel on this node, as a visitor reaches it: the version root, up to
 20 other pages (evenly spaced over the sorted page list, the same ones on a rerun) and one search for the first word
-of the search corpus (its first document's title, else its headings, else its body; `noindex` pages and off-site documents are passed over).
-Each must be routed to the new bundle and answer `200` (a page's body is not read, whatever its size), the search with
-at least one hit, or with any answer when every page is `noindex`. When
-the probe fails, the channel goes back to the bundle it served before (recorded as `docs.rollback` with the
-problems), `vyasa_docs_probe_failures_total` counts it (alert `VyasaDocsProbeFailed`), and the route answers `409`
-with the problems found. The switch back happens only while the channel still serves the probed bundle and no channel
-was written since the probe began (the channels' counter, checked under the channel's lock), so it never undoes a
-later activation or rollback; a first activation has no bundle to go back to and keeps serving, with the same `409` and
-alert. The switch back can also fail: the previous bundle is not cached on this node and its unpack fails or is
-already running, the channel was frozen meanwhile, or the database or disk errs. Then the failed bundle **stays
-active**, the route answers `409` saying "not switched back from <bundle>: <reason>", no `docs.rollback` is recorded,
-and the alert still fires. A later activation can also land between the probe's last read and the switch back: the
-switch back is then refused (it never moves a bundle it did not probe), the failure is still counted, and the later
-bundle stays active. So before a manual rollback (below), read the active bundle at `GET /api/v1/docs/status` and
-roll back only if it is still the bundle that failed and the channel is not frozen: when a later bundle is active, the failed one is its previous
-bundle, and a rollback would put the failed bundle back. A frozen channel refuses rollback and activation alike (`409`); it stays on the
-failed bundle until it is unfrozen (there is no API for that yet: the `frozen` column of `docs_channels`). After a
-failed first activation there is nothing to roll back to (`409`): activate another checked bundle for the channel,
-or fix the bundle and import and activate a new one. A probe during which any channel changed (the channels' counter
-moved: another activation or rollback, even two that restore the same pair, or a later activation that already
-replaced the bundle) is not judged: `409`, nothing switched back, no alert. A settings-only
-call (the channel already serves the bundle, its label, position or latest mark change) is recorded as
-`docs.activate` with the settings changed and purges the edge, without a probe. Other nodes are watched through
-`GET /api/v1/docs/status`. `vyasa docs activate` is the operator's forced path and runs no probe.
+of the search corpus (its first document's title, else its headings, else its body; `noindex` pages and off-site
+documents are passed over). Each must be routed to the new bundle and answer `200` (a page's body is not read,
+whatever its size), the search with a search result holding at least one hit; an empty one is enough when the bundle
+offers the search nothing (every page is `noindex` or its document off-site). When the probe fails, the channel goes
+back to the bundle it served before (recorded as `docs.rollback` with the problems), `vyasa_docs_probe_failures_total`
+counts it (alert `VyasaDocsProbeFailed`), and the route answers `409` with the problems found. The switch back happens
+only while the channel still serves the probed bundle and no channel was written since the probe began (the channels'
+counter, checked under the channel's lock), so it never undoes a later activation or rollback; a first activation has
+no bundle to go back to and keeps serving, with the same `409` and alert. The switch back can also fail: the previous
+bundle is not cached on this node and its unpack fails or is already running, the channel was frozen meanwhile, or the
+database or disk errs. Then the failed bundle **stays active**, the route answers `409` saying "not switched back from
+<bundle>: <reason>", no `docs.rollback` is recorded, and the alert still fires. A later activation can also land
+between the probe's last read and the switch back: the switch back is then refused (it never moves a bundle it did not
+probe), the failure is still counted, and the later bundle stays active. So before a manual rollback (below), read the
+active bundle at `GET /api/v1/docs/status` and roll back only if it is still the bundle that failed and the channel is
+not frozen: when a later bundle is active, the failed one is its previous bundle, and a rollback would put the failed
+bundle back. A frozen channel refuses rollback and activation alike (`409`); it stays on the failed bundle until it is
+unfrozen (there is no API for that yet: the `frozen` column of `docs_channels`). After a failed first activation there
+is nothing to roll back to (`409`): activate another checked bundle for the channel, or fix the bundle and import and
+activate a new one. A probe during which any channel changed (the channels' counter moved: another activation or
+rollback, even two that restore the same pair, or a later activation that already replaced the bundle) is not judged:
+`409`, nothing switched back, no alert. A settings-only call (the channel already serves the bundle, its label,
+position or latest mark change) is recorded as `docs.activate` with the settings changed and purges the edge, without
+a probe. Other nodes are watched through `GET /api/v1/docs/status`. `vyasa docs activate` is the operator's forced
+path and runs no probe.
 
 ```sh
 curl -X POST "https://<site>/api/v1/docs/channels/engine/0-3/rollback" -H "Authorization: Bearer <key>"
