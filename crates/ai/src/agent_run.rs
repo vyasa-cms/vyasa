@@ -78,7 +78,8 @@ pub trait Allowance: Send + Sync {
     /// Whether the run may go on: `Some` is the reason it may not.
     fn may_go_on(&self) -> BoxFuture<'_, Result<Option<Self::Stop>, AppError>>;
 
-    /// Holds the most the next model call can cost.
+    /// Holds the most the next model call can cost. Asked right after
+    /// [`Allowance::may_go_on`], so it need not look at the switches.
     fn reserve(&self, call: Ceiling) -> BoxFuture<'_, Result<Reserved<Self::Stop>, AppError>>;
 
     /// Replaces a held amount with what was billed.

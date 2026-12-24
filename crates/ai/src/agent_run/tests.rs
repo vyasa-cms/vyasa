@@ -173,7 +173,7 @@ async fn go(
 }
 
 fn sent(model: &Scripted) -> usize {
-    model.bodies.lock().unwrap().len()
+    *model.sent.lock().unwrap()
 }
 
 #[tokio::test]

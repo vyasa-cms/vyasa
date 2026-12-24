@@ -661,7 +661,10 @@ pub(crate) mod tests {
         outage: String,
         /// Whether a call is sent and never answered.
         silent: bool,
+        /// The requests prepared, sent or not.
         pub(crate) bodies: Mutex<Vec<String>>,
+        /// How many calls were sent.
+        pub(crate) sent: Mutex<usize>,
     }
 
     impl Scripted {
@@ -672,6 +675,7 @@ pub(crate) mod tests {
                 outage: "scripted outage".to_owned(),
                 silent: false,
                 bodies: Mutex::new(Vec::new()),
+                sent: Mutex::new(0),
             }
         }
 
@@ -688,6 +692,7 @@ pub(crate) mod tests {
                 outage: outage.to_owned(),
                 silent: false,
                 bodies: Mutex::new(Vec::new()),
+                sent: Mutex::new(0),
             }
         }
 
@@ -759,6 +764,7 @@ pub(crate) mod tests {
         }
 
         fn send(&self, (): ()) -> BoxFuture<'_, Result<Received, CallFailure>> {
+            *self.sent.lock().unwrap() += 1;
             if self.silent {
                 return Box::pin(std::future::pending());
             }
