@@ -1105,7 +1105,7 @@ fn esc_attr(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::convert;
+    use super::{convert, NO_IMAGE};
     use serde_json::{json, Value};
 
     fn blocks(html: &str) -> Value {

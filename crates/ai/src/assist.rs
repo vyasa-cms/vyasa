@@ -255,76 +255,76 @@ pub fn extract_search_text(blocks: &[Block], budget: usize) -> String {
     extract(blocks, budget, true)
 }
 
-fn extract(blocks: &[Block], budget: usize, everything: bool) -> String {
-    // Paragraph and heading text is inline HTML (`<code>`, links, `&amp;`):
-    // keep the words, drop the markup.
-    fn push_plain(html: &str, out: &mut String) {
-        let mut in_tag = false;
-        let mut tag = String::new();
-        let mut words = String::with_capacity(html.len());
-        // Inside <script> or <style>, which a reader does not see.
-        let mut hidden = false;
-        for c in html.chars() {
-            match c {
-                '<' => {
-                    in_tag = true;
-                    tag.clear();
-                }
-                '>' if in_tag => {
-                    in_tag = false;
-                    let name = tag
-                        .trim_start_matches('/')
-                        .split(|c: char| !c.is_ascii_alphanumeric())
-                        .next()
-                        .unwrap_or_default()
-                        .to_ascii_lowercase();
-                    if matches!(name.as_str(), "script" | "style") {
-                        hidden = !tag.starts_with('/');
-                    }
-                    // These separate words: `a<br>b` is two tokens.
-                    if matches!(
-                        name.as_str(),
-                        "br" | "p"
-                            | "div"
-                            | "li"
-                            | "ul"
-                            | "ol"
-                            | "tr"
-                            | "td"
-                            | "th"
-                            | "table"
-                            | "caption"
-                            | "blockquote"
-                            | "cite"
-                            | "pre"
-                            | "hr"
-                            | "figure"
-                            | "figcaption"
-                            | "h1"
-                            | "h2"
-                            | "h3"
-                            | "h4"
-                            | "h5"
-                            | "h6"
-                    ) {
-                        words.push(' ');
-                    }
-                }
-                _ if !in_tag && !hidden => words.push(c),
-                _ if !in_tag => {}
-                _ => tag.push(c),
+/// Paragraph and heading text is inline HTML (`<code>`, links, `&amp;`):
+/// keep the words, drop the markup.
+fn push_plain(html: &str, out: &mut String) {
+    let mut in_tag = false;
+    let mut tag = String::new();
+    let mut words = String::with_capacity(html.len());
+    // Inside <script> or <style>, which a reader does not see.
+    let mut hidden = false;
+    for c in html.chars() {
+        match c {
+            '<' => {
+                in_tag = true;
+                tag.clear();
             }
+            '>' if in_tag => {
+                in_tag = false;
+                let name = tag
+                    .trim_start_matches('/')
+                    .split(|c: char| !c.is_ascii_alphanumeric())
+                    .next()
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                if matches!(name.as_str(), "script" | "style") {
+                    hidden = !tag.starts_with('/');
+                }
+                // These separate words: `a<br>b` is two tokens.
+                if matches!(
+                    name.as_str(),
+                    "br" | "p"
+                        | "div"
+                        | "li"
+                        | "ul"
+                        | "ol"
+                        | "tr"
+                        | "td"
+                        | "th"
+                        | "table"
+                        | "caption"
+                        | "blockquote"
+                        | "cite"
+                        | "pre"
+                        | "hr"
+                        | "figure"
+                        | "figcaption"
+                        | "h1"
+                        | "h2"
+                        | "h3"
+                        | "h4"
+                        | "h5"
+                        | "h6"
+                ) {
+                    words.push(' ');
+                }
+            }
+            _ if !in_tag && !hidden => words.push(c),
+            _ if !in_tag => {}
+            _ => tag.push(c),
         }
-        out.push_str(
-            &words
-                .replace("&lt;", "<")
-                .replace("&gt;", ">")
-                .replace("&quot;", "\"")
-                .replace("&#39;", "'")
-                .replace("&nbsp;", " ")
-                .replace("&amp;", "&"),
-        );
     }
+    out.push_str(
+        &words
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&#39;", "'")
+            .replace("&nbsp;", " ")
+            .replace("&amp;", "&"),
+    );
+}
+fn extract(blocks: &[Block], budget: usize, everything: bool) -> String {
     fn walk<'a>(blocks: &'a [Block], out: &'a mut String, everything: bool) -> &'a mut String {
         for b in blocks {
             let kind = b.kind.as_str();
