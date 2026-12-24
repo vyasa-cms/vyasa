@@ -192,9 +192,6 @@ async fn supervise<D: Drive, A: Allowance>(
         allowance,
         halt: Mutex::new(None),
     };
-    if !watch.may_go_on().await {
-        return watch.end(None);
-    }
     let mut fence = Fence {
         watch: &watch,
         offered,
@@ -205,9 +202,14 @@ async fn supervise<D: Drive, A: Allowance>(
         watch: &watch,
         max_output,
     };
-    let run = drive.drive(policy, meter, spec, &mut fence);
-    let outcome = tokio::time::timeout(RUN_TIME_LIMIT, run).await.ok();
-    watch.end(outcome)
+    let run = async {
+        if !watch.may_go_on().await {
+            return None;
+        }
+        Some(drive.drive(policy, meter, spec, &mut fence).await)
+    };
+    let outcome = tokio::time::timeout(RUN_TIME_LIMIT, run).await;
+    watch.end(outcome.ok().flatten())
 }
 
 /// The tools on the agent's list, in the list's order.
@@ -280,9 +282,10 @@ impl<A: Allowance> Watch<'_, A> {
         false
     }
 
-    /// Holds the cost of a call; `None` when the call must not be made.
+    /// Holds the cost of a call; `None` when the call must not be made. The
+    /// switch is asked first: a reservation need only look at the caps.
     async fn reserve(&self, call: Ceiling) -> Option<i64> {
-        if self.halted() {
+        if !self.may_go_on().await {
             return None;
         }
         match self.allowance.reserve(call).await {

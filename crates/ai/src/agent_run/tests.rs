@@ -40,6 +40,8 @@ enum Why {
 #[derive(Default)]
 struct Account {
     off: Mutex<bool>,
+    /// Switches off while the first model call runs.
+    off_in_call: bool,
     /// Calls the cap has room for; `None` is no cap.
     room: Option<usize>,
     unreadable: bool,
@@ -61,9 +63,8 @@ impl Allowance for Account {
 
     fn reserve(&self, call: Ceiling) -> BoxFuture<'_, Result<Reserved<Why>, AppError>> {
         let mut held = self.held.lock().unwrap();
-        let out = if *self.off.lock().unwrap() {
-            Reserved::Refused(Why::Off)
-        } else if self.room.is_some_and(|room| held.len() >= room) {
+        // Knows the cap only: the runner itself must ask about the switch.
+        let out = if self.room.is_some_and(|room| held.len() >= room) {
             Reserved::Refused(Why::Cap)
         } else {
             held.push(call);
@@ -74,6 +75,9 @@ impl Allowance for Account {
 
     fn settle(&self, reservation: i64, billed: Billed) -> BoxFuture<'_, Result<(), AppError>> {
         self.settled.lock().unwrap().push((reservation, billed));
+        if self.off_in_call {
+            *self.off.lock().unwrap() = true;
+        }
         Box::pin(std::future::ready(Ok(())))
     }
 }
@@ -249,6 +253,21 @@ async fn the_switch_stops_a_run_in_progress() {
     let end = go(&model, &account, &mut site).await.unwrap();
     assert!(matches!(end, RunEnd::Stopped(Why::Off)));
     assert_eq!(site.calls, ["create_draft"]);
+    assert_eq!(account.held.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn the_switch_stops_the_next_model_call() {
+    // A tool off the list never gets to the check of the tools, so only that of
+    // the second model call can stop the run.
+    let model = script(&[one("c1", "delete_post", json!({"post_id": 1})), done()]);
+    let account = Account {
+        off_in_call: true,
+        ..Account::default()
+    };
+    let end = go(&model, &account, &mut Site::default()).await.unwrap();
+    assert!(matches!(end, RunEnd::Stopped(Why::Off)));
+    assert_eq!(sent(&model), 1);
     assert_eq!(account.held.lock().unwrap().len(), 1);
 }
 
