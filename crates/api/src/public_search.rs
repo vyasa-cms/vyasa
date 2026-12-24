@@ -38,6 +38,9 @@ pub(crate) mod tests;
 /// The most pages one search returns.
 pub const MAX_PAGES: usize = 50;
 
+/// The most hits of one docs version that are looked at to fill a list.
+const MAX_DOCS_CANDIDATES: usize = 800;
+
 /// Where to read a page that was found: give it to [`read`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum PageRef {
@@ -328,24 +331,20 @@ fn search_targets(
     use crate::public::docs_search::IndexState;
     let (mut lists, mut missing) = (Vec::new(), Vec::new());
     for t in targets {
-        let unpacked = docs.cache.is_unpacked(&t.bundle_id);
-        let searched = if unpacked {
-            // Twice as many as asked for: some are dropped below.
-            search_version(docs, &t.version, &t.bundle_id, query, limit * 2)
+        let searched = if docs.cache.is_unpacked(&t.bundle_id) {
+            offered_hits(docs, &t, query, limit)
         } else {
             Err(NotSearched::Failed)
         };
-        match (searched, docs.cache.index(&t.bundle_id)) {
-            (Ok(hits), Ok(_)) => lists.push(
+        match searched {
+            Ok(hits) => lists.push(
                 hits.into_iter()
-                    .filter(|h| offers_docs_page(docs, &t.bundle_id, &h.hit.path))
-                    .take(limit)
                     .map(|h| docs_found(&t.product, h))
                     .collect(),
             ),
-            (searched, _) => {
+            Err(reason) => {
                 let mut building = false;
-                if matches!(searched, Err(NotSearched::NotBuilt)) {
+                if reason == NotSearched::NotBuilt {
                     building = matches!(
                         docs.search.state(&t.bundle_id),
                         IndexState::Missing | IndexState::Building
@@ -361,6 +360,32 @@ fn search_targets(
         }
     }
     (lists, missing)
+}
+
+/// The best `limit` hits of one version that may be offered. Hits that may not
+/// be are dropped after the search, so it looks further down when they took
+/// the places of others, to [`MAX_DOCS_CANDIDATES`] at most.
+fn offered_hits(
+    docs: &DocsBundles,
+    t: &Target,
+    query: &str,
+    limit: usize,
+) -> Result<Vec<Hit>, NotSearched> {
+    let mut wanted = limit * 2;
+    loop {
+        let mut hits = search_version(docs, &t.version, &t.bundle_id, query, wanted)?;
+        // Without the bundle's own index no page of it can be looked up.
+        if docs.cache.index(&t.bundle_id).is_err() {
+            return Err(NotSearched::Failed);
+        }
+        let last = hits.len() < wanted || wanted >= MAX_DOCS_CANDIDATES;
+        hits.retain(|h| offers_docs_page(docs, &t.bundle_id, &h.hit.path));
+        if last || hits.len() >= limit {
+            hits.truncate(limit);
+            return Ok(hits);
+        }
+        wanted = (wanted * 4).min(MAX_DOCS_CANDIDATES);
+    }
 }
 
 /// Whether the bundle has this page and its author did not ask search engines

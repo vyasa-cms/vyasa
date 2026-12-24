@@ -1141,6 +1141,23 @@ impl PostsRepo {
 }
 
 impl PostsRepo {
+    /// The published entries, readable by anyone, that hold a timed block at
+    /// any depth.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::Db`] on database failure.
+    pub async fn published_with_timed_blocks(&self) -> Result<Vec<i64>, AppError> {
+        sqlx::query_scalar::<_, i64>(
+            r#"SELECT id FROM posts
+               WHERE status = 'published' AND password_hash IS NULL
+                 AND jsonb_path_exists(content, '$.** ? (@.kind == "timed")')"#,
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|err| AppError::db(format!("timed block lookup failed: {err}")))
+    }
+
     /// Finds a post id whose meta records the given importer key.
     ///
     /// # Errors
