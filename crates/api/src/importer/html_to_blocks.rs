@@ -625,15 +625,23 @@ impl<'w> Flow<'w> {
     }
 
     fn buttons(&mut self, handle: &Handle) {
-        let blocks = self.sub(handle);
+        let (buttons, mut others): (Vec<_>, Vec<_>) = self
+            .sub(handle)
+            .into_iter()
+            .enumerate()
+            .partition(|(_, b)| b.kind == BlockKind::Button);
         self.flush();
-        if !blocks.is_empty() && blocks.iter().all(|b| b.kind == BlockKind::Button) {
+        // One group where the first button stood; a picture beside a button's
+        // words does not break it up.
+        let at = buttons.first().map(|(i, _)| *i);
+        let after = others.split_off(others.partition_point(|(i, _)| Some(*i) < at));
+        self.out.extend(others.into_iter().map(|(_, b)| b));
+        if !buttons.is_empty() {
             let mut group = block("buttons", serde_json::json!({}));
-            group.children = blocks;
+            group.children = buttons.into_iter().map(|(_, b)| b).collect();
             self.out.push(group);
-        } else {
-            self.out.extend(blocks);
         }
+        self.out.extend(after.into_iter().map(|(_, b)| b));
     }
 
     fn player(&mut self, handle: &Handle, tag: &str) {
@@ -1407,6 +1415,16 @@ mod tests {
     fn a_picture_beside_a_button_label_follows_the_button() {
         let html = "<a class=\"wp-block-button__link\" href=\"/page\">Buy<img src=\"https://e.com/a.jpg\"></a>";
         assert_eq!(kinds(html), ["button", "image"]);
+    }
+
+    #[test]
+    fn a_picture_in_a_button_does_not_break_up_the_buttons() {
+        let html = "<div class=\"wp-block-buttons\"><a class=\"wp-block-button__link\" href=\"/a\">Buy<img src=\"https://e.com/a.jpg\"></a><a class=\"wp-block-button__link\" href=\"/b\">Two</a></div>";
+        assert_eq!(kinds(html), ["buttons", "image"]);
+        assert_eq!(
+            blocks(html)[0]["children"].as_array().map(Vec::len),
+            Some(2)
+        );
     }
 
     #[test]
