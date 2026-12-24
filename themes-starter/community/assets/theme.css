@@ -1,0 +1,373 @@
+/* community: a dark, reading-first community theme.
+   Fonts in assets/fonts/: Ubuntu and Ubuntu Sans are the complete upstream
+   files, unmodified (Ubuntu Font Licence 1.0). Literata is the latin subset
+   from the Fontsource package (SIL Open Font License 1.1). Licence texts
+   follow.
+
+---- Ubuntu 0.869 ----
+Copyright 2011, 2022, 2023 Canonical Ltd. Licensed under the Ubuntu Font Licence 1.0
+-------------------------------
+UBUNTU FONT LICENCE Version 1.0
+-------------------------------
+
+PREAMBLE
+This licence allows the licensed fonts to be used, studied, modified and
+redistributed freely. The fonts, including any derivative works, can be
+bundled, embedded, and redistributed provided the terms of this licence
+are met. The fonts and derivatives, however, cannot be released under
+any other licence. The requirement for fonts to remain under this
+licence does not require any document created using the fonts or their
+derivatives to be published under this licence, as long as the primary
+purpose of the document is not to be a vehicle for the distribution of
+the fonts.
+
+DEFINITIONS
+"Font Software" refers to the set of files released by the Copyright
+Holder(s) under this licence and clearly marked as such. This may
+include source files, build scripts and documentation.
+
+"Original Version" refers to the collection of Font Software components
+as received under this licence.
+
+"Modified Version" refers to any derivative made by adding to, deleting,
+or substituting -- in part or in whole -- any of the components of the
+Original Version, by changing formats or by porting the Font Software to
+a new environment.
+
+"Copyright Holder(s)" refers to all individuals and companies who have a
+copyright ownership of the Font Software.
+
+"Substantially Changed" refers to Modified Versions which can be easily
+identified as dissimilar to the Font Software by users of the Font
+Software comparing the Original Version with the Modified Version.
+
+To "Propagate" a work means to do anything with it that, without
+permission, would make you directly or secondarily liable for
+infringement under applicable copyright law, except executing it on a
+computer or modifying a private copy. Propagation includes copying,
+distribution (with or without modification and with or without charging
+a redistribution fee), making available to the public, and in some
+countries other activities as well.
+
+PERMISSION & CONDITIONS
+This licence does not grant any rights under trademark law and all such
+rights are reserved.
+
+Permission is hereby granted, free of charge, to any person obtaining a
+copy of the Font Software, to propagate the Font Software, subject to
+the below conditions:
+
+1) Each copy of the Font Software must contain the above copyright
+notice and this licence. These can be included either as stand-alone
+text files, human-readable headers or in the appropriate machine-
+readable metadata fields within text or binary files as long as those
+fields can be easily viewed by the user.
+
+2) The font name complies with the following:
+(a) The Original Version must retain its name, unmodified.
+(b) Modified Versions which are Substantially Changed must be renamed to
+avoid use of the name of the Original Version or similar names entirely.
+(c) Modified Versions which are not Substantially Changed must be
+renamed to both (i) retain the name of the Original Version and (ii) add
+additional naming elements to distinguish the Modified Version from the
+Original Version. The name of such Modified Versions must be the name of
+the Original Version, with "derivative X" where X represents the name of
+the new work, appended to that name.
+
+3) The name(s) of the Copyright Holder(s) and any contributor to the
+Font Software shall not be used to promote, endorse or advertise any
+Modified Version, except (i) as required by this licence, (ii) to
+acknowledge the contribution(s) of the Copyright Holder(s) or (iii) with
+their explicit written permission.
+
+4) The Font Software, modified or unmodified, in part or in whole, must
+be distributed entirely under this licence, and must not be distributed
+under any other licence. The requirement for fonts to remain under this
+licence does not affect any document created using the Font Software,
+except any version of the Font Software extracted from a document
+created using the Font Software may only be distributed under this
+licence.
+
+TERMINATION
+This licence becomes null and void if any of the above conditions are
+not met.
+
+DISCLAIMER
+THE FONT SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO ANY WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT OF
+COPYRIGHT, PATENT, TRADEMARK, OR OTHER RIGHT. IN NO EVENT SHALL THE
+COPYRIGHT HOLDER BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY,
+INCLUDING ANY GENERAL, SPECIAL, INDIRECT, INCIDENTAL, OR CONSEQUENTIAL
+DAMAGES, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+FROM, OUT OF THE USE OR INABILITY TO USE THE FONT SOFTWARE OR FROM OTHER
+DEALINGS IN THE FONT SOFTWARE.
+---- Ubuntu Sans 1.006 ----
+Copyright 2011, 2022, 2023 Canonical Ltd. Licensed under the Ubuntu Font Licence 1.0
+-------------------------------
+UBUNTU FONT LICENCE Version 1.0
+-------------------------------
+
+PREAMBLE
+This licence allows the licensed fonts to be used, studied, modified and
+redistributed freely. The fonts, including any derivative works, can be
+bundled, embedded, and redistributed provided the terms of this licence
+are met. The fonts and derivatives, however, cannot be released under
+any other licence. The requirement for fonts to remain under this
+licence does not require any document created using the fonts or their
+derivatives to be published under this licence, as long as the primary
+purpose of the document is not to be a vehicle for the distribution of
+the fonts.
+
+DEFINITIONS
+"Font Software" refers to the set of files released by the Copyright
+Holder(s) under this licence and clearly marked as such. This may
+include source files, build scripts and documentation.
+
+"Original Version" refers to the collection of Font Software components
+as received under this licence.
+
+"Modified Version" refers to any derivative made by adding to, deleting,
+or substituting -- in part or in whole -- any of the components of the
+Original Version, by changing formats or by porting the Font Software to
+a new environment.
+
+"Copyright Holder(s)" refers to all individuals and companies who have a
+copyright ownership of the Font Software.
+
+"Substantially Changed" refers to Modified Versions which can be easily
+identified as dissimilar to the Font Software by users of the Font
+Software comparing the Original Version with the Modified Version.
+
+To "Propagate" a work means to do anything with it that, without
+permission, would make you directly or secondarily liable for
+infringement under applicable copyright law, except executing it on a
+computer or modifying a private copy. Propagation includes copying,
+distribution (with or without modification and with or without charging
+a redistribution fee), making available to the public, and in some
+countries other activities as well.
+
+PERMISSION & CONDITIONS
+This licence does not grant any rights under trademark law and all such
+rights are reserved.
+
+Permission is hereby granted, free of charge, to any person obtaining a
+copy of the Font Software, to propagate the Font Software, subject to
+the below conditions:
+
+1) Each copy of the Font Software must contain the above copyright
+notice and this licence. These can be included either as stand-alone
+text files, human-readable headers or in the appropriate machine-
+readable metadata fields within text or binary files as long as those
+fields can be easily viewed by the user.
+
+2) The font name complies with the following:
+(a) The Original Version must retain its name, unmodified.
+(b) Modified Versions which are Substantially Changed must be renamed to
+avoid use of the name of the Original Version or similar names entirely.
+(c) Modified Versions which are not Substantially Changed must be
+renamed to both (i) retain the name of the Original Version and (ii) add
+additional naming elements to distinguish the Modified Version from the
+Original Version. The name of such Modified Versions must be the name of
+the Original Version, with "derivative X" where X represents the name of
+the new work, appended to that name.
+
+3) The name(s) of the Copyright Holder(s) and any contributor to the
+Font Software shall not be used to promote, endorse or advertise any
+Modified Version, except (i) as required by this licence, (ii) to
+acknowledge the contribution(s) of the Copyright Holder(s) or (iii) with
+their explicit written permission.
+
+4) The Font Software, modified or unmodified, in part or in whole, must
+be distributed entirely under this licence, and must not be distributed
+under any other licence. The requirement for fonts to remain under this
+licence does not affect any document created using the Font Software,
+except any version of the Font Software extracted from a document
+created using the Font Software may only be distributed under this
+licence.
+
+TERMINATION
+This licence becomes null and void if any of the above conditions are
+not met.
+
+DISCLAIMER
+THE FONT SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO ANY WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT OF
+COPYRIGHT, PATENT, TRADEMARK, OR OTHER RIGHT. IN NO EVENT SHALL THE
+COPYRIGHT HOLDER BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY,
+INCLUDING ANY GENERAL, SPECIAL, INDIRECT, INCIDENTAL, OR CONSEQUENTIAL
+DAMAGES, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+FROM, OUT OF THE USE OR INABILITY TO USE THE FONT SOFTWARE OR FROM OTHER
+DEALINGS IN THE FONT SOFTWARE.
+---- variable-literata-5.3.1 ----
+Copyright 2017 The Literata Project Authors (https://github.com/googlefonts/literata) Literata-Italic[opsz,wght].ttf: Copyright 2017 The Literata Project Authors (https://github.com/googlefonts/literata)
+
+This Font Software is licensed under the SIL Open Font License, Version 1.1.
+This license is copied below, and is also available with a FAQ at:
+http://scripts.sil.org/OFL
+
+
+-----------------------------------------------------------
+SIL OPEN FONT LICENSE Version 1.1 - 26 February 2007
+-----------------------------------------------------------
+
+PREAMBLE
+The goals of the Open Font License (OFL) are to stimulate worldwide
+development of collaborative font projects, to support the font creation
+efforts of academic and linguistic communities, and to provide a free and
+open framework in which fonts may be shared and improved in partnership
+with others.
+
+The OFL allows the licensed fonts to be used, studied, modified and
+redistributed freely as long as they are not sold by themselves. The
+fonts, including any derivative works, can be bundled, embedded,
+redistributed and/or sold with any software provided that any reserved
+names are not used by derivative works. The fonts and derivatives,
+however, cannot be released under any other type of license. The
+requirement for fonts to remain under this license does not apply
+to any document created using the fonts or their derivatives.
+
+DEFINITIONS
+"Font Software" refers to the set of files released by the Copyright
+Holder(s) under this license and clearly marked as such. This may
+include source files, build scripts and documentation.
+
+"Reserved Font Name" refers to any names specified as such after the
+copyright statement(s).
+
+"Original Version" refers to the collection of Font Software components as
+distributed by the Copyright Holder(s).
+
+"Modified Version" refers to any derivative made by adding to, deleting,
+or substituting -- in part or in whole -- any of the components of the
+Original Version, by changing formats or by porting the Font Software to a
+new environment.
+
+"Author" refers to any designer, engineer, programmer, technical
+writer or other person who contributed to the Font Software.
+
+PERMISSION & CONDITIONS
+Permission is hereby granted, free of charge, to any person obtaining
+a copy of the Font Software, to use, study, copy, merge, embed, modify,
+redistribute, and sell modified and unmodified copies of the Font
+Software, subject to the following conditions:
+
+1) Neither the Font Software nor any of its individual components,
+in Original or Modified Versions, may be sold by itself.
+
+2) Original or Modified Versions of the Font Software may be bundled,
+redistributed and/or sold with any software, provided that each copy
+contains the above copyright notice and this license. These can be
+included either as stand-alone text files, human-readable headers or
+in the appropriate machine-readable metadata fields within text or
+binary files as long as those fields can be easily viewed by the user.
+
+3) No Modified Version of the Font Software may use the Reserved Font
+Name(s) unless explicit written permission is granted by the corresponding
+Copyright Holder. This restriction only applies to the primary font name as
+presented to the users.
+
+4) The name(s) of the Copyright Holder(s) or the Author(s) of the Font
+Software shall not be used to promote, endorse or advertise any
+Modified Version, except to acknowledge the contribution(s) of the
+Copyright Holder(s) and the Author(s) or with their explicit written
+permission.
+
+5) The Font Software, modified or unmodified, in part or in whole,
+must be distributed entirely under this license, and must not be
+distributed under any other license. The requirement for fonts to
+remain under this license does not apply to any document created
+using the Font Software.
+
+TERMINATION
+This license becomes null and void if any of the above conditions are
+not met.
+
+DISCLAIMER
+THE FONT SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO ANY WARRANTIES OF
+MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT
+OF COPYRIGHT, PATENT, TRADEMARK, OR OTHER RIGHT. IN NO EVENT SHALL THE
+COPYRIGHT HOLDER BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY,
+INCLUDING ANY GENERAL, SPECIAL, INDIRECT, INCIDENTAL, OR CONSEQUENTIAL
+DAMAGES, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+FROM, OUT OF THE USE OR INABILITY TO USE THE FONT SOFTWARE OR FROM
+OTHER DEALINGS IN THE FONT SOFTWARE.
+
+*/
+
+:root { color-scheme: dark; --ais-gold-soft: #f6d66b; --ais-serif: "Literata", Georgia, serif; }
+.vy { overflow-wrap: anywhere; }
+h1, h2, h3, .vy-section-title, .vy-hero-title, .vy-post-card__link { font-family: var(--vy-font-heading); font-weight: 500; }
+a { color: var(--ais-gold-soft); }
+:focus-visible { outline: 3px solid var(--ais-gold-soft); outline-offset: 2px; }
+
+/* Masthead and footer */
+.vy-site-name { min-height: 48px; font-size: 1.35rem; }
+.vy-logo { max-height: 48px; max-width: min(16rem, 60vw); }
+.vy-nav a, .vy-menu a { display: inline-flex; align-items: center; min-height: 44px; min-width: 44px; justify-content: center; border-bottom: 2px solid transparent; }
+.vy-nav a:hover, .vy-menu a:hover { color: var(--ais-gold-soft); border-bottom-color: var(--vy-color-primary); }
+.vy-menu button { min-height: 44px; min-width: 44px; }
+.vy-footer { color: var(--vy-color-text-muted); }
+/* The footer links are few: always shown, never behind a Menu button. */
+.vy .vy-nav[aria-label="Footer"] .vy-nav-toggle { display: none; }
+.vy .vy-nav[aria-label="Footer"] .vy-nav-toggle ~ .vy-menu { display: flex; flex-direction: row; flex-wrap: wrap; gap: 0 1.5rem; }
+.vy .vy-nav[aria-label="Footer"] .vy-menu { margin: 0; padding: 0; }
+.vy .vy-nav[aria-label="Footer"] .vy-menu a { justify-content: flex-start; }
+
+/* The band */
+#today { background: var(--vy-color-surface); border-bottom: 1px solid var(--vy-color-border); padding-block: 2.5rem; }
+#today .vy-hero { padding-block: 0; }
+#today .vy-hero-title { color: var(--vy-color-primary); letter-spacing: -0.02em; font-size: clamp(2.2rem, 1.4rem + 3.5vw, 3.5rem); }
+#today .vy-hero-sub { font-family: var(--ais-serif); font-size: 1.125rem; max-width: 34em; }
+.vy-signup-form { grid-template-columns: repeat(auto-fit, minmax(min(100%, 14rem), 1fr)); align-items: end; max-width: 36rem; }
+.vy-signup-form .vy-signup-field:has(input[name="name"]) { display: none; }
+.vy-signup-field input { min-height: 44px; min-width: 0; width: 100%; border-radius: 999px; border-color: #6f7fc2; background: var(--vy-color-bg); }
+.vy-button, .vy-btn { display: inline-flex; align-items: center; justify-content: center; min-height: 44px; padding-inline: 1.4rem; border-radius: 999px; font: inherit; cursor: pointer; }
+.vy-signup-form .vy-button { background: transparent; color: var(--ais-gold-soft); border: 1px solid var(--vy-color-primary); justify-self: start; }
+.vy-signup-form .vy-button:hover { background: var(--vy-color-primary); color: var(--vy-color-on-primary); }
+
+/* The daily brief: a timeline */
+#brief { margin-block: 2.5rem; }
+#brief .vy-collection { display: block; margin-inline-start: 6px; border-inline-start: 2px solid var(--vy-color-primary); }
+#brief .vy-post-card { position: relative; max-width: 46rem; padding-inline-start: 1.75rem; padding-block-end: 1.5rem; }
+#brief .vy-post-card::before { content: ""; position: absolute; inset-inline-start: -7px; top: 1rem; width: 8px; height: 8px; border: 2px solid var(--vy-color-primary); border-radius: 50%; background: var(--vy-color-bg); }
+#brief .vy-post-card:last-child::before { background: var(--vy-color-primary); }
+
+/* Lists of posts: rows, not boxes */
+.vy-collection { grid-template-columns: minmax(0, 1fr); }
+.vy .vy-collection .vy-post-card { background: none; border: 0; border-radius: 0; box-shadow: none; }
+.vy .vy-collection .vy-post-card:not(#brief *) { padding-inline: 0; }
+#articles .vy-post-card, .vy-latest-posts .vy-post-card { border-bottom: 1px solid #142159; padding-block: 1rem; }
+.vy-post-card__link { display: block; min-height: 44px; padding-block: .5rem; color: var(--vy-color-text); font-size: 1.3125rem; text-decoration: none; }
+.vy-post-card__link:hover { color: var(--ais-gold-soft); text-decoration: underline; }
+.vy-post-card__meta { display: block; color: var(--vy-color-text-muted); font-size: .875rem; }
+.vy-post-card__excerpt { margin: .4rem 0 0; max-width: 40em; font-family: var(--ais-serif); font-size: .95rem; line-height: 1.6; color: #c8d0ee; }
+
+/* The aside */
+#rules .vy-cards { grid-template-columns: minmax(0, 1fr); }
+#meet .vy-cta-title { font-size: 1.5rem; }
+
+/* Reading pages. The entry templates render the body in .vy-single / .vy-page. */
+.vy-single, .vy-page { max-width: 44rem; margin-inline: auto; margin-block-start: 1.5rem; }
+.vy-single, .vy-page { font-family: var(--ais-serif); font-size: 1.125rem; line-height: 1.7; }
+.vy-single header, .vy-page header { font-family: var(--vy-font-body); }
+.vy-single .vy-p a, .vy-page .vy-p a { text-decoration: underline; }
+.vy-single img, .vy-single video, .vy-page img, .vy-page video { max-width: 100%; height: auto; }
+.vy-single pre, .vy-single table, .vy-page pre, .vy-page table { max-width: 100%; overflow-x: auto; }
+/* A table written as raw HTML has no figure.vy-table around it. */
+.vy-single .vy-html, .vy-page .vy-html { max-width: 100%; overflow-x: auto; }
+.vy-breadcrumbs a, .vy-pagination a { display: inline-flex; align-items: center; justify-content: center; min-height: 44px; min-width: 44px; }
+.vy-search input, .vy-search button { min-height: 44px; min-width: 44px; }
+.vy-credit a { display: inline-flex; align-items: center; justify-content: center; min-height: 44px; min-width: 44px; }
+.vy-post-list h2 a { display: block; min-height: 44px; padding-block: .25rem; }
+.vy-term { display: inline-flex; align-items: center; justify-content: center; min-height: 44px; min-width: 44px; }
+
+/* Very large screens: grow the type and the column together, so the page
+   does not become a narrow strip and the line length stays readable. */
+@media (min-width: 2200px) { :root { --vy-base-size: 19px; --vy-content-width: 1440px; } html { font-size: 19px; } }
+@media (min-width: 3400px) { :root { --vy-base-size: 24px; --vy-content-width: 1900px; } html { font-size: 24px; } .vy-logo { max-height: 72px; max-width: 24rem; } }
+@media (min-width: 4600px) { :root { --vy-base-size: 30px; --vy-content-width: 2500px; } html { font-size: 30px; } .vy-logo { max-height: 96px; } }
+
+@media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; } }
