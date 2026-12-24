@@ -89,6 +89,17 @@ fn a_batch_replaces_adds_and_removes_entries() {
     assert_eq!(ids("moreporkword"), [4]);
     mgr.apply(&[]).unwrap();
     assert_eq!(mgr.doc_count(), 3);
+    // The last change of an entry counts, and leaves one document.
+    mgr.apply(&[
+        (3, Some(doc(3, "First", "keaword"))),
+        (3, Some(doc(3, "Second", "ruruword"))),
+        (4, Some(doc(4, "Back", "tuiword"))),
+        (4, None),
+    ])
+    .unwrap();
+    assert_eq!(mgr.doc_count(), 2);
+    assert!(ids("keaword").is_empty() && ids("tuiword").is_empty());
+    assert_eq!(ids("ruruword"), [3]);
 }
 
 #[test]

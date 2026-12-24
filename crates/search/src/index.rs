@@ -212,9 +212,10 @@ impl IndexManager {
                 return Err(AppError::internal_msg(format!("add doc: {e}")));
             }
         }
-        writer
-            .commit()
-            .map_err(|e| AppError::internal_msg(format!("commit batch: {e}")))?;
+        if let Err(e) = writer.commit() {
+            writer.rollback().ok();
+            return Err(AppError::internal_msg(format!("commit batch: {e}")));
+        }
         self.reader
             .reload()
             .map_err(|e| AppError::internal_msg(format!("reader reload: {e}")))
