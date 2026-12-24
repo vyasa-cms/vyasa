@@ -222,20 +222,28 @@ impl AdminFindRepo {
         skip: u32,
         limit: u32,
     ) -> Result<Hits<TermHit>, AppError> {
-        const FROM: &str = "FROM terms t
+        // The numbers its two values have in the query it is part of.
+        let from = |words: u8, taxonomy: u8| {
+            format!(
+                "FROM terms t
              WHERE t.taxonomy IN ('category', 'tag')
-               AND NOT EXISTS (SELECT 1 FROM unnest($1::text[]) w
+               AND NOT EXISTS (SELECT 1 FROM unnest(${words}::text[]) w
                                WHERE position(lower(w) IN lower(t.name)) = 0)
-               AND ($2::text IS NULL OR t.taxonomy = $2)";
+               AND (${taxonomy}::text IS NULL OR t.taxonomy = ${taxonomy})"
+            )
+        };
         let failed = |e| AppError::db(format!("find terms: {e}"));
-        let total = sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT COUNT(*) {FROM}")))
-            .bind(words)
-            .bind(taxonomy)
-            .fetch_one(&self.pool)
-            .await
-            .map_err(failed)?;
+        let total = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT COUNT(*) {}",
+            from(1, 2)
+        )))
+        .bind(words)
+        .bind(taxonomy)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(failed)?;
         // `SEEN` has the first two numbers.
-        let from = FROM.replace("$2", "$4").replace("$1", "$3");
+        let from = from(3, 4);
         let rows = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT t.id, t.name, t.taxonomy,
                     (SELECT COUNT(*) FROM term_relationships r JOIN posts p ON p.id = r.post_id
