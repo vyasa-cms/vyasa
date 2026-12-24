@@ -730,6 +730,18 @@ mod tests {
     }
 
     #[test]
+    fn a_time_window_inside_a_faq_group_is_kept_too() {
+        let timed = |attrs: serde_json::Value, q: &str| serde_json::json!({"kind": "timed", "attrs": attrs, "children": [details(q, "So.")]});
+        let faq = serde_json::json!({"kind": "group", "attrs": {"role": "faq"}, "children": [
+            details("Always?", "So."),
+            timed(serde_json::json!({"until": "2000-01-01T00:00:00Z"}), "Gone?"),
+            timed(serde_json::json!({"from": "2000-01-01T00:00:00Z"}), "Now?"),
+        ]});
+        let blocks = serde_json::json!([{"kind": "group", "attrs": {}, "children": [faq]}]);
+        assert_eq!(asked(&blocks, serde_json::json!({})), ["Always?", "Now?"]);
+    }
+
+    #[test]
     fn strip_tags_keeps_words_only() {
         assert_eq!(strip_tags("a <b>b</b>&amp;c  <br> d"), "a b&c d");
         assert_eq!(strip_tags("latency < 5 ms"), "latency < 5 ms");
