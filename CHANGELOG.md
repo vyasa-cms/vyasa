@@ -21,6 +21,7 @@ follows [semantic versioning](https://semver.org) as described in
 - `ammonia` 4.2.7 (RUSTSEC-2026-0716: the address in a MathML `<set href>` was not checked as a URL). Vyasa's own rules allow neither `<math>` nor `<set>`, so its pages were not affected.
 
 ### Fixed
+- Privacy tools: exporting a person's data now includes their newsletter subscription, and erasing them now deletes it. Both queried a table that does not exist and ignored the error, so the export left the subscription out and erasure reported 0 and kept the address. If you erased someone who had subscribed, run the erasure for that address again.
 - Timed blocks: the Markdown mirror of an entry, `llms-full.txt` and an excerpt or description taken from the entry's text now follow the block's window, as the page does. The site search no longer finds a closed block's words, and finds an opened block's; text sent to AI features leaves closed blocks out. No page, mirror or `llms-full.txt` is cached, by the server or by a CDN (`edge_cache_seconds`), past the next time such a block opens or closes.
 - Footnotes: an entry whose footnotes block holds notes can be saved; it was refused as a block that takes no children. A button group accepts timed blocks that hold buttons, and still refuses anything else in them.
 - Docs search: a document whose address is not on this site no longer takes the place of a result. The check after a switch reports an answer that is not a search result as a problem, and a page whose HTML file is missing is reported instead of being indexed.
