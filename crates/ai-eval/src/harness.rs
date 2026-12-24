@@ -28,7 +28,7 @@ use crate::usage::RunSink;
 const MAX_STEPS: usize = 12;
 /// The answer length Vyasa gives a Sarathi step when the registry row sets
 /// none.
-const SARATHI_MAX_TOKENS: u32 = 4096;
+pub(crate) const SARATHI_MAX_TOKENS: u32 = 4096;
 /// The Theme Studio purpose, as `ai_logs` records it.
 const PURPOSE: &str = "theme-studio";
 
@@ -249,23 +249,10 @@ impl Arm {
             Harness::Sarathi => {
                 // Straight to Sarathi: this arm has no way back to Vyasa's
                 // loop.
-                let wire = match t.provider {
-                    ProviderId::Anthropic => Wire::Anthropic,
-                    _ => Wire::OpenAi,
-                };
-                let model = SarathiModel {
-                    provider: t.provider.as_str(),
-                    wire,
-                    model: t.model.clone(),
-                    base_url: t.base_url.clone(),
-                    api_key: t.api_key.clone(),
-                    max_tokens: SARATHI_MAX_TOKENS,
-                    native_tools: t.native_tools,
-                    prompt_cache: self.prompt_cache,
-                };
+                let model = sarathi_model(t, self.prompt_cache);
                 let wrap = ProbeWrap {
                     probe: Arc::clone(probe),
-                    wire,
+                    wire: model.wire,
                     native_tools: t.native_tools,
                 };
                 harness::sarathi::run_wrapped(&model, wrap, sink, spec, toolbox).await
@@ -397,10 +384,27 @@ fn kind_of(kind: studio::NoChangeKind) -> NoChangeKind {
     }
 }
 
+/// The slot's model as Sarathi calls it.
+pub(crate) fn sarathi_model(t: &Target, prompt_cache: bool) -> SarathiModel {
+    SarathiModel {
+        provider: t.provider.as_str(),
+        wire: match t.provider {
+            ProviderId::Anthropic => Wire::Anthropic,
+            _ => Wire::OpenAi,
+        },
+        model: t.model.clone(),
+        base_url: t.base_url.clone(),
+        api_key: t.api_key.clone(),
+        max_tokens: SARATHI_MAX_TOKENS,
+        native_tools: t.native_tools,
+        prompt_cache,
+    }
+}
+
 /// The old arm's provider, built as the server builds its chain: one slot,
 /// no settings. The probe sits inside the chain, where each provider's own
 /// error is still to be seen.
-fn chain(t: &Target, probe: &Arc<Probe>) -> Result<FailoverProvider, String> {
+pub(crate) fn chain(t: &Target, probe: &Arc<Probe>) -> Result<FailoverProvider, String> {
     let inner = vyasa_ai::catalog::chat_provider(t.provider, &t.api_key, &t.base_url, &json!({}))
         .map_err(|e| e.to_string())?;
     let provider = Arc::new(ProbeProvider {
