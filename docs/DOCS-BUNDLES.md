@@ -181,7 +181,7 @@ Each bundle gets a Tantivy index of its own, built from `search/docs.jsonl` once
 channels first, one at a time) into `docs_cache_dir/.search/v<schema>/<bundle_id>/` and opened read-only. A Vyasa
 with a new index schema finds no folder for it and builds one from the same corpus; no index is ever built while a
 query waits. A page whose metadata says `"noindex": true` is served but not in the index, so no search of this site
-offers it; it still has its line in the corpus. A corpus whose document count is not the bundle's
+offers it; it still has its line in the corpus. A document whose `url` is not a path on this site is left out too. A corpus whose document count is not the bundle's
 page count is refused, and the version's search answers `503` until the node restarts; so does a version whose index
 is still being built (`Retry-After: 10`).
 
@@ -258,7 +258,7 @@ The bundle the channel served becomes its previous bundle, the last-good one.
 
 Right after a switch the route probes the live channel on this node, as a visitor reaches it: the version root, up to
 20 other pages (evenly spaced over the sorted page list, the same ones on a rerun) and one search for the first word
-of the search corpus (its first document's title, else its headings, else its body; `noindex` pages are passed over).
+of the search corpus (its first document's title, else its headings, else its body; `noindex` pages and off-site documents are passed over).
 Each must be routed to the new bundle and answer `200` (a page's body is not read, whatever its size), the search with
 at least one hit, or with any answer when every page is `noindex`. When
 the probe fails, the channel goes back to the bundle it served before (recorded as `docs.rollback` with the

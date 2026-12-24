@@ -183,6 +183,11 @@ pub(crate) fn probe_word(docs: &DocsBundles, bundle_id: &str) -> Result<Option<S
             continue;
         }
         all_hidden = false;
+        // Not in the index either (see `DocsSearch::ensure`).
+        let url = doc["url"].as_str().unwrap_or_default();
+        if vyasa_core::docs_bundles::chrome::site_path(url).is_none() {
+            continue;
+        }
         let headings = doc["headings"].as_array().into_iter().flatten();
         let fields = std::iter::once(&doc["title"])
             .chain(headings)
@@ -340,6 +345,35 @@ mod tests {
             &[
                 ("pages/_root.html", page.as_str()),
                 ("pages/_root.json", HIDDEN),
+                ("pages/guides.html", page.as_str()),
+                ("search/docs.jsonl", corpus),
+            ],
+            "—",
+        );
+        uploaded(&site, &id, &archive).await;
+        let outcome = verify(&site.docs, &site.storage, &id)
+            .await
+            .expect("verify");
+        assert_eq!(outcome, Outcome::Verified);
+        assert_eq!(
+            probe_word(&site.docs, &id).expect("word").as_deref(),
+            Some("guides")
+        );
+    }
+
+    #[tokio::test]
+    async fn the_probe_passes_over_an_off_site_document() {
+        let site = site().await;
+        let page = clean("<p>x</p>");
+        let corpus = concat!(
+            r#"{"id":"","url":"https://elsewhere.example/docs","title":"Elsewhere","headings":[],"body":"away"}"#,
+            "\n",
+            r#"{"id":"guides","url":"/docs/engine/0-3/guides","title":"Guides","headings":[],"body":"text"}"#,
+            "\n"
+        );
+        let (id, archive) = packed(
+            &[
+                ("pages/_root.html", page.as_str()),
                 ("pages/guides.html", page.as_str()),
                 ("search/docs.jsonl", corpus),
             ],

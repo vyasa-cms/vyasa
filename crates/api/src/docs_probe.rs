@@ -141,10 +141,12 @@ where
     match routed(docs, product, slug, "_search").await {
         Ok(Some(id)) if id == bundle_id => {
             let (status, body) = get(Ask::Search(word)).await;
-            if status == StatusCode::OK && (!must_find || hits(&body) > 0) {
-                out.search = true;
-            } else if status == StatusCode::OK {
-                out.problem(format!("{shown} found nothing"));
+            if status == StatusCode::OK {
+                match hits(&body) {
+                    None => out.problem(format!("{shown} did not answer a search result")),
+                    Some(0) if must_find => out.problem(format!("{shown} found nothing")),
+                    Some(_) => out.search = true,
+                }
             } else {
                 out.problem(format!("{shown} answered {}", status.as_u16()));
             }
@@ -233,12 +235,13 @@ async fn routed(
     })
 }
 
-/// The number of results in a `vyasa-docs-search/1` answer (zero for anything else).
-fn hits(body: &[u8]) -> usize {
+/// The number of results in a `vyasa-docs-search/1` answer; `None` for a body that is not one.
+fn hits(body: &[u8]) -> Option<usize> {
     serde_json::from_slice::<serde_json::Value>(body)
-        .ok()
-        .and_then(|v| v.get("results")?.as_array().map(Vec::len))
-        .unwrap_or(0)
+        .ok()?
+        .get("results")?
+        .as_array()
+        .map(Vec::len)
 }
 
 /// Asks `ask` of this node's public docs handlers, as a visitor's request would reach them. Only a search answer
@@ -327,8 +330,10 @@ mod tests {
 
     #[test]
     fn hits_counts_results_only() {
-        assert_eq!(hits(br#"{"results":[{"t":1},{"t":2}]}"#), 2);
-        assert_eq!(hits(br#"{"results":[]}"#), 0);
-        assert_eq!(hits(b"<html>"), 0);
+        assert_eq!(hits(br#"{"results":[{"t":1},{"t":2}]}"#), Some(2));
+        assert_eq!(hits(br#"{"results":[]}"#), Some(0));
+        for other in [&b"<html>"[..], b"", b"{}", br#"{"results":3}"#] {
+            assert_eq!(hits(other), None, "not a search answer");
+        }
     }
 }

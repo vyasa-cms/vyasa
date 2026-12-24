@@ -328,7 +328,8 @@ impl Cache {
     /// Metadata that is not JSON is logged and counts as no, since such a page cannot be served either.
     ///
     /// # Errors
-    /// Not found when the bundle is not unpacked; internal when the metadata of a listed page cannot be read.
+    /// Not found when the bundle is not unpacked; internal when the metadata of a listed page cannot be read or its
+    /// body is not there.
     pub fn offers_page(&self, bundle_id: &str, path: &str) -> Result<bool, AppError> {
         if !self.index(bundle_id)?.has_page(path) {
             return Ok(false);
@@ -336,11 +337,10 @@ impl Cache {
         let Some(stem) = page_stem(path) else {
             return Ok(false);
         };
-        let file = self
-            .dir
-            .join(bundle_id)
-            .join("pages")
-            .join(format!("{stem}.json"));
+        let pages = self.dir.join(bundle_id).join("pages");
+        let body = pages.join(format!("{stem}.html"));
+        std::fs::metadata(&body).map_err(|e| io(&body, &e))?;
+        let file = pages.join(format!("{stem}.json"));
         let meta = std::fs::read(&file).map_err(|e| io(&file, &e))?;
         match serde_json::from_slice(&meta) {
             Ok(meta) => Ok(!super::chrome::is_noindex(&meta)),
@@ -398,6 +398,10 @@ mod tests {
         assert!(offers("a/open").is_err(), "an unread page is not a no");
         std::fs::write(&file, "not json").expect("write");
         assert!(!offers("a/open").expect("not json"));
+        std::fs::write(&file, r#"{"title":"Open"}"#).expect("write");
+        assert!(offers("a/open").expect("whole again"));
+        std::fs::remove_file(file.with_extension("html")).expect("remove");
+        assert!(offers("a/open").is_err(), "a page without its body");
     }
 
     #[test]

@@ -388,7 +388,7 @@ fn a_30000_page_bundle_imports_serves_and_searches_within_the_targets() {
     let (built, documents) = DocsIndex::build(
         &corpus,
         &index_dir(&cache_dir.join(".search"), &id),
-        &|path| cache.offers_page(&id, path),
+        &|path, _url| cache.offers_page(&id, path),
     )
     .expect("index");
     let import_time = t.elapsed();

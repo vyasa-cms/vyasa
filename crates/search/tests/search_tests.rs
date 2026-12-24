@@ -102,6 +102,34 @@ fn a_batch_replaces_adds_and_removes_entries() {
     assert_eq!(ids("ruruword"), [3]);
 }
 
+/// A write that fails while the folder is away (a lost mount) cannot be rolled back either. The writes after it work
+/// again once the folder is back, and none of them panics.
+#[test]
+fn writes_recover_after_a_write_that_could_not_be_rolled_back() {
+    let dir = tmpdir();
+    let away = dir.with_extension("away");
+    let mgr = IndexManager::open(&dir).unwrap();
+    mgr.upsert(&doc(1, "Kept", "takaheword")).unwrap();
+
+    std::fs::rename(&dir, &away).unwrap();
+    let batch = [(2, Some(doc(2, "Lost", "kakapoword")))];
+    assert!(mgr.apply(&batch).is_err(), "the folder is away");
+    assert!(mgr.apply(&batch).is_err(), "still away");
+    assert!(mgr.upsert(&doc(2, "Lost", "kakapoword")).is_err());
+    assert!(mgr.delete(1).is_err());
+
+    std::fs::rename(&away, &dir).unwrap();
+    mgr.apply(&[(3, Some(doc(3, "Added", "moreporkword")))])
+        .unwrap();
+    let ids = |q: &str| -> Vec<u64> {
+        let hits = mgr.search(q, None, 10, 0).unwrap();
+        hits.iter().map(|h| h.id).collect()
+    };
+    assert_eq!(ids("takaheword"), [1]);
+    assert_eq!(ids("moreporkword"), [3]);
+    assert!(ids("kakapoword").is_empty(), "nothing of a failed write");
+}
+
 #[test]
 fn hostile_queries_do_not_crash() {
     let dir = tmpdir();

@@ -106,7 +106,7 @@ fn validate_block(
     // Child kind restrictions for containers.
     if block.kind == BlockKind::Buttons {
         for (index, child) in block.children.iter().enumerate() {
-            if child.kind != BlockKind::Button {
+            if let Some(child) = not_a_button(child) {
                 return Err(AppError::validation(format!(
                     "blocks[{path}]: buttons may only contain button children (child {index} is {})",
                     child.kind.as_str()
@@ -140,6 +140,16 @@ fn validate_block(
         &format!("{path}.children"),
         state,
     )
+}
+
+/// The first block that is not a button in an item of a `buttons` block. A timed block there stands for its children,
+/// as the renderer reads it.
+fn not_a_button(item: &Block) -> Option<&Block> {
+    match item.kind {
+        BlockKind::Button => None,
+        BlockKind::Timed => item.children.iter().find_map(not_a_button),
+        _ => Some(item),
+    }
 }
 
 fn str_field<'a>(attrs: &'a serde_json::Value, name: &str) -> Option<&'a str> {
@@ -536,6 +546,39 @@ mod tests {
             children: vec![block(BlockKind::Paragraph, json!({"text": "no"}))],
         }];
         assert!(validate(&bad).is_err());
+    }
+
+    #[test]
+    fn timed_items_are_checked_as_items_of_their_parent() {
+        let within = |kind, children| Block {
+            kind,
+            plugin_kind: None,
+            attrs: json!({}),
+            children,
+        };
+        let button = || {
+            block(
+                BlockKind::Button,
+                json!({"label": "Go", "href": "https://example.com"}),
+            )
+        };
+        let text = || block(BlockKind::Paragraph, json!({"text": "A note"}));
+        let timed = |children| within(BlockKind::Timed, children);
+
+        let ok = within(
+            BlockKind::Buttons,
+            vec![button(), timed(vec![button(), timed(vec![button()])])],
+        );
+        assert!(validate(&[ok]).is_ok());
+        for bad in [timed(vec![text()]), timed(vec![timed(vec![text()])])] {
+            let err = validate(&[within(BlockKind::Buttons, vec![button(), bad])])
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("child 1 is paragraph"), "{err}");
+        }
+
+        let notes = within(BlockKind::Footnotes, vec![text(), timed(vec![text()])]);
+        assert_eq!(validate(&[notes]).expect("footnotes").block_count, 4);
     }
 
     #[test]

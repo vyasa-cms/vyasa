@@ -44,10 +44,17 @@ fn clear_dir(dir: &Path) -> Result<(), AppError> {
     Ok(())
 }
 
+fn open_writer(index: &Index) -> Result<IndexWriter, AppError> {
+    index
+        .writer(15_000_000)
+        .map_err(|e| AppError::internal_msg(format!("index writer: {e}")))
+}
+
 /// The index manager: single-process writer + reloaded reader.
 pub struct IndexManager {
     pub(crate) index: Index,
-    writer: std::sync::Mutex<IndexWriter>,
+    /// `None` after a failed write that could not be rolled back: the next write opens a new writer.
+    writer: std::sync::Mutex<Option<IndexWriter>>,
     pub(crate) reader: tantivy::IndexReader,
     f_id: Field,
     f_type: Field,
@@ -102,11 +109,7 @@ impl IndexManager {
             Err(_) => Index::create_in_dir(dir, schema.clone())
                 .map_err(|e| AppError::internal_msg(format!("index create: {e}")))?,
         };
-        let writer = std::sync::Mutex::new(
-            index
-                .writer(15_000_000)
-                .map_err(|e| AppError::internal_msg(format!("index writer: {e}")))?,
-        );
+        let writer = std::sync::Mutex::new(Some(open_writer(&index)?));
         let reader = index
             .reader_builder()
             .reload_policy(tantivy::ReloadPolicy::Manual)
@@ -138,22 +141,49 @@ impl IndexManager {
         doc
     }
 
+    /// The writer's slot. A caller holds it over the reader's reload too, so an older view never replaces a newer one.
+    fn writer(&self) -> std::sync::MutexGuard<'_, Option<IndexWriter>> {
+        self.writer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Runs `write` and commits. On an error nothing of it is kept: it is rolled back, else the next commit would
+    /// write half of it. A writer whose rollback failed has lost its lock on the folder and panics when used again,
+    /// so it is dropped and the next call opens a new one.
+    fn commit(
+        &self,
+        slot: &mut Option<IndexWriter>,
+        write: impl FnOnce(&IndexWriter) -> tantivy::Result<()>,
+    ) -> Result<(), AppError> {
+        let mut writer = match slot.take() {
+            Some(writer) => writer,
+            None => open_writer(&self.index)?,
+        };
+        let written = write(&writer).and_then(|()| writer.commit().map(drop));
+        if let Err(e) = written {
+            match writer.rollback() {
+                Ok(_) => *slot = Some(writer),
+                Err(error) => {
+                    tracing::warn!(%error, "search index: a failed write was not rolled back, the writer is reopened");
+                }
+            }
+            return Err(AppError::internal_msg(format!("search index write: {e}")));
+        }
+        *slot = Some(writer);
+        Ok(())
+    }
+
     /// Upserts one document (delete-by-id then add).
     ///
     /// # Errors
     /// [`AppError::Internal`] on write failure.
     pub fn upsert(&self, doc: &SearchDoc) -> Result<(), AppError> {
-        let mut writer = self
-            .writer
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        writer.delete_term(Term::from_field_u64(self.f_id, doc.id));
-        writer
-            .add_document(self.doc(doc))
-            .map_err(|e| AppError::internal_msg(format!("add doc: {e}")))?;
-        writer
-            .commit()
-            .map_err(|e| AppError::internal_msg(format!("commit: {e}")))?;
+        let mut slot = self.writer();
+        self.commit(&mut slot, |writer| {
+            writer.delete_term(Term::from_field_u64(self.f_id, doc.id));
+            writer.add_document(self.doc(doc)).map(drop)
+        })?;
         self.index
             .reader()
             .map_err(|e| AppError::internal_msg(format!("reload reader: {e}")))?
@@ -176,14 +206,11 @@ impl IndexManager {
     /// # Errors
     /// [`AppError::Internal`] on write failure.
     pub fn delete(&self, id: u64) -> Result<(), AppError> {
-        let mut writer = self
-            .writer
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        writer.delete_term(Term::from_field_u64(self.f_id, id));
-        writer
-            .commit()
-            .map_err(|e| AppError::internal_msg(format!("commit delete: {e}")))?;
+        let mut slot = self.writer();
+        self.commit(&mut slot, |writer| {
+            writer.delete_term(Term::from_field_u64(self.f_id, id));
+            Ok(())
+        })?;
         self.reader.reload().ok();
         Ok(())
     }
@@ -199,23 +226,16 @@ impl IndexManager {
         if changes.is_empty() {
             return Ok(());
         }
-        let mut writer = self
-            .writer
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for (id, doc) in changes {
-            writer.delete_term(Term::from_field_u64(self.f_id, *id));
-            let Some(doc) = doc else { continue };
-            if let Err(e) = writer.add_document(self.doc(doc)) {
-                // Else the next commit would write half of this batch.
-                writer.rollback().ok();
-                return Err(AppError::internal_msg(format!("add doc: {e}")));
+        let mut slot = self.writer();
+        self.commit(&mut slot, |writer| {
+            for (id, doc) in changes {
+                writer.delete_term(Term::from_field_u64(self.f_id, *id));
+                if let Some(doc) = doc {
+                    writer.add_document(self.doc(doc))?;
+                }
             }
-        }
-        if let Err(e) = writer.commit() {
-            writer.rollback().ok();
-            return Err(AppError::internal_msg(format!("commit batch: {e}")));
-        }
+            Ok(())
+        })?;
         self.reader
             .reload()
             .map_err(|e| AppError::internal_msg(format!("reader reload: {e}")))

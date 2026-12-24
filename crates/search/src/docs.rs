@@ -107,7 +107,7 @@ impl std::fmt::Debug for DocsIndex {
 
 impl DocsIndex {
     /// Builds the index of `corpus` (a `search/docs.jsonl`) into `dir`, which must not exist, and opens it. Only the
-    /// documents whose path `listed` accepts go in. Returns the index and the number of documents in the corpus,
+    /// documents whose path and URL `listed` accepts go in. Returns the index and the number of documents in the corpus,
     /// those left out included.
     ///
     /// # Errors
@@ -116,7 +116,7 @@ impl DocsIndex {
     pub fn build(
         corpus: &Path,
         dir: &Path,
-        listed: &dyn Fn(&str) -> Result<bool, AppError>,
+        listed: &dyn Fn(&str, &str) -> Result<bool, AppError>,
     ) -> Result<(Self, u64), AppError> {
         let parent = dir
             .parent()
@@ -228,7 +228,7 @@ impl DocsIndex {
 fn write_index(
     corpus: &Path,
     dir: &Path,
-    listed: &dyn Fn(&str) -> Result<bool, AppError>,
+    listed: &dyn Fn(&str, &str) -> Result<bool, AppError>,
 ) -> Result<u64, AppError> {
     let mut documents = 0;
     let (schema, f) = schema();
@@ -245,7 +245,7 @@ fn write_index(
         let d: CorpusDoc = serde_json::from_str(&line)
             .map_err(|e| AppError::validation(format!("docs search corpus line {}: {e}", n + 1)))?;
         documents += 1;
-        if !listed(&d.id)? {
+        if !listed(&d.id, &d.url)? {
             continue;
         }
         let mut doc = TantivyDocument::default();
@@ -277,7 +277,7 @@ mod tests {
     }
 
     #[allow(clippy::unnecessary_wraps)] // the shape `build` asks for
-    fn all(_path: &str) -> Result<bool, AppError> {
+    fn all(_path: &str, _url: &str) -> Result<bool, AppError> {
         Ok(true)
     }
 
@@ -363,7 +363,8 @@ mod tests {
     fn a_document_that_is_not_listed_is_counted_but_not_found() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let corpus = sample(tmp.path());
-        let (index, documents) = DocsIndex::build(&corpus, &tmp.path().join("ix"), &|path| {
+        let (index, documents) = DocsIndex::build(&corpus, &tmp.path().join("ix"), &|path, url| {
+            assert!(url.ends_with(path), "{url} is the URL of {path}");
             Ok(path != "guides/install")
         })
         .expect("build");
@@ -374,10 +375,31 @@ mod tests {
 
         // A page that could not be checked fails the build instead of being left out for good.
         let dir = tmp.path().join("failed");
-        let err = DocsIndex::build(&corpus, &dir, &|_| Err(internal("page", "disk")))
+        let err = DocsIndex::build(&corpus, &dir, &|_, _| Err(internal("page", "disk")))
             .expect_err("the error is passed on");
         assert!(!matches!(err, AppError::Validation { .. }), "{err}");
         assert!(!dir.exists());
+    }
+
+    #[test]
+    fn a_document_refused_for_its_url_takes_no_place_under_the_limit() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let document = |id: &str, url: &str, title: &str| serde_json::json!({"id": id, "url": url, "title": title, "headings": [], "body": "How to install it."});
+        let corpus = corpus(
+            tmp.path(),
+            &[
+                document("away", "https://elsewhere.example/install", "Install"),
+                document("here", "/docs/engine/0-3/here", "Here"),
+            ],
+        );
+        let first = |name: &str, listed: &dyn Fn(&str, &str) -> Result<bool, AppError>| {
+            let (index, _) =
+                DocsIndex::build(&corpus, &tmp.path().join(name), listed).expect("build");
+            let hits = index.search("install", 1).expect("search");
+            hits.into_iter().map(|h| h.path).collect::<Vec<_>>()
+        };
+        assert_eq!(first("all", &all), ["away"], "it ranks first");
+        assert_eq!(first("ix", &|_, url| Ok(url.starts_with('/'))), ["here"]);
     }
 
     #[test]
