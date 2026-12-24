@@ -700,3 +700,13 @@ async fn an_entry_index_that_is_still_empty_is_reported() {
     assert_eq!(ids(&found), [101]);
     assert_eq!(found.missing, []);
 }
+
+#[tokio::test]
+async fn an_empty_entry_index_is_reported_when_the_entries_cannot_be_counted() {
+    let site = site().await;
+    assert_eq!(site.find("openword").await.missing, []);
+    site.sql("ALTER TABLE posts RENAME TO posts_away").await;
+    let found = site.find("openword").await;
+    assert_eq!(found.pages, []);
+    assert_eq!(found.missing, [Missing::Entries]);
+}
