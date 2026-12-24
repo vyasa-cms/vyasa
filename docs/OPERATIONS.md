@@ -216,9 +216,10 @@ quiet time. Since 0.4.10 the index is written once per 200 entries, which
 makes this much faster. If the reindex fails, the change itself stands and
 the log says `search reindex after a content type change failed`. If the
 request runs out of time first (30 seconds, HTTP 504 "request timed out"),
-the change can stand too, with the index only partly updated and no such line
-in the log: check in Admin whether the change was made. In both cases rebuild
-the index as described under "Search results are stale or missing".
+the change can stand too, with the index only partly updated, no such line in
+the log and no entry in the audit log: check in Admin whether the change was
+made. In both cases rebuild the index as described under "Search results are
+stale or missing".
 
 **Run a single instance.** The content-type registry (which slugs parse
 as a type, which are public, which have an archive) is loaded at start and

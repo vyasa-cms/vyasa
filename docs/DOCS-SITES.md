@@ -83,9 +83,9 @@ cli = Command line | docs | https://github.com/owner/cli
 
 The pages, images and edit links of `cli` then come from that repository,
 from the branch set under **Branch** for the main repository (`main` unless
-changed), not from the default branch of `cli`'s own. If that branch does not
-exist there, the sync stops with an error; name the right one after the
-folder:
+changed), even if that repository has another default branch. If the branch
+does not exist there, the sync stops with an error; name the right one after
+the folder:
 
 ```text
 cli = Command line | docs @ master | https://github.com/owner/cli
