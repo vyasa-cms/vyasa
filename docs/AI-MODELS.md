@@ -139,7 +139,8 @@ a visitor who is not signed in can open, whoever asks.
 - **Models.** The default `text` model answers. When a cheaper `text` model
   is registered it is tried first, unless `ai_ladder` is off. A model
   without a price on the Models page is not used, because its cost could not
-  be held to the cap.
+  be held to the cap. A price of 0 is a price: such a model, for example one
+  you run yourself, costs nothing here and never reaches the cap.
 - **Cost.** `ask_site_day_cap_usd` (1 when empty) is the most that answers
   may cost in one UTC day, and the monthly cap counts too. Past either, the
   reply holds search results and a line that answers are paused. The day's

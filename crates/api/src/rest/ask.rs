@@ -16,15 +16,19 @@
 //! Neither the question nor the answer is stored or logged.
 
 use std::collections::HashMap;
+use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
+use axum::extract::rejection::JsonRejection;
 use axum::extract::State;
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use chrono::{DateTime, NaiveTime, Utc};
+use futures_util::FutureExt as _;
 use serde::{Deserialize, Serialize};
-use vyasa_ai::ask::{Models, Outcome, Source, Unavailable, PURPOSE, QUESTION_MAX_CHARS};
+use vyasa_ai::ask::{Models, Outcome, Reply, Source, Unavailable, PURPOSE, QUESTION_MAX_CHARS};
 use vyasa_ai::harness::sarathi::SarathiModel;
 use vyasa_ai::{Billed, ModelCost};
 use vyasa_common::AppError;
@@ -165,7 +169,7 @@ pub async fn ask(
     MaybePrincipal(principal): MaybePrincipal,
     ClientIp(client): ClientIp,
     headers: HeaderMap,
-    Json(request): Json<AskSiteRequest>,
+    request: Result<Json<AskSiteRequest>, JsonRejection>,
 ) -> Response {
     let mut response = match answer(state, principal.as_ref(), &client, &headers, request).await {
         Ok(response) => response,
@@ -182,7 +186,7 @@ async fn answer(
     principal: Option<&Principal>,
     client: &str,
     headers: &HeaderMap,
-    request: AskSiteRequest,
+    request: Result<Json<AskSiteRequest>, JsonRejection>,
 ) -> Result<Response, AppError> {
     if !may_ask(&state, principal).await {
         return Err(AppError::not_found("route", "ask"));
@@ -190,6 +194,11 @@ async fn answer(
     if !from_this_site(headers) {
         return Err(AppError::forbidden("questions are asked from this site"));
     }
+    // Only now: to someone who may not ask, a bad body is a 404 like any other.
+    let Json(request) = match request {
+        Ok(request) => request,
+        Err(rejection) => return Ok(rejection.into_response()),
+    };
     if let Some(refusal) = over_a_limit(&state.rate_limiter, client) {
         return Ok(refusal);
     }
@@ -209,9 +218,10 @@ async fn answer(
         drop(place);
         response
     });
+    // Without the cause: a panic's text may hold a part of the question.
     let response = run
         .await
-        .map_err(|e| AppError::internal(e, "the question was not answered"))?;
+        .map_err(|_| AppError::internal_msg("the question was not answered"))?;
     Ok(Json(response).into_response())
 }
 
@@ -247,16 +257,20 @@ fn over_a_limit(limiter: &rate_limit::RateLimiter, client: &str) -> Option<Respo
         return Some(rate_limit::too_many_requests());
     }
     if !limiter.check(rate_limit::ASK_SITE_DAY, client) {
-        return Some(too_many_today());
+        return Some(too_many_today(
+            limiter.wait(rate_limit::ASK_SITE_DAY, client),
+        ));
     }
     None
 }
 
-/// 429 for an address that has asked its questions for the day.
-fn too_many_today() -> Response {
+/// 429 for an address that has asked its questions for the day, which is
+/// over after `wait`.
+fn too_many_today(wait: Duration) -> Response {
+    let seconds = wait.as_millis().div_ceil(1_000).max(1);
     (
         StatusCode::TOO_MANY_REQUESTS,
-        [(header::RETRY_AFTER, "86400")],
+        [(header::RETRY_AFTER, seconds.to_string())],
         "rate limited",
     )
         .into_response()
@@ -282,13 +296,22 @@ async fn with_place(state: &AppState, question: &str) -> AskSiteResponse {
         first: &run.first,
         strong: run.strong.as_ref(),
     };
-    let reply = vyasa_ai::ask::ask(question, &SitePages(state), Some(models), &usage).await;
-    let mut rows = usage.into_rows();
-    let unreported = reply.calls.saturating_sub(reply.billed);
-    rows.extend((0..unreported).map(|_| run.unreported()));
+    let pages = SitePages(state);
+    let answering = vyasa_ai::ask::ask(question, &pages, Some(models), &usage);
+    // A panic must not lose what the calls before it cost.
+    let reply = AssertUnwindSafe(answering).catch_unwind().await.ok();
+    let rows = run.rows(usage, reply.as_ref());
     if let Err(e) = state.ask_desk.write(&logs, rows).await {
         tracing::error!(error = %e, "ask: usage not recorded; no answers until it is");
     }
+    let Some(reply) = reply else {
+        tracing::error!("ask: the run panicked");
+        return respond(
+            Outcome::Unavailable(Unavailable::Provider),
+            Vec::new(),
+            false,
+        );
+    };
     respond(reply.outcome, reply.results, false)
 }
 
@@ -435,6 +458,16 @@ impl Run {
             strong,
             costs,
         })
+    }
+
+    /// The rows of a run that ended with `reply`: the calls that reported
+    /// what they used, and an estimate for each that did not. A run that
+    /// panicked has no reply, and one call may have been on its way.
+    fn rows<I>(&self, usage: Usage, reply: Option<&Reply<I>>) -> Vec<Row> {
+        let mut rows = usage.into_rows();
+        let unreported = reply.map_or(1, |r| r.calls.saturating_sub(r.billed));
+        rows.extend((0..unreported).map(|_| self.unreported()));
+        rows
     }
 
     /// A call that was sent and never said what it used, at the most it can

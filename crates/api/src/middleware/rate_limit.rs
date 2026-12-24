@@ -78,6 +78,24 @@ impl RateLimiter {
         entry.count += 1;
         true
     }
+
+    /// How long until the window of `ip` in `bucket` is over; zero when it
+    /// has none.
+    #[must_use]
+    pub fn wait(&self, bucket: &str, ip: &str) -> Duration {
+        let Some(&(_, window)) = self.limits.get(bucket) else {
+            return Duration::ZERO;
+        };
+        let map = self
+            .buckets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.get(&(bucket.to_owned(), ip.to_owned()))
+            .and_then(|w| w.window_start)
+            .map_or(Duration::ZERO, |start| {
+                window.saturating_sub(start.elapsed())
+            })
+    }
 }
 
 #[cfg(test)]
@@ -363,6 +381,20 @@ mod tests {
             );
         }
         assert!(!limiter.check("auth", "1.2.3.4"), "fourth is rejected");
+    }
+
+    #[test]
+    fn the_wait_is_what_is_left_of_the_window() {
+        let limiter = RateLimiter::new(vec![("auth", 1, 60)]);
+        assert_eq!(limiter.wait("auth", "1.1.1.1"), Duration::ZERO);
+        assert!(limiter.check("auth", "1.1.1.1"));
+        let first = limiter.wait("auth", "1.1.1.1");
+        assert!(first > Duration::ZERO && first <= Duration::from_secs(60));
+        std::thread::sleep(Duration::from_millis(5));
+        assert!(!limiter.check("auth", "1.1.1.1"));
+        assert!(limiter.wait("auth", "1.1.1.1") < first);
+        assert_eq!(limiter.wait("auth", "2.2.2.2"), Duration::ZERO);
+        assert_eq!(limiter.wait("no-such-bucket", "1.1.1.1"), Duration::ZERO);
     }
 
     #[test]
