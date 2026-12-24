@@ -14,6 +14,7 @@ pub mod docs_bundles;
 pub mod managed;
 pub mod media;
 pub mod menus;
+pub mod newsroom_assignments;
 pub mod newsroom_feeds;
 pub mod options;
 pub mod plugins;
@@ -50,6 +51,9 @@ pub use docs_bundles::{
 pub use managed::{ManagedInfoRow, ManagedKeyLock, ManagedPostSnapshot, ManagedRepo, ManagedRow};
 pub use media::{MediaFilter, MediaRepo, MediaStats, NewMedia};
 pub use menus::{MenuItemPatch, MenuItemRow, MenuRow, MenusRepo, NewMenuItem};
+pub use newsroom_assignments::{
+    AssignmentRow, AssignmentWrite, LockedAssignment, NewsroomAssignmentsRepo, RunRow, NOTICE_JOB,
+};
 pub use newsroom_feeds::{
     FeedSourceRow, FeedSuggestionRow, NewFeedSource, NewFeedSuggestion, NewsroomFeedsRepo,
 };
