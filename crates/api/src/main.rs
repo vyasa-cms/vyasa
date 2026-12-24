@@ -1618,6 +1618,8 @@ async fn cmd_serve(config: &VyasaConfig) -> ExitCode {
     // Outbound work a visitor could aim anywhere stays off in a demo.
     let outbound = policy::outbound_jobs_allowed(&state);
     let _link_sweep = outbound.then(|| seo::spawn_sweep(pg_pool.clone()));
+    // Watched feeds: their new links wait as suggestions for a moderator.
+    let _feed_poll = outbound.then(|| vyasa_jobs::feeds::spawn(pg_pool.clone()));
     // Accounts that registered and never confirmed their address go after
     // a week (phase 98).
     let _registration_purge = vyasa_jobs::registration::spawn(pg_pool.clone());

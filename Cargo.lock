@@ -6048,6 +6048,7 @@ dependencies = [
  "unicode-general-category",
  "unicode-normalization",
  "unicode-script",
+ "url",
  "vyasa-common",
  "vyasa-core",
  "vyasa-db",
@@ -6079,6 +6080,7 @@ name = "vyasa-jobs"
 version = "0.4.9"
 dependencies = [
  "chrono",
+ "feed-rs",
  "lettre",
  "rand 0.8.8",
  "reqwest",
