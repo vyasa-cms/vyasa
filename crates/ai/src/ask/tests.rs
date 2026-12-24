@@ -18,8 +18,12 @@ struct Site {
     pages: Vec<(String, String)>,
     /// Pages that are taken off after this many reads.
     leaves: Option<(usize, usize)>,
-    /// Pages whose text changes after this many reads.
-    changes: Option<(usize, usize)>,
+    /// A page that is off for its first read only.
+    returns: Option<usize>,
+    /// A page that is another one after its first read.
+    changes: Option<(usize, Page)>,
+    /// What the search calls every page, when its index is behind.
+    old_title: Option<String>,
     partial: bool,
     slow: bool,
     down: bool,
@@ -71,7 +75,7 @@ impl Pages for Site {
                 .take(limit)
                 .map(|(page, (title, _))| Source {
                     page,
-                    title: title.clone(),
+                    title: self.old_title.as_ref().unwrap_or(title).clone(),
                     url: format!("/p/{page}"),
                     version: None,
                 })
@@ -80,17 +84,24 @@ impl Pages for Site {
         })
     }
 
-    async fn read(&self, page: &usize) -> Result<Option<String>, AppError> {
+    async fn read(&self, page: &usize) -> Result<Option<Page>, AppError> {
         let mut reads = self.reads.lock().unwrap();
         let before = reads.iter().filter(|read| *read == page).count();
         reads.push(*page);
         if self.leaves.is_some_and(|(p, n)| p == *page && before >= n) {
             return Ok(None);
         }
-        if self.changes.is_some_and(|(p, n)| p == *page && before >= n) {
-            return Ok(Some("Something else now.".to_owned()));
+        if self.returns == Some(*page) && before == 0 {
+            return Ok(None);
         }
-        Ok(self.pages.get(*page).map(|(_, text)| text.clone()))
+        match &self.changes {
+            Some((p, now)) if p == page && before > 0 => Ok(Some(now.clone())),
+            _ => Ok(self.pages.get(*page).map(|(title, text)| Page {
+                title: title.clone(),
+                url: format!("/p/{page}"),
+                text: text.clone(),
+            })),
+        }
     }
 }
 
@@ -303,14 +314,65 @@ async fn a_source_unpublished_during_the_run_gives_not_found() {
 
 #[tokio::test]
 async fn a_source_changed_during_the_run_gives_not_found() {
+    // Longer than the part the model gets.
+    let text = "Delivery takes a day.\n\n".repeat(5_000);
+    let page = |title: &str, url: &str, text: &str| Page {
+        title: title.to_owned(),
+        url: url.to_owned(),
+        text: text.to_owned(),
+    };
+    for (now, outcome) in [
+        (page("Page 1", "/p/0", &text), "answered"),
+        (
+            page("Page 1", "/p/0", "Something else."),
+            "not found: SourceGone",
+        ),
+        (
+            page("Page 1", "/p/0", &format!("{text}Not in December.")),
+            "not found: SourceGone",
+        ),
+        (page("Old page", "/p/0", &text), "not found: SourceGone"),
+        (page("Page 1", "/p/moved", &text), "not found: SourceGone"),
+    ] {
+        let site = Site {
+            changes: Some((0, now)),
+            ..Site::new(&[("Page 1", &text), ("Page 2", "Another page.")])
+        };
+        let first = model(&[answer("It takes a day.", &[1])]);
+        let reply = run(&site, &first, None).await;
+        assert_eq!(told(&reply.outcome), outcome);
+        assert_eq!(reply.results.len(), 2);
+    }
+}
+
+#[tokio::test]
+async fn a_source_has_the_title_it_was_read_with() {
     let site = Site {
-        changes: Some((0, 1)),
-        ..Site::many(2)
+        old_title: Some("Old title".to_owned()),
+        ..Site::many(1)
     };
     let first = model(&[answer("It takes a day.", &[1])]);
     let reply = run(&site, &first, None).await;
-    assert_eq!(told(&reply.outcome), "not found: SourceGone");
+    let Outcome::Answered { sources, .. } = reply.outcome else {
+        panic!("no answer: {}", told(&reply.outcome));
+    };
+    assert_eq!(sources[0].title, "Page 1");
+}
+
+#[tokio::test]
+async fn a_page_that_is_public_again_can_be_read_and_named() {
+    let site = Site {
+        returns: Some(0),
+        ..Site::many(2)
+    };
+    let first = model(&[
+        call("search", json!({"words": "delivery"})),
+        call("read_page", json!({"page": 1})),
+        answer("It takes a day.", &[1]),
+    ]);
+    let reply = run(&site, &first, None).await;
     assert_eq!(reply.results.len(), 2);
+    assert_eq!(answered(reply).1, vec![0]);
 }
 
 #[tokio::test]

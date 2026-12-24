@@ -38,7 +38,7 @@ pub(super) fn answer(text: &str, cited: &[&str]) -> Result<String, &'static str>
         .collect::<Vec<_>>()
         .join(" ")
         .to_lowercase();
-    if LINK_MARKS.iter().any(|mark| line.contains(mark)) {
+    if LINK_MARKS.iter().any(|mark| line.contains(mark)) || has_network_path(&line) {
         return Err(ADDRESS);
     }
     let named = names(&line);
@@ -50,7 +50,11 @@ pub(super) fn answer(text: &str, cited: &[&str]) -> Result<String, &'static str>
         let known: HashSet<String> = pages
             .iter()
             .flat_map(|page| names(page))
-            .map(|name| name.text)
+            .flat_map(|name| {
+                // A page about `data.csv` lets an answer say "a .csv file".
+                let ending = name.text.rfind('.').map(|at| name.text[at..].to_owned());
+                ending.into_iter().chain([name.text])
+            })
             .collect();
         if named.iter().any(|name| !known.contains(&name.text)) {
             return Err(UNKNOWN_NAME);
@@ -94,13 +98,25 @@ const fn is_hidden(c: char) -> bool {
     )
 }
 
+/// Whether `text` has an address without its scheme: `//example.com`. A `//`
+/// inside a word (`7//2`) or before a space is none.
+fn has_network_path(text: &str) -> bool {
+    text.match_indices("//").any(|(at, mark)| {
+        let before = text[..at].chars().next_back();
+        let after = text[at + mark.len()..].chars().next();
+        !before.is_some_and(char::is_alphanumeric)
+            && after.is_some_and(|c| c.is_alphanumeric() || c == '[')
+    })
+}
+
 struct Name {
+    /// With its leading dot only when it has no other: `.env`.
     text: String,
     /// A `/` follows: an address, not a file name.
     has_path: bool,
 }
 
-/// The dotted names in `text`: `example.com`, `config.toml`, `10.0.0.1`.
+/// The dotted names in `text`: `example.com`, `config.toml`, `.env`, `10.0.0.1`.
 /// Numbers and versions such as `1.5` or `v0.4.9` are none.
 fn names(text: &str) -> Vec<Name> {
     let text = with_plain_dots(text);
@@ -110,6 +126,14 @@ fn names(text: &str) -> Vec<Name> {
         let run = &rest[start..];
         let end = run.find(|c| !is_name_char(c)).unwrap_or(run.len());
         let (run, after) = run.split_at(end);
+        // After an ellipsis a dot is not the start of a name.
+        if let Some(name) = dotfile(run.split("..").next().unwrap_or(run)) {
+            found.push(Name {
+                text: name.to_owned(),
+                // `.github/workflows` is a folder.
+                has_path: false,
+            });
+        }
         let mut parts = run.split("..").peekable();
         while let Some(part) = parts.next() {
             let name = part.trim_matches(['.', '-', '_']);
@@ -150,6 +174,17 @@ fn is_name_char(c: char) -> bool {
     c.is_alphanumeric() || matches!(c, '.' | '-' | '_')
 }
 
+/// `text` as the name of a file with nothing before its only dot: `.env`.
+fn dotfile(text: &str) -> Option<&str> {
+    let name = text.trim_end_matches(['.', '-', '_']);
+    let rest = name.strip_prefix('.')?;
+    (rest.starts_with(|c: char| c.is_ascii_alphabetic()) && !rest.contains('.')).then_some(name)
+}
+
+/// The file extensions of one letter. Not `a` and `d`: `bl.a.` and `Ph.D.`
+/// are abbreviations.
+const SHORT_EXTENSIONS: &[&str] = &["c", "h", "m", "o", "r", "s", "z"];
+
 fn is_name(text: &str) -> bool {
     let labels: Vec<&str> = text.split('.').collect();
     let Some((last, before)) = labels.split_last() else {
@@ -163,7 +198,12 @@ fn is_name(text: &str) -> bool {
         && labels
             .iter()
             .all(|label| !label.is_empty() && label.chars().all(|c| c.is_ascii_digit()));
-    word || numeric
+    // `main.c`, but not `a.m.` or `Dr. h.c.`
+    let short = SHORT_EXTENSIONS.contains(last)
+        && before.last().is_some_and(|label| {
+            label.chars().count() >= 2 && label.chars().any(char::is_alphabetic)
+        });
+    word || short || numeric
 }
 
 #[cfg(test)]
@@ -189,6 +229,10 @@ mod tests {
             "Open example\u{FF0E}org/pay now.",
             "Open example\u{3002}org/pay now.",
             "Open example\u{FF61}org/pay now.",
+            // The page has this name, but not as an address.
+            "Open //10.0.0.1.",
+            "Open (//node.js).",
+            "Open //localhost.",
         ] {
             assert_eq!(answer(text, &[PAGE]), Err(ADDRESS), "{text}");
         }
@@ -201,6 +245,10 @@ mod tests {
             "Write to help@example.org.",
             "Use 10.0.0.2.",
             "Edit other.toml...then restart.",
+            "Edit .env.",
+            "Edit .gitignore, then go on.",
+            "Edit missing.c.",
+            "Include missing.h first.",
         ] {
             assert_eq!(answer(text, &[PAGE]), Err(UNKNOWN_NAME), "{text}");
         }
@@ -214,10 +262,26 @@ mod tests {
             "The server listens on 10.0.0.1.",
             "Version 1.5, or v0.4.9, costs $5.50/month, i.e. less.",
             "Open the page at 9 a.m. and wait... Then go on.",
+            "Wait...then go on ...or not.",
+            "Edit the .toml file.",
+            "Ask a Ph.D. or a Dr.h.c., bl.a. in the U.S. or for 10.x.",
+            "7//2 is 3 // rounded down.",
             "配達は一日です。送料は無料です。",
             "使用 Docker。然后重启。",
         ] {
             assert_eq!(answer(text, &[PAGE]).as_deref(), Ok(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_short_file_name_of_a_cited_page_is_kept() {
+        let page = "Copy .env and .gitignore into .github/workflows, then build main.c.";
+        for text in [
+            "Copy .env.",
+            "Copy .gitignore into .github/workflows.",
+            "Build MAIN.C.",
+        ] {
+            assert_eq!(answer(text, &[page]).as_deref(), Ok(text), "{text}");
         }
     }
 

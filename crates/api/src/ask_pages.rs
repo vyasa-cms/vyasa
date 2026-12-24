@@ -9,11 +9,11 @@
     )
 )]
 
-use vyasa_ai::ask::{Hits, Pages, Source};
+use vyasa_ai::ask::{Hits, Page, Pages, Source};
 use vyasa_common::AppError;
 use vyasa_search::docs::MAX_QUERY_BYTES;
 
-use crate::public_search::{read, search, DocsVersions, Found, Missing, PageRef, MAX_PAGES};
+use crate::public_search::{read, search, DocsVersions, PageRef};
 use crate::state::AppState;
 
 /// The pages of one site.
@@ -25,101 +25,31 @@ impl Pages for SitePages<'_> {
     /// Docs come from the default version of each product. Another version is
     /// searched too when `words` name it.
     async fn search(&self, words: &str, limit: usize) -> Result<Hits<PageRef>, AppError> {
-        let query = plain_words(words);
-        let others = named_versions(self.0, words).await;
-        if others.is_empty() {
-            let found = search(self.0, &query, DocsVersions::Default, limit).await?;
-            return Ok(hits(found.pages, found.missing.is_empty(), limit));
-        }
-        // All versions at once, so ask for more pages than are kept.
-        let mut found = search(self.0, &query, DocsVersions::All, MAX_PAGES).await?;
-        found.pages.retain(|f| match &f.page {
-            PageRef::Entry(_) => true,
-            PageRef::Docs {
-                product, version, ..
-            } => others.wants(product, version),
+        let named = |slug: &str| names_version(words, slug);
+        let versions = DocsVersions::DefaultAnd(&named);
+        let found = search(self.0, &plain_words(words), versions, limit).await?;
+        let pages = found.pages.into_iter().map(|f| Source {
+            version: match &f.page {
+                PageRef::Entry(_) => None,
+                PageRef::Docs { version, .. } => Some(version.clone()),
+            },
+            page: f.page,
+            title: f.title,
+            url: f.url,
         });
-        let complete = !found.missing.iter().any(|m| match m {
-            Missing::Entries | Missing::AllDocs => true,
-            Missing::Docs {
-                product, version, ..
-            } => others.wants(product, version),
-        });
-        Ok(hits(found.pages, complete, limit))
+        Ok(Hits {
+            pages: pages.collect(),
+            complete: found.missing.is_empty(),
+        })
     }
 
-    async fn read(&self, page: &PageRef) -> Result<Option<String>, AppError> {
-        Ok(read(self.0, page).await?.map(|p| p.text))
+    async fn read(&self, page: &PageRef) -> Result<Option<Page>, AppError> {
+        Ok(read(self.0, page).await?.map(|p| Page {
+            title: p.title,
+            url: p.url,
+            text: p.text,
+        }))
     }
-}
-
-fn hits(pages: Vec<Found>, complete: bool, limit: usize) -> Hits<PageRef> {
-    let pages = pages.into_iter().take(limit).map(|f| Source {
-        version: match &f.page {
-            PageRef::Entry(_) => None,
-            PageRef::Docs { version, .. } => Some(version.clone()),
-        },
-        page: f.page,
-        title: f.title,
-        url: f.url,
-    });
-    Hits {
-        pages: pages.collect(),
-        complete,
-    }
-}
-
-/// The docs versions, as product and slug, that are not the default of their
-/// product.
-#[derive(Default)]
-struct Named {
-    /// Those the words name.
-    named: Vec<(String, String)>,
-    /// Those they do not. A product without a default version has none here:
-    /// nothing says which of its versions to leave out.
-    unnamed: Vec<(String, String)>,
-}
-
-impl Named {
-    fn is_empty(&self) -> bool {
-        self.named.is_empty()
-    }
-
-    /// Whether a page of this version is kept: any version except one that is
-    /// neither its product's default nor named.
-    fn wants(&self, product: &str, version: &str) -> bool {
-        !self
-            .unnamed
-            .iter()
-            .any(|(p, v)| p == product && v == version)
-    }
-}
-
-async fn named_versions(state: &AppState, words: &str) -> Named {
-    let mut out = Named::default();
-    let Some(docs) = state.docs_bundles.as_ref() else {
-        return out;
-    };
-    // Not loaded: the search itself reports it.
-    let Some(request) = docs.map_for_request().await else {
-        return out;
-    };
-    let map = &request.map;
-    for product in map.products() {
-        let default = map.latest_active(product).map(|c| c.slug.as_str());
-        for channel in map.channels(product) {
-            if channel.active_bundle.is_none() || Some(channel.slug.as_str()) == default {
-                continue;
-            }
-            let this = (product.to_owned(), channel.slug.clone());
-            if names_version(words, &channel.slug) {
-                out.named.push(this);
-            } else if default.is_some() {
-                out.unnamed.push(this);
-            }
-        }
-    }
-    out
 }
 
 /// Whether a word of `text` is the version `slug`, with or without a leading
@@ -241,10 +171,13 @@ mod tests {
             assert_eq!(hits.pages[0].version, None);
         }
         let pages = SitePages(&site.state);
-        let text = pages.read(&PageRef::Entry(100)).await.unwrap().unwrap();
+        let page = pages.read(&PageRef::Entry(100)).await.unwrap().unwrap();
+        assert_eq!(page.title, "Entry 100");
+        assert!(page.url.ends_with("entry-100"));
         assert!(
-            text.contains("openword.\n\nThe second paragraph."),
-            "{text}"
+            page.text.contains("openword.\n\nThe second paragraph."),
+            "{}",
+            page.text
         );
         assert_eq!(pages.read(&PageRef::Entry(101)).await.unwrap(), None);
     }
@@ -293,6 +226,12 @@ mod tests {
         }
         let hits = found(&site, "commonword in 0.2").await;
         assert_eq!(versions(&hits), ["0-3", "0-2"]);
+        // Nor does it take the place of the one that is named.
+        for question in ["commonword in 0.1", "commonword in 0.2"] {
+            let two = SitePages(&site.state).search(question, 2).await.unwrap();
+            let named = question.rsplit(' ').next().unwrap().replace('.', "-");
+            assert_eq!(versions(&two), ["0-3", named.as_str()]);
+        }
     }
 
     #[tokio::test]

@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 use vyasa_common::AppError;
 
 use super::meter::Meter;
-use super::{check, quarter_tokens, Pages, Source, RESULTS_MAX};
+use super::{check, quarter_tokens, Page, Pages, Source, RESULTS_MAX};
 use crate::agent::{FinishCheck, ToolDef, Toolbox};
 
 /// The longest page block, its wrapper included. The agent loop cuts a
@@ -50,8 +50,8 @@ struct Found<I> {
 enum State {
     /// The model has its title at most.
     Listed,
-    /// The model was given this much of its text.
-    Given(String),
+    /// The model was given `part` of the text of `page`.
+    Given { part: String, page: Page },
     /// It is not public any more.
     Gone,
 }
@@ -87,13 +87,17 @@ impl<'p, P: Pages> Desk<'p, P> {
                 .found
                 .iter()
                 .position(|found| found.source.page == source.page);
-            let index = known.unwrap_or_else(|| {
-                self.found.push(Found {
-                    source,
-                    state: State::Listed,
-                });
-                self.found.len() - 1
-            });
+            let fresh = Found {
+                source,
+                state: State::Listed,
+            };
+            let index = known.unwrap_or(self.found.len());
+            match self.found.get_mut(index) {
+                // It is public again; the model has to read it to cite it.
+                Some(found) if matches!(found.state, State::Gone) => *found = fresh,
+                Some(_) => {}
+                None => self.found.push(fresh),
+            }
             numbers.push(index + 1);
         }
         Ok(numbers)
@@ -117,7 +121,7 @@ impl<'p, P: Pages> Desk<'p, P> {
     /// quarter tokens. What another model was given does not count for it.
     pub(super) async fn give_top(&mut self, budget: usize) -> Result<String, AppError> {
         for found in &mut self.found {
-            if matches!(found.state, State::Given(_)) {
+            if matches!(found.state, State::Given { .. }) {
                 found.state = State::Listed;
             }
         }
@@ -148,7 +152,8 @@ impl<'p, P: Pages> Desk<'p, P> {
     }
 
     /// The cited pages, read once more. `None` when one of them is not
-    /// public now, or does not start with the text the model was given.
+    /// public now, or anything in it changed since the model was given it:
+    /// a correction can stand below the part the model has.
     pub(super) async fn sources(
         &mut self,
         cited: &[usize],
@@ -162,7 +167,7 @@ impl<'p, P: Pages> Desk<'p, P> {
             };
             let now = self.pages.read(&found.source.page).await?;
             match (&found.state, now) {
-                (State::Given(given), Some(now)) if as_data(now.trim()).starts_with(given) => {
+                (State::Given { page, .. }, Some(now)) if *page == now => {
                     sources.push(found.source.clone());
                 }
                 (_, Some(_)) => whole = false,
@@ -195,11 +200,16 @@ impl<'p, P: Pages> Desk<'p, P> {
         let Some(found) = self.found.get_mut(index) else {
             return Ok(Read::Unknown);
         };
-        let Some(text) = self.pages.read(&found.source.page).await? else {
+        let Some(page) = self.pages.read(&found.source.page).await? else {
             found.state = State::Gone;
             return Ok(Read::Gone);
         };
-        let text = as_data(text.trim());
+        // The search may have an older title or address.
+        found.source.url.clone_from(&page.url);
+        if !page.title.trim().is_empty() {
+            found.source.title.clone_from(&page.title);
+        }
+        let text = as_data(page.text.trim());
         let open = opening(index + 1, &found.source);
         let close = "\n</page>";
         // The two characters part this block from the next.
@@ -211,7 +221,10 @@ impl<'p, P: Pages> Desk<'p, P> {
         let part = cut(&text, room, cost);
         let used = around + count(part, cost);
         let block = format!("{open}{part}{close}");
-        found.state = State::Given(part.to_owned());
+        found.state = State::Given {
+            part: part.to_owned(),
+            page,
+        };
         Ok(Read::Block(block, used))
     }
 
@@ -222,7 +235,7 @@ impl<'p, P: Pages> Desk<'p, P> {
     fn given(&self) -> usize {
         self.found
             .iter()
-            .filter(|found| matches!(found.state, State::Given(_)))
+            .filter(|found| matches!(found.state, State::Given { .. }))
             .count()
     }
 
@@ -232,11 +245,11 @@ impl<'p, P: Pages> Desk<'p, P> {
         let mut texts = Vec::new();
         for number in numbers {
             let found = self.found.get(number.checked_sub(1)?)?;
-            let State::Given(text) = &found.state else {
+            let State::Given { part, .. } = &found.state else {
                 return None;
             };
             texts.push(found.source.title.as_str());
-            texts.push(text.as_str());
+            texts.push(part.as_str());
         }
         Some(texts)
     }
@@ -340,7 +353,7 @@ impl<'d, 'p, P: Pages> AskTools<'d, 'p, P> {
                 let line = line(number, &found.source);
                 match found.state {
                     State::Listed => Some(line),
-                    State::Given(_) => Some(format!("{line} - you have it")),
+                    State::Given { .. } => Some(format!("{line} - you have it")),
                     State::Gone => None,
                 }
             })
@@ -355,7 +368,7 @@ impl<'d, 'p, P: Pages> AskTools<'d, 'p, P> {
         let Some(number) = input.get("page").and_then(page_number) else {
             return Err("Give the number of a page that was found.".to_owned());
         };
-        if matches!(self.desk.state(number), Some(State::Given(_))) {
+        if matches!(self.desk.state(number), Some(State::Given { .. })) {
             return Err(format!("You already have page {number}."));
         }
         if self.desk.given() >= GIVEN_MAX {

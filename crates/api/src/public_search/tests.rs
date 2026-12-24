@@ -12,11 +12,15 @@ use vyasa_db::repo::{NewPost, NewUser, PostsRepo, UsersRepo};
 use vyasa_testkit::TestDb;
 
 use super::{read, search, DocsVersions, Missing, PageRef, Results};
+
 use crate::middleware::auth::CurrentUser;
 use crate::middleware::principal::MaybePrincipal;
 use crate::middleware::Principal;
 use crate::public::docs_bundles::DocsBundles;
 use crate::state::AppState;
+
+/// Every active version.
+const ALL: DocsVersions<'static> = DocsVersions::DefaultAnd(&|_| true);
 
 const EDITOR: i64 = 95_001;
 
@@ -401,7 +405,7 @@ async fn docs_hits_name_their_version() {
     assert_eq!(found.pages[1].url, "/docs/engine/0-3");
     assert_eq!(found.pages[1].title, "Engine");
 
-    let every = search(&site.state, "sameword", DocsVersions::All, 10)
+    let every = search(&site.state, "sameword", ALL, 10)
         .await
         .expect("search");
     let pages: Vec<_> = every.pages.iter().map(|p| p.page.clone()).collect();
@@ -410,7 +414,7 @@ async fn docs_hits_name_their_version() {
         [PageRef::Entry(100), docs_page("0-3"), docs_page("0-2")],
         "the default version comes before the others"
     );
-    let two = search(&site.state, "sameword", DocsVersions::All, 2)
+    let two = search(&site.state, "sameword", ALL, 2)
         .await
         .expect("search");
     assert_eq!(two.pages, every.pages[..2]);
@@ -431,7 +435,7 @@ async fn an_inactive_docs_bundle_is_not_searched() {
     let stored = site.docs_version("0-4", "storedword", None).await;
     site.build(&active);
     site.build(&stored);
-    let found = search(&site.state, "storedword", DocsVersions::All, 10)
+    let found = search(&site.state, "storedword", ALL, 10)
         .await
         .expect("search");
     assert_eq!(found, Results::default());
@@ -471,7 +475,7 @@ async fn only_the_docs_bundle_served_now_is_searched_and_read() {
     // A version that serves nothing.
     site.sql("UPDATE docs_channels SET active_bundle = NULL, latest = false")
         .await;
-    let found = search(&site.state, "firstword", DocsVersions::All, 10)
+    let found = search(&site.state, "firstword", ALL, 10)
         .await
         .expect("search");
     assert_eq!(found, Results::default());
@@ -493,7 +497,7 @@ async fn a_product_without_a_default_version_is_reported() {
         building: false,
     };
     assert_eq!(found.missing, [missing]);
-    let all = search(&site.state, "sameword", DocsVersions::All, 10)
+    let all = search(&site.state, "sameword", ALL, 10)
         .await
         .expect("search");
     assert_eq!((all.pages.len(), all.missing), (1, vec![]));

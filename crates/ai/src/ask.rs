@@ -7,8 +7,8 @@
 //! links. An answer is shown only when
 //! - it names at least one page, and only pages whose text this run gave;
 //! - it holds no address, and a file name only when a named page has it;
-//! - every page it names is, read again at the end, still public and still
-//!   holds the text the model saw.
+//! - every page it names is, read again at the end, still public and
+//!   unchanged: title, address and whole text.
 //!
 //! A refused answer may be corrected once. After that a stronger model, when
 //! there is one, gets one call with the best pages; if that is refused too,
@@ -87,12 +87,19 @@ pub trait Pages: Sync {
         limit: usize,
     ) -> impl Future<Output = Result<Hits<Self::Id>, AppError>> + Send;
 
-    /// The page's text now, its paragraphs parted by an empty line. `None`
-    /// when it is not public.
-    fn read(
-        &self,
-        page: &Self::Id,
-    ) -> impl Future<Output = Result<Option<String>, AppError>> + Send;
+    /// The page as it is now. `None` when it is not public.
+    fn read(&self, page: &Self::Id) -> impl Future<Output = Result<Option<Page>, AppError>> + Send;
+}
+
+/// A page as it was when it was read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Page {
+    /// Its title; empty when it has none of its own.
+    pub title: String,
+    /// Its address on the site.
+    pub url: String,
+    /// Its whole text, paragraphs parted by an empty line.
+    pub text: String,
 }
 
 /// What a search found.
