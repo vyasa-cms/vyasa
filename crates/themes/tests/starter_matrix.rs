@@ -43,9 +43,9 @@ const STARTERS: [(&str, &str, &str); 6] = [
         include_str!("../../../themes-starter/storefront-lite/tokens.json"),
     ),
     (
-        "ai-society",
-        include_str!("../../../themes-starter/ai-society/layout.json"),
-        include_str!("../../../themes-starter/ai-society/tokens.json"),
+        "community",
+        include_str!("../../../themes-starter/community/layout.json"),
+        include_str!("../../../themes-starter/community/tokens.json"),
     ),
 ];
 

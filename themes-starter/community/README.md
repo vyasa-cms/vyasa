@@ -1,4 +1,4 @@
-# ai-society
+# community
 
 A dark, reading-first theme for a community site: a daily brief shown as a
 timeline, staff articles, house rules and events, and a newsletter signup.

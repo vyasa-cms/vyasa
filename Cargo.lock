@@ -5919,6 +5919,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "tracing",
+ "tracing-subscriber",
  "vyasa-common",
  "vyasa-core",
  "vyasa-themes",
@@ -5932,6 +5933,7 @@ dependencies = [
  "sarathi-eval",
  "sarathi-log",
  "sarathi-protocol",
+ "serde",
  "serde_json",
  "tokio",
  "vyasa-ai",
@@ -6046,6 +6048,7 @@ dependencies = [
  "unicode-general-category",
  "unicode-normalization",
  "unicode-script",
+ "url",
  "vyasa-common",
  "vyasa-core",
  "vyasa-db",
@@ -6060,8 +6063,10 @@ name = "vyasa-db"
 version = "0.4.9"
 dependencies = [
  "chrono",
+ "hex",
  "serde",
  "serde_json",
+ "sha2 0.11.3",
  "sqlx",
  "tokio",
  "tracing",
@@ -6075,6 +6080,7 @@ name = "vyasa-jobs"
 version = "0.4.9"
 dependencies = [
  "chrono",
+ "feed-rs",
  "lettre",
  "rand 0.8.8",
  "reqwest",
