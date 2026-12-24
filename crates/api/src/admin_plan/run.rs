@@ -3,8 +3,9 @@
 //! Nothing is written to the site before the accept. An accept claims the
 //! plan, checks it again against the site as it is by then, and runs it only
 //! if everything is as it was shown. The changes are then made one by one, in
-//! order, through the same calls as a change by hand. The first one that fails
-//! stops the run; what was changed before it stays changed.
+//! order, through the same calls as a change by hand, and each only if its
+//! owner is still signed in and still allowed to make it. The first one that
+//! fails stops the run; what was changed before it stays changed.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -22,6 +23,7 @@ use vyasa_db::content_models::{CommentStatus, PostRow, PostStatus, Taxonomy};
 use vyasa_db::repo::{AdminPlanRow, AdminPlansRepo, NewAdminPlan, PostsRepo};
 
 use crate::error::{ApiError, ApiResult};
+use crate::middleware::auth::CurrentUser;
 use crate::middleware::Principal;
 use crate::state::AppState;
 use crate::{audit, locks, policy, post_workflow, rest};
@@ -40,7 +42,13 @@ pub(super) const FAILED: &str = "A change failed, so the run stopped. \
     What was changed before it stays changed.";
 pub(super) const NOT_ANSWERED: &str = "The site did not answer as expected. \
     This change may have been made in part: please check it.";
+const NOT_KEPT: &str = "The stored plan could not be read, so nothing was changed. \
+    Please ask again.";
+pub(super) const SIGNED_OUT: &str = "Your sign-in could not be confirmed any more, \
+    so this was not changed.";
+pub(super) const NOT_ALLOWED: &str = "You may no longer do this, so it was not changed.";
 const NOT_READABLE: &str = "It could not be read, so it was not changed.";
+pub(super) const CHANGED_MEANWHILE: &str = "it was changed by someone else while the plan ran";
 pub(super) const INTERRUPTED: &str = "The run was interrupted and is not continued. \
     What was changed before stays changed.";
 
@@ -441,7 +449,7 @@ async fn run(state: AppState, principal: Principal, repo: AdminPlansRepo, row: A
         Ok(changes) => {
             let site = Writer {
                 state: &state,
-                principal: &principal,
+                principal,
                 repo: &repo,
                 before: &row.fingerprints,
                 written: BTreeSet::new(),
@@ -469,7 +477,11 @@ async fn confirm(
     if rights(principal) != row.rights {
         return Err(Halt::Stop(RIGHTS_CHANGED));
     }
-    let steps: Vec<Action> = from_json(row.steps.clone())?;
+    // Reading it again would fail in the same way, so it is not released.
+    let steps: Vec<Action> = from_json(row.steps.clone()).map_err(|err| {
+        tracing::warn!(plan = row.id, "a stored plan could not be read: {err}");
+        Halt::Stop(NOT_KEPT)
+    })?;
     let Ok(Checked::Plan(plan)) = super::check(state, principal, &steps).await? else {
         return Err(Halt::Stop(CHANGED_SINCE));
     };
@@ -547,7 +559,8 @@ async fn carry_out(
 /// Makes the changes of one run.
 struct Writer<'a> {
     state: &'a AppState,
-    principal: &'a Principal,
+    /// The owner with the rights they had at the last change.
+    principal: Principal,
     repo: &'a AdminPlansRepo,
     /// Every named item as it was at the preview.
     before: &'a Value,
@@ -565,6 +578,7 @@ impl Writer<'_> {
 
     /// Makes one change, and gives the item with its real id.
     async fn make(&mut self, step: usize, change: &Change) -> Result<Item, String> {
+        self.allowed(change).await?;
         self.unchanged(&change.uses(step)).await?;
         let item = self.write(step, change).await.map_err(|ApiError(err)| {
             tracing::warn!(change = change.name(), "a change of a plan failed: {err}");
@@ -577,7 +591,49 @@ impl Writer<'_> {
         Ok(item)
     }
 
-    /// Refuses items that somebody else changed since the preview.
+    /// Reads the owner's session and rights again, as every request by hand
+    /// does, and refuses what the owner may not do any more. Whether they may
+    /// edit an entry is [`Self::editable`]'s to say.
+    async fn allowed(&mut self, change: &Change) -> Result<(), String> {
+        let Principal::Session(current) = &self.principal else {
+            return Err(NOT_ALLOWED.to_string());
+        };
+        let session = self
+            .state
+            .auth
+            .resolve(&current.token)
+            .await
+            .map_err(|err| {
+                tracing::warn!("the owner of a running plan is not signed in: {err}");
+                SIGNED_OUT.to_string()
+            })?;
+        self.principal = Principal::Session(CurrentUser {
+            token: session.token,
+            user: session.user,
+        });
+        let rights = policy::plan_rights(&self.principal);
+        let held = match change {
+            Change::Status(_, PostStatus::Published) | Change::Schedule(..) => rights.publish,
+            Change::CreateTerm(..) | Change::RenameTerm(..) | Change::MergeTerms(..) => {
+                rights.manage_terms
+            }
+            Change::Moderate(..) => rights.moderate,
+            Change::Status(..)
+            | Change::Trash(_)
+            | Change::Restore(_)
+            | Change::Pin(..)
+            | Change::AddTerms(..)
+            | Change::RemoveTerms(..) => true,
+        };
+        if held {
+            Ok(())
+        } else {
+            Err(NOT_ALLOWED.to_string())
+        }
+    }
+
+    /// Refuses items that somebody else changed since the preview, and
+    /// entries that somebody else has opened by now.
     async fn unchanged(&self, items: &[Item]) -> Result<(), String> {
         let (mut posts, mut terms, mut comments) = (Vec::new(), Vec::new(), Vec::new());
         for item in items.iter().filter(|item| !self.written.contains(item)) {
@@ -616,9 +672,34 @@ impl Writer<'_> {
                 .iter()
                 .all(|id| same("comments", *id, &["status", "text"]))
         {
-            Ok(())
+            self.closed(items).await
         } else {
-            Err("it was changed by someone else while the plan ran".to_string())
+            Err(CHANGED_MEANWHILE.to_string())
+        }
+    }
+
+    /// Refuses entries that somebody else has open.
+    async fn closed(&self, items: &[Item]) -> Result<(), String> {
+        let posts: Vec<i64> = items
+            .iter()
+            .filter_map(|item| match item {
+                Item::Post(id) => Some(*id),
+                _ => None,
+            })
+            .collect();
+        if posts.is_empty() {
+            return Ok(());
+        }
+        let owner = self.principal.user().id;
+        let open = locks::held_by_others(&self.state.pool, &posts, owner)
+            .await
+            .map_err(|err| {
+                tracing::warn!("the open entries of a plan could not be read: {err}");
+                NOT_READABLE.to_string()
+            })?;
+        match open.first() {
+            None => Ok(()),
+            Some((_, who)) => Err(format!("{who} has it open, so it was not changed.")),
         }
     }
 
@@ -694,7 +775,7 @@ impl Writer<'_> {
 
     /// The entry as it is now, if it may still be edited.
     async fn editable(&self, id: i64) -> ApiResult<PostRow> {
-        let row = policy::post_for_edit(self.state, self.principal, id).await?;
+        let row = policy::post_for_edit(self.state, &self.principal, id).await?;
         rest::posts::refuse_managed(self.state, &[id]).await?;
         Ok(row)
     }

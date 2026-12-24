@@ -1,4 +1,4 @@
--- 0063_admin_plans: plans of changes an administrator asked for in plain
+-- 0065_admin_plans: plans of changes an administrator asked for in plain
 -- words, looked at, and then accepted or put aside. The server runs only
 -- what is stored here, never what a browser sends back.
 CREATE TABLE admin_plans (

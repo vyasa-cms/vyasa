@@ -9,8 +9,8 @@ use vyasa_themes::cache::{keys, CachedPage};
 
 use super::*;
 use crate::admin_plan::run::{
-    accept, discard, prepare, view, Entry, Outcome, Prepared, View, CHANGED_SINCE, FAILED,
-    INTERRUPTED, NOT_ANSWERED, RIGHTS_CHANGED,
+    accept, discard, prepare, view, Entry, Outcome, Prepared, View, CHANGED_MEANWHILE,
+    CHANGED_SINCE, FAILED, INTERRUPTED, NOT_ALLOWED, NOT_ANSWERED, RIGHTS_CHANGED, SIGNED_OUT,
 };
 use crate::error::ApiResult;
 
@@ -640,6 +640,200 @@ async fn a_failed_read_of_the_terms_does_not_remove_them() {
     assert_eq!(outcomes(&stopped), [Outcome::Changed, Outcome::Failed]);
     assert_eq!(site(&db).await, wanted);
     assert_eq!(wanted.post(filed).terms, [NEWS]);
+}
+
+/// Runs a plan that pins an entry and then takes `second`, with `statement`
+/// executed by the database at the moment of the pin. Checks that the pin is
+/// all that was done, and gives the reason the second change failed.
+async fn cut_short(
+    db: &TestDb,
+    state: &TestState,
+    pinned: i64,
+    second: Action,
+    statement: &str,
+) -> String {
+    let editor = person(state, EDITOR).await;
+    let pin = Action::Pin {
+        posts: vec![pinned],
+    };
+    let plan = ready(state, &editor, &[pin, second]).await;
+    let mut wanted = site(db).await;
+    wanted.post(pinned).pinned = true;
+    sql(
+        db,
+        format!(
+            "CREATE FUNCTION meanwhile() RETURNS trigger LANGUAGE plpgsql AS
+               $$ BEGIN {statement}; RETURN NULL; END $$;
+             CREATE TRIGGER meanwhile AFTER UPDATE OF sticky ON posts
+               FOR EACH ROW EXECUTE FUNCTION meanwhile();"
+        ),
+    )
+    .await;
+
+    let stopped = run(state, &editor, plan.id).await;
+    sql(
+        db,
+        "DROP TRIGGER meanwhile ON posts; DROP FUNCTION meanwhile()".to_owned(),
+    )
+    .await;
+    assert_eq!(stopped.status, "stopped");
+    assert_eq!(stopped.reason.as_deref(), Some(FAILED));
+    assert_eq!(outcomes(&stopped), [Outcome::Changed, Outcome::Failed]);
+    assert_eq!(site(db).await, wanted);
+    assert_eq!(audited(db, plan.id).await.len(), 1);
+    stopped.results[1].error.clone().unwrap()
+}
+
+#[tokio::test]
+async fn a_right_taken_away_during_the_run_stops_it() {
+    let db = TestDb::new().await;
+    let state = seeded(&db).await;
+    let pinned = post(&state, EDITOR, "pinned", PostStatus::Published).await;
+    let draft = post(&state, EDITOR, "draft", PostStatus::Draft).await;
+    comment(&state, pinned).await;
+    // Each needs a right that a contributor does not have.
+    for second in [
+        publish(&[draft]),
+        Action::Schedule {
+            posts: vec![draft],
+            at: next_week(),
+        },
+        Action::CreateTerm {
+            name: "Offers".to_owned(),
+            kind: Kind::Tag,
+        },
+        Action::RenameTerm {
+            term: TermRef::Id(EVENTS),
+            name: "Dates".to_owned(),
+        },
+        Action::MergeTerms {
+            term: TermRef::Id(EVENTS),
+            into: TermRef::Id(NEWS),
+        },
+        Action::Approve {
+            comments: vec![COMMENT],
+        },
+    ] {
+        let what = format!("{second:?}");
+        let demote = format!("UPDATE users SET role = 'contributor' WHERE id = {EDITOR}");
+        let why = cut_short(&db, &state, pinned, second, &demote).await;
+        assert_eq!(why, NOT_ALLOWED, "{what}");
+        UsersRepo::new(state.pool.clone())
+            .set_role(EDITOR, Role::Editor)
+            .await
+            .unwrap();
+        PostsRepo::new(state.pool.clone())
+            .set_sticky(pinned, false)
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn an_owner_who_loses_the_sign_in_during_the_run_stops_it() {
+    let db = TestDb::new().await;
+    let state = seeded(&db).await;
+    let pinned = post(&state, EDITOR, "pinned", PostStatus::Published).await;
+    let draft = post(&state, EDITOR, "draft", PostStatus::Draft).await;
+    for ended in [
+        format!("DELETE FROM sessions WHERE user_id = {EDITOR}"),
+        format!("UPDATE users SET suspended_at = now() WHERE id = {EDITOR}"),
+    ] {
+        let trash = Action::Trash { posts: vec![draft] };
+        let why = cut_short(&db, &state, pinned, trash, &ended).await;
+        assert_eq!(why, SIGNED_OUT, "{ended}");
+        PostsRepo::new(state.pool.clone())
+            .set_sticky(pinned, false)
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn an_item_changed_or_opened_during_the_run_is_left_alone() {
+    let db = TestDb::new().await;
+    let state = seeded(&db).await;
+    let pinned = post(&state, EDITOR, "pinned", PostStatus::Published).await;
+    let draft = post(&state, EDITOR, "draft", PostStatus::Draft).await;
+    let touched =
+        format!("UPDATE posts SET updated_at = now() + interval '1 second' WHERE id = {draft}");
+    let why = cut_short(&db, &state, pinned, publish(&[draft]), &touched).await;
+    assert_eq!(why, CHANGED_MEANWHILE);
+
+    PostsRepo::new(state.pool.clone())
+        .set_sticky(pinned, false)
+        .await
+        .unwrap();
+    let opened = format!(
+        "INSERT INTO post_locks (post_id, user_id, display_name)
+         VALUES ({draft}, {SOMEONE_ELSE}, 'someone')"
+    );
+    let why = cut_short(&db, &state, pinned, publish(&[draft]), &opened).await;
+    assert_eq!(why, "someone has it open, so it was not changed.");
+}
+
+#[tokio::test]
+async fn a_stored_plan_that_cannot_be_read_stops() {
+    let db = TestDb::new().await;
+    let state = seeded(&db).await;
+    let draft = post(&state, EDITOR, "draft", PostStatus::Draft).await;
+    let editor = person(&state, EDITOR).await;
+    let plan = ready(&state, &editor, &[publish(&[draft])]).await;
+    sql(
+        &db,
+        "UPDATE admin_plans SET steps = '[{\"no\": \"such step\"}]'".to_owned(),
+    )
+    .await;
+    let before = site(&db).await;
+    let stopped = run(&state, &editor, plan.id).await;
+    assert_eq!(stopped.status, "stopped");
+    assert_eq!(outcomes(&stopped), [Outcome::NotTried]);
+    assert_eq!(site(&db).await, before);
+}
+
+#[tokio::test]
+async fn a_discarded_plan_does_not_run() {
+    let db = TestDb::new().await;
+    let state = seeded(&db).await;
+    let draft = post(&state, EDITOR, "draft", PostStatus::Draft).await;
+    let editor = person(&state, EDITOR).await;
+    let plan = ready(&state, &editor, &[publish(&[draft])]).await;
+    let before = site(&db).await;
+    assert!(discard(&state, &editor, plan.id).await.is_ok());
+    let error = error_of(accept(&state, &editor, plan.id).await);
+    assert!(error.to_string().contains("was discarded"), "{error}");
+    assert_eq!(shown(&state, &editor, plan.id).await.status, "discarded");
+    assert_eq!(site(&db).await, before);
+}
+
+#[tokio::test]
+async fn the_sweep_expires_and_deletes_old_plans() {
+    let db = TestDb::new().await;
+    let state = seeded(&db).await;
+    let draft = post(&state, EDITOR, "draft", PostStatus::Draft).await;
+    let editor = person(&state, EDITOR).await;
+    let late = ready(&state, &editor, &[publish(&[draft])]).await.id;
+    let old = ready(&state, &editor, &[publish(&[draft])]).await.id;
+    let fresh = ready(&state, &editor, &[publish(&[draft])]).await.id;
+    sql(
+        &db,
+        format!(
+            "UPDATE admin_plans SET expires_at = now() - interval '1 second'
+              WHERE id IN ({late}, {old});
+             UPDATE admin_plans SET created_at = now() - interval '31 days' WHERE id = {old}"
+        ),
+    )
+    .await;
+
+    let swept = AdminPlansRepo::new(state.pool.clone())
+        .sweep(INTERRUPTED)
+        .await
+        .unwrap();
+    assert_eq!((swept.interrupted, swept.expired, swept.deleted), (0, 2, 1));
+    assert_eq!(shown(&state, &editor, late).await.status, "expired");
+    assert_eq!(shown(&state, &editor, fresh).await.status, "ready");
+    let error = error_of(view(&state, &editor, old).await);
+    assert!(matches!(error, AppError::NotFound { .. }), "{error:?}");
 }
 
 // ----------------------------------------------------------- once, and whose
