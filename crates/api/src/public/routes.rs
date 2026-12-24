@@ -728,6 +728,7 @@ async fn render_post_blocks(
     state: &AppState,
     blocks: &[vyasa_core::block::Block],
 ) -> Result<String, vyasa_themes::RenderError> {
+    crate::public::cacheable::note_timed_text(blocks);
     let mut ids = Vec::new();
     collect_block_media_ids(blocks, &mut ids);
     ids.sort_unstable();
@@ -809,7 +810,18 @@ const HTML_CACHE_CONTROL: &str = "public, max-age=0, must-revalidate";
 /// whole point: a 4 ms origin render becomes a 0 ms edge hit. Safe only
 /// because a publish purges the edge; with no purger configured the
 /// option defaults to zero and this returns the plain policy.
-fn cache_control_for(edge_seconds: u64) -> String {
+///
+/// Nothing purges the edge when a timed block opens or closes, so a page
+/// that shows one is not served from there past `changes_at`, stale or not.
+fn cache_control_for(
+    edge_seconds: u64,
+    changes_at: Option<chrono::DateTime<chrono::Utc>>,
+) -> String {
+    let left = changes_at.map_or(u64::MAX, |at| {
+        u64::try_from((at - chrono::Utc::now()).num_seconds()).unwrap_or(0)
+    });
+    let stale_seconds = edge_seconds.saturating_mul(10).min(86_400);
+    let edge_seconds = edge_seconds.min(left);
     if edge_seconds == 0 {
         return HTML_CACHE_CONTROL.to_owned();
     }
@@ -818,7 +830,7 @@ fn cache_control_for(edge_seconds: u64) -> String {
     // than a thundering herd.
     format!(
         "{HTML_CACHE_CONTROL}, s-maxage={edge_seconds}, stale-while-revalidate={}",
-        edge_seconds.saturating_mul(10).min(86_400)
+        stale_seconds.min(left - edge_seconds)
     )
 }
 
@@ -914,27 +926,21 @@ pub(super) async fn respond_cached_with_edge(
             .await
             .unwrap_or(0),
     };
-    let cache_control = cache_control_for(edge_seconds);
-    let Some(cache_svc) = &state.render_cache else {
-        return match render.await {
-            // Still ETagged: a site running without the render cache
-            // should not also lose conditional requests.
-            Ok(html) => html_response(&CachedPage::new(html), &cache_control),
-            Err(resp) => resp,
-        };
-    };
-    if let Some(key) = &key {
-        if let Some(page) = cache_svc.get(key) {
-            return etag_response(headers, &page, &cache_control);
-        }
+    // No render cache is no reason to lose conditional requests: the page is
+    // ETagged either way.
+    let cached = key.as_deref().zip(state.render_cache.as_ref());
+    if let Some(page) = cached.and_then(|(key, cache_svc)| cache_svc.get(key)) {
+        let cache_control = cache_control_for(edge_seconds, page.changes_at);
+        return etag_response(headers, &page, &cache_control);
     }
-    match render.await {
+    let (rendered, changes_at) = crate::public::cacheable::noting_timed_text(render).await;
+    match rendered {
         Ok(html) => {
-            let page = CachedPage::new(html);
-            if let Some(key) = key {
-                cache_svc.insert(&key, page.clone());
+            let page = CachedPage::new(html).changing_at(changes_at);
+            if let Some((key, cache_svc)) = cached {
+                cache_svc.insert(key, page.clone());
             }
-            html_response(&page, &cache_control)
+            html_response(&page, &cache_control_for(edge_seconds, changes_at))
         }
         Err(resp) => resp,
     }
@@ -1271,15 +1277,8 @@ pub(super) async fn render_single(
 
     // A page carrying a personal notice, or a form pre-filled for a
     // reply, is specific to this visitor: never cache it.
-    // An entry with a timed block about to open or close is rendered
-    // fresh, or the cached page would show the old state until its TTL.
-    let near_boundary = serde_json::from_value::<vyasa_core::BlockDocument>(post.content.clone())
-        .is_ok_and(|d| vyasa_themes::timed_boundary_within(&d.blocks, 3600));
     // A later page of a paginated listing is not the entry's cached page.
-    let cacheable = params.comment.is_none()
-        && params.reply_to.is_none()
-        && params.page.is_none()
-        && !near_boundary;
+    let cacheable = params.comment.is_none() && params.reply_to.is_none() && params.page.is_none();
     let key = cacheable.then(|| {
         keys::single(
             &bundle.version,
@@ -1618,14 +1617,34 @@ async fn markdown_mirror_path(state: &AppState, t: PostType, path: &str, headers
     markdown_of(state, post, headers).await
 }
 
+/// The body of an entry as Markdown, then its non-empty text fields, labelled.
+pub(crate) async fn entry_markdown(state: &AppState, post: &PostRow) -> String {
+    use std::fmt::Write as _;
+    let doc: vyasa_core::BlockDocument = serde_json::from_value(post.content.clone())
+        .unwrap_or_else(|_| vyasa_core::BlockDocument::new(Vec::new()));
+    let mut md = vyasa_themes::blocks_to_markdown(&doc.blocks);
+    let mut defs = crate::entry_fields::Definitions::default();
+    let facts =
+        crate::entry_fields::text_values(defs.of(&state.pool, post.post_type).await, &post.meta);
+    if !facts.is_empty() {
+        md.push_str("\n\n---\n\n");
+        for (label, value) in facts {
+            let _ = writeln!(md, "**{label}:** {value}\n");
+        }
+    }
+    md
+}
+
 async fn markdown_of(state: &AppState, post: PostRow, headers: &HeaderMap) -> R {
     use std::fmt::Write as _;
     if !matches!(post.status, PostStatus::Published) || post.password_hash.is_some() {
         return missing(state).await;
     }
-    let doc: vyasa_core::BlockDocument = serde_json::from_value(post.content.clone())
-        .unwrap_or_else(|_| vyasa_core::BlockDocument::new(Vec::new()));
-    let body = vyasa_themes::blocks_to_markdown(&doc.blocks);
+    // Read before the text is made, so a block that opens meanwhile shortens the lifetime.
+    let boundary = serde_json::from_value::<vyasa_core::BlockDocument>(post.content.clone())
+        .ok()
+        .and_then(|d| vyasa_themes::next_timed_boundary(&d.blocks));
+    let body = entry_markdown(state, &post).await;
     let origin = crate::feeds::origin_from_headers(headers);
     let site = page_meta::SiteContext::load(state, &origin).await;
     let path = crate::permalinks::path(state, &post).await;
@@ -1643,21 +1662,11 @@ async fn markdown_of(state: &AppState, post: PostRow, headers: &HeaderMap) -> R 
         "Published {} · Canonical: {canonical}\n\n---\n",
         published.format("%Y-%m-%d")
     );
-    // Non-empty text fields after the body, labelled.
-    let mut defs = crate::entry_fields::Definitions::default();
-    let facts =
-        crate::entry_fields::text_values(defs.of(&state.pool, post.post_type).await, &post.meta);
     md.push_str(&body);
-    if !facts.is_empty() {
-        md.push_str("\n\n---\n\n");
-        for (label, value) in facts {
-            let _ = writeln!(md, "**{label}:** {value}\n");
-        }
-    }
     crate::public::cacheable::cacheable(
         headers,
         "text/markdown; charset=utf-8",
-        crate::public::cacheable::FEED_MAX_AGE,
+        crate::public::cacheable::max_age_until(crate::public::cacheable::FEED_MAX_AGE, boundary),
         md,
     )
 }
@@ -3635,6 +3644,74 @@ mod card_image_tests {
             demo: vyasa_common::config::DemoConfig::default(),
         };
         (super::AppState::new(cfg, db.pool().clone()), dir)
+    }
+
+    #[test]
+    fn the_edge_keeps_no_page_past_the_moment_it_changes() {
+        let seconds = |edge, left: Option<i64>| {
+            let at = left.map(|s| chrono::Utc::now() + chrono::Duration::seconds(s));
+            let header = super::cache_control_for(edge, at);
+            let value = |name: &str| -> Option<u64> {
+                let rest = header.split_once(name)?.1;
+                rest.split(',').next()?.parse().ok()
+            };
+            (value("s-maxage="), value("stale-while-revalidate="))
+        };
+        assert_eq!(seconds(300, None), (Some(300), Some(3_000)));
+        assert_eq!(seconds(300, Some(86_400)), (Some(300), Some(3_000)));
+        let (fresh, stale) = seconds(300, Some(1_000));
+        assert_eq!(fresh, Some(300));
+        assert!((690..=700).contains(&stale.unwrap()), "{stale:?}");
+        let (fresh, stale) = seconds(300, Some(100));
+        assert!((90..=100).contains(&fresh.unwrap()), "{fresh:?}");
+        assert_eq!(stale, Some(0));
+        for left in [None, Some(100)] {
+            assert_eq!(seconds(0, left), (None, None));
+        }
+        assert_eq!(seconds(300, Some(-5)), (None, None));
+    }
+
+    #[tokio::test]
+    async fn a_page_with_a_timed_block_is_cached_until_the_block_changes() {
+        let db = vyasa_testkit::TestDb::new().await;
+        let (state, _dir) = test_state(&db);
+        let until = chrono::Utc::now() + chrono::Duration::seconds(100);
+        let block = |kind, attrs, children| vyasa_core::block::Block {
+            kind,
+            plugin_kind: None,
+            attrs,
+            children,
+        };
+        let text = block(
+            vyasa_core::block::BlockKind::Paragraph,
+            serde_json::json!({"text": "Open day"}),
+            vec![],
+        );
+        let blocks = vec![block(
+            vyasa_core::block::BlockKind::Timed,
+            serde_json::json!({"until": until.to_rfc3339()}),
+            vec![text],
+        )];
+        // The second visitor gets the kept page, whose lifetime ends as soon.
+        for visit in ["rendered", "from the cache"] {
+            let response = super::respond_cached_with_edge(
+                &state,
+                &axum::http::HeaderMap::new(),
+                Some("timed-page".to_owned()),
+                Some(300),
+                async {
+                    assert_eq!(visit, "rendered", "the page was not kept");
+                    Ok(super::render_post_blocks(&state, &blocks).await.unwrap())
+                },
+            )
+            .await;
+            let header = response.headers()["cache-control"].to_str().unwrap();
+            let (_, edge) = header.split_once("s-maxage=").expect(header);
+            let (fresh, grace) = edge.split_once(", stale-while-revalidate=").unwrap();
+            let fresh: u64 = fresh.parse().unwrap();
+            assert!((60..=100).contains(&fresh), "{visit}: {header}");
+            assert_eq!(grace, "0", "{visit}");
+        }
     }
 
     #[tokio::test]

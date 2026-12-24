@@ -203,3 +203,25 @@ fn publish_event_through_the_bus_purges() {
     cache.apply_domain_event(&received, THEME);
     assert!(cache.get(&keys::home(THEME)).is_none());
 }
+
+#[test]
+fn a_page_is_not_served_past_the_hour_it_changes() {
+    let cache = service();
+    let page_changing = |secs| {
+        CachedPage::new("offer")
+            .changing_at(Some(chrono::Utc::now() + chrono::Duration::seconds(secs)))
+    };
+    let key = keys::home(THEME);
+    cache.insert(&key, page_changing(3600));
+    assert!(cache.get(&key).is_some());
+
+    cache.insert(&key, page_changing(-1));
+    assert!(cache.get(&key).is_none());
+    // The render that follows is counted, and it takes the old page's place.
+    assert_eq!((cache.snapshot().hits, cache.snapshot().misses), (1, 1));
+    cache.insert(&key, CachedPage::new("no offer"));
+    assert_eq!(
+        cache.get(&key).map(|p| p.html.clone()).as_deref(),
+        Some("no offer")
+    );
+}
