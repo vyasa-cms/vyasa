@@ -30,7 +30,7 @@ that the feature is unfinished in a vague way.
 | Feature | Status | Notes |
 |---|---|---|
 | Themes | done | Tokens + layout + sandboxed Tera + `.vytheme` packages |
-| Starter themes | done | blog, portfolio, docs, storefront-lite |
+| Starter themes | done | blog, portfolio, docs, storefront-lite, technology; community (in the repository, installed by hand) |
 | Render cache | done | Purged by domain events; hit rate on `/metrics` |
 | Feeds | done | RSS and Atom, from the configured site identity |
 | Sitemap & robots | done | Absolute URLs from `site_url`, falling back to the request origin |
