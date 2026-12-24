@@ -214,7 +214,7 @@ async fn answer(
     // A task of its own: when the visitor leaves, the call that was sent is
     // still billed, so its usage is written before the place is free again.
     let run = tokio::spawn(async move {
-        let response = with_place(&state, &question).await;
+        let response = Box::pin(with_place(&state, &question)).await;
         drop(place);
         response
     });
@@ -305,7 +305,7 @@ async fn with_place(state: &AppState, question: &str) -> AskSiteResponse {
     };
     let pages = SitePages(state);
     let answering = vyasa_ai::ask::ask(question, &pages, Some(models), &usage);
-    let reply = unless_it_panics(answering).await;
+    let reply = Box::pin(unless_it_panics(answering)).await;
     let rows = run.rows(usage, reply.as_ref());
     if let Err(e) = state.ask_desk.write(&logs, rows).await {
         tracing::error!(error = %e, "ask: usage not recorded; no answers until it is");
