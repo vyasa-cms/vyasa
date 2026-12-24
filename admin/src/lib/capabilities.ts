@@ -123,8 +123,9 @@ export const CAPABILITIES: Record<string, CapabilityInfo> = {
       "patterns (reusable content blocks) and the list of content types",
       "reordering the entries of a hierarchical content type (the tree)",
       "browsing the media library to insert something (not uploading)",
+      "drafting a social card for a post before saving it",
     ],
-    areas: ["ai", "content-types", "embeds", "media", "patterns", "post-types", "posts"],
+    areas: ["ai", "content-types", "embeds", "media", "patterns", "post-types", "posts", "social-cards"],
   },
   publish_posts: {
     label: "Publish their own work",
