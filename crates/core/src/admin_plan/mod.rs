@@ -12,7 +12,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use chrono::{DateTime, LocalResult, NaiveDateTime, TimeZone, Utc};
+use chrono::{DateTime, LocalResult, NaiveDateTime, TimeZone, Timelike, Utc};
 use chrono_tz::Tz;
 use serde::{Deserialize, Serialize};
 use vyasa_db::content_models::{CommentStatus, PostStatus, PostType};
@@ -27,7 +27,7 @@ mod tests;
 /// The most steps a plan may have.
 pub const STEPS_MAX: usize = 20;
 
-/// The most entries, comments and term changes a plan may name together.
+/// The most entries, comments, categories and tags a plan may name together.
 pub const ITEMS_MAX: usize = 200;
 
 // ------------------------------------------------------------------- the plan
@@ -382,20 +382,20 @@ pub fn limits(steps: &[Action]) -> Result<(), Refusal> {
             steps.len()
         ));
     }
-    let mut term_changes = 0;
-    let mut given_terms = BTreeSet::new();
+    let mut made = 0;
+    let mut terms = BTreeSet::new();
     for step in steps {
         match step {
-            // A term made in the same plan already counts as a change.
-            Action::AddTerms { terms, .. } | Action::RemoveTerms { terms, .. } => {
-                given_terms.extend(terms.iter().filter_map(|term| match term {
-                    TermRef::Id(id) => Some(*id),
-                    TermRef::Step(_) => None,
-                }));
+            Action::AddTerms { terms: given, .. } | Action::RemoveTerms { terms: given, .. } => {
+                terms.extend(given.iter().copied());
             }
-            Action::CreateTerm { .. } | Action::RenameTerm { .. } | Action::MergeTerms { .. } => {
-                term_changes += 1;
+            Action::RenameTerm { term, .. } => {
+                terms.insert(*term);
             }
+            Action::MergeTerms { term, into } => {
+                terms.extend([*term, *into]);
+            }
+            Action::CreateTerm { .. } => made += 1,
             Action::Publish { .. }
             | Action::Schedule { .. }
             | Action::Draft { .. }
@@ -408,7 +408,9 @@ pub fn limits(steps: &[Action]) -> Result<(), Refusal> {
             | Action::TrashComment { .. } => {}
         }
     }
-    let items = post_ids(steps).len() + comment_ids(steps).len() + given_terms.len() + term_changes;
+    // A term made in the plan is counted where it is made.
+    terms.retain(|term| matches!(term, TermRef::Id(_)));
+    let items = post_ids(steps).len() + comment_ids(steps).len() + terms.len() + made;
     if items > ITEMS_MAX {
         return too_long(format!(
             "the plan names {items} items; at most {ITEMS_MAX} are allowed"
@@ -584,7 +586,9 @@ impl Action {
 /// item would not change. Then the steps run in order on a copy of `site`, so
 /// that a step sees what the ones before it did.
 ///
-/// Items that end as they began are left out of the steps and the preview.
+/// Items that end as they began are left out of the steps and the preview,
+/// unless another step needs what they do on the way. The preview then says
+/// that they end as they are now.
 ///
 /// # Errors
 /// A [`Refusal`] that names the step and the reason.
@@ -603,41 +607,31 @@ pub fn check(site: &Site, steps: &[Action]) -> Result<Checked, Refusal> {
         }
     }
 
-    let mut steps: Vec<Step> = steps
-        .iter()
-        .enumerate()
-        .map(|(index, action)| Step {
-            number: index + 1,
-            action: action.clone(),
-        })
-        .collect();
+    let steps = steps.iter().enumerate().map(|(index, action)| Step {
+        number: index + 1,
+        action: action.clone(),
+    });
+    let (mut run, mut kept) = Run::of(site, steps)?;
     // Leaving an item out can only make the plan shorter, so this ends.
     loop {
-        let mut run = Run::new(site);
-        let mut kept = Vec::new();
-        for step in &steps {
-            if let Some(action) = run.step(step.number, &step.action)? {
-                kept.push(Step {
-                    number: step.number,
-                    action,
-                });
-            }
-        }
         if kept.is_empty() {
             return Ok(Checked::Nothing);
         }
         let idle = run.back_where_they_began();
-        if idle.is_empty() {
-            let preview = run.preview();
-            return Ok(Checked::Plan(Plan {
-                steps: kept,
-                preview,
-            }));
+        if !idle.is_empty() {
+            let fewer = kept.iter().cloned().filter_map(|step| without(step, &idle));
+            // Another step may need what such an item does on the way: an
+            // entry in the trash gives its address free. Then all steps stay.
+            if let Ok(shorter) = Run::of(site, fewer) {
+                (run, kept) = shorter;
+                continue;
+            }
         }
-        steps = kept
-            .into_iter()
-            .filter_map(|step| without(step, &idle))
-            .collect();
+        let preview = run.preview(&idle);
+        return Ok(Checked::Plan(Plan {
+            steps: kept,
+            preview,
+        }));
     }
 }
 
@@ -724,6 +718,22 @@ impl<'a> Run<'a> {
             merged: BTreeMap::new(),
             touched: Vec::new(),
         }
+    }
+
+    /// Runs `steps` in order. Returns the run, and the steps with only the
+    /// items they changed.
+    fn of(
+        site: &'a Site,
+        steps: impl IntoIterator<Item = Step>,
+    ) -> Result<(Self, Vec<Step>), Refusal> {
+        let mut run = Self::new(site);
+        let mut kept = Vec::new();
+        for Step { number, action } in steps {
+            if let Some(action) = run.step(number, &action)? {
+                kept.push(Step { number, action });
+            }
+        }
+        Ok((run, kept))
     }
 
     fn touch(&mut self, item: Item) {
@@ -970,7 +980,7 @@ impl<'a> Run<'a> {
 
     /// `at` in the site's zone, if it is a time to come.
     fn instant(&self, number: usize, at: NaiveDateTime) -> Result<DateTime<Utc>, Refusal> {
-        let shown = at.format("%Y-%m-%d %H:%M");
+        let shown = clock(at);
         let zone = self.site.zone;
         let time = instant(zone, at).ok_or_else(|| {
             let reason = format!("{shown} does not exist in {zone}: the clocks skip it");
@@ -1220,6 +1230,17 @@ impl<'a> Run<'a> {
             })
             .collect()
     }
+}
+
+/// A date and time to the minute, or as exact as it is.
+fn clock(at: NaiveDateTime) -> String {
+    let whole_minute = at.second() == 0 && at.nanosecond() == 0;
+    let format = if whole_minute {
+        "%Y-%m-%d %H:%M"
+    } else {
+        "%Y-%m-%d %H:%M:%S%.f"
+    };
+    at.format(format).to_string()
 }
 
 /// A name without the space around it.
