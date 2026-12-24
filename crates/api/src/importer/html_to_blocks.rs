@@ -318,10 +318,12 @@ impl<'w> Flow<'w> {
     }
 
     fn list(&mut self, handle: &Handle, ordered: bool) {
-        // A list block shows an item's nested list last.
-        if descendants(handle, "li")
-            .iter()
-            .any(|li| text_follows_list(li, &mut false))
+        // A list block shows an item's nested list last, and holds nothing
+        // outside its items.
+        if has_stray_content(handle)
+            || descendants(handle, "li")
+                .iter()
+                .any(|li| text_follows_list(li, &mut false))
         {
             self.kept_html(handle, "list");
             return;
@@ -405,7 +407,11 @@ impl<'w> Flow<'w> {
         self.warn(format!("{what} converted to sanitized HTML"));
         let html = sanitize_kept(&serialize(handle));
         self.push(block("html", serde_json::json!({ "html": html })));
-        // The sanitizer keeps no players or frames: they follow as blocks.
+        self.kept_media(handle);
+    }
+
+    /// The sanitizer keeps no players or frames: they follow as blocks.
+    fn kept_media(&mut self, handle: &Handle) {
         for tag in ["iframe", "video", "audio"] {
             for media in descendants(handle, tag) {
                 self.node(&media);
@@ -439,7 +445,10 @@ impl<'w> Flow<'w> {
             self.warn(NO_IMAGE);
             return;
         };
-        if let Some(href) = href.filter(|h| is_link_url(h) && !is_same_picture(h, &src)) {
+        let href = href
+            .map(str::trim)
+            .filter(|h| !h.is_empty() && !is_script_url(h) && !is_same_picture(h, &src));
+        if let Some(href) = href {
             let figcaption = if caption.is_empty() {
                 String::new()
             } else {
@@ -486,7 +495,11 @@ impl<'w> Flow<'w> {
         } else if alone && images.len() > 1 {
             self.gallery(handle);
             return;
-        } else if let Some(img) = images.first().filter(|_| alone) {
+        } else if let Some(img) = images
+            .first()
+            // A `<dd>` here is a credit, which only the plain path keeps.
+            .filter(|_| alone && descendants(handle, "dd").is_empty())
+        {
             let href = descendants(handle, "a")
                 .into_iter()
                 .find(|a| only_image(a).is_some())
@@ -695,6 +708,7 @@ impl<'w> Flow<'w> {
         }
         self.warn("table converted to sanitized HTML");
         self.push(block("html", serde_json::json!({ "html": html })));
+        self.kept_media(handle);
     }
 }
 
@@ -820,6 +834,23 @@ fn picture_of(url: &str) -> Option<&str> {
     })
 }
 
+/// Whether a list has words or media outside its items.
+fn has_stray_content(list: &Handle) -> bool {
+    list.children.borrow().iter().any(|c| {
+        let tag = tag_of(c);
+        match tag.as_deref() {
+            Some("li" | "ul" | "ol" | "script" | "style") => false,
+            Some("img" | "iframe" | "video" | "audio") => true,
+            _ => {
+                !raw_text(c).trim().is_empty()
+                    || ["img", "iframe", "video", "audio"]
+                        .iter()
+                        .any(|t| !descendants(c, t).is_empty())
+            }
+        }
+    })
+}
+
 /// Whether words follow a list nested in a list item; `seen` says a list
 /// has been passed.
 fn text_follows_list(handle: &Handle, seen: &mut bool) -> bool {
@@ -891,6 +922,7 @@ fn sanitize_kept(html: &str) -> String {
         .tags(HashSet::from([
             "blockquote",
             "cite",
+            "pre",
             "table",
             "caption",
             "thead",
@@ -1293,5 +1325,39 @@ mod tests {
         let v =
             blocks("<video><source src=\"a.webm\"><source src=\"https://e.com/v.mp4\"></video>");
         assert_eq!(v[0]["attrs"]["url"], "https://e.com/v.mp4");
+    }
+
+    #[test]
+    fn a_list_with_content_outside_its_items_stays_as_html() {
+        for html in [
+            "<ul><li>A</li>C</ul>",
+            "<ol><li>A</li><p>C</p></ol>",
+            "<ul><li>A</li><img src=\"https://e.com/a.jpg\"></ul>",
+        ] {
+            assert_eq!(kinds(html), ["html"], "{html}");
+        }
+        assert_eq!(kinds("<ul>\n <li>A</li>\n <br>\n</ul>"), ["list"]);
+    }
+
+    #[test]
+    fn a_picture_link_in_any_form_is_kept() {
+        for href in ["page.html", "HTTPS://e.com/page", " https://e.com/page "] {
+            let html = format!("<a href=\"{href}\"><img src=\"https://e.com/a.jpg\"></a>");
+            let v = blocks(&html);
+            let kept = v[0]["attrs"]["html"].as_str().unwrap_or_default();
+            assert!(
+                kept.contains(&format!("href=\"{}\"", href.trim())),
+                "{html}: {v:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_figure_keeps_its_credit_and_kept_html_keeps_preformatted_text() {
+        let credit = "<figure><img src=\"https://e.com/a.jpg\"><dl><dd>Credit</dd></dl></figure>";
+        assert_eq!(kinds(credit), ["image", "paragraph"]);
+        let v = blocks("<blockquote><pre>a  b\nc</pre><blockquote>Q</blockquote></blockquote>");
+        let kept = v[0]["attrs"]["html"].as_str().unwrap_or_default();
+        assert!(kept.contains("<pre>a  b\nc</pre>"), "{kept}");
     }
 }
