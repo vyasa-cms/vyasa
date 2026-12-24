@@ -633,7 +633,9 @@ impl Writer<'_> {
     }
 
     /// Refuses items that somebody else changed since the preview, and
-    /// entries that somebody else has opened by now.
+    /// entries that somebody else has opened by now. The write follows as its
+    /// own statement, so a save in the moment between the two is not seen: the
+    /// last write wins there, as for a change by hand.
     async fn unchanged(&self, items: &[Item]) -> Result<(), String> {
         let (mut posts, mut terms, mut comments) = (Vec::new(), Vec::new(), Vec::new());
         for item in items.iter().filter(|item| !self.written.contains(item)) {
@@ -652,8 +654,10 @@ impl Writer<'_> {
                 tracing::warn!("an item of a plan could not be read: {err}");
                 NOT_READABLE.to_string()
             })?;
-        // An entry's terms and a term's entries may differ because of this
-        // run: a merge moves entries it does not name.
+        // The term lists of entries and the entry lists of terms are left out
+        // on purpose: this run may have changed them itself (a merge moves
+        // entries it does not name), and adding or removing terms touches only
+        // the terms it names.
         let same = |group: &str, id: i64, own: &[&str]| {
             let id = id.to_string();
             let (then, now) = (&self.before[group][&id], &now[group][&id]);
