@@ -144,14 +144,6 @@ fn render_blocks_in(blocks: &[Block], ctx: &DocContext<'_>) -> Result<String, Re
     Ok(out)
 }
 
-/// Whether any timed block in `blocks` opens or closes within `secs`
-/// from now, which is when a cached page would go stale.
-#[must_use]
-pub fn timed_boundary_within(blocks: &[Block], secs: i64) -> bool {
-    let now = chrono::Utc::now();
-    next_boundary_after(blocks, now).is_some_and(|d| d <= now + chrono::Duration::seconds(secs))
-}
-
 /// When a timed block in `blocks`, at any depth, next opens or closes: until
 /// then what they show stays the same.
 #[must_use]

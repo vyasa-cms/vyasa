@@ -54,6 +54,11 @@ impl PublicTypes {
     pub fn slugs(&self) -> Vec<String> {
         self.0.iter().cloned().collect()
     }
+
+    #[cfg(test)]
+    pub(crate) fn from_slugs(slugs: impl IntoIterator<Item = String>) -> Self {
+        Self(slugs.into_iter().collect())
+    }
 }
 
 /// Whether the public may open entries of `post_type` (one entry: a
