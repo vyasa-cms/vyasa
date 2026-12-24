@@ -511,6 +511,99 @@ async fn an_item_changed_after_the_preview_stops_the_run_before_any_write() {
     }
 }
 
+/// A draft that holds the address of an entry in the trash, and a plan that
+/// moves it out of the way, pins the other entry, and puts both back.
+async fn out_of_the_way(state: &TestState) -> ([i64; 2], [Action; 5]) {
+    let trashed = post(state, EDITOR, "shared", PostStatus::Draft).await;
+    state.posts.trash(trashed).await.unwrap();
+    let holder = post(state, EDITOR, "shared", PostStatus::Draft).await;
+    let steps = [
+        Action::Trash {
+            posts: vec![holder],
+        },
+        Action::Restore {
+            posts: vec![trashed],
+        },
+        Action::Pin {
+            posts: vec![trashed],
+        },
+        Action::Trash {
+            posts: vec![trashed],
+        },
+        Action::Restore {
+            posts: vec![holder],
+        },
+    ];
+    ([holder, trashed], steps)
+}
+
+#[tokio::test]
+async fn an_item_that_ends_as_it_was_is_shown_and_put_back() {
+    let db = TestDb::new().await;
+    let state = seeded(&db).await;
+    let ([holder, trashed], steps) = out_of_the_way(&state).await;
+    let editor = person(&state, EDITOR).await;
+    let mut wanted = site(&db).await;
+    wanted.post(trashed).pinned = true;
+
+    let plan = ready(&state, &editor, &steps).await;
+    let items: Vec<Item> = plan.preview.iter().map(|line| line.item).collect();
+    assert_eq!(items, [Item::Post(holder), Item::Post(trashed)]);
+    assert_eq!(
+        plan.preview[0].note.as_deref(),
+        Some("changes on the way and ends as it is now")
+    );
+    let done = run(&state, &editor, plan.id).await;
+    assert_eq!((done.status.as_str(), &done.reason), ("done", &None));
+    let results: Vec<(Item, Outcome)> = done.results.iter().map(|e| (e.item, e.outcome)).collect();
+    assert_eq!(
+        results,
+        [holder, trashed, trashed, trashed, holder].map(|id| (Item::Post(id), Outcome::Changed))
+    );
+    assert_eq!(site(&db).await, wanted);
+}
+
+#[tokio::test]
+async fn a_run_stopped_on_the_way_names_the_item_it_left_changed() {
+    let db = TestDb::new().await;
+    let state = seeded(&db).await;
+    let ([holder, trashed], steps) = out_of_the_way(&state).await;
+    let editor = person(&state, EDITOR).await;
+    let plan = ready(&state, &editor, &steps).await;
+    let mut wanted = site(&db).await;
+    "trash".clone_into(&mut wanted.post(holder).status);
+    "draft".clone_into(&mut wanted.post(trashed).status);
+    sql(
+        &db,
+        "CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS
+           $$ BEGIN RAISE EXCEPTION 'refused by the test'; END $$;
+         CREATE TRIGGER refuse BEFORE UPDATE OF sticky ON posts
+           FOR EACH ROW WHEN (NEW.sticky) EXECUTE FUNCTION refuse();"
+            .to_owned(),
+    )
+    .await;
+
+    let stopped = run(&state, &editor, plan.id).await;
+    assert_eq!(stopped.status, "stopped");
+    assert_eq!(stopped.reason.as_deref(), Some(FAILED));
+    let results: Vec<(Item, Outcome)> = stopped
+        .results
+        .iter()
+        .map(|e| (e.item, e.outcome))
+        .collect();
+    assert_eq!(
+        results,
+        [
+            (Item::Post(holder), Outcome::Changed),
+            (Item::Post(trashed), Outcome::Changed),
+            (Item::Post(trashed), Outcome::Failed),
+            (Item::Post(trashed), Outcome::NotTried),
+            (Item::Post(holder), Outcome::NotTried),
+        ]
+    );
+    assert_eq!(site(&db).await, wanted);
+}
+
 #[tokio::test]
 async fn a_failure_stops_the_run_and_names_what_was_changed() {
     let db = TestDb::new().await;
