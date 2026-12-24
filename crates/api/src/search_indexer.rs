@@ -357,7 +357,14 @@ impl Indexer {
         ids.sort_unstable();
         ids.dedup();
         for id in ids {
-            let event = Event::Updated(events::PostUpdated { post_id: id });
+            // Built for the indexer alone and never emitted: no listing or
+            // old address changed.
+            let event = Event::Updated(events::PostUpdated {
+                post_id: id,
+                was_public: true,
+                prior_public_path: None,
+                listing_changed: false,
+            });
             self.refresh(id, event).await;
         }
     }

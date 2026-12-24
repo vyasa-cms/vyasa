@@ -5,6 +5,7 @@ pub mod admin_plans;
 pub mod ai_data;
 pub mod ai_models;
 pub mod api_keys;
+pub mod assistant_requests;
 pub mod audience;
 pub mod audit;
 pub mod comments;
@@ -36,6 +37,7 @@ pub use ai_data::{AiDataRepo, EmbeddingRow, PostAudioRow};
 pub use ai_logs::AiLogRepo;
 pub use ai_models::{AiModelRow, AiModelUpdate, AiModelsRepo, AiProviderRow, NewAiModel};
 pub use api_keys::ApiKeysRepo;
+pub use assistant_requests::{AssistantRequestRow, AssistantRequestsRepo, NewAssistantRequest};
 pub use audience::{AudienceRepo, FormSubmissionRow, SubscriberRow, ViewRow};
 pub use audit::{AuditRepo, AuditRow};
 pub use comments::{CommentsRepo, NewComment};
@@ -63,7 +65,8 @@ pub use newsroom_feeds::{
 pub use options::OptionsRepo;
 pub use plugins::{PluginAuditRow, PluginRow, PluginsRepo};
 pub use posts::{
-    BoundQuery, NewPost, PostFilter, PostSort, PostUpdate, PostsRepo, TreeChange, TreeRow,
+    BoundQuery, NewPost, PluginPostPatch, PluginPostPrior, PostFilter, PostPrior, PostSort,
+    PostUpdate, PostsRepo, TreeChange, TreePathPrior, TreeRow, TreeSnapshot, UpdatedPost,
 };
 pub use revisions::{NewRevision, RevisionsRepo};
 pub use roles::{NewRole, RoleUpdate, RolesRepo};
