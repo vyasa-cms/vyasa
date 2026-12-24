@@ -7,10 +7,19 @@ follows [semantic versioning](https://semver.org) as described in
 
 ## [Unreleased]
 
+## [0.4.10] - 2026-12-25
+
+### Security
+- The site address test (setup, and the site address in the settings) checks every redirect like the server's other guarded requests. Before, a public address could redirect it to an `http` or `https` address on the server's own network. Only somebody with the setup token or the right to change options can start the test, and it reports only whether the address reaches the site.
+- `ammonia` 4.2.7 (RUSTSEC-2026-0716: the address in a MathML `<set href>` was not checked as a URL). Vyasa's own rules allow neither `<math>` nor `<set>`, so its pages were not affected.
+- `wasmtime` 51.0.2 in the plugin runtime (RUSTSEC-2026-0692, RUSTSEC-2026-0693). The first is in the Winch compiler, which Vyasa does not build; the second could make the host panic when WebAssembly garbage collection runs on another thread.
+- Admin build: `semver` 6.3.2 and 7.8.6 or later (GHSA-rfgr-cjwv-66j6, slow matching of a crafted version range). Only the tools that build the admin use it.
+
 ### Added
 - Watched feeds: the server can poll RSS, Atom and JSON feeds, arXiv API queries and the releases feeds of GitHub repositories, and stores new links in a suggestion queue (migration 0063). A suggestion is never shown to visitors and never becomes content by itself. Requests go through the guard for public addresses, are conditional, and are limited to 2 MB and 15 seconds; arXiv queries are paced as arXiv asks. There is no screen for feeds or suggestions yet, so without a row in `newsroom_feed_sources` nothing is polled.
 - Proposals: a suggested change to a post, page, term or setting is stored for review and written only when a person accepts it. New admin page **Proposals** and `/api/v1/proposals` routes. An accept is refused when the target changed after the proposal was made; a rejection keeps the proposal and its reason. Nothing creates proposals on its own yet.
 - `ai-eval replay DIR` replays recorded writing, SEO, audit, docs sync and analytics briefs offline.
+- Docs plugin 0.1.20: a section can name its own GitHub repository (`slug = Title | folder | https://github.com/owner/name`); its pages, images and edit links come from there, and pushes to it start a sync.
 
 ### Changed
 - Admin: the core of plain-language admin is in the tree: a closed list of 15 site changes (status, schedule, pin, categories and tags, comments), the check of a plan against the rights of the user, and a preview that names every item that changes. It writes nothing, and no route or page uses it yet.
@@ -18,9 +27,7 @@ follows [semantic versioning](https://semver.org) as described in
 - Search: `/api/v1/search`, the docs search and the Markdown mirror of an entry share their rules with a new internal module that searches and reads only what a visitor who is not signed in can open (posts, pages and docs in one list). Search answers are unchanged, and no route is added.
 - AI: the core of "Ask this site" is in the tree: it answers a question only from the site's public pages, and names the pages it read. No route or block uses it yet.
 - The page composer follows the `ai_harness` option (Settings > AI "Agent harness"), as Theme Studio does: with `sarathi` it runs on Sarathi, calling the registry's primary text model with native tool use, and must `look` at the rendered page after its last edit before it may finish. A site that already set the option to `sarathi` for Theme Studio switches its page composer too. The default, `vyasa`, is unchanged, and so is the response.
-
-### Security
-- `ammonia` 4.2.7 (RUSTSEC-2026-0716: the address in a MathML `<set href>` was not checked as a URL). Vyasa's own rules allow neither `<math>` nor `<set>`, so its pages were not affected.
+- AI: the core of the stale-facts finder is in the tree: it compares a post with a sheet of current versions, prices, dates and names, and proposes an edit or a line to check. It uses rules only, and no route or page uses it yet.
 
 ### Fixed
 - Privacy tools: exporting a person's data now includes their newsletter subscription, and erasing them now deletes it. Both queried a table that does not exist and ignored the error, so the export left the subscription out and erasure reported 0 and kept the address. If you erased someone who had subscribed, run the erasure for that address again.
@@ -36,9 +43,7 @@ follows [semantic versioning](https://semver.org) as described in
 - Docs plugin 0.1.20: a push that arrives while a sync runs is imported by the next run instead of being forgotten when the sync ends, and GitHub's etag is kept only beside the commit it was given for, so an unimported commit can no longer be answered "not modified".
 - `/llms.txt` and `/llms-full.txt` list up to 5,000 entries in total, over every public type (pages, then posts, then custom types), instead of the newest 500. A list that is cut short says so and points at `/sitemap.xml`, without calling the sitemap complete.
 - Adding a category or tag to many entries at once no longer replaces an entry's list of terms: a failed read cannot empty it any more, and a term that somebody else adds at the same moment stays. An entry or a term that does not exist is reported as not found.
-
-### Added
-- Docs plugin 0.1.20: a section can name its own GitHub repository (`slug = Title | folder | https://github.com/owner/name`); its pages, images and edit links come from there, and pushes to it start a sync.
+- In-body `image` and `gallery` blocks now build `srcset` from the image's stored derivatives up to 1,280 px wide instead of emitting a fixed 320w/768w/1280w list, so narrow uploads and unresized formats do not advertise nonexistent `variant=medium` or `variant=large` candidates.
 
 ## [0.4.9] - 2026-12-11
 
@@ -66,9 +71,6 @@ follows [semantic versioning](https://semver.org) as described in
 - Docs bundles, read path (`docs_bundles = true` / `VYASA_DOCS_BUNDLES=true`, default off): `/docs/<product>/<slug>/…` is served from a prebuilt `vyasa-docs-bundle/2` unpacked in the docs cache (`docs_cache_dir`), by the channel that points at it in `docs_channels`; a product or version with no active channel falls through to the site as before. `vyasa docs activate <product>/<slug> <bundle_id> [--archive <file.tar.zst>] [--label] [--position] [--latest]` points a channel at a bundle, creating the channel on first use; a frozen channel refuses. With `--archive` the bundle is unpacked with every check and its archive stored in the media storage, where every node fetches it; without it the bundle must already be unpacked on the node and its archive already in storage, or the command fails before the channel is created. A bundled page is drawn in the active theme's new built-in `page-docs.html` (overridable) with the sidebar of its section, a version switcher and older-version banner built from the channels (canonical to the latest version's page), breadcrumbs, contents, pager and edit link, through the render cache with a strong ETag and `304`. `/docs/<product>/<slug>/_search?q=` searches a version (or every version with `all=1`) over a Tantivy index each node builds from the bundle's `search/docs.jsonl` after the unpack, as a themed page or as JSON (`format=json`); `GET /api/v1/docs/status` shows per channel the active bundle, commit, page count and whether this node has it unpacked, is unpacking it and has its search index. Import, verify and rollback follow in the write path.
 - Docs bundles, import: `vyasa docs import <url> --sha256 <hex>` fetches a `vyasa-docs-bundle/2` from a release URL below a `VYASA_DOCS_RELEASE_PREFIXES` prefix (`docs_release_prefixes`, `https://<host>/<path>/`, default none, so imports are refused), through the guarded client with every redirect checked and the body capped at 512 MiB; checks its sha256 and its manifest, stores it as `docs-bundles/<bundle_id>.tar.zst` in the media storage and records it as `uploaded`. A bundle already held is left as it is.
 - Docs bundles, import over HTTP: `POST /api/v1/docs/bundles` (`{url, sha256}`), the same import for a deploy step's API key, behind the new `publish_docs` capability (administrators only by default; never on the self-registration role); `201` new, `200` already held, `404` while `docs_bundles` is off.
-
-### Fixed
-- In-body `image` and `gallery` blocks now build `srcset` from the image's stored derivatives up to 1,280 px wide instead of emitting a fixed 320w/768w/1280w list, so narrow uploads and unresized formats do not advertise nonexistent `variant=medium` or `variant=large` candidates.
 
 ### Changed
 - Theme Studio on the Sarathi harness (`ai_harness = sarathi`) runs a model ladder by default: the cheapest registered text model priced below the default model runs first, and the default model runs from the unchanged draft only when that result fails the site's rules or changes nothing without saying the site already does it. An escalated request is billed for both runs. Settings > AI "Try a cheaper model first" (option `ai_ladder`) turns it off. A chain with one model, or no cheaper priced one, runs as before.
