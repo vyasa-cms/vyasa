@@ -90,6 +90,7 @@ fn dummy_config(dir: &Path) -> VyasaConfig {
         social_card_cache_bytes: vyasa_common::config::DEFAULT_SOCIAL_CARD_CACHE_BYTES,
         docs_bundles: None,
         docs_release_prefixes: Vec::new(),
+        cms_assistant: false,
         demo: vyasa_common::config::DemoConfig::default(),
     }
 }

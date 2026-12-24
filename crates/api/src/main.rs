@@ -93,6 +93,7 @@ mod theme_studio;
 mod theme_tool;
 mod update;
 mod webhook_dispatcher;
+mod writing_assistant;
 
 use state::AppState;
 
