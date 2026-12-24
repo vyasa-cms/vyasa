@@ -443,6 +443,7 @@ async fn update_with_prior_checked_rejects_stale_tree_snapshot() {
                     path: "guides/intro".to_owned(),
                 },
             ],
+            None,
         )
         .await
         .unwrap();
@@ -516,6 +517,7 @@ async fn concurrent_rename_and_move_do_not_deadlock() {
                 position: 0,
                 path: "b-renamed".to_owned(),
             }],
+            None,
         )
         .await
     });

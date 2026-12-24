@@ -14,6 +14,9 @@ pub struct CachedPage {
     pub html: String,
     /// Strong ETag derived from the body content hash.
     pub etag: String,
+    /// When a timed block on the page next opens or closes. The page is wrong
+    /// from then on.
+    pub changes_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 impl CachedPage {
@@ -24,7 +27,19 @@ impl CachedPage {
         Self {
             etag: etag_for(&html),
             html,
+            changes_at: None,
         }
+    }
+
+    /// The page, held only until `at` (see [`CachedPage::changes_at`]).
+    #[must_use]
+    pub fn changing_at(mut self, at: Option<chrono::DateTime<chrono::Utc>>) -> Self {
+        self.changes_at = at;
+        self
+    }
+
+    fn is_current(&self) -> bool {
+        self.changes_at.is_none_or(|at| at > chrono::Utc::now())
     }
 
     /// Approximate memory footprint used as the cache weight.
@@ -181,7 +196,8 @@ impl CacheService {
     #[allow(clippy::must_use_candidate)] // metrics are the side effect
     pub fn get(&self, key: &str) -> Option<std::sync::Arc<CachedPage>> {
         use std::sync::atomic::Ordering;
-        let hit = self.inner.get(key);
+        // A page past its change is a miss: the render that follows replaces it.
+        let hit = self.inner.get(key).filter(|page| page.is_current());
         if hit.is_some() {
             let _ = self.hits.fetch_add(1, Ordering::Relaxed);
         } else {

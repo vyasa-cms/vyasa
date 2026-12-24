@@ -1,5 +1,6 @@
 //! Posts repository.
 
+use crate::repo::content_proposals::{self, ProposalGuard};
 use sqlx::PgPool;
 use vyasa_common::AppError;
 
@@ -452,6 +453,22 @@ impl PostsRepo {
         .map_err(|err| AppError::db(format!("listing composed candidates failed: {err}")))
     }
 
+    /// Opens a read-only `REPEATABLE READ` transaction so multi-page reads
+    /// observe one consistent snapshot without rows shifting between queries.
+    ///
+    /// # Errors
+    /// Returns [`AppError::Db`] on database failure.
+    pub async fn begin_repeatable_read(
+        &self,
+    ) -> Result<sqlx::Transaction<'static, sqlx::Postgres>, AppError> {
+        let mut tx = self.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            .execute(&mut *tx)
+            .await
+            .map_err(|err| AppError::db(format!("repeatable read tx failed: {err}")))?;
+        Ok(tx)
+    }
+
     /// Lists matching posts, restricted to unprotected published rows and
     /// the supplied author unless `all` is true. Visibility precedes pagination.
     ///
@@ -463,6 +480,24 @@ impl PostsRepo {
         all: bool,
         author: Option<i64>,
     ) -> Result<Vec<PostRow>, AppError> {
+        Self::list_visible_in(&self.pool, filter, all, author).await
+    }
+
+    /// Lists matching posts against `executor` (a pool or transaction),
+    /// restricted to unprotected published rows and the supplied author unless
+    /// `all` is true. Visibility precedes pagination.
+    ///
+    /// # Errors
+    /// Returns [`AppError::Db`] on database failure.
+    pub async fn list_visible_in<'e, E>(
+        executor: E,
+        filter: &PostFilter,
+        all: bool,
+        author: Option<i64>,
+    ) -> Result<Vec<PostRow>, AppError>
+    where
+        E: sqlx::PgExecutor<'e>,
+    {
         let order = filter.sort.order_sql();
         let sticky = if filter.sticky_first {
             "p.sticky DESC, "
@@ -505,7 +540,7 @@ impl PostsRepo {
         .bind(author)
         .bind(filter.readable_types.as_deref())
         .bind(filter.sticky)
-        .fetch_all(&self.pool)
+        .fetch_all(executor)
         .await
         .map_err(|err| AppError::db(format!("post list failed: {err}")))
     }
@@ -755,7 +790,25 @@ impl PostsRepo {
     /// Returns [`AppError::NotFound`] when missing, [`AppError::Conflict`]
     /// for a taken slug or a status that moved, [`AppError::Db`] otherwise.
     pub async fn update(&self, post: &PostUpdate) -> Result<PostRow, AppError> {
-        self.update_with_prior(post).await.map(|u| u.row)
+        self.update_guarded(post, None).await
+    }
+
+    /// [`PostsRepo::update`], which also accepts the proposal of `guard`
+    /// when one is given: in one transaction, and only while the post
+    /// still matches the proposal's base.
+    ///
+    /// # Errors
+    ///
+    /// As [`PostsRepo::update`], and [`AppError::Conflict`] when the post
+    /// moved or the proposal was already decided.
+    pub async fn update_guarded(
+        &self,
+        post: &PostUpdate,
+        guard: Option<&ProposalGuard>,
+    ) -> Result<PostRow, AppError> {
+        self.update_with_prior_guarded(post, guard)
+            .await
+            .map(|u| u.row)
     }
 
     /// Updates a single post in one transaction, locking the target row
@@ -767,11 +820,26 @@ impl PostsRepo {
     /// Returns [`AppError::NotFound`] when missing, [`AppError::Conflict`]
     /// for a taken slug or a status that moved, [`AppError::Db`] otherwise.
     pub async fn update_with_prior(&self, post: &PostUpdate) -> Result<UpdatedPost, AppError> {
+        self.update_with_prior_guarded(post, None).await
+    }
+
+    /// [`PostsRepo::update_with_prior`], which also accepts the proposal of
+    /// `guard` when one is given, as [`PostsRepo::update_guarded`] does.
+    ///
+    /// # Errors
+    ///
+    /// As [`PostsRepo::update_guarded`].
+    pub async fn update_with_prior_guarded(
+        &self,
+        post: &PostUpdate,
+        guard: Option<&ProposalGuard>,
+    ) -> Result<UpdatedPost, AppError> {
         let mut tx = self
             .pool
             .begin()
             .await
             .map_err(|err| AppError::db(format!("tx begin failed: {err}")))?;
+        claim_guard_in(&mut tx, post.id, guard).await?;
         let Some((prior_status, prior_slug, prior_path)) = lock_post_prior(&mut tx, post).await?
         else {
             return Err(AppError::not_found("post", post.id));
@@ -806,6 +874,7 @@ impl PostsRepo {
         post_type: PostType,
         expected: &[TreeSnapshot],
         changes: &[TreeChange],
+        guard: Option<&ProposalGuard>,
     ) -> Result<Option<UpdatedPost>, AppError> {
         let mut tx = self
             .pool
@@ -816,6 +885,7 @@ impl PostsRepo {
         if !lock_and_verify_tree_in(&mut tx, post_type, expected).await? {
             return Ok(None);
         }
+        claim_guard_in(&mut tx, post.id, guard).await?;
         let Some((prior_status, prior_slug, prior_path)) = lock_post_prior(&mut tx, post).await?
         else {
             return Err(AppError::not_found("post", post.id));
@@ -1225,6 +1295,23 @@ impl PostsRepo {
 }
 
 impl PostsRepo {
+    /// The published entries, readable by anyone, that hold a timed block at
+    /// any depth.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::Db`] on database failure.
+    pub async fn published_with_timed_blocks(&self) -> Result<Vec<i64>, AppError> {
+        sqlx::query_scalar::<_, i64>(
+            r#"SELECT id FROM posts
+               WHERE status = 'published' AND password_hash IS NULL
+                 AND jsonb_path_exists(content, '$.** ? (@.kind == "timed")')"#,
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|err| AppError::db(format!("timed block lookup failed: {err}")))
+    }
+
     /// Finds a post id whose meta records the given importer key.
     ///
     /// # Errors
@@ -2056,6 +2143,31 @@ async fn lock_and_verify_tree_in(
                 && a.slug == b.slug
                 && a.path == b.path
         }))
+}
+
+/// Claims the proposal of `guard`, if any, and checks under the row lock
+/// that the post still matches the base the proposal was made on.
+async fn claim_guard_in(
+    tx: &mut sqlx::Transaction<'static, sqlx::Postgres>,
+    id: i64,
+    guard: Option<&ProposalGuard>,
+) -> Result<(), AppError> {
+    let Some(guard) = guard else {
+        return Ok(());
+    };
+    content_proposals::claim(tx, guard).await?;
+    let current: PostRow = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT {POST_COLUMNS} FROM posts WHERE id = $1 FOR UPDATE"
+    )))
+    .bind(id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(|err| AppError::db(format!("post lock failed: {err}")))?
+    .ok_or_else(|| AppError::not_found("post", id))?;
+    if content_proposals::post_base(&current) != guard.base {
+        return Err(content_proposals::moved_base());
+    }
+    Ok(())
 }
 
 async fn lock_post_prior(
