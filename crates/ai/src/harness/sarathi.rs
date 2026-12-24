@@ -34,7 +34,7 @@ use sarathi_core::toolbox::{SharedGate, ToolboxTools, PLAN_TOOL};
 use sarathi_core::{Limits, ModelProfile};
 use sarathi_log::{Body, Log, MemoryStore};
 use sarathi_protocol::{BlockKind, Event, Op, Outcome, RawJson, ResponseView};
-use sarathi_provider::{Chain, Client, Slot, Target};
+use sarathi_provider::{Chain, Client, RetryPolicy, Slot, Target};
 use sarathi_tools::{Hooks, Mode, Policy};
 use serde_json::Value;
 use vyasa_common::AppError;
@@ -224,6 +224,43 @@ pub async fn run_wrapped<W: WrapCaller>(
     toolbox: &mut dyn Toolbox,
 ) -> Result<AgentOutcome, AppError> {
     let chain = model.chain()?;
+    run_chain(model, chain, attended(), wrap, sink, spec, toolbox).await
+}
+
+/// [`run_wrapped`] for a run no person watches: `policy` decides each tool
+/// call and an unanswered question is a refusal. A model call is one request:
+/// a retry inside the call could be billed without being reported, so the
+/// caller that accounts for the run repeats it instead.
+///
+/// # Errors
+/// As [`run`].
+pub(crate) async fn run_unattended<W: WrapCaller>(
+    model: &SarathiModel,
+    policy: Policy,
+    wrap: W,
+    sink: &dyn AiUsageSink,
+    spec: &AgentSpec<'_>,
+    toolbox: &mut dyn Toolbox,
+) -> Result<AgentOutcome, AppError> {
+    let chain = model.chain()?.with_retry(RetryPolicy::none());
+    run_chain(model, chain, policy, wrap, sink, spec, toolbox).await
+}
+
+/// Every tool runs, as on Vyasa's loop: the run works a sandbox and nothing
+/// persists until a person accepts the proposal.
+fn attended() -> Policy {
+    Policy::new(Mode::Bypass)
+}
+
+async fn run_chain<W: WrapCaller>(
+    model: &SarathiModel,
+    chain: Chain,
+    policy: Policy,
+    wrap: W,
+    sink: &dyn AiUsageSink,
+    spec: &AgentSpec<'_>,
+    toolbox: &mut dyn Toolbox,
+) -> Result<AgentOutcome, AppError> {
     let profile = model.profile();
     match model.wire {
         Wire::Anthropic => {
@@ -235,13 +272,18 @@ pub async fn run_wrapped<W: WrapCaller>(
                     .map_err(|e| external(&e.detail))?;
             }
             let caller = wrap.wrap(caller);
-            run_with(caller, profile, model.provider, sink, spec, toolbox, true).await
+            let provider = model.provider;
+            run_policed(caller, profile, provider, policy, sink, spec, toolbox, true).await
         }
         Wire::OpenAi => {
             let caller = sarathi_core::openai::OpenAiCaller::new(chain, model.max_tokens)
                 .map_err(|e| external(&e.detail))?;
             let caller = wrap.wrap(caller);
-            run_with(caller, profile, model.provider, sink, spec, toolbox, false).await
+            let provider = model.provider;
+            run_policed(
+                caller, profile, provider, policy, sink, spec, toolbox, false,
+            )
+            .await
         }
     }
 }
@@ -262,16 +304,29 @@ pub async fn run_with<C: ModelCaller>(
     toolbox: &mut dyn Toolbox,
     images: bool,
 ) -> Result<AgentOutcome, AppError> {
+    let policy = attended();
+    run_policed(
+        caller, profile, provider, policy, sink, spec, toolbox, images,
+    )
+    .await
+}
+
+/// [`run_with`] under `policy`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_policed<C: ModelCaller>(
+    caller: C,
+    profile: ModelProfile,
+    provider: &'static str,
+    policy: Policy,
+    sink: &dyn AiUsageSink,
+    spec: &AgentSpec<'_>,
+    toolbox: &mut dyn Toolbox,
+    images: bool,
+) -> Result<AgentOutcome, AppError> {
     // Taken before the run borrows the toolbox: the toolbox updates it as
     // the run edits, and it is read when the run finishes.
     let finish = toolbox.finish_check();
-    let tools = ToolboxTools::new(
-        SarathiToolbox::new(toolbox),
-        // Every tool runs, as on Vyasa's loop: the run works a sandbox and
-        // nothing persists until a person accepts the proposal.
-        Policy::new(Mode::Bypass),
-        Hooks::new(),
-    );
+    let tools = ToolboxTools::new(SarathiToolbox::new(toolbox), policy, Hooks::new());
     let (tools, gate) = gated(tools, spec.purpose)?;
     let defs = tools.defs().map_err(|e| external(&e.to_string()))?;
     let steps = u32::try_from(spec.max_steps.clamp(1, MAX_STEPS_CEILING)).unwrap_or(1);
@@ -572,7 +627,7 @@ fn result_text(block: &RawJson) -> String {
     }
 }
 
-fn clamp_u32(n: u64) -> u32 {
+pub(crate) fn clamp_u32(n: u64) -> u32 {
     u32::try_from(n).unwrap_or(u32::MAX)
 }
 

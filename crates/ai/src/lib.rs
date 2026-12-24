@@ -5,6 +5,7 @@
 //! provider directly — so retries, validation, and audit stay uniform.
 
 pub mod agent;
+pub mod agent_run;
 pub mod anthropic;
 pub mod ask;
 pub mod assist;
