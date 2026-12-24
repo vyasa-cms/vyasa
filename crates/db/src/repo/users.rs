@@ -16,7 +16,7 @@ use crate::models::{TokenPurpose, UserRow};
 /// table must be referred to as `users` (no alias).
 pub const USER_COLUMNS: &str = "id, email, username, display_name, password_hash, role, bio,
      avatar_media_id, meta, created_at, updated_at, last_login_at, suspended_at,
-     custom_role, email_verified_at,
+     custom_role, email_verified_at, account_kind,
      (SELECT r.name FROM roles r WHERE r.slug = users.custom_role) AS custom_role_name,
      (SELECT r.capabilities FROM roles r WHERE r.slug = users.custom_role) AS custom_role_caps";
 
@@ -138,12 +138,14 @@ impl UsersRepo {
     ///
     /// Returns [`AppError::Db`] on database failure.
     pub async fn set_password(&self, id: i64, password_hash: &str) -> Result<(), AppError> {
-        sqlx::query("UPDATE users SET password_hash = $1 WHERE id = $2")
-            .bind(password_hash)
-            .bind(id)
-            .execute(&self.pool)
-            .await
-            .map_err(|err| AppError::db(format!("password update failed: {err}")))?;
+        sqlx::query(
+            "UPDATE users SET password_hash = $1 WHERE id = $2 AND account_kind = 'person'",
+        )
+        .bind(password_hash)
+        .bind(id)
+        .execute(&self.pool)
+        .await
+        .map_err(|err| AppError::db(format!("password update failed: {err}")))?;
         Ok(())
     }
 
@@ -439,6 +441,9 @@ impl UsersRepo {
         let mut tx = self.begin().await?;
         let admins = lock_active_admins(&mut tx).await?;
         let user = lock_user(&mut tx, id).await?;
+        if user.agent && role == crate::models::Role::Admin {
+            return Err(AppError::validation("an agent cannot be an administrator"));
+        }
         if user.is_active_admin() && role != crate::models::Role::Admin && admins <= 1 {
             return Err(AppError::validation(
                 "cannot demote the last remaining admin",
@@ -700,6 +705,7 @@ struct LockedUser {
     role: String,
     custom_role: Option<String>,
     suspended: bool,
+    agent: bool,
 }
 
 impl LockedUser {
@@ -709,18 +715,21 @@ impl LockedUser {
 }
 
 async fn lock_user(conn: &mut sqlx::PgConnection, id: i64) -> Result<LockedUser, AppError> {
-    let row: Option<(String, Option<String>, bool)> = sqlx::query_as(
-        "SELECT role, custom_role, suspended_at IS NOT NULL FROM users WHERE id = $1 FOR UPDATE",
+    let row: Option<(String, Option<String>, bool, bool)> = sqlx::query_as(
+        "SELECT role, custom_role, suspended_at IS NOT NULL, account_kind = 'agent'
+         FROM users WHERE id = $1 FOR UPDATE",
     )
     .bind(id)
     .fetch_optional(&mut *conn)
     .await
     .map_err(|err| AppError::db(format!("user lock failed: {err}")))?;
-    let (role, custom_role, suspended) = row.ok_or_else(|| AppError::not_found("user", id))?;
+    let (role, custom_role, suspended, agent) =
+        row.ok_or_else(|| AppError::not_found("user", id))?;
     Ok(LockedUser {
         role,
         custom_role,
         suspended,
+        agent,
     })
 }
 
@@ -860,7 +869,8 @@ impl UsersRepo {
             .await?
             .ok_or_else(|| AppError::not_found("reset_token", ""))?;
         let was_confirmed: Option<bool> = sqlx::query_scalar(
-            "SELECT email_verified_at IS NOT NULL FROM users WHERE id = $1 FOR UPDATE",
+            "SELECT email_verified_at IS NOT NULL FROM users
+             WHERE id = $1 AND account_kind = 'person' FOR UPDATE",
         )
         .bind(user_id)
         .fetch_optional(&mut *tx)

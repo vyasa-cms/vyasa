@@ -126,6 +126,19 @@ pub struct UserRow {
     /// that forgets the column must fail, not yield an account that looks
     /// unconfirmed (or, worse, one that does not).
     pub email_verified_at: Option<DateTime<Utc>>,
+    /// `person`, or `agent` for an account that is software. No
+    /// `sqlx(default)`: a query that forgets the column must fail, not
+    /// yield an agent that passes for a person.
+    pub account_kind: String,
+}
+
+impl UserRow {
+    /// Whether the account is software (an agent account). An agent has no
+    /// sign-in, no password and no admin, user or option rights.
+    #[must_use]
+    pub fn is_agent(&self) -> bool {
+        self.account_kind == "agent"
+    }
 }
 
 /// What a row of `reset_tokens` may be redeemed for. A token is only ever

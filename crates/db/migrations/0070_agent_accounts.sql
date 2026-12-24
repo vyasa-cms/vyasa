@@ -3,6 +3,10 @@
 
 ALTER TABLE users ADD COLUMN account_kind TEXT NOT NULL DEFAULT 'person'
     CONSTRAINT users_account_kind_check CHECK (account_kind IN ('person', 'agent'));
+-- Software is never an administrator, so no query that picks or counts
+-- administrators has to look at the account kind.
+ALTER TABLE users ADD CONSTRAINT users_agent_not_admin
+    CHECK (account_kind <> 'agent' OR role <> 'admin');
 
 CREATE TABLE agent_accounts (
     user_id             BIGINT           PRIMARY KEY REFERENCES users (id) ON DELETE CASCADE,

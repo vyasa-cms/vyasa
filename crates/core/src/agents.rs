@@ -52,6 +52,38 @@ impl AgentRuns {
     }
 }
 
+/// The switch of one agent account.
+#[derive(Debug, Clone)]
+pub struct AgentSwitch {
+    repo: AgentsRepo,
+}
+
+impl AgentSwitch {
+    /// Creates the service.
+    #[must_use]
+    pub fn new(pool: PgPool) -> Self {
+        Self {
+            repo: AgentsRepo::new(pool),
+        }
+    }
+
+    /// Switches `agent_user_id` on or off. Off always works for an agent.
+    /// `Some` says why nothing changed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::Db`] on database failure.
+    pub async fn set(&self, agent_user_id: i64, on: bool) -> Result<Option<StopReason>, AppError> {
+        if self.repo.set_enabled(agent_user_id, on).await? {
+            return Ok(None);
+        }
+        Ok(Some(match self.repo.state(agent_user_id).await? {
+            None => StopReason::NotAnAgent,
+            Some(_) => StopReason::NoResponsiblePerson,
+        }))
+    }
+}
+
 /// May the agent go on?
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Gate {

@@ -99,6 +99,29 @@ impl AgentsRepo {
             .map_err(|e| db_err(&e))
     }
 
+    /// Switches the agent on or off. Switching on needs a responsible
+    /// person who is a person and not suspended. `false`: nothing changed,
+    /// because the account is no agent or has no such person.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::Db`] on database failure.
+    pub async fn set_enabled(&self, agent_user_id: i64, on: bool) -> Result<bool, AppError> {
+        let done = sqlx::query(
+            "UPDATE agent_accounts a SET enabled = $2, updated_at = now()
+             WHERE a.user_id = $1
+               AND (NOT $2 OR EXISTS (SELECT 1 FROM users r
+                    WHERE r.id = a.responsible_user_id AND r.account_kind = 'person'
+                      AND r.suspended_at IS NULL))",
+        )
+        .bind(agent_user_id)
+        .bind(on)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| db_err(&e))?;
+        Ok(done.rows_affected() == 1)
+    }
+
     /// Stores a new run and returns its id.
     ///
     /// # Errors

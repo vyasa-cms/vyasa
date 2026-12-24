@@ -453,6 +453,9 @@ pub async fn send_set_password_link(
     target: &vyasa_db::models::UserRow,
     inviter: Option<&vyasa_db::models::UserRow>,
 ) -> Result<&'static str, AppError> {
+    if target.is_agent() {
+        return Err(AppError::validation("an agent account has no password"));
+    }
     if crate::mail::effective(state).await.is_none() {
         return Err(AppError::validation(
             "no mail relay is configured, so the link cannot be sent; add one under Settings",
@@ -573,6 +576,10 @@ pub async fn forgot(
         .get_by_email(email)
         .await
     {
+        // An agent has no password to reset.
+        if user.is_agent() {
+            return Ok(StatusCode::OK);
+        }
         if user.email_verified_at.is_none()
             && !crate::rest::registration::may_mail(&state, email).await
         {
