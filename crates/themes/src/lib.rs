@@ -55,7 +55,7 @@ pub use renderer::{
 };
 pub use renderer::{
     blocks_to_text, first_image, sanitize_comment_html, sanitize_docs_html, sanitize_plugin_html,
-    strip_inline_html,
+    shown_html, strip_inline_html,
 };
 pub use scope::{validate_scope, ColorRef, StyleScope};
 pub use sections::{composes, render_tree, sections_css, ResolvedSections};
