@@ -72,8 +72,7 @@ impl Site {
         let db = TestDb::new().await;
         let user = seed_user(db.pool(), Role::Admin).await;
         let mut server = TestServer::builder(common::BIN, &db)
-            .env("VYASA_SECRET_KEY", "test-secret-for-sealing-keys")
-            .env("VYASA_CMS_ASSISTANT", "true");
+            .env("VYASA_SECRET_KEY", "test-secret-for-sealing-keys");
         for (key, value) in env {
             server = server.env(key, *value);
         }
@@ -262,11 +261,6 @@ async fn off_by_default_and_404() {
     let subscriber = login_cookie(site.server.base(), &user.email, &user.password);
     let reply = site.ask_with("When?", &[("Cookie", &subscriber)]);
     assert_eq!(reply.status, 404);
-    assert_eq!(site.calls(), 0);
-
-    // Without the assistant the option opens nothing.
-    let site = Site::open(&[("VYASA_CMS_ASSISTANT", "false")]).await;
-    assert_eq!(site.ask("When does the bakery open?").status, 404);
     assert_eq!(site.calls(), 0);
 }
 

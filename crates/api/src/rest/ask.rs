@@ -218,8 +218,7 @@ async fn answer(
 /// Whether there are answers for this caller at all. Anything that cannot be
 /// read counts as no.
 async fn may_ask(state: &AppState, principal: Option<&Principal>) -> bool {
-    state.config.cms_assistant
-        && crate::policy::outbound_jobs_allowed(state)
+    crate::policy::outbound_jobs_allowed(state)
         && principal.is_some_and(|p| p.ensure(Capability::EditPosts).is_ok())
         && state
             .options
