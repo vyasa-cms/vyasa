@@ -35,6 +35,7 @@ import { Route as AuthPostsIndexRouteImport } from './routes/_auth/posts/index'
 import { Route as AuthPostsPostIdRouteImport } from './routes/_auth/posts/$postId'
 import { Route as AuthPrivacyIndexRouteImport } from './routes/_auth/privacy/index'
 import { Route as AuthProfileIndexRouteImport } from './routes/_auth/profile/index'
+import { Route as AuthProposalsIndexRouteImport } from './routes/_auth/proposals/index'
 import { Route as AuthRolesIndexRouteImport } from './routes/_auth/roles/index'
 import { Route as AuthSettingsIndexRouteImport } from './routes/_auth/settings/index'
 import { Route as AuthTaxonomyIndexRouteImport } from './routes/_auth/taxonomy/index'
@@ -171,6 +172,11 @@ const AuthProfileIndexRoute = AuthProfileIndexRouteImport.update({
   path: '/profile/',
   getParentRoute: () => AuthRoute,
 } as any)
+const AuthProposalsIndexRoute = AuthProposalsIndexRouteImport.update({
+  id: '/proposals/',
+  path: '/proposals/',
+  getParentRoute: () => AuthRoute,
+} as any)
 const AuthRolesIndexRoute = AuthRolesIndexRouteImport.update({
   id: '/roles/',
   path: '/roles/',
@@ -229,6 +235,7 @@ export interface FileRoutesByFullPath {
   '/posts/': typeof AuthPostsIndexRoute
   '/privacy/': typeof AuthPrivacyIndexRoute
   '/profile/': typeof AuthProfileIndexRoute
+  '/proposals/': typeof AuthProposalsIndexRoute
   '/roles/': typeof AuthRolesIndexRoute
   '/settings/': typeof AuthSettingsIndexRoute
   '/taxonomy/': typeof AuthTaxonomyIndexRoute
@@ -262,6 +269,7 @@ export interface FileRoutesByTo {
   '/posts': typeof AuthPostsIndexRoute
   '/privacy': typeof AuthPrivacyIndexRoute
   '/profile': typeof AuthProfileIndexRoute
+  '/proposals': typeof AuthProposalsIndexRoute
   '/roles': typeof AuthRolesIndexRoute
   '/settings': typeof AuthSettingsIndexRoute
   '/taxonomy': typeof AuthTaxonomyIndexRoute
@@ -297,6 +305,7 @@ export interface FileRoutesById {
   '/_auth/posts/': typeof AuthPostsIndexRoute
   '/_auth/privacy/': typeof AuthPrivacyIndexRoute
   '/_auth/profile/': typeof AuthProfileIndexRoute
+  '/_auth/proposals/': typeof AuthProposalsIndexRoute
   '/_auth/roles/': typeof AuthRolesIndexRoute
   '/_auth/settings/': typeof AuthSettingsIndexRoute
   '/_auth/taxonomy/': typeof AuthTaxonomyIndexRoute
@@ -332,6 +341,7 @@ export interface FileRouteTypes {
     | '/posts/'
     | '/privacy/'
     | '/profile/'
+    | '/proposals/'
     | '/roles/'
     | '/settings/'
     | '/taxonomy/'
@@ -365,6 +375,7 @@ export interface FileRouteTypes {
     | '/posts'
     | '/privacy'
     | '/profile'
+    | '/proposals'
     | '/roles'
     | '/settings'
     | '/taxonomy'
@@ -399,6 +410,7 @@ export interface FileRouteTypes {
     | '/_auth/posts/'
     | '/_auth/privacy/'
     | '/_auth/profile/'
+    | '/_auth/proposals/'
     | '/_auth/roles/'
     | '/_auth/settings/'
     | '/_auth/taxonomy/'
@@ -601,6 +613,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AuthProfileIndexRouteImport
       parentRoute: typeof AuthRoute
     }
+    '/_auth/proposals/': {
+      id: '/_auth/proposals/'
+      path: '/proposals'
+      fullPath: '/proposals/'
+      preLoaderRoute: typeof AuthProposalsIndexRouteImport
+      parentRoute: typeof AuthRoute
+    }
     '/_auth/roles/': {
       id: '/_auth/roles/'
       path: '/roles'
@@ -666,6 +685,7 @@ interface AuthRouteChildren {
   AuthPostsIndexRoute: typeof AuthPostsIndexRoute
   AuthPrivacyIndexRoute: typeof AuthPrivacyIndexRoute
   AuthProfileIndexRoute: typeof AuthProfileIndexRoute
+  AuthProposalsIndexRoute: typeof AuthProposalsIndexRoute
   AuthRolesIndexRoute: typeof AuthRolesIndexRoute
   AuthSettingsIndexRoute: typeof AuthSettingsIndexRoute
   AuthTaxonomyIndexRoute: typeof AuthTaxonomyIndexRoute
@@ -694,6 +714,7 @@ const AuthRouteChildren: AuthRouteChildren = {
   AuthPostsIndexRoute: AuthPostsIndexRoute,
   AuthPrivacyIndexRoute: AuthPrivacyIndexRoute,
   AuthProfileIndexRoute: AuthProfileIndexRoute,
+  AuthProposalsIndexRoute: AuthProposalsIndexRoute,
   AuthRolesIndexRoute: AuthRolesIndexRoute,
   AuthSettingsIndexRoute: AuthSettingsIndexRoute,
   AuthTaxonomyIndexRoute: AuthTaxonomyIndexRoute,
