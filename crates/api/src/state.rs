@@ -165,10 +165,10 @@ fn embed_client() -> reqwest::Client {
 
 /// Outbound client for testing a site address: guarded, because anyone
 /// holding the setup token or the options capability chooses the address.
+/// The builder's redirect policy stays as it is.
 fn site_url_client() -> reqwest::Client {
     crate::net_guard::guarded_builder(5)
         .timeout(std::time::Duration::from_secs(8))
-        .redirect(reqwest::redirect::Policy::limited(5))
         .user_agent("Mozilla/5.0 (compatible; Vyasa link check)")
         .build()
         .unwrap_or_default()
@@ -376,4 +376,41 @@ fn content_wiring(
         pool.clone(),
     ));
     (plugin_surface, queries)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Read, Write};
+
+    use super::site_url_client;
+
+    /// The first request goes to a loopback address, which the caller of the
+    /// client refuses; only the redirect is under test here.
+    #[tokio::test]
+    async fn the_site_address_client_keeps_the_shared_redirect_policy() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut request = [0_u8; 1024];
+                let n = stream.read(&mut request).unwrap();
+                let reply = if request[..n].starts_with(b"GET /first ") {
+                    format!(
+                        "HTTP/1.1 302 Found\r\nLocation: http://{addr}/second\r\n\
+                         Content-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+                } else {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned()
+                };
+                stream.write_all(reply.as_bytes()).unwrap();
+            }
+        });
+
+        let client = site_url_client();
+        let direct = client.get(format!("http://{addr}/second")).send().await;
+        assert!(direct.is_ok_and(|r| r.status().is_success()));
+        let redirected = client.get(format!("http://{addr}/first")).send().await;
+        assert!(redirected.is_err_and(|e| e.is_redirect()));
+    }
 }
