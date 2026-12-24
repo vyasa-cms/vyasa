@@ -27,6 +27,7 @@ pub mod plugins;
 pub mod post_tree;
 pub mod posts;
 pub mod privacy;
+pub mod proposals;
 pub mod registration;
 pub mod registry;
 pub mod roles;
@@ -721,6 +722,25 @@ fn guarded() -> Guarded {
         .merge(media_routes())
         .merge(content_type_routes())
         .merge(docs_routes())
+        .merge(proposal_routes())
+}
+
+/// The review queue. The handlers also require the rights of a direct
+/// write of each proposal's target.
+fn proposal_routes() -> Guarded {
+    let access = Access::Cap(Capability::EditPosts);
+    Guarded::new()
+        .at("/proposals", |r| {
+            r.get(access, proposals::list)
+                .post(access, proposals::create)
+        })
+        .at("/proposals/{id}", |r| r.get(access, proposals::get))
+        .at("/proposals/{id}/accept", |r| {
+            r.post(access, proposals::accept)
+        })
+        .at("/proposals/{id}/reject", |r| {
+            r.post(access, proposals::reject)
+        })
 }
 
 /// Versioned docs bundles: the import, preview token, check, activation and
