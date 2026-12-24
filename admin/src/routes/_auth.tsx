@@ -37,6 +37,7 @@ import {
   X,
   Bookmark,
   ClipboardList,
+  ListChecks,
   ShieldCheck,
 } from "lucide-react";
 import { useMe, useLogout } from "@/components/auth";
@@ -84,6 +85,7 @@ const NAV_GROUPS: { heading: string; items: NavItem[] }[] = [
       { to: "/pages", label: "nav.pages", icon: Files },
       { to: "/media", label: "nav.media", icon: Image },
       { to: "/comments", label: "nav.comments", icon: MessageSquare },
+      { to: "/proposals", label: "nav.proposals", icon: ListChecks },
       { to: "/forms", label: "nav.forms", icon: ClipboardList },
       { to: "/audience", label: "nav.audience", icon: BarChart3 },
       { to: "/taxonomy", label: "nav.categories", icon: Tags },
