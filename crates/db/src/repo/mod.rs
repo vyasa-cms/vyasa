@@ -33,7 +33,10 @@ pub mod users;
 pub mod webhooks;
 
 pub use admin_plans::{AdminPlanRow, AdminPlansRepo, NewAdminPlan};
-pub use agents::{AgentLedger, AgentStateRow, AgentsRepo, NewHold};
+pub use agents::{
+    AgentDetails, AgentLedger, AgentLogRow, AgentProfileRow, AgentStateRow, AgentsRepo, NewAgent,
+    NewHold,
+};
 pub use ai_data::{AiDataRepo, EmbeddingRow, PostAudioRow};
 pub use ai_logs::AiLogRepo;
 pub use ai_models::{AiModelRow, AiModelUpdate, AiModelsRepo, AiProviderRow, NewAiModel};

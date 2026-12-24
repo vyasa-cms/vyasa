@@ -3,8 +3,10 @@
 //! A refusal is a value. [`AppError`] means the database failed, and the
 //! caller stops the run.
 
+mod accounts;
 mod actions;
 
+pub use accounts::{action_label, AgentAccounts, AgentInput};
 pub use actions::{
     Action, AgentActions, Comment, Post, PostTerms, Term, Tx, Undo, UndoRefusal, Undoable, Write,
     UNDO_DAYS,

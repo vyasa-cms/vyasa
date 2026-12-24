@@ -209,7 +209,7 @@ impl UsersRepo {
     /// Display names for a set of ids, in one query. Used by the public
     /// site to attribute posts without N lookups per listing, so an
     /// account that has not confirmed its address is left out, as it is
-    /// everywhere public.
+    /// everywhere public. An agent account's name says it is one.
     ///
     /// # Errors
     /// Returns [`AppError::Db`] on database failure.
@@ -221,7 +221,9 @@ impl UsersRepo {
             return Ok(std::collections::HashMap::new());
         }
         let rows: Vec<(i64, String)> = sqlx::query_as(
-            "SELECT id, display_name FROM users
+            "SELECT id, CASE WHEN account_kind = 'agent'
+                                THEN display_name || ' (AI agent)' ELSE display_name END
+                 FROM users
                  WHERE id = ANY($1) AND email_verified_at IS NOT NULL",
         )
         .bind(ids)

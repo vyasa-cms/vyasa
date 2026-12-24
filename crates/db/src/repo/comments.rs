@@ -132,7 +132,8 @@ impl CommentsRepo {
     }
 
     /// Lists approved comments for a post in threaded order (depth-first).
-    /// Uses a recursive CTE to order by path.
+    /// Uses a recursive CTE to order by path. These rows are what the public
+    /// reads, so an agent account's name says it is one.
     ///
     /// # Errors
     ///
@@ -151,8 +152,12 @@ impl CommentsRepo {
                 FROM comments c JOIN thread ON c.parent_id = thread.id
                 WHERE c.post_id = $1 AND c.status = 'approved' AND thread.depth < 8
              )
-             SELECT id, post_id, author_user_id, author_name, author_email, content, parent_id, status, created_at
-             FROM thread ORDER BY path",
+             SELECT t.id, t.post_id, t.author_user_id,
+                    CASE WHEN u.account_kind = 'agent'
+                         THEN t.author_name || ' (AI agent)' ELSE t.author_name END AS author_name,
+                    t.author_email, t.content, t.parent_id, t.status, t.created_at
+             FROM thread t LEFT JOIN users u ON u.id = t.author_user_id
+             ORDER BY t.path",
         )
         .bind(post_id)
         .fetch_all(&self.pool)

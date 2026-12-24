@@ -6,7 +6,9 @@
 use vyasa_core::agents::{AgentSwitch, StopReason};
 use vyasa_core::user::{password, rbac};
 use vyasa_core::{AuthService, Capability};
-use vyasa_db::repo::{api_keys::ApiKeysRepo, sessions::SessionsRepo, users::UsersRepo};
+use vyasa_db::repo::{
+    api_keys::ApiKeysRepo, comments::CommentsRepo, sessions::SessionsRepo, users::UsersRepo,
+};
 use vyasa_testkit::TestDb;
 
 const PASSWORD: &str = "correct horse battery staple";
@@ -136,4 +138,42 @@ async fn an_agent_is_switched_on_only_with_a_person_responsible() {
     );
     // Off always works.
     assert_eq!(switch.set(2, false).await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn an_agent_is_marked_wherever_it_is_named() {
+    let db = TestDb::new().await;
+    seed(&db).await;
+    let names = UsersRepo::new(db.pool().clone())
+        .display_names(&[1, 2])
+        .await
+        .unwrap();
+    assert_eq!(names[&1], "p");
+    assert_eq!(names[&2], "a (AI agent)");
+
+    sqlx::query(
+        "INSERT INTO posts (id, slug, title, author_id, status) VALUES (1, 's', 't', 1, 'published')",
+    )
+    .execute(db.pool())
+    .await
+    .unwrap();
+    for (id, user, name) in [(1, 1, "p"), (2, 2, "a")] {
+        sqlx::query(
+            "INSERT INTO comments (id, post_id, author_user_id, author_name, author_email,
+                                   content, status, created_at)
+             VALUES ($1, 1, $2, $3, 'c@x.test', 'hi', 'approved', now() + $1 * interval '1 second')",
+        )
+        .bind(id)
+        .bind(user)
+        .bind(name)
+        .execute(db.pool())
+        .await
+        .unwrap();
+    }
+    let thread = CommentsRepo::new(db.pool().clone())
+        .list_approved_threaded(1)
+        .await
+        .unwrap();
+    let shown: Vec<&str> = thread.iter().map(|c| c.author_name.as_str()).collect();
+    assert_eq!(shown, ["p", "a (AI agent)"]);
 }

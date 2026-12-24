@@ -1,5 +1,7 @@
 //! Public route handlers: home, singles, archives, search, preview.
 
+use std::fmt::Write as _;
+
 use axum::extract::{Path, Query, RawQuery, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Redirect, Response};
@@ -2305,14 +2307,24 @@ pub async fn author_archive(
         let has_more = rows.len() > per_page as usize;
         rows.truncate(per_page as usize);
         let base = format!("/author/{}", author.username);
-        let description = if author.bio.trim().is_empty() {
-            format!("Posts by {}.", author.display_name)
+        let mut name = author.display_name.clone();
+        let mut description = if author.bio.trim().is_empty() {
+            format!("Posts by {name}.")
         } else {
             author.bio.clone()
         };
+        if author.is_agent() {
+            // The author page is the agent's profile page.
+            let agent = vyasa_core::agents::AgentAccounts::new(state_ref.pool.clone())
+                .get(author.id)
+                .await
+                .map_err(internal)?;
+            name.push_str(" (AI agent)");
+            description = agent_summary(&description, &agent);
+        }
         let page_ctx = PageContext {
-            title: format!("{} — author", author.display_name),
-            archive_title: Some(author.display_name.clone()),
+            title: format!("{name} — author"),
+            archive_title: Some(name.clone()),
             archive_description: Some(description.clone()),
             archive_image: author
                 .avatar_media_id
@@ -2321,7 +2333,7 @@ pub async fn author_archive(
             pagination_page: page_no,
             pagination_next: has_more.then(|| format!("{base}?page={}", page_no + 1)),
             pagination_prev: (page_no > 1).then(|| format!("{base}?page={}", page_no - 1)),
-            head: page_meta::Head::page(&base, &author.display_name, &description)
+            head: page_meta::Head::page(&base, &name, &description)
                 .filtered(state_ref)
                 .await
                 .render(&site),
@@ -2330,6 +2342,29 @@ pub async fn author_archive(
         do_render(state_ref, &bundle, TemplateType::Archive, &page_ctx, None).await
     })
     .await
+}
+
+/// `bio`, followed by what a reader should know about an agent.
+fn agent_summary(bio: &str, agent: &vyasa_db::repo::AgentProfileRow) -> String {
+    let mut text = bio.trim().to_owned();
+    for (label, value) in [
+        ("Job", agent.job.as_str()),
+        ("Model", agent.model.as_str()),
+        (
+            "Person responsible",
+            agent.responsible_name.as_deref().unwrap_or("none"),
+        ),
+    ] {
+        if !value.is_empty() {
+            let _ = write!(text, " {label}: {value}.");
+        }
+    }
+    let _ = write!(
+        text,
+        " What it may do and what it did: /api/v1/agents/{id}/profile and /api/v1/agents/{id}/log.",
+        id = agent.user_id
+    );
+    text
 }
 
 /// Re-reads search hits through the repository, so status and visibility

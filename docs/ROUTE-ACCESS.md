@@ -8,6 +8,13 @@ plugin's own route, public, decided by the plugin.
 
 | Method | Path | Access |
 |---|---|---|
+| GET | /agents | manage_users |
+| POST | /agents | manage_users |
+| GET | /agents/{id} | manage_users |
+| PUT | /agents/{id} | manage_users |
+| GET | /agents/{id}/log | public |
+| GET | /agents/{id}/profile | public |
+| PUT | /agents/{id}/switch | manage_users |
 | POST | /ai/assist/{kind} | edit_posts |
 | GET | /ai/available | view_admin |
 | POST | /ai/backfill | manage_options |

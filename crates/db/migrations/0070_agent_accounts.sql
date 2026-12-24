@@ -16,6 +16,8 @@ CREATE TABLE agent_accounts (
     -- USD per UTC day. 0 means no model calls.
     daily_cap_usd       DOUBLE PRECISION NOT NULL DEFAULT 0 CHECK (daily_cap_usd >= 0),
     job                 TEXT             NOT NULL DEFAULT '',
+    -- The model named on its public profile.
+    model               TEXT             NOT NULL DEFAULT '',
     created_at          TIMESTAMPTZ      NOT NULL DEFAULT now(),
     updated_at          TIMESTAMPTZ      NOT NULL DEFAULT now()
 );

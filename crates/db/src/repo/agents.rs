@@ -1,5 +1,6 @@
 //! Agent accounts: runs, and the ledger a model call is reserved in.
 
+use chrono::{DateTime, Utc};
 use sqlx::{PgPool, Postgres, Transaction};
 use vyasa_common::AppError;
 
@@ -21,6 +22,94 @@ pub struct AgentStateRow {
     /// Spent and held by all agents in the current UTC day.
     pub site_spent_usd: f64,
 }
+
+/// An agent account with what its profile shows.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct AgentProfileRow {
+    /// The account.
+    pub user_id: i64,
+    /// Its username.
+    pub username: String,
+    /// Its name.
+    pub display_name: String,
+    /// Its bio.
+    pub bio: String,
+    /// Its built-in role.
+    pub role: String,
+    /// Its custom role, which replaces the built-in one.
+    pub custom_role: Option<String>,
+    /// The account is suspended.
+    pub suspended: bool,
+    /// The agent's own switch.
+    pub enabled: bool,
+    /// USD per UTC day.
+    pub daily_cap_usd: f64,
+    /// What it does.
+    pub job: String,
+    /// The model it runs on.
+    pub model: String,
+    /// The person responsible.
+    pub responsible_user_id: Option<i64>,
+    /// Their name.
+    pub responsible_name: Option<String>,
+}
+
+/// An agent account to create.
+#[derive(Debug, Clone, Copy)]
+pub struct NewAgent<'a> {
+    /// Its id.
+    pub id: i64,
+    /// An address nothing delivers to.
+    pub email: &'a str,
+    /// Its username.
+    pub username: &'a str,
+    /// Its built-in role.
+    pub role: &'a str,
+    /// Its custom role.
+    pub custom_role: Option<&'a str>,
+    /// What can be edited later.
+    pub details: AgentDetails<'a>,
+}
+
+/// The fields of an agent a person edits.
+#[derive(Debug, Clone, Copy)]
+pub struct AgentDetails<'a> {
+    /// Its name.
+    pub display_name: &'a str,
+    /// Its bio.
+    pub bio: &'a str,
+    /// What it does.
+    pub job: &'a str,
+    /// The model it runs on.
+    pub model: &'a str,
+    /// The person responsible. Without one the agent is switched off.
+    pub responsible_user_id: Option<i64>,
+    /// USD per UTC day.
+    pub daily_cap_usd: f64,
+}
+
+/// One logged action, as the public may see it.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct AgentLogRow {
+    /// The action.
+    pub id: i64,
+    /// Kind of the item.
+    pub item_kind: String,
+    /// The post changed, when the item is a post anyone may read now.
+    pub post_id: Option<i64>,
+    /// When.
+    pub created_at: DateTime<Utc>,
+    /// A person undid it.
+    pub undone: bool,
+}
+
+const PROFILE_SQL: &str = "\
+SELECT u.id AS user_id, u.username::text AS username, u.display_name, u.bio, u.role,
+       u.custom_role, u.suspended_at IS NOT NULL AS suspended, a.enabled, a.daily_cap_usd,
+       a.job, a.model, a.responsible_user_id, r.display_name AS responsible_name
+  FROM agent_accounts a
+  JOIN users u ON u.id = a.user_id AND u.account_kind = 'agent'
+  LEFT JOIN users r ON r.id = a.responsible_user_id";
 
 /// One model call to hold money for.
 #[derive(Debug, Clone, Copy)]
@@ -83,6 +172,137 @@ impl AgentsRepo {
     #[must_use]
     pub fn new(pool: PgPool) -> Self {
         Self { pool }
+    }
+
+    /// Creates the account and its agent record in one statement, switched
+    /// off.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::Conflict`] when the username is taken,
+    /// [`AppError::NotFound`] when there is no such custom role and
+    /// [`AppError::Db`] on database failure.
+    pub async fn create(&self, new: &NewAgent<'_>) -> Result<(), AppError> {
+        let details = &new.details;
+        sqlx::query(
+            "WITH u AS (
+                INSERT INTO users (id, email, username, display_name, bio, role, custom_role,
+                                   account_kind, email_verified_at)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, 'agent', now())
+                RETURNING id)
+             INSERT INTO agent_accounts
+                 (user_id, responsible_user_id, job, model, daily_cap_usd)
+             SELECT id, $8, $9, $10, $11 FROM u",
+        )
+        .bind(new.id)
+        .bind(new.email)
+        .bind(new.username)
+        .bind(details.display_name)
+        .bind(details.bio)
+        .bind(new.role)
+        .bind(new.custom_role)
+        .bind(details.responsible_user_id)
+        .bind(details.job)
+        .bind(details.model)
+        .bind(details.daily_cap_usd)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| match e {
+            sqlx::Error::Database(d) if d.is_unique_violation() => {
+                AppError::conflict("email or username is already taken")
+            }
+            sqlx::Error::Database(d) if d.is_foreign_key_violation() => {
+                AppError::not_found("role", new.custom_role.unwrap_or_default())
+            }
+            e => db_err(&e),
+        })?;
+        Ok(())
+    }
+
+    /// Writes the editable fields. Removing the person responsible switches
+    /// the agent off. `false`: the account is no agent.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::Db`] on database failure.
+    pub async fn update(&self, id: i64, details: &AgentDetails<'_>) -> Result<bool, AppError> {
+        let done = sqlx::query(
+            "WITH a AS (
+                UPDATE agent_accounts SET responsible_user_id = $2, job = $3, model = $4,
+                       daily_cap_usd = $5, enabled = enabled AND $2::bigint IS NOT NULL,
+                       updated_at = now()
+                 WHERE user_id = $1 RETURNING user_id)
+             UPDATE users SET display_name = $6, bio = $7, updated_at = now()
+               FROM a WHERE users.id = a.user_id",
+        )
+        .bind(id)
+        .bind(details.responsible_user_id)
+        .bind(details.job)
+        .bind(details.model)
+        .bind(details.daily_cap_usd)
+        .bind(details.display_name)
+        .bind(details.bio)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| db_err(&e))?;
+        Ok(done.rows_affected() == 1)
+    }
+
+    /// One agent; `None` when the account is no agent.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::Db`] on database failure.
+    pub async fn profile(&self, id: i64) -> Result<Option<AgentProfileRow>, AppError> {
+        sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "{PROFILE_SQL} WHERE u.id = $1"
+        )))
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| db_err(&e))
+    }
+
+    /// Every agent, by username; a site has a handful.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::Db`] on database failure.
+    pub async fn list(&self) -> Result<Vec<AgentProfileRow>, AppError> {
+        sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "{PROFILE_SQL} ORDER BY u.username LIMIT 500"
+        )))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| db_err(&e))
+    }
+
+    /// What `agent_user_id` did, newest first.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::Db`] on database failure.
+    pub async fn log(
+        &self,
+        agent_user_id: i64,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Vec<AgentLogRow>, AppError> {
+        sqlx::query_as(
+            "SELECT l.id, l.item_kind, p.id AS post_id, l.created_at,
+                    l.undone_at IS NOT NULL AS undone
+               FROM agent_actions l
+               LEFT JOIN posts p ON l.item_kind IN ('post', 'post_terms') AND p.id = l.item_id
+                    AND p.status = 'published' AND p.password_hash IS NULL
+              WHERE l.agent_user_id = $1
+              ORDER BY l.created_at DESC, l.id DESC LIMIT $2 OFFSET $3",
+        )
+        .bind(agent_user_id)
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| db_err(&e))
     }
 
     /// The switch and spend of `agent_user_id`; `None` when that account is
