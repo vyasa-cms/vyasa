@@ -10,6 +10,9 @@ follows [semantic versioning](https://semver.org) as described in
 ### Added
 - Writing assistant (API only, off by default; turn it on with `VYASA_CMS_ASSISTANT=true`): ask for a draft, rewrite, shorten, expand, continue or fix of some blocks of a post. The answer is a proposal to review; the post is not written. An edit that drops a link, media, form, pattern or code block, adds a form, pattern, plugin or code block, or adds an address nobody wrote, is refused. A post has one request running at a time.
 
+### Fixed
+- WordPress and HTML import: content the converter used to lose or change is kept (headings and rules inside lists and tables, stray text in nested lists, links on pictures that point to another host, a player's fallback links); what no block can hold stays as an HTML block. A picture in kept HTML whose address the site cannot show loses that address, and the import warns about it.
+
 ## [0.4.10] - 2026-12-25
 
 ### Security
