@@ -313,9 +313,26 @@ fn a_plan_that_is_too_long_is_refused_with_the_number() {
     };
     let mut steps = vec![create("Food", Kind::Tag), give(1198), give(1198)];
     limits(&steps).unwrap();
-    steps.push(give(1199));
-    let refusal = limits(&steps).unwrap_err();
-    assert!(refusal.reason.contains("201 items"), "{refusal}");
+    // Neither a rename nor a merge of such a term makes it another item.
+    steps.extend([
+        rename(TermRef::Id(1001), "A"),
+        rename(TermRef::Id(1001), "B"),
+        rename(TermRef::Step(1), "C"),
+        merge(1002, 1003),
+    ]);
+    limits(&steps).unwrap();
+    for one_more in [
+        give(1199),
+        rename(TermRef::Id(1199), "D"),
+        merge(1199, 1001),
+        merge(1001, 1199),
+        create("Drink", Kind::Tag),
+    ] {
+        let mut steps = steps.clone();
+        steps.push(one_more);
+        let refusal = limits(&steps).unwrap_err();
+        assert!(refusal.reason.contains("201 items"), "{refusal}");
+    }
 }
 
 // ------------------------------------------------------------------ preview
@@ -409,6 +426,33 @@ fn an_item_that_ends_as_it_began_is_left_out() {
         check(&site, &[trash(&[1]), restore(&[1])]),
         Ok(Checked::Nothing)
     );
+}
+
+#[test]
+fn an_item_that_another_step_needs_on_the_way_stays() {
+    let mut site = site();
+    site.posts.get_mut(&1).unwrap().slug = "trashed-five".to_owned();
+    // Entry 5 can only be restored while entry 1 is in the trash.
+    let steps = [
+        trash(&[1]),
+        restore(&[5]),
+        pin(&[5]),
+        trash(&[5]),
+        restore(&[1]),
+    ];
+    let made = plan(&site, &steps);
+    let kept: Vec<Action> = made.steps.iter().map(|step| step.action.clone()).collect();
+    assert_eq!(kept, steps);
+    assert_eq!(
+        lines(&made),
+        [
+            (Item::Post(1), "draft", "draft"),
+            (Item::Post(5), "not pinned", "pinned"),
+        ]
+    );
+    let note = made.preview[0].note.as_deref();
+    assert_eq!(note, Some("changes on the way and ends as it is now"));
+    assert_eq!(made.preview[1].note, None);
 }
 
 #[test]
@@ -608,6 +652,36 @@ fn a_time_is_read_in_the_sites_zone() {
     let run = Run::new(&site);
     let first = run.instant(1, local(10, 31, 2, 30)).unwrap();
     assert_eq!(first, Utc.with_ymd_and_hms(2027, 10, 31, 0, 30, 0).unwrap());
+}
+
+#[test]
+fn two_times_that_differ_are_shown_differently() {
+    let mut site = site();
+    let at = |millis| local(3, 20, 9, 0) + chrono::TimeDelta::milliseconds(millis);
+    let steps = [schedule(&[1], at(10_000)), schedule(&[2], at(50_500))];
+    site.posts.get_mut(&2).unwrap().status = PostStatus::Draft;
+    let made = plan(&site, &steps);
+    let shown: Vec<&str> = made.preview.iter().map(|l| l.will_be.as_str()).collect();
+    assert_eq!(
+        shown,
+        [
+            "scheduled for 2027-03-20 09:00:10 (Europe/Berlin)",
+            "scheduled for 2027-03-20 09:00:50.500 (Europe/Berlin)",
+        ]
+    );
+
+    // 02:30 comes twice on 31 October: entry 3 moves from the second to the first.
+    site.posts.get_mut(&3).unwrap().scheduled_for =
+        Some(Utc.with_ymd_and_hms(2027, 10, 31, 1, 30, 0).unwrap());
+    let made = plan(&site, &[schedule(&[3], local(10, 31, 2, 30))]);
+    assert_eq!(
+        lines(&made),
+        [(
+            Item::Post(3),
+            "scheduled for 2027-10-31 02:30 (Europe/Berlin, +01:00)",
+            "scheduled for 2027-10-31 02:30 (Europe/Berlin, +02:00)"
+        )]
+    );
 }
 
 // -------------------------------------------------------------------- terms

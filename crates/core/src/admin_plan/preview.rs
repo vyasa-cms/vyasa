@@ -2,23 +2,30 @@
 
 use std::collections::BTreeSet;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, LocalResult, TimeZone, Utc};
 use vyasa_db::content_models::{CommentStatus, PostStatus};
 
-use super::{Item, Kind, Line, PostItem, Run, TermItem, TermRef};
+use super::{clock, Item, Kind, Line, PostItem, Run, TermItem, TermRef};
 
 /// How much of a comment its line shows, in characters.
 const COMMENT_SHOWN: usize = 80;
 
 impl Run<'_> {
-    /// A line for each item the plan changed, in the order of the plan.
-    pub(super) fn preview(&self) -> Vec<Line> {
+    /// A line for each item the plan changed, in the order of the plan. The
+    /// items in `idle` end as they began.
+    pub(super) fn preview(&self, idle: &BTreeSet<Item>) -> Vec<Line> {
         self.touched
             .iter()
             .filter_map(|item| match item {
                 Item::Post(id) => self.post_line(*id),
                 Item::Term(term) => self.term_line(*term),
                 Item::Comment(id) => self.comment_line(*id),
+            })
+            .map(|mut line| {
+                if idle.contains(&line.item) {
+                    line.note = Some("changes on the way and ends as it is now".to_owned());
+                }
+                line
             })
             .collect()
     }
@@ -47,6 +54,10 @@ impl Run<'_> {
                     self.list(kind, &new, Run::name_after),
                 );
             }
+        }
+        if now.is_empty() {
+            now.push(self.status(before));
+            will_be.push(self.status(after));
         }
         Some(Line {
             item: Item::Post(id),
@@ -147,8 +158,13 @@ impl Run<'_> {
 
     fn time(&self, at: DateTime<Utc>) -> String {
         let zone = self.site.zone;
-        let local = at.with_timezone(&zone).format("%Y-%m-%d %H:%M");
-        format!("{local} ({zone})")
+        let local = at.with_timezone(&zone);
+        let shown = clock(local.naive_local());
+        // When the clocks go back, an hour comes twice.
+        match zone.from_local_datetime(&local.naive_local()) {
+            LocalResult::Ambiguous(..) => format!("{shown} ({zone}, {})", local.format("%:z")),
+            _ => format!("{shown} ({zone})"),
+        }
     }
 
     fn of_kind(&self, post: &PostItem, kind: Kind) -> BTreeSet<TermRef> {
