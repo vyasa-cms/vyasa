@@ -883,7 +883,7 @@ mod tests {
         );
         assert_eq!(excerpt_for(&explicit), "Use x and `y`");
 
-        // A page that shows the opening lines is told that they change soon.
+        // A page that shows the opening lines is told when they change.
         let ends = now + chrono::Duration::minutes(5);
         let ending = serde_json::json!({"schema_version": 1, "blocks": [
             {"kind": "timed", "attrs": {"until": ends.to_rfc3339()}, "children": [
@@ -900,11 +900,11 @@ mod tests {
         };
         assert_eq!(
             noted(make_row(None, ending.clone())),
-            ("Last call.".to_owned(), true)
+            ("Last call.".to_owned(), Some(ends))
         );
         assert_eq!(
             noted(make_row(Some("By hand."), ending)),
-            ("By hand.".to_owned(), false)
+            ("By hand.".to_owned(), None)
         );
     }
 

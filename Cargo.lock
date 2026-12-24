@@ -5919,6 +5919,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "tracing",
+ "tracing-subscriber",
  "vyasa-common",
  "vyasa-core",
  "vyasa-themes",
