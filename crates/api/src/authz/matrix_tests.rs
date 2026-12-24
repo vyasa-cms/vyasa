@@ -149,6 +149,11 @@ const BLIND_ROUTES: &[(&str, &str)] = &[
     ("/ai/providers/{provider}/test", "POST"),
     ("/api-keys", "POST"),
     ("/api-keys/{id}", "DELETE"),
+    // Declared public, and stricter on purpose: 404 while `ask_site` is
+    // off (as in the matrix), and while it is on, 404 to a caller without
+    // `edit_posts`. The route never answers 401; its 403 is about the
+    // page's origin. tests/ask_site.rs covers both.
+    ("/ask", "POST"),
     ("/audience/submissions/{id}", "DELETE"),
     ("/audience/subscribers/{id}", "DELETE"),
     ("/auth/login", "POST"),
@@ -240,6 +245,11 @@ const BLIND_ROUTES: &[(&str, &str)] = &[
     ("/posts/{id}", "DELETE"),
     ("/posts/{id}", "GET"),
     ("/posts/{id}", "PUT"),
+    // The content assistant is off in the matrix (404). Each handler asks
+    // `post_for_edit` once the flag is on, over the route's `edit_posts`.
+    ("/posts/{id}/assistant", "GET"),
+    ("/posts/{id}/assistant/requests/{request_id}", "GET"),
+    ("/posts/{id}/assistant/writing", "POST"),
     ("/posts/{id}/audio", "GET"),
     ("/posts/{id}/autofill", "POST"),
     ("/posts/{id}/autosave", "PUT"),

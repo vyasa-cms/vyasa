@@ -64,6 +64,7 @@ fn dummy_config() -> VyasaConfig {
         social_card_cache_bytes: vyasa_common::config::DEFAULT_SOCIAL_CARD_CACHE_BYTES,
         docs_bundles: None,
         docs_release_prefixes: Vec::new(),
+        cms_assistant: false,
         demo: vyasa_common::config::DemoConfig::default(),
     }
 }
@@ -927,7 +928,7 @@ async fn subscription_post_published_and_updated() {
 
     // Emit events via the domain bus
     vyasa_core::events::emit_published(999_001, 91_001);
-    vyasa_core::events::emit_updated(existing_post_id);
+    vyasa_core::events::emit_updated(existing_post_id, true, None);
 
     // Also trigger a publish via service to ensure event bus works end-to-end
     // (create a scheduled post in the past and publish)
