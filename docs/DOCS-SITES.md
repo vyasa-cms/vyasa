@@ -155,7 +155,8 @@ page is also served as Markdown at its address plus `.md`, and listed in
 `/llms.txt` and `/llms-full.txt` each hold up to 5,000 entries: pages first,
 then posts, then the other public types, documentation included. Entries kept
 out of search engines are left out, but at most 10,000 published entries are
-looked at, so a site with many of those can be cut earlier. A list that is cut short says so and points at `/sitemap.xml`, which has a
+looked at, so a site with many of those can be cut earlier. A list that is
+cut short says so and points at `/sitemap.xml`, which has a
 limit of its own.
 
 ## Behind the scenes

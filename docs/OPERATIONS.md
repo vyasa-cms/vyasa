@@ -156,8 +156,9 @@ their time runs out.
   social cards. Other listing pages (archives, a documentation sidebar) can
   stay old until their time runs out.
 - These purge everything: a change to an option or a menu, a permanent
-  delete, a content type becoming public or private or gaining or losing its
-  archive, and switching or rolling back a documentation version
+  delete, a content type becoming public or private, gaining or losing its
+  archive, or being switched between hierarchical and flat, and switching or
+  rolling back a documentation version
   (`docs/DOCS-BUNDLES.md`). So does any change while no site URL is set, or
   when changes come faster than the server can follow them one by one.
 - A failed purge is logged (`edge purge refused` or `edge purge failed`) and
