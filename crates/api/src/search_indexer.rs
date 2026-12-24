@@ -156,6 +156,34 @@ const REINDEX_PAGE: u32 = 200;
 /// does not know to have timed blocks.
 static REBUILT: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
+/// Writes one page of rows to the index, with one commit, and returns how
+/// many are searchable. The others are removed from it, so a rebuild also
+/// acts as a repair.
+async fn index_page(
+    state: &AppState,
+    manager: &Arc<IndexManager>,
+    rows: &[PostRow],
+    served: &std::collections::HashSet<String>,
+    defs: &mut crate::entry_fields::Definitions,
+) -> Result<usize, vyasa_common::AppError> {
+    let mut changes = Vec::with_capacity(rows.len());
+    for row in rows {
+        let fields =
+            crate::entry_fields::text_values(defs.of(&state.pool, row.post_type).await, &row.meta);
+        let terms = terms_for(&state.pool, row.id).await;
+        changes.push((
+            u64::try_from(row.id).unwrap_or_default(),
+            doc_for(row, served, &fields, terms),
+        ));
+    }
+    let indexed = changes.iter().filter(|(_, doc)| doc.is_some()).count();
+    let manager = Arc::clone(manager);
+    tokio::task::spawn_blocking(move || manager.apply(&changes))
+        .await
+        .map_err(|e| vyasa_common::AppError::internal_msg(format!("index task: {e}")))??;
+    Ok(indexed)
+}
+
 /// Rebuilds the whole index from the database.
 ///
 /// # Errors
@@ -184,22 +212,7 @@ pub async fn reindex_all(state: &AppState) -> Result<usize, vyasa_common::AppErr
             break;
         }
         let count = u32::try_from(rows.len()).unwrap_or(REINDEX_PAGE);
-        for row in &rows {
-            let fields = crate::entry_fields::text_values(
-                defs.of(&state.pool, row.post_type).await,
-                &row.meta,
-            );
-            let terms = terms_for(&state.pool, row.id).await;
-            match doc_for(row, &served, &fields, terms) {
-                Some(doc) => {
-                    manager.upsert(&doc)?;
-                    indexed += 1;
-                }
-                // Sweep out anything previously indexed that no longer
-                // qualifies, so a rebuild also acts as a repair.
-                None => manager.delete(u64::try_from(row.id).unwrap_or_default())?,
-            }
-        }
+        indexed += index_page(state, &manager, &rows, &served, &mut defs).await?;
         if count < REINDEX_PAGE {
             break;
         }
@@ -239,34 +252,7 @@ pub async fn reindex_type(
             break;
         }
         let count = u32::try_from(rows.len()).unwrap_or(REINDEX_PAGE);
-        let mut docs = Vec::with_capacity(rows.len());
-        for row in &rows {
-            let fields = crate::entry_fields::text_values(
-                defs.of(&state.pool, row.post_type).await,
-                &row.meta,
-            );
-            let terms = terms_for(&state.pool, row.id).await;
-            docs.push((
-                u64::try_from(row.id).unwrap_or_default(),
-                doc_for(row, &served, &fields, terms),
-            ));
-        }
-        let manager = Arc::clone(&manager);
-        indexed += tokio::task::spawn_blocking(move || {
-            let mut n = 0usize;
-            for (id, doc) in docs {
-                match doc {
-                    Some(doc) => {
-                        manager.upsert(&doc)?;
-                        n += 1;
-                    }
-                    None => manager.delete(id)?,
-                }
-            }
-            Ok::<usize, vyasa_common::AppError>(n)
-        })
-        .await
-        .map_err(|e| vyasa_common::AppError::internal_msg(format!("index task: {e}")))??;
+        indexed += index_page(state, &manager, &rows, &served, &mut defs).await?;
         if count < REINDEX_PAGE {
             break;
         }
