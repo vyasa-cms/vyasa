@@ -164,6 +164,35 @@ async fn people_run_agents_and_anyone_reads_the_profile_and_log() {
         assert!(!text.contains(private), "{private} in {text}");
     }
 
+    // Its name is marked in GraphQL too.
+    sqlx::query("UPDATE posts SET author_id = $1 WHERE id = $2")
+        .bind(agent_id)
+        .bind(posts[0])
+        .execute(db.pool())
+        .await
+        .unwrap();
+    let query = json!({ "query": "{ postBySlug(postType: \"post\", slug: \"seen\") { author { displayName } } }" });
+    let graphql: Value = ureq::post(&format!("{base}/api/graphql"))
+        .set("cookie", &admin)
+        .send_json(query)
+        .unwrap()
+        .into_json()
+        .unwrap();
+    assert!(
+        graphql.to_string().contains("Scout (AI agent)"),
+        "{graphql}"
+    );
+
+    // Its address is not for a person to move elsewhere.
+    let (status, body) = call(
+        &base,
+        Some(&admin),
+        "PATCH",
+        &format!("/users/{id}"),
+        Some(json!({ "email": "mine@example.com" })),
+    );
+    assert_eq!(status, 400, "{body}");
+
     // A person is not an agent.
     let (status, _) = call(
         &base,

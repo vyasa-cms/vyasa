@@ -222,9 +222,13 @@ pub async fn list_comments(
     let post_id = i64::try_from(post_id).map_err(|_| String::from("bad post id"))?;
     let limit = i64::from(limit.clamp(1, COMMENTS_MAX));
     let rows: Vec<(i64, i64, String, String, chrono::DateTime<chrono::Utc>)> = sqlx::query_as(
-        "SELECT id, post_id, author_name, content, created_at FROM comments
-         WHERE post_id = $1 AND status = 'approved'
-         ORDER BY created_at DESC LIMIT $2",
+        "SELECT c.id, c.post_id,
+                CASE WHEN u.account_kind = 'agent'
+                     THEN c.author_name || ' (AI agent)' ELSE c.author_name END,
+                c.content, c.created_at
+         FROM comments c LEFT JOIN users u ON u.id = c.author_user_id
+         WHERE c.post_id = $1 AND c.status = 'approved'
+         ORDER BY c.created_at DESC LIMIT $2",
     )
     .bind(post_id)
     .bind(limit)

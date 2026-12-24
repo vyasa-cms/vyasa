@@ -109,7 +109,7 @@ SELECT u.id AS user_id, u.username::text AS username, u.display_name, u.bio, u.r
        a.job, a.model, a.responsible_user_id, r.display_name AS responsible_name
   FROM agent_accounts a
   JOIN users u ON u.id = a.user_id AND u.account_kind = 'agent'
-  LEFT JOIN users r ON r.id = a.responsible_user_id";
+  LEFT JOIN users r ON r.id = a.responsible_user_id AND r.email_verified_at IS NOT NULL";
 
 /// One model call to hold money for.
 #[derive(Debug, Clone, Copy)]
@@ -327,6 +327,9 @@ impl AgentsRepo {
     ///
     /// Returns [`AppError::Db`] on database failure.
     pub async fn set_enabled(&self, agent_user_id: i64, on: bool) -> Result<bool, AppError> {
+        // Under the ledger lock: once this returns, no hold that read the old
+        // switch is still to be written.
+        let mut ledger = self.ledger().await?;
         let done = sqlx::query(
             "UPDATE agent_accounts a SET enabled = $2, updated_at = now()
              WHERE a.user_id = $1
@@ -336,9 +339,10 @@ impl AgentsRepo {
         )
         .bind(agent_user_id)
         .bind(on)
-        .execute(&self.pool)
+        .execute(&mut *ledger.tx)
         .await
         .map_err(|e| db_err(&e))?;
+        ledger.tx.commit().await.map_err(|e| db_err(&e))?;
         Ok(done.rows_affected() == 1)
     }
 

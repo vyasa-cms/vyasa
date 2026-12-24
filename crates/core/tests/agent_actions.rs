@@ -25,6 +25,7 @@ impl Site {
             "INSERT INTO users (id, email, username, display_name, role, account_kind) VALUES \
              (1, 'p@example.com', 'person', 'Person', 'admin', 'person'), \
              (2, 'a@example.com', 'agent', 'Agent', 'author', 'agent')",
+            "INSERT INTO agent_accounts (user_id, responsible_user_id, enabled) VALUES (2, 1, true)",
             "INSERT INTO agent_runs (id, agent_user_id) VALUES (7, 2)",
             "INSERT INTO posts (id, type, status, slug, title, content, author_id, excerpt) \
              VALUES (10, 'post', 'draft', 'one', 'One', '{}', 1, 'short')",
@@ -131,6 +132,20 @@ async fn a_failed_write_leaves_nothing() {
         site.text("SELECT count(*)::text FROM agent_actions").await,
         "0"
     );
+}
+
+#[tokio::test]
+async fn an_agent_switched_off_writes_nothing_more() {
+    let site = Site::new().await;
+    site.retitle("a").await.expect("apply");
+    site.run("UPDATE agent_accounts SET enabled = false").await;
+    assert!(site.retitle("b").await.is_err());
+    // A retry of a write that already ran still gets its row.
+    site.retitle("a").await.expect("replay");
+    site.run("UPDATE agent_accounts SET enabled = true").await;
+    site.run("INSERT INTO options (key, value) VALUES ('agents_global_paused', 'true')")
+        .await;
+    assert!(site.retitle("b").await.is_err());
 }
 
 #[tokio::test]

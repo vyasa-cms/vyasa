@@ -62,6 +62,31 @@ pub async fn lock_call(conn: &mut PgConnection, run_id: i64, key: &str) -> Resul
     Ok(())
 }
 
+/// Whether the agent may still write: the site is not paused, it is switched
+/// on and not suspended, and a person who is not suspended answers for it. The
+/// agent's row stays locked until commit, so switching it off waits for the
+/// write, or the write sees the switch.
+///
+/// # Errors
+/// Returns [`AppError::Db`] on database failure.
+pub async fn may_write(conn: &mut PgConnection, agent_user_id: i64) -> Result<bool, AppError> {
+    let on: Option<bool> = sqlx::query_scalar(
+        "SELECT a.enabled AND u.suspended_at IS NULL
+                AND EXISTS (SELECT 1 FROM users r WHERE r.id = a.responsible_user_id
+                      AND r.account_kind = 'person' AND r.suspended_at IS NULL)
+                AND NOT COALESCE((SELECT value = 'true'::jsonb FROM options
+                      WHERE key = 'agents_global_paused'), false)
+           FROM agent_accounts a JOIN users u ON u.id = a.user_id AND u.account_kind = 'agent'
+          WHERE a.user_id = $1
+            FOR SHARE OF a",
+    )
+    .bind(agent_user_id)
+    .fetch_optional(conn)
+    .await
+    .map_err(|e| db_err(&e))?;
+    Ok(on.unwrap_or(false))
+}
+
 /// The row of this call, when it already ran.
 ///
 /// # Errors

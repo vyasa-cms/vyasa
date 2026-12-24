@@ -201,8 +201,8 @@ impl AgentActions {
     ///
     /// # Errors
     ///
-    /// Returns what `write` returns, [`AppError::NotFound`] when `item` does
-    /// not exist, and [`AppError::Db`] on database failure. Nothing is
+    /// Returns [`AppError::Forbidden`] when the agent is switched off, what
+    /// `write` returns, [`AppError::NotFound`] when `item` does not exist, and [`AppError::Db`] on database failure. Nothing is
     /// written then.
     pub async fn apply<K, W>(
         &self,
@@ -218,6 +218,9 @@ impl AgentActions {
         store::lock_call(&mut tx, action.run_id, action.call_key).await?;
         if let Some(row) = store::find_call(&mut tx, action.run_id, action.call_key).await? {
             return Ok(row);
+        }
+        if !store::may_write(&mut tx, action.agent_user_id).await? {
+            return Err(AppError::forbidden("the agent is switched off"));
         }
         let before = match item {
             Some(id) => Some(
