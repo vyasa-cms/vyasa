@@ -18,6 +18,10 @@ const RELEASE_LOCK: i64 = 0x6e65_7773_7265_6c73;
 /// `{"assignment_id": …}`.
 pub const NOTICE_JOB: &str = "newsroom_notice";
 
+/// Every value of [`AssignmentRow::stop_reason`]. The newsroom crate writes
+/// them and the notice worker explains them; both test against this list.
+pub const STOP_REASONS: [&str; 5] = ["topic", "fact-check", "cost", "rejected", "agent-failed"];
+
 /// One stored assignment.
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
 pub struct AssignmentRow {

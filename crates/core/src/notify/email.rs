@@ -160,8 +160,9 @@ impl EmailService {
     }
 
     /// Renders `template` once and queues it for every address in `to`:
-    /// for all of them or, on an error, for none. A caller that is itself
-    /// retried therefore never mails half the list twice.
+    /// for all of them or, on an error, for none. Everyone gets the same
+    /// text, so the template must not name the reader. An empty list
+    /// queues nothing.
     ///
     /// # Errors
     /// As [`EmailService::queue`].
@@ -207,7 +208,69 @@ impl EmailService {
 
 #[cfg(test)]
 mod tests {
-    use super::{render_template, TEMPLATES};
+    use super::{render_template, EmailService, TEMPLATES};
+    use serde_json::{json, Value};
+    use vyasa_testkit::TestDb;
+
+    async fn payloads(db: &TestDb) -> Vec<Value> {
+        sqlx::query_scalar(
+            "SELECT payload FROM jobs WHERE kind = 'send_email' ORDER BY payload->>'to'",
+        )
+        .fetch_all(db.pool())
+        .await
+        .expect("jobs")
+    }
+
+    #[tokio::test]
+    async fn a_queued_mail_has_its_address_text_and_template() {
+        let db = TestDb::new().await;
+        let ctx = json!({ "site": "Vyasa", "name": "Ada", "url": "https://x.test/r/1" });
+        let id = EmailService::new(db.pool().clone())
+            .queue("ada@example.com", "password_reset", &ctx)
+            .await
+            .expect("queued");
+        let mail = render_template("password_reset", &ctx).expect("renders");
+        assert_eq!(
+            payloads(&db).await,
+            [json!({
+                "to": "ada@example.com", "subject": mail.subject, "body": mail.body,
+                "template": "password_reset",
+            })]
+        );
+        let stored: i64 = sqlx::query_scalar("SELECT id FROM jobs WHERE kind = 'send_email'")
+            .fetch_one(db.pool())
+            .await
+            .expect("job");
+        assert_eq!(stored, id);
+    }
+
+    #[tokio::test]
+    async fn a_list_is_queued_whole_or_not_at_all() {
+        let db = TestDb::new().await;
+        sqlx::query("ALTER TABLE jobs ADD CHECK (payload->>'to' <> 'refused@example.com')")
+            .execute(db.pool())
+            .await
+            .expect("check added");
+        let mail = EmailService::new(db.pool().clone());
+        let ctx = json!({ "site": "V", "topic": "T", "reason": "R", "next": "N", "cost": "0.00" });
+        let send = |to: &'static [&'static str]| mail.queue_all(to, "newsroom_stopped", &ctx);
+
+        send(&[]).await.expect("nothing to queue");
+        assert!(send(&["ada@example.com", "refused@example.com"])
+            .await
+            .is_err());
+        assert!(payloads(&db).await.is_empty());
+
+        send(&["ada@example.com", "bea@example.com"])
+            .await
+            .expect("queued");
+        let to: Vec<_> = payloads(&db)
+            .await
+            .iter()
+            .map(|p| p["to"].clone())
+            .collect();
+        assert_eq!(to, ["ada@example.com", "bea@example.com"]);
+    }
 
     #[test]
     fn subject_is_the_first_line_and_is_not_in_the_body() {

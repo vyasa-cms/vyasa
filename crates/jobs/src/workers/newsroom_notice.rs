@@ -2,8 +2,9 @@
 //! newsroom stopped working on a post.
 //!
 //! It only queues mail; the `send_email` worker delivers it. All mails of
-//! one notice are queued together, so a retry of this job never writes to
-//! some administrators twice because another address failed.
+//! one notice are queued together, so a failed insert leaves nothing behind
+//! for the retry to repeat. A job that loses its claim after the insert can
+//! still repeat the whole notice.
 
 use serde::Deserialize;
 use serde_json::json;
@@ -86,6 +87,7 @@ fn explain(stop: &str) -> (&'static str, &'static str) {
             "An agent failed too often, or was lost while it worked.",
             "Check the server log and the AI provider before you assign the topic again.",
         ),
+        // The newsroom queues no notice for this one.
         "rejected" => ("The draft was turned down.", "Nothing needs to be done."),
         _ => (
             "The agents gave no reason that this version of Vyasa knows.",
@@ -95,9 +97,16 @@ fn explain(stop: &str) -> (&'static str, &'static str) {
 }
 
 /// Topics can come from a feed. A line break in one could pass for a line
-/// of our own, and one in the site title would cut the subject.
+/// of our own, and one in the site title would cut the subject. Characters
+/// that hide or reorder text are dropped; the two joiners (U+200C, U+200D)
+/// stay, because some scripts and emoji need them.
 fn one_line(text: &str) -> String {
-    text.split(|c: char| c.is_whitespace() || c.is_control())
+    let hidden = |c: char| {
+        matches!(c, '\u{200B}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}' | '\u{FEFF}')
+    };
+    text.replace(hidden, "")
+        .split(|c: char| c.is_whitespace() || c.is_control())
         .filter(|word| !word.is_empty())
         .collect::<Vec<_>>()
         .join(" ")
@@ -117,7 +126,7 @@ mod tests {
     use super::{dollars, explain, handle, one_line};
     use serde_json::{json, Value};
     use sqlx::PgPool;
-    use vyasa_db::repo::{AssignmentWrite, NewsroomAssignmentsRepo};
+    use vyasa_db::repo::{AssignmentWrite, NewsroomAssignmentsRepo, OptionsRepo, STOP_REASONS};
     use vyasa_testkit::TestDb;
 
     async fn assignment(pool: &PgPool, stop_reason: Option<&'static str>) {
@@ -182,6 +191,10 @@ mod tests {
         user(pool, 4, "suspended", "admin", true, false).await;
         user(pool, 5, "editor", "editor", true, true).await;
         assignment(pool, Some("cost")).await;
+        OptionsRepo::new(pool.clone())
+            .set("site_title", &json!("Club\nBcc: x"))
+            .await
+            .unwrap();
 
         handle(pool, json!({ "assignment_id": 1 })).await.unwrap();
 
@@ -195,8 +208,10 @@ mod tests {
             "{body}"
         );
         assert!(body.contains("$0.13"), "{body}");
-        let subject = mails[0]["subject"].as_str().unwrap();
-        assert!(subject.contains("agent newsroom stopped"), "{subject}");
+        assert_eq!(
+            mails[0]["subject"],
+            "Club Bcc: x: the agent newsroom stopped working on a post"
+        );
         assert_eq!(mails[0]["template"], "newsroom_stopped");
     }
 
@@ -217,6 +232,11 @@ mod tests {
     #[tokio::test]
     async fn an_assignment_that_is_gone_or_goes_on_needs_no_mail() {
         let db = TestDb::new().await;
+        sqlx::query("DELETE FROM users")
+            .execute(db.pool())
+            .await
+            .unwrap();
+        user(db.pool(), 1, "ada", "admin", true, true).await;
         assignment(db.pool(), None).await;
         for id in [1, 2] {
             handle(db.pool(), json!({ "assignment_id": id }))
@@ -229,8 +249,7 @@ mod tests {
 
     #[test]
     fn every_stop_reason_has_its_own_words() {
-        let known = ["topic", "fact-check", "cost", "rejected", "agent-failed"];
-        for reason in known {
+        for reason in STOP_REASONS {
             assert_ne!(explain(reason), explain("something new"), "{reason}");
         }
     }
@@ -238,6 +257,7 @@ mod tests {
     #[test]
     fn text_from_outside_stays_on_one_line() {
         assert_eq!(one_line(" a\r\nb\u{2028}c\u{0}d "), "a b c d");
+        assert_eq!(one_line("a\u{202E}b\u{200B}c\u{200D}d"), "abc\u{200D}d");
     }
 
     #[test]
