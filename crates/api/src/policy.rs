@@ -950,8 +950,8 @@ pub fn demo_role_capabilities(state: &AppState, capabilities: &[String]) -> Resu
 }
 
 /// Whether background work that reaches other servers on its own (webhook
-/// delivery, the link-check sweep, IndexNow pings) should start. Off in a
-/// demo, where anyone can make the site point at anything.
+/// delivery, the link-check sweep, IndexNow pings, feed polls) should start.
+/// Off in a demo, where anyone can make the site point at anything.
 #[must_use]
 pub fn outbound_jobs_allowed(state: &AppState) -> bool {
     !state.config.demo.enabled

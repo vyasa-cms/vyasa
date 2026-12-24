@@ -4,6 +4,7 @@
 
 pub mod admin_plan;
 pub mod ai_models;
+pub mod antispam;
 pub mod block;
 pub mod comment;
 pub mod content;
