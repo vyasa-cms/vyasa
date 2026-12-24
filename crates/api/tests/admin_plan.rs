@@ -13,7 +13,7 @@ use common::{login_cookie, seed_user};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use vyasa_db::models::Role;
-use vyasa_db::repo::ApiKeysRepo;
+use vyasa_db::repo::{AdminPlansRepo, ApiKeysRepo};
 use vyasa_testkit::{TestDb, TestServer};
 
 const PLANS: &str = "/api/v1/admin-plans";
@@ -569,6 +569,47 @@ async fn off_is_404() {
         .unwrap();
     assert_eq!(rows, 0);
     assert!(site.calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_waiting_request_does_not_run_once_the_assistant_is_off() {
+    let site = Site::start(false).await;
+    let before = site.state().await;
+    // The rows a request leaves when it is made just before the switch.
+    let owner: i64 = sqlx::query_scalar("SELECT id FROM users ORDER BY id LIMIT 1")
+        .fetch_one(site.db.pool())
+        .await
+        .unwrap();
+    let id = AdminPlansRepo::new(site.db.pool().clone())
+        .ask(owner, "Pin the sports day post")
+        .await
+        .unwrap();
+    vyasa_jobs::queue::enqueue(
+        site.db.pool(),
+        "ai_admin_plan",
+        json!({"request_id": id}),
+        None,
+    )
+    .await
+    .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let answer = loop {
+        let (status, answer): (String, Value) =
+            sqlx::query_as("SELECT status, to_jsonb(p) FROM admin_plans p WHERE id = $1")
+                .bind(id)
+                .fetch_one(site.db.pool())
+                .await
+                .unwrap();
+        if status == "failed" {
+            break answer.to_string();
+        }
+        assert!(Instant::now() < deadline, "still {status}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert!(answer.contains("was turned off"), "{answer}");
+    assert!(site.calls.lock().unwrap().is_empty());
+    assert_eq!(site.state().await, before);
 }
 
 #[tokio::test(flavor = "multi_thread")]

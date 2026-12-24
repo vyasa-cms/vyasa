@@ -117,7 +117,6 @@ const READ_ONLY_TOOLS: &[&str] = &[
     "read_page",
     "answer",
     "not_found",
-    "read_post",
     "find_posts",
     "find_terms",
     "find_comments",

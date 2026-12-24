@@ -34,6 +34,8 @@ const RUN_LIMIT: Duration = Duration::from_mins(20);
 const _: () = assert!(RUN_LIMIT.as_secs() < ANSWER_MINUTES.unsigned_abs() as u64 * 60);
 
 const NOT_QUEUED: &str = "Your request could not be queued. Please ask again.";
+const SWITCHED_OFF: &str = "The assistant was turned off before it got to your request. \
+                            Nothing was changed.";
 const NOT_WORKING: &str = "Something went wrong on the site before there was an answer. \
     Nothing was changed. Please ask again.";
 const MODEL_FAILED: &str = "The AI model did not answer. \
@@ -122,6 +124,11 @@ pub async fn run(state: &AppState, id: i64) -> Result<(), AppError> {
     let Some(row) = repo.start(id).await? else {
         return Ok(());
     };
+    // Asked while the assistant was on: a run now would still cost money.
+    if !state.config.cms_assistant {
+        repo.end(id, AdminPlanEnd::Failed(SWITCHED_OFF)).await?;
+        return Ok(());
+    }
     match tokio::time::timeout(RUN_LIMIT, run_started(state, &repo, &row)).await {
         Ok(Ok(())) => {}
         Ok(Err(ApiError(err))) => {
