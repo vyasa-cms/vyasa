@@ -506,7 +506,7 @@ impl<'w> Flow<'w> {
         // shortcuts below would leave out anything else the figure says.
         let images = descendants(handle, "img");
         let tables = descendants(handle, "table");
-        let alone = !has_loose_text(handle);
+        let alone = !has_other_content(handle);
         if let Some(table) = tables.first() {
             if alone && tables.len() == 1 && descendants(table, "img").len() == images.len() {
                 self.table(table, Some(caption));
@@ -917,16 +917,16 @@ fn text_follows_list(handle: &Handle, seen: &mut bool) -> bool {
     })
 }
 
-/// Whether a figure has words outside its captions and tables.
-fn has_loose_text(handle: &Handle) -> bool {
+/// Whether a figure has words, a player or a frame outside its captions and
+/// tables.
+fn has_other_content(handle: &Handle) -> bool {
     handle.children.borrow().iter().any(|c| match &c.data {
         NodeData::Text { contents } => !contents.borrow().trim().is_empty(),
-        _ => {
-            !matches!(
-                tag_of(c).as_deref(),
-                Some("figcaption" | "dd" | "table" | "script" | "style")
-            ) && has_loose_text(c)
-        }
+        _ => match tag_of(c).as_deref() {
+            Some("figcaption" | "dd" | "table" | "script" | "style") => false,
+            Some("iframe" | "video" | "audio" | "object" | "embed" | "svg") => true,
+            _ => has_other_content(c),
+        },
     })
 }
 
@@ -1377,6 +1377,8 @@ mod tests {
             "<figure><p>Intro</p><table><tr><td>A</td></tr></table><p>Outro</p></figure>",
             "<figure><table><tr><td>Intro</td></tr></table><table><tr><td>Outro</td></tr></table></figure>",
             "<figure><p>Intro</p><img src=\"https://e.com/a.jpg\"><p>Outro</p></figure>",
+            "<figure><table><tr><td>Intro</td></tr></table><iframe src=\"https://e.com/Outro\"></iframe></figure>",
+            "<figure><img src=\"https://e.com/Intro.jpg\"><video src=\"https://e.com/Outro.mp4\"></video></figure>",
         ] {
             let out = serde_json::to_string(&blocks(html)).expect("json");
             assert!(out.contains("Intro") && out.contains("Outro"), "{out}");
