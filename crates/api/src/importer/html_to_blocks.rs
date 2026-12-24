@@ -851,8 +851,8 @@ fn has_stray_content(list: &Handle) -> bool {
     })
 }
 
-/// Whether words follow a list nested in a list item; `seen` says a list
-/// has been passed.
+/// Whether words, a picture or a player follow a list nested in a list item;
+/// `seen` says a list has been passed.
 fn text_follows_list(handle: &Handle, seen: &mut bool) -> bool {
     handle.children.borrow().iter().any(|c| match &c.data {
         NodeData::Text { contents } => *seen && !contents.borrow().trim().is_empty(),
@@ -860,7 +860,14 @@ fn text_follows_list(handle: &Handle, seen: &mut bool) -> bool {
             *seen = true;
             false
         }
-        _ => text_follows_list(c, seen),
+        _ => {
+            *seen
+                && matches!(
+                    tag_of(c).as_deref(),
+                    Some("img" | "iframe" | "video" | "audio")
+                )
+                || text_follows_list(c, seen)
+        }
     })
 }
 
@@ -923,6 +930,13 @@ fn sanitize_kept(html: &str) -> String {
             "blockquote",
             "cite",
             "pre",
+            "h1",
+            "h2",
+            "h3",
+            "h4",
+            "h5",
+            "h6",
+            "hr",
             "table",
             "caption",
             "thead",
@@ -1359,5 +1373,27 @@ mod tests {
         let v = blocks("<blockquote><pre>a  b\nc</pre><blockquote>Q</blockquote></blockquote>");
         let kept = v[0]["attrs"]["html"].as_str().unwrap_or_default();
         assert!(kept.contains("<pre>a  b\nc</pre>"), "{kept}");
+    }
+
+    #[test]
+    fn kept_html_keeps_headings_rules_and_preformatted_text() {
+        let inner = "<h3>T</h3><pre>a  b\nc</pre><hr>";
+        for html in [
+            format!("<blockquote>{inner}<blockquote>Q</blockquote></blockquote>"),
+            format!("<ul><li>{inner}<ul><li>B</li></ul>C</li></ul>"),
+        ] {
+            let v = blocks(&html);
+            let kept = v[0]["attrs"]["html"].as_str().unwrap_or_default();
+            for part in ["<h3>T</h3>", "<pre>a  b\nc</pre>", "<hr>"] {
+                assert!(kept.contains(part), "{part}: {kept}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_picture_after_a_nested_list_keeps_its_place() {
+        let v = blocks(r#"<ul><li>A<ul><li>B</li></ul><img src="/a.png"></li></ul>"#);
+        let kept = v[0]["attrs"]["html"].as_str().unwrap_or_default();
+        assert!(kept.find("<li>B") < kept.find("/a.png"), "{v:?}");
     }
 }

@@ -69,6 +69,8 @@ counted as skipped. Without `--media-url` no media is fetched.
   matching blocks. An image inside a paragraph splits it.
 - A picture that links to another page, and a table with merged cells or with images or lists in its cells, stay as
   HTML blocks, each with a warning. A link to the picture's own file is left out.
+- A list or quote that the matching block cannot hold in order (for example, text after a nested list) also stays
+  as HTML, with a warning.
 - A gallery's captions are kept on its image blocks, but the gallery block does not show them (a warning says so).
 - Shortcodes stay in the text as written. Scripts and styles are dropped with a warning.
 - Pictures, players and embeds need an `http(s)` address or a path from the site root (`//host` becomes
