@@ -26,7 +26,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use vyasa_ai::agent::{AgentOutcome, AgentSpec, Toolbox};
 use vyasa_ai::ask::{
-    ask, AskModel, Hits, Models, NotFound, Outcome, Pages, Reply, Source, Unavailable,
+    ask, AskModel, Hits, Models, NotFound, Outcome, Page, Pages, Reply, Source, Unavailable,
 };
 use vyasa_ai::harness::sarathi::{run_wrapped, SarathiModel, WrapCaller};
 use vyasa_ai::usage::AiUsageSink;
@@ -184,12 +184,12 @@ impl Pages for Public {
         })
     }
 
-    async fn read(&self, page: &String) -> Result<Option<String>, AppError> {
-        Ok(self
-            .0
-            .iter()
-            .find(|e| e.page.path == *page)
-            .map(|e| e.page.text.clone()))
+    async fn read(&self, page: &String) -> Result<Option<Page>, AppError> {
+        Ok(self.0.iter().find(|e| e.page.path == *page).map(|e| Page {
+            title: e.page.title.clone(),
+            url: e.page.path.clone(),
+            text: e.page.text.clone(),
+        }))
     }
 }
 
