@@ -959,7 +959,7 @@ fn a_timed_block_in_footnotes_or_buttons_gives_them_its_items() {
     let button = |t: &str| {
         block(
             BlockKind::Button,
-            serde_json::json!({"text": t, "url": "/go"}),
+            serde_json::json!({"label": t, "href": "/go"}),
         )
     };
     let buttons = |children| with_children(block(BlockKind::Buttons, none()), children);
@@ -981,7 +981,7 @@ fn a_list_whose_items_are_all_closed_renders_nothing() {
         (BlockKind::Footnotes, BlockKind::Paragraph),
         (BlockKind::Buttons, BlockKind::Button),
     ] {
-        let attrs = serde_json::json!({"text": "Over", "url": "/go"});
+        let attrs = serde_json::json!({"text": "Over", "label": "Over", "href": "/go"});
         let closed = timed(false, vec![block(child, attrs)]);
         let html = render_blocks(&[with_children(block(kind, none()), vec![closed])])
             .expect("the page still renders");

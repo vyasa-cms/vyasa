@@ -65,6 +65,33 @@ fn trash_deletes_from_index() {
 }
 
 #[test]
+fn a_batch_replaces_adds_and_removes_entries() {
+    let dir = tmpdir();
+    let mgr = IndexManager::open(&dir).unwrap();
+    mgr.upsert(&doc(1, "Old", "wombatword")).unwrap();
+    mgr.upsert(&doc(2, "Gone", "kakapoword")).unwrap();
+    mgr.upsert(&doc(3, "Kept", "takaheword")).unwrap();
+    mgr.apply(&[
+        (1, Some(doc(1, "New", "pukekoword"))),
+        (2, None),
+        (4, Some(doc(4, "Added", "moreporkword"))),
+        (9, None),
+    ])
+    .unwrap();
+    assert_eq!(mgr.doc_count(), 3);
+    let ids = |q: &str| -> Vec<u64> {
+        let hits = mgr.search(q, None, 10, 0).unwrap();
+        hits.iter().map(|h| h.id).collect()
+    };
+    assert!(ids("wombatword").is_empty() && ids("kakapoword").is_empty());
+    assert_eq!(ids("pukekoword"), [1]);
+    assert_eq!(ids("takaheword"), [3]);
+    assert_eq!(ids("moreporkword"), [4]);
+    mgr.apply(&[]).unwrap();
+    assert_eq!(mgr.doc_count(), 3);
+}
+
+#[test]
 fn hostile_queries_do_not_crash() {
     let dir = tmpdir();
     let mgr = IndexManager::open(&dir).unwrap();

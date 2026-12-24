@@ -417,8 +417,8 @@ async fn a_version_is_searched_alone_or_with_the_others_and_the_status_says_so()
     .into_json()
     .expect("json");
     assert_eq!(hidden["results"], json!([]), "{hidden}");
-    let served = http(ureq::get(&format!("{base}/docs/engine/0-4/guides")).call());
-    assert_eq!(served.status(), 200);
+    let guides = http(ureq::get(&format!("{base}/docs/engine/0-4/guides")).call());
+    assert_eq!(guides.status(), 200);
 
     let all: Value = http(
         ureq::get(&format!("{base}/docs/engine/0-4/_search?q=install&all=1"))

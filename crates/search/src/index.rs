@@ -188,6 +188,38 @@ impl IndexManager {
         Ok(())
     }
 
+    /// Writes many entries with one commit: `Some` replaces an entry's
+    /// document, `None` removes it. A commit waits for the disk several
+    /// times, so one per entry takes minutes for a large type or a busy disk.
+    /// On an error nothing of the batch is kept.
+    ///
+    /// # Errors
+    /// [`AppError::Internal`] on write failure.
+    pub fn apply(&self, changes: &[(u64, Option<SearchDoc>)]) -> Result<(), AppError> {
+        if changes.is_empty() {
+            return Ok(());
+        }
+        let mut writer = self
+            .writer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (id, doc) in changes {
+            writer.delete_term(Term::from_field_u64(self.f_id, *id));
+            let Some(doc) = doc else { continue };
+            if let Err(e) = writer.add_document(self.doc(doc)) {
+                // Else the next commit would write half of this batch.
+                writer.rollback().ok();
+                return Err(AppError::internal_msg(format!("add doc: {e}")));
+            }
+        }
+        writer
+            .commit()
+            .map_err(|e| AppError::internal_msg(format!("commit batch: {e}")))?;
+        self.reader
+            .reload()
+            .map_err(|e| AppError::internal_msg(format!("reader reload: {e}")))
+    }
+
     /// Fields for the query module.
     pub(crate) fn fields(&self) -> (Field, Field, Field) {
         (self.f_title, self.f_body, self.f_type)
