@@ -71,6 +71,22 @@ search scope; `/docs/app/` is the first line (the latest). When no section
 named `app` is configured, a hidden root page `app` is made for the
 versions to hang under.
 
+### Sections from another repository
+
+A section can come from its own GitHub repository (docs plugin 0.1.20 or
+later). Put the repository's address in a third part:
+
+```text
+app = The App | docs
+cli = Command line | docs | https://github.com/owner/cli
+```
+
+The pages, images and edit links of `cli` then come from that repository.
+Add the same webhook there, with the same secret, so that a push starts a
+sync; without it, changes arrive with the next scheduled check. If the
+repository is renamed on GitHub, update its address in the settings, because
+pushes are matched by that address.
+
 ### Components
 
 Seven tags, at the start of a line, are understood; everything else is
@@ -133,6 +149,11 @@ The search box submits to the site's own search, limited to documentation
 and to the version being read (`/search?type=doc&term=doc-version:v2`). Every
 page is also served as Markdown at its address plus `.md`, and listed in
 `/llms.txt`, for tools that read documentation rather than render it.
+
+`/llms.txt` and `/llms-full.txt` hold up to 5,000 entries in total: pages
+first, then posts, then the other public types, documentation included. A
+list that is cut short says so and points at `/sitemap.xml`, which has a
+limit of its own.
 
 ## Behind the scenes
 

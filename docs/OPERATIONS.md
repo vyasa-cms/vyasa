@@ -88,8 +88,17 @@ replaced rather than logged.
 ## The job queue
 
 One table, `jobs`, worked by `VYASA_JOBS__WORKERS` workers using
-`FOR UPDATE SKIP LOCKED`. Four kinds run today: `media_derivatives`,
-`publish_due`, `webhook_deliver` and `send_email`.
+`FOR UPDATE SKIP LOCKED`. These kinds run today:
+
+| Kind | What it does |
+|---|---|
+| `media_derivatives` | Makes the smaller copies of an uploaded image |
+| `media_migrate` | Copies existing files to the storage chosen in the settings |
+| `publish_due` | Publishes scheduled entries when their time comes |
+| `webhook_deliver` | Delivers one webhook |
+| `send_email` | Sends one email |
+| `indexnow_ping` | Tells IndexNow about changed addresses |
+| `ai_embed_post`, `ai_autofill_post`, `ai_read_aloud`, `ai_alt_text`, `ai_transcribe_media`, `ai_moderate_comment`, `ai_theme_chat` | The AI features, when switched on (`docs/AI-MODELS.md`) |
 
 Failures retry with exponential backoff plus jitter and dead-letter after
 five attempts. **Dead jobs never retry on their own.** To see them:
@@ -104,6 +113,51 @@ To retry one after fixing the cause:
 ```sql
 UPDATE jobs SET status = 'queued', attempts = 0, run_at = now() WHERE id = $1;
 ```
+
+## Watched feeds
+
+Vyasa can watch outside sources for news: RSS, Atom and JSON feeds, arXiv
+API queries and the releases feeds of GitHub repositories. Each new link is
+stored as a suggestion in `newsroom_feed_suggestions`. Suggestions are never
+shown to visitors and never become content by themselves; a dismissed one
+stays dismissed.
+
+There is no admin page for this yet, and nothing is polled until the table
+`newsroom_feed_sources` has a row. A source is polled every 15 minutes to
+once a day (`poll_minutes`, 60 by default). After failures the wait grows, up
+to once a day. To see what is failing:
+
+```sql
+SELECT id, kind, name, failures, last_error
+FROM newsroom_feed_sources WHERE last_error IS NOT NULL;
+```
+
+Only public addresses are fetched, with a limit of 15 seconds and 2 MB, as
+the user agent `Vyasa-feeds/1.0`. A site in demo mode polls nothing.
+
+## Behind a CDN
+
+By default pages are sent with `Cache-Control: public, max-age=0,
+must-revalidate`, so a CDN asks the server again each time. To let it keep
+pages, set **Edge cache** in the settings (`edge_cache_seconds`, 0 to 86400;
+60 is a good start). A page may then also be served stale while the CDN
+fetches a new copy, for ten times that long and at most a day.
+
+Vyasa can clear changed pages from Cloudflare, the only provider so far. Set
+`VYASA_CDN__ZONE_ID` and `VYASA_CDN__API_TOKEN`; the token needs only the
+Cache Purge permission. Without both, nothing is purged and pages stay until
+their time runs out.
+
+- A change to an entry purges its page, the front page, `/feed.xml`,
+  `/atom.xml`, the neighbours and related entries that link to it, and its
+  social cards. Other listing pages (archives, a documentation sidebar) can
+  stay old until their time runs out.
+- A change to an option or a menu, or a permanent delete, purges everything.
+  So does any change while no site URL is set.
+- A failed purge is logged (`edge purge refused` or `edge purge failed`) and
+  not retried.
+- A page with a timed block is not kept past the block's next opening or
+  closing. A page unlocked with a password is sent `private, no-store`.
 
 ## Common situations
 
@@ -147,9 +201,11 @@ guess, which is safe but shows as a hit-rate dip.
 **A field delete or kind change takes a while.** Deleting a field, changing
 its kind, or flipping a content type between public and not public
 reindexes every entry of that type for search, inline, inside the request.
-On `post` or `page` of a large site that is the whole blog; do it at a
-quiet time, or follow it with `vyasa search reindex` if the request was cut
-off.
+On `post` or `page` of a large site that is the whole blog, so do it at a
+quiet time. Since 0.4.10 the index is written once per 200 entries, which
+makes this much faster. If the reindex fails, the change itself stands and
+the log says `search reindex after a content type change failed`; rebuild the
+index as described under "Search results are stale or missing".
 
 **Run a single instance.** The content-type registry (which slugs parse
 as a type, which are public, which have an archive) is loaded at start and
