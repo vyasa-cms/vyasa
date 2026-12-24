@@ -6,6 +6,7 @@ pub mod ai_features;
 pub mod ai_models;
 pub mod analytics;
 pub mod api_keys;
+pub mod assistant;
 pub mod audience;
 pub mod auth;
 pub mod comments;
@@ -185,6 +186,15 @@ fn post_routes() -> Guarded {
         })
         .at("/posts/{id}/compose", |r| {
             r.post(Cap(EditPosts), posts::compose)
+        })
+        .at("/posts/{id}/assistant", |r| {
+            r.get(Cap(EditPosts), assistant::post)
+        })
+        .at("/posts/{id}/assistant/writing", |r| {
+            r.post(Cap(EditPosts), assistant::writing)
+        })
+        .at("/posts/{id}/assistant/requests/{request_id}", |r| {
+            r.get(Cap(EditPosts), assistant::request)
         })
         .at("/posts/{id}/language", |r| {
             r.get(Authenticated, language::get)
