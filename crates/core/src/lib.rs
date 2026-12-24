@@ -10,6 +10,7 @@ pub mod comment;
 pub mod content;
 pub mod docs_bundles;
 pub mod events;
+pub mod freshness;
 pub mod health;
 pub mod media;
 pub mod menu;
