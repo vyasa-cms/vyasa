@@ -259,10 +259,12 @@ pub struct Searched<'a> {
 
 /// One hit with the version it is in.
 #[derive(Debug, serde::Serialize)]
-struct Hit {
-    version: String,
+pub(crate) struct Hit {
+    /// The slug of the version.
+    pub(crate) version: String,
+    /// The page found.
     #[serde(flatten)]
-    hit: DocsHit,
+    pub(crate) hit: DocsHit,
 }
 
 fn wants_json(params: &SearchParams, headers: &HeaderMap) -> bool {
@@ -357,6 +359,33 @@ pub async fn respond(
 /// The index of this bundle is not built yet.
 struct NotReady(String);
 
+/// Why one version was not searched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NotSearched {
+    /// Its index is not built yet; the caller decides whether to build it.
+    NotBuilt,
+    /// Its index could not answer.
+    Failed,
+}
+
+/// Searches the version `slug`, whose bundle is `id`, best first. Reads the disk: call it on a blocking thread.
+pub(crate) fn search_version(
+    docs: &DocsBundles,
+    slug: &str,
+    id: &str,
+    q: &str,
+    limit: usize,
+) -> Result<Vec<Hit>, NotSearched> {
+    let index = docs.search.get(id).ok_or(NotSearched::NotBuilt)?;
+    match index.search(q, limit) {
+        Ok(found) => Ok(on_site(found, slug).collect()),
+        Err(e) => {
+            tracing::warn!(bundle_id = %id, error = %e, "docs search failed");
+            Err(NotSearched::Failed)
+        }
+    }
+}
+
 /// Searches `targets` in order and merges by score. A version other than the first whose index is not built is left
 /// out (and built); the first must be there.
 fn run(
@@ -367,16 +396,11 @@ fn run(
 ) -> Result<Vec<Hit>, NotReady> {
     let mut hits = Vec::new();
     for (n, (slug, id)) in targets.iter().enumerate() {
-        let Some(index) = docs.search.get(id) else {
-            if n == 0 {
-                return Err(NotReady(id.clone()));
-            }
-            build_in_background(docs, id.clone());
-            continue;
-        };
-        match index.search(q, limit) {
-            Ok(found) => hits.extend(on_site(found, slug)),
-            Err(e) => tracing::warn!(bundle_id = %id, error = %e, "docs search failed"),
+        match search_version(docs, slug, id, q, limit) {
+            Ok(found) => hits.extend(found),
+            Err(NotSearched::NotBuilt) if n == 0 => return Err(NotReady(id.clone())),
+            Err(NotSearched::NotBuilt) => build_in_background(docs, id.clone()),
+            Err(NotSearched::Failed) => {}
         }
     }
     hits.sort_by(|a, b| b.hit.score.total_cmp(&a.hit.score));
