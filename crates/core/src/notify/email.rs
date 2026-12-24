@@ -28,7 +28,7 @@ pub struct RenderedEmail {
 }
 
 /// Every template the system can send, embedded at compile time.
-const TEMPLATES: [(&str, &str); 12] = [
+const TEMPLATES: [(&str, &str); 13] = [
     (
         "password_reset",
         include_str!("templates/password_reset.tera"),
@@ -80,6 +80,11 @@ const TEMPLATES: [(&str, &str); 12] = [
         include_str!("templates/registration_existing.tera"),
     ),
     ("password_set", include_str!("templates/password_set.tera")),
+    // The agent newsroom gave up on a post and a person should know.
+    (
+        "newsroom_stopped",
+        include_str!("templates/newsroom_stopped.tera"),
+    ),
 ];
 
 fn templates() -> &'static Tera {
@@ -149,18 +154,46 @@ impl EmailService {
         template: &str,
         ctx: &serde_json::Value,
     ) -> Result<i64, AppError> {
-        let email = render_template(template, ctx)?;
         let id = vyasa_common::next_id_i64();
+        self.insert(&[id], &[to], template, ctx).await?;
+        Ok(id)
+    }
+
+    /// Renders `template` once and queues it for every address in `to`:
+    /// for all of them or, on an error, for none. A caller that is itself
+    /// retried therefore never mails half the list twice.
+    ///
+    /// # Errors
+    /// As [`EmailService::queue`].
+    pub async fn queue_all(
+        &self,
+        to: &[&str],
+        template: &str,
+        ctx: &serde_json::Value,
+    ) -> Result<(), AppError> {
+        let ids: Vec<i64> = to.iter().map(|_| vyasa_common::next_id_i64()).collect();
+        self.insert(&ids, to, template, ctx).await
+    }
+
+    async fn insert(
+        &self,
+        ids: &[i64],
+        to: &[&str],
+        template: &str,
+        ctx: &serde_json::Value,
+    ) -> Result<(), AppError> {
+        let email = render_template(template, ctx)?;
         // Inserted directly rather than through `vyasa_jobs::queue` because
         // `core` sits below `jobs` in the dependency order; the media
         // service enqueues the same way.
         sqlx::query(
             "INSERT INTO jobs (id, kind, payload, run_at, status) \
-             VALUES ($1, 'send_email', $2, now(), 'queued')",
+             SELECT m.id, 'send_email', $3 || jsonb_build_object('to', m.addr), now(), 'queued' \
+             FROM UNNEST($1::bigint[], $2::text[]) AS m(id, addr)",
         )
-        .bind(id)
+        .bind(ids)
+        .bind(to)
         .bind(serde_json::json!({
-            "to": to,
             "subject": email.subject,
             "body": email.body,
             "template": template,
@@ -168,7 +201,7 @@ impl EmailService {
         .execute(&self.pool)
         .await
         .map_err(|e| AppError::db(format!("queue email failed: {e}")))?;
-        Ok(id)
+        Ok(())
     }
 }
 
@@ -298,6 +331,7 @@ mod tests {
             "password_cleared": true,
             "sign_in_url": "https://x.test/admin/login",
             "forgot_url": "https://x.test/admin/forgot",
+            "topic": "A topic", "reason": "A reason.", "cost": "0.12", "next": "Do this.",
         });
         for (name, _) in TEMPLATES {
             let out = render_template(name, &ctx).expect("template renders");
