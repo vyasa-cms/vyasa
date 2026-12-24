@@ -318,6 +318,14 @@ impl<'w> Flow<'w> {
     }
 
     fn list(&mut self, handle: &Handle, ordered: bool) {
+        // A list block shows an item's nested list last.
+        if descendants(handle, "li")
+            .iter()
+            .any(|li| text_follows_list(li, &mut false))
+        {
+            self.kept_html(handle, "list");
+            return;
+        }
         let mut list = block("list", serde_json::json!({ "ordered": ordered }));
         let mut after = Vec::new();
         for child in handle.children.borrow().iter() {
@@ -359,6 +367,11 @@ impl<'w> Flow<'w> {
     }
 
     fn quote(&mut self, handle: &Handle) {
+        // A quote block holds one run of text, not a quote within it.
+        if !descendants(handle, "blockquote").is_empty() {
+            self.kept_html(handle, "quote");
+            return;
+        }
         let mut flow = Flow::new(self.classic, self.warnings);
         let mut citation = String::new();
         for child in handle.children.borrow().iter() {
@@ -387,6 +400,13 @@ impl<'w> Flow<'w> {
         self.out.extend(rest);
     }
 
+    /// Keeps an element whose order or nesting no block can say.
+    fn kept_html(&mut self, handle: &Handle, what: &str) {
+        self.warn(format!("{what} converted to sanitized HTML"));
+        let html = sanitize_kept(&serialize(handle));
+        self.push(block("html", serde_json::json!({ "html": html })));
+    }
+
     fn code(&mut self, handle: &Handle) {
         let code = raw_text(handle);
         let code = code.strip_suffix('\n').unwrap_or(&code);
@@ -413,7 +433,7 @@ impl<'w> Flow<'w> {
             self.warn(NO_IMAGE);
             return;
         };
-        if let Some(href) = href.filter(|h| is_link_url(h) && !is_image_url(h)) {
+        if let Some(href) = href.filter(|h| is_link_url(h) && !is_same_picture(h, &src)) {
             let figcaption = if caption.is_empty() {
                 String::new()
             } else {
@@ -447,17 +467,20 @@ impl<'w> Flow<'w> {
         if has_class(handle, "wp-block-embed") && self.wp_embed(handle, &caption) {
             return;
         }
-        // Tables first: the pictures in their cells belong to them.
+        // Tables first: the pictures in their cells belong to them. The
+        // shortcuts below would leave out anything else the figure says.
         let images = descendants(handle, "img");
-        if let Some(table) = descendants(handle, "table").first() {
-            if descendants(table, "img").len() == images.len() {
+        let tables = descendants(handle, "table");
+        let alone = !has_loose_text(handle);
+        if let Some(table) = tables.first() {
+            if alone && tables.len() == 1 && descendants(table, "img").len() == images.len() {
                 self.table(table, Some(caption));
                 return;
             }
-        } else if images.len() > 1 {
+        } else if alone && images.len() > 1 {
             self.gallery(handle);
             return;
-        } else if let Some(img) = images.first() {
+        } else if let Some(img) = images.first().filter(|_| alone) {
             let href = descendants(handle, "a")
                 .into_iter()
                 .find(|a| only_image(a).is_some())
@@ -572,12 +595,9 @@ impl<'w> Flow<'w> {
     }
 
     fn player(&mut self, handle: &Handle, tag: &str) {
-        let src = attr(handle, "src").or_else(|| {
-            descendants(handle, "source")
-                .iter()
-                .find_map(|s| attr(s, "src"))
-        });
-        match src.and_then(|s| media_url(&s)) {
+        let usable = |h: &Handle| attr(h, "src").and_then(|s| media_url(&s));
+        let src = usable(handle).or_else(|| descendants(handle, "source").iter().find_map(usable));
+        match src {
             Some(src) => self.push(block(tag, serde_json::json!({ "url": src }))),
             None => self.warn(format!("<{tag}> without a web address dropped")),
         }
@@ -663,7 +683,7 @@ impl<'w> Flow<'w> {
     }
 
     fn table_html(&mut self, handle: &Handle, figcaption: Option<String>) {
-        let mut html = sanitize_table(&serialize(handle));
+        let mut html = sanitize_kept(&serialize(handle));
         if let Some(caption) = figcaption.filter(|c| !c.is_empty()) {
             html = format!("<figure>{html}<figcaption>{caption}</figcaption></figure>");
         }
@@ -759,12 +779,64 @@ fn is_link_url(url: &str) -> bool {
         .any(|p| url.starts_with(p))
 }
 
-fn is_image_url(url: &str) -> bool {
-    let path = url.split(['?', '#']).next().unwrap_or(url);
-    path.rsplit_once('.').is_some_and(|(_, ext)| {
-        ["jpg", "jpeg", "png", "gif", "webp", "avif", "svg"]
-            .iter()
-            .any(|e| ext.eq_ignore_ascii_case(e))
+/// Whether `href` is an image file of the picture shown from `src`:
+/// WordPress shows a resized copy (`name-300x200.jpg`, `name-scaled.jpg`)
+/// and links the full file beside it.
+fn is_same_picture(href: &str, src: &str) -> bool {
+    picture_of(href).is_some_and(|p| picture_of(src) == Some(p))
+}
+
+/// An image address without host, query, extension and size suffix.
+fn picture_of(url: &str) -> Option<&str> {
+    let url = url.split(['?', '#']).next().unwrap_or(url);
+    let path = match url.split_once("//") {
+        Some((_, rest)) => &rest[rest.find('/')?..],
+        None => url,
+    };
+    let (stem, ext) = path.rsplit_once('.')?;
+    if !["jpg", "jpeg", "png", "gif", "webp", "avif", "svg"]
+        .iter()
+        .any(|e| ext.eq_ignore_ascii_case(e))
+    {
+        return None;
+    }
+    let stem = stem.strip_suffix("-scaled").unwrap_or(stem);
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    Some(match stem.rsplit_once('-') {
+        Some((name, size))
+            if size
+                .split_once('x')
+                .is_some_and(|(w, h)| digits(w) && digits(h)) =>
+        {
+            name.strip_suffix("-scaled").unwrap_or(name)
+        }
+        _ => stem,
+    })
+}
+
+/// Whether words follow a list nested in a list item; `seen` says a list
+/// has been passed.
+fn text_follows_list(handle: &Handle, seen: &mut bool) -> bool {
+    handle.children.borrow().iter().any(|c| match &c.data {
+        NodeData::Text { contents } => *seen && !contents.borrow().trim().is_empty(),
+        _ if matches!(tag_of(c).as_deref(), Some("ul" | "ol")) => {
+            *seen = true;
+            false
+        }
+        _ => text_follows_list(c, seen),
+    })
+}
+
+/// Whether a figure has words outside its captions and tables.
+fn has_loose_text(handle: &Handle) -> bool {
+    handle.children.borrow().iter().any(|c| match &c.data {
+        NodeData::Text { contents } => !contents.borrow().trim().is_empty(),
+        _ => {
+            !matches!(
+                tag_of(c).as_deref(),
+                Some("figcaption" | "dd" | "table" | "script" | "style")
+            ) && has_loose_text(c)
+        }
     })
 }
 
@@ -807,13 +879,39 @@ fn serialize(handle: &Handle) -> String {
     }
 }
 
-fn sanitize_table(html: &str) -> String {
+fn sanitize_kept(html: &str) -> String {
     use std::collections::{HashMap, HashSet};
     ammonia::Builder::default()
         .tags(HashSet::from([
-            "table", "caption", "thead", "tbody", "tfoot", "tr", "td", "th", "p", "br", "ul", "ol",
-            "li", "a", "img", "b", "i", "em", "strong", "code", "s", "u", "sub", "sup", "del",
-            "ins", "mark",
+            "blockquote",
+            "cite",
+            "table",
+            "caption",
+            "thead",
+            "tbody",
+            "tfoot",
+            "tr",
+            "td",
+            "th",
+            "p",
+            "br",
+            "ul",
+            "ol",
+            "li",
+            "a",
+            "img",
+            "b",
+            "i",
+            "em",
+            "strong",
+            "code",
+            "s",
+            "u",
+            "sub",
+            "sup",
+            "del",
+            "ins",
+            "mark",
         ]))
         .tag_attributes(HashMap::from([
             ("a", HashSet::from(["href", "title"])),
@@ -991,9 +1089,12 @@ mod tests {
             "<figure><a href=\"https://e.com/page\"><img src=\"https://e.com/a.jpg\" alt=\"A\"></a></figure>"
         );
         let full = blocks(
-            "<a href=\"https://e.com/a-full.JPG?v=2\"><img src=\"https://e.com/a.jpg\"></a>",
+            "<a href=\"https://e.com/a.JPG?v=2\"><img src=\"https://e.com/a-300x200.jpg\"></a>",
         );
         assert_eq!(full[0]["kind"], "image");
+        let other =
+            blocks("<a href=\"https://e.com/other.png\"><img src=\"https://e.com/a.jpg\"></a>");
+        assert_eq!(other[0]["kind"], "html");
         let bad = blocks("<a href=\"javascript:x()\"><img src=\"https://e.com/a.jpg\"></a>");
         assert_eq!(bad[0]["kind"], "image");
     }
@@ -1142,5 +1243,42 @@ mod tests {
             warnings.iter().any(|w| w.contains("saved again")),
             "{warnings:?}"
         );
+    }
+
+    #[test]
+    fn order_and_nesting_no_block_can_say_stay_html() {
+        for (html, want) in [
+            (
+                "<ul><li>A<ul><li>B</li></ul>C</li></ul>",
+                "<ul><li>A<ul><li>B</li></ul>C</li></ul>",
+            ),
+            (
+                "<blockquote>A<blockquote>B</blockquote>C</blockquote>",
+                "<blockquote>A<blockquote>B</blockquote>C</blockquote>",
+            ),
+        ] {
+            let v = blocks(html);
+            assert_eq!(v.as_array().map(Vec::len), Some(1), "{v}");
+            assert_eq!(v[0]["attrs"]["html"], want);
+        }
+    }
+
+    #[test]
+    fn a_figure_with_more_than_a_table_or_picture_keeps_all_of_it() {
+        for html in [
+            "<figure><p>Intro</p><table><tr><td>A</td></tr></table><p>Outro</p></figure>",
+            "<figure><table><tr><td>Intro</td></tr></table><table><tr><td>Outro</td></tr></table></figure>",
+            "<figure><p>Intro</p><img src=\"https://e.com/a.jpg\"><p>Outro</p></figure>",
+        ] {
+            let out = serde_json::to_string(&blocks(html)).expect("json");
+            assert!(out.contains("Intro") && out.contains("Outro"), "{out}");
+        }
+    }
+
+    #[test]
+    fn a_player_takes_the_first_source_the_site_can_show() {
+        let v =
+            blocks("<video><source src=\"a.webm\"><source src=\"https://e.com/v.mp4\"></video>");
+        assert_eq!(v[0]["attrs"]["url"], "https://e.com/v.mp4");
     }
 }
