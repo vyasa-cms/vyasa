@@ -974,3 +974,235 @@ async fn a_noindex_entry_is_not_listed_in_the_llms_files() {
         );
     }
 }
+
+#[tokio::test]
+async fn llms_files_list_pages_and_posts_first_and_page_past_500_docs() {
+    let (db, server, a) = site().await;
+    let base = server.base();
+    let author_id: i64 = sqlx::query_scalar("SELECT id FROM users LIMIT 1")
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+
+    for i in 1..=3 {
+        let (status, v) = call(
+            "POST",
+            base,
+            &a,
+            "/api/v1/posts",
+            Some(json!({
+                "type": "page",
+                "title": format!("Site Page {i}"),
+                "status": "published",
+                "content": doc(&format!("page body {i}"))
+            })),
+        );
+        assert_eq!(status, 201, "create page {i}: {v}");
+    }
+    for i in 1..=2 {
+        let (status, v) = call(
+            "POST",
+            base,
+            &a,
+            "/api/v1/posts",
+            Some(json!({
+                "type": "post",
+                "title": format!("News Post {i}"),
+                "status": "published",
+                "content": doc(&format!("post body {i}"))
+            })),
+        );
+        assert_eq!(status, 201, "create post {i}: {v}");
+    }
+
+    // Insert 600 published `guide` entries (above the old 500-row cap) cleanly.
+    let ids: Vec<i64> = (0..600).map(|_| vyasa_common::next_id_i64()).collect();
+    let titles: Vec<String> = (1..=600).map(|i| format!("Doc Entry {i:03}")).collect();
+    let slugs: Vec<String> = (1..=600).map(|i| format!("doc-entry-{i:03}")).collect();
+    let contents: Vec<serde_json::Value> = (1..=600)
+        .map(|i| doc(&format!("doc body {i:03}")))
+        .collect();
+    sqlx::query(
+        "INSERT INTO posts (id, type, status, title, slug, content, author_id, published_at)
+         SELECT id, 'guide', 'published', title, slug, content, $5, now()
+         FROM UNNEST($1::bigint[], $2::text[], $3::text[], $4::jsonb[]) AS t(id, title, slug, content)",
+    )
+    .bind(&ids)
+    .bind(&titles)
+    .bind(&slugs)
+    .bind(&contents)
+    .bind(author_id)
+    .execute(db.pool())
+    .await
+    .unwrap();
+
+    let (status, llms) = get_public(base, "/llms.txt");
+    assert_eq!(status, 200);
+    let pages_pos = llms
+        .find("## Pages")
+        .expect("## Pages missing from /llms.txt");
+    let posts_pos = llms
+        .find("## Posts")
+        .expect("## Posts missing from /llms.txt");
+    let guides_pos = llms
+        .find("## Guides")
+        .expect("## Guides missing from /llms.txt");
+    assert!(pages_pos < posts_pos && posts_pos < guides_pos, "{llms}");
+    for i in 1..=3 {
+        assert!(
+            llms.contains(&format!("Site Page {i}")),
+            "missing Site Page {i}"
+        );
+    }
+    for i in 1..=2 {
+        assert!(
+            llms.contains(&format!("News Post {i}")),
+            "missing News Post {i}"
+        );
+    }
+    let mut seen_links = std::collections::HashSet::new();
+    for line in llms.lines().filter(|l| l.starts_with("- [")) {
+        let start = line.find("](").expect("link start") + 2;
+        let end = line[start..].find(')').expect("link end") + start;
+        let link = &line[start..end];
+        assert!(
+            seen_links.insert(link.to_owned()),
+            "duplicate entry in /llms.txt: {link}"
+        );
+    }
+    for i in 1..=600 {
+        assert!(
+            llms.contains(&format!("/guide/doc-entry-{i:03}.md")),
+            "missing doc-entry-{i:03} from /llms.txt"
+        );
+    }
+
+    let (full_status, full) = get_public(base, "/llms-full.txt");
+    assert_eq!(full_status, 200);
+    assert!(full.contains("Site Page 1") && full.contains("News Post 1"));
+    assert!(full.contains("Doc Entry 001") && full.contains("Doc Entry 600"));
+}
+
+#[tokio::test]
+async fn llms_files_truncate_honestly_at_scan_cap_and_skip_password_rows_in_sql() {
+    let (db, server, a) = site().await;
+    let base = server.base();
+    let author_id: i64 = sqlx::query_scalar("SELECT id FROM users LIMIT 1")
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+
+    let (status, v) = call(
+        "POST",
+        base,
+        &a,
+        "/api/v1/posts",
+        Some(json!({
+            "type": "page",
+            "title": "Visible Home Page",
+            "status": "published",
+            "content": doc("visible page")
+        })),
+    );
+    assert_eq!(status, 201, "{v}");
+
+    // Insert 10,100 noindex guide rows (more than LLMS_MAX_SCANNED) and 100
+    // password-protected rows; SQL filters password-protected rows before counting.
+    sqlx::query(
+        "INSERT INTO posts (id, type, status, title, slug, content, meta, author_id, published_at)
+         SELECT $1 + g, 'guide', 'published', 'Hidden Guide ' || g, 'hidden-guide-' || g,
+                '{}'::jsonb, '{\"seo_noindex\": true}'::jsonb, $2, now()
+         FROM generate_series(1, 10100) AS g",
+    )
+    .bind(vyasa_common::next_id_i64())
+    .bind(author_id)
+    .execute(db.pool())
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "INSERT INTO posts (id, type, status, title, slug, content, password_hash, author_id, published_at)
+         SELECT $1 + g, 'guide', 'published', 'Locked Guide ' || g, 'locked-guide-' || g,
+                '{}'::jsonb, 'locked', $2, now()
+         FROM generate_series(1, 100) AS g",
+    )
+    .bind(vyasa_common::next_id_i64())
+    .bind(author_id)
+    .execute(db.pool())
+    .await
+    .unwrap();
+
+    for endpoint in ["/llms.txt", "/llms-full.txt"] {
+        let (status, body) = get_public(base, endpoint);
+        assert_eq!(status, 200, "{endpoint}");
+        assert!(body.contains("Visible Home Page"), "{endpoint}: {body}");
+        assert!(!body.contains("Hidden Guide"), "{endpoint}");
+        assert!(!body.contains("Locked Guide"), "{endpoint}");
+        assert!(
+            body.contains("Truncated after 1 entries (max 5000 listed, 10000 scanned)."),
+            "{endpoint}: {body}"
+        );
+        assert!(
+            !body.contains("full list"),
+            "{endpoint} must not promise full sitemap: {body}"
+        );
+        assert!(
+            body.contains("/sitemap.xml"),
+            "{endpoint} must point a cut reader at the sitemap: {body}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn llms_files_sql_password_filter_skips_locked_rows_before_scan_cap() {
+    let (db, server, _a) = site().await;
+    let base = server.base();
+    let author_id: i64 = sqlx::query_scalar("SELECT id FROM users LIMIT 1")
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+
+    // Insert 4,000 visible guides with an older `published_at` and 6,100
+    // password-locked guides with a newer `published_at` (10,100 total > 10,000
+    // scan cap). Because SQL excludes password-protected rows before applying
+    // LIMIT/OFFSET, all 4,000 visible guides (including the oldest one) are
+    // returned with no truncation.
+    sqlx::query(
+        "INSERT INTO posts (id, type, status, title, slug, content, meta, author_id, published_at)
+         SELECT $1 + g, 'guide', 'published', 'Visible Guide ' || g, 'visible-guide-' || g,
+                '{}'::jsonb, '{}'::jsonb, $2, now() - interval '1 day' - (g * interval '1 second')
+         FROM generate_series(1, 4000) AS g",
+    )
+    .bind(vyasa_common::next_id_i64())
+    .bind(author_id)
+    .execute(db.pool())
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "INSERT INTO posts (id, type, status, title, slug, content, password_hash, author_id, published_at)
+         SELECT $1 + g, 'guide', 'published', 'Locked Guide ' || g, 'locked-guide-' || g,
+                '{}'::jsonb, 'locked', $2, now() - (g * interval '1 millisecond')
+         FROM generate_series(1, 6100) AS g",
+    )
+    .bind(vyasa_common::next_id_i64())
+    .bind(author_id)
+    .execute(db.pool())
+    .await
+    .unwrap();
+
+    for endpoint in ["/llms.txt", "/llms-full.txt"] {
+        let (status, body) = get_public(base, endpoint);
+        assert_eq!(status, 200, "{endpoint}");
+        assert!(
+            body.contains("Visible Guide 4000"),
+            "{endpoint} must list the oldest visible guide: tail={}",
+            &body[body.len().saturating_sub(400)..]
+        );
+        assert!(!body.contains("Locked Guide"), "{endpoint}");
+        assert!(
+            !body.contains("Truncated after"),
+            "{endpoint} must not truncate when only 4000 visible rows exist"
+        );
+    }
+}
