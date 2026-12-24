@@ -1,7 +1,14 @@
-//! Agent accounts: run ids, the switch and the daily caps.
+//! Agent accounts: run ids, the switch, the daily caps, the action log and undo.
 //!
 //! A refusal is a value. [`AppError`] means the database failed, and the
 //! caller stops the run.
+
+mod actions;
+
+pub use actions::{
+    Action, AgentActions, Comment, Post, PostTerms, Term, Tx, Undo, UndoRefusal, Undoable, Write,
+    UNDO_DAYS,
+};
 
 use sqlx::PgPool;
 use vyasa_common::AppError;

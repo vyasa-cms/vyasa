@@ -13,12 +13,13 @@ const AGENT: i64 = 2;
 /// model at 1 USD per Mtok in, 2 out.
 async fn seed(pool: &PgPool) {
     for sql in [
-        "INSERT INTO users (id, email, display_name, role) VALUES (1, 'p@x.test', 'P', 'admin')",
-        "INSERT INTO users (id, email, display_name, role, account_kind) \
-         VALUES (2, 'a@agents.invalid', 'A', 'subscriber', 'agent')",
+        "INSERT INTO users (id, email, username, display_name, role) VALUES (1, 'p@x.test', 'p', 'P', 'admin')",
+        "INSERT INTO users (id, email, username, display_name, role, account_kind) \
+         VALUES (2, 'a@agents.invalid', 'a', 'A', 'subscriber', 'agent')",
         "INSERT INTO agent_accounts (user_id, responsible_user_id, enabled, daily_cap_usd) \
          VALUES (2, 1, true, 1)",
         "INSERT INTO options (key, value) VALUES ('agents_daily_cost_cap_usd', '10')",
+        "INSERT INTO ai_providers (provider) VALUES ('openai')",
         "INSERT INTO ai_models (id, provider, model, kind, label, input_cost_per_mtok, \
          output_cost_per_mtok) VALUES (1, 'openai', 'm', 'text', 'M', 1, 2)",
     ] {

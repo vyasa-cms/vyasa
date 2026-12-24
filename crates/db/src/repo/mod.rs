@@ -2,6 +2,7 @@
 //! `vyasa-core`; these types only move rows.
 
 pub mod admin_plans;
+pub mod agent_actions;
 pub mod agents;
 pub mod ai_data;
 pub mod ai_models;
