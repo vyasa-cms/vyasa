@@ -3084,6 +3084,7 @@ dependencies = [
  "unicode-general-category",
  "unicode-normalization",
  "unicode-script",
+ "url",
  "vyasa-common",
  "vyasa-db",
  "webp",
@@ -3107,7 +3108,7 @@ dependencies = [
 
 [[package]]
 name = "vyasa-docs"
-version = "0.1.19"
+version = "0.1.20"
 dependencies = [
  "hmac 0.12.1",
  "pulldown-cmark",

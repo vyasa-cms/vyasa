@@ -3,11 +3,13 @@
 //! Pure and testable; must not depend on HTTP or GraphQL layers.
 
 pub mod ai_models;
+pub mod antispam;
 pub mod block;
 pub mod comment;
 pub mod content;
 pub mod docs_bundles;
 pub mod events;
+pub mod freshness;
 pub mod health;
 pub mod media;
 pub mod menu;
