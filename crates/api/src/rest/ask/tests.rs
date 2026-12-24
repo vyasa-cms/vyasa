@@ -119,6 +119,33 @@ fn a_call_without_usage_counts_at_the_most_it_can_have_cost() {
 }
 
 #[test]
+fn a_run_that_panicked_keeps_its_rows_and_adds_an_estimate() {
+    let run = Run::from_chain(&[anthropic("main", Some(3.0), Some(15.0))], false).expect("a run");
+    let usage = || {
+        let usage = Usage::new(run.costs.clone());
+        let billed = Billed {
+            prompt: 1_000,
+            completion: 100,
+            ..Billed::default()
+        };
+        usage.log_billed("anthropic", "main", PURPOSE, billed, false);
+        usage
+    };
+    let rows = run.rows::<()>(usage(), None);
+    assert_eq!(rows.len(), 2);
+    assert_eq!((rows[0].prompt, rows[0].completion), (1_000, 100));
+    assert_eq!(rows[1], run.unreported());
+
+    let reply = Reply {
+        outcome: Outcome::<()>::Unavailable(Unavailable::Provider),
+        results: Vec::new(),
+        calls: 3,
+        billed: 1,
+    };
+    assert_eq!(run.rows(usage(), Some(&reply)).len(), 3);
+}
+
+#[test]
 fn a_reply_is_one_row_with_its_price() {
     let cost = ModelCost {
         input_per_mtok: 10.0,
@@ -211,6 +238,12 @@ fn an_address_has_its_questions_for_the_day() {
     }
     let refusal = over_a_limit(&limiter, "198.51.100.1").unwrap();
     assert_eq!(refusal.status(), StatusCode::TOO_MANY_REQUESTS);
-    assert_eq!(refusal.headers()[header::RETRY_AFTER], "86400");
+    // What is left of the day that began with the first question.
+    let wait: u64 = refusal.headers()[header::RETRY_AFTER]
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!((86_000..=86_400).contains(&wait), "{wait}");
     assert!(over_a_limit(&limiter, "198.51.100.2").is_none());
 }

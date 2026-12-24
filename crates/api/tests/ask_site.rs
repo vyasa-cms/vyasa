@@ -253,10 +253,18 @@ async fn an_answer_names_its_pages_and_its_cost_is_recorded() {
 async fn off_by_default_and_404() {
     let site = Site::start(&[], MODEL).await;
     assert_eq!(site.ask("When does the bakery open?").status, 404);
+    // Nor does a bad body say that there is a route here.
+    let url = format!("{}/api/v1/ask", site.server.base());
+    let bad_body = || match ureq::post(&url).send_string("not JSON") {
+        Ok(response) | Err(ureq::Error::Status(_, response)) => response.status(),
+        Err(err) => panic!("ask: {err}"),
+    };
+    assert_eq!(bad_body(), 404);
 
     // Open to editors: not to a visitor, and not to a subscriber.
     site.option("ask_site", &json!("editors"));
     assert_eq!(site.ask_with("When?", &[]).status, 404);
+    assert_eq!(bad_body(), 404);
     let user = seed_user(site.db.pool(), Role::Subscriber).await;
     let subscriber = login_cookie(site.server.base(), &user.email, &user.password);
     let reply = site.ask_with("When?", &[("Cookie", &subscriber)]);
