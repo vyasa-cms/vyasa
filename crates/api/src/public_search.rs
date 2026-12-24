@@ -33,7 +33,7 @@ use crate::state::AppState;
 mod text;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 /// The most pages one search returns.
 pub const MAX_PAGES: usize = 50;
@@ -55,12 +55,14 @@ pub enum PageRef {
 }
 
 /// The docs versions a search covers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DocsVersions {
+#[derive(Clone, Copy)]
+pub enum DocsVersions<'a> {
     /// The default version of each product. A product that has none is reported as missing.
     Default,
-    /// Every active version, the default one first.
-    All,
+    /// The default versions first, then the active ones whose slug the test
+    /// takes. When it takes any, every version of a product without a default
+    /// is searched: nothing says which of them to leave out.
+    DefaultAnd(&'a (dyn Fn(&str) -> bool + Sync)),
 }
 
 /// One page found.
@@ -138,7 +140,7 @@ pub fn candidates(
 pub async fn search(
     state: &AppState,
     query: &str,
-    versions: DocsVersions,
+    versions: DocsVersions<'_>,
     limit: usize,
 ) -> Result<Results, AppError> {
     let query = query.trim();
@@ -256,7 +258,7 @@ struct Target {
 async fn docs_pages(
     state: &AppState,
     query: &str,
-    versions: DocsVersions,
+    versions: DocsVersions<'_>,
     limit: usize,
     missing: &mut Vec<Missing>,
 ) -> Result<Vec<Vec<Found>>, AppError> {
@@ -268,6 +270,16 @@ async fn docs_pages(
         return Ok(Vec::new());
     };
     let map = &request.map;
+    let takes = |slug: &str| match versions {
+        DocsVersions::Default => false,
+        DocsVersions::DefaultAnd(test) => test(slug),
+    };
+    let takes_any = map.products().any(|product| {
+        let default = map.latest_active(product).map(|c| c.slug.as_str());
+        map.channels(product).iter().any(|c| {
+            c.active_bundle.is_some() && Some(c.slug.as_str()) != default && takes(&c.slug)
+        })
+    });
     let (mut targets, mut others) = (Vec::new(), Vec::new());
     for product in map.products() {
         let default = map.latest_active(product).map(|c| c.slug.as_str());
@@ -277,7 +289,7 @@ async fn docs_pages(
             };
             let list = if Some(channel.slug.as_str()) == default {
                 &mut targets
-            } else if versions == DocsVersions::All {
+            } else if takes(&channel.slug) || (takes_any && default.is_none()) {
                 &mut others
             } else {
                 if default.is_none() {
@@ -318,16 +330,13 @@ fn search_targets(
     for t in targets {
         let unpacked = docs.cache.is_unpacked(&t.bundle_id);
         let searched = if unpacked {
-            // Twice as many as asked for: some are dropped below.
-            search_version(docs, &t.version, &t.bundle_id, query, limit * 2)
+            search_version(docs, &t.version, &t.bundle_id, query, limit)
         } else {
             Err(NotSearched::Failed)
         };
         match (searched, docs.cache.index(&t.bundle_id)) {
             (Ok(hits), Ok(_)) => lists.push(
                 hits.into_iter()
-                    .filter(|h| offers_docs_page(docs, &t.bundle_id, &h.hit.path))
-                    .take(limit)
                     .map(|h| docs_found(&t.product, h))
                     .collect(),
             ),
@@ -349,24 +358,6 @@ fn search_targets(
         }
     }
     (lists, missing)
-}
-
-/// Whether the bundle has this page and its author did not ask search engines
-/// to leave it out. A page that cannot be read is not offered.
-fn offers_docs_page(docs: &DocsBundles, bundle_id: &str, path: &str) -> bool {
-    match docs.cache.lookup(bundle_id, path) {
-        Ok(Lookup::Page(page)) => {
-            page.meta
-                .get("noindex")
-                .and_then(serde_json::Value::as_bool)
-                != Some(true)
-        }
-        Ok(_) => false,
-        Err(e) => {
-            tracing::warn!(error = %e, bundle_id, path, "a docs page that was found cannot be read");
-            false
-        }
-    }
 }
 
 fn docs_found(product: &str, found: Hit) -> Found {

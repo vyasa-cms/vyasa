@@ -144,14 +144,6 @@ fn render_blocks_in(blocks: &[Block], ctx: &DocContext<'_>) -> Result<String, Re
     Ok(out)
 }
 
-/// Whether any timed block in `blocks` opens or closes within `secs`
-/// from now, which is when a cached page would go stale.
-#[must_use]
-pub fn timed_boundary_within(blocks: &[Block], secs: i64) -> bool {
-    let now = chrono::Utc::now();
-    next_boundary_after(blocks, now).is_some_and(|d| d <= now + chrono::Duration::seconds(secs))
-}
-
 /// When a timed block in `blocks`, at any depth, next opens or closes: until
 /// then what they show stays the same.
 #[must_use]
@@ -223,6 +215,31 @@ fn timed_is_open(attrs: &serde_json::Value, now: chrono::DateTime<chrono::Utc>) 
             .map(|d| d.with_timezone(&chrono::Utc))
     };
     bound("from").is_none_or(|from| now >= from) && bound("until").is_none_or(|until| now < until)
+}
+
+/// The items of a block whose children are items (a list, footnotes, a group
+/// of buttons): a timed block among them stands for its own children when
+/// `is_open` says so, and for nothing otherwise.
+pub(super) fn items_of<'a>(
+    children: &'a [Block],
+    is_open: &dyn Fn(&Block) -> bool,
+) -> Vec<&'a Block> {
+    let mut items = Vec::with_capacity(children.len());
+    for child in children {
+        if child.kind != BlockKind::Timed {
+            items.push(child);
+        } else if is_open(child) {
+            items.extend(items_of(&child.children, is_open));
+        }
+    }
+    items
+}
+
+/// [`items_of`] at `now`, or `None` when the block has children but none of
+/// them is an item now: it then renders nothing.
+fn items_open_at(block: &Block, now: chrono::DateTime<chrono::Utc>) -> Option<Vec<&Block>> {
+    let items = items_of(&block.children, &|b| timed_is_open(&b.attrs, now));
+    (block.children.is_empty() || !items.is_empty()).then_some(items)
 }
 
 fn render_callout(block: &Block, ctx: &DocContext) -> Result<String, RenderError> {
@@ -479,7 +496,7 @@ fn render_block_in(block: &Block, ctx: &DocContext<'_>) -> Result<String, Render
                 inline_text(attrs, "text")
             )
         }
-        BlockKind::List => render_list(block),
+        BlockKind::List => render_list(block, ctx.now),
         BlockKind::Quote => render_quote(attrs),
         BlockKind::Code => render_code(attrs)?,
         BlockKind::Table => render_table(attrs)?,
@@ -531,7 +548,7 @@ fn render_block_in(block: &Block, ctx: &DocContext<'_>) -> Result<String, Render
                 columns_inner(&block.children, ctx)?
             )
         }
-        BlockKind::Buttons => render_buttons_group(block)?,
+        BlockKind::Buttons => render_buttons_group(block, ctx.now)?,
         BlockKind::Button => render_button(attrs)?,
         BlockKind::Separator => "<hr class=\"vy-separator\">".to_owned(),
         BlockKind::PageBreak => "<span class=\"vy-page-break\" data-pagebreak></span>".to_owned(),
@@ -544,7 +561,7 @@ fn render_block_in(block: &Block, ctx: &DocContext<'_>) -> Result<String, Render
                 render_blocks_in(&block.children, ctx)?
             )
         }
-        BlockKind::Footnotes => render_footnotes(block),
+        BlockKind::Footnotes => render_footnotes(block, ctx.now),
         BlockKind::Embed => render_embed(attrs),
         BlockKind::Html => format!(
             "<div class=\"vy-html\">{}</div>",
@@ -655,7 +672,10 @@ fn render_code(attrs: &serde_json::Value) -> Result<String, RenderError> {
 /// A list's children are its items. A `list` child is a nested list and
 /// belongs inside the item before it (an empty item is opened if there is
 /// none), which is the shape both editors write for indented items.
-fn render_list(block: &Block) -> String {
+fn render_list(block: &Block, now: chrono::DateTime<chrono::Utc>) -> String {
+    let Some(children) = items_open_at(block, now) else {
+        return String::new();
+    };
     let tag = if block
         .attrs
         .get("ordered")
@@ -668,13 +688,17 @@ fn render_list(block: &Block) -> String {
     };
     let mut items = String::new();
     let mut open = false;
-    for child in &block.children {
+    for child in children {
         if child.kind == BlockKind::List {
+            let nested = render_list(child, now);
+            if nested.is_empty() {
+                continue;
+            }
             if !open {
                 items.push_str("<li>");
                 open = true;
             }
-            items.push_str(&render_list(child));
+            items.push_str(&nested);
             continue;
         }
         if open {
@@ -685,6 +709,9 @@ fn render_list(block: &Block) -> String {
     }
     if open {
         items.push_str("</li>\n");
+    }
+    if items.is_empty() && !block.children.is_empty() {
+        return String::new();
     }
     format!("<{tag} class=\"vy-list\">{items}</{tag}>")
 }
@@ -784,9 +811,15 @@ fn css_url_escape(url: &str) -> String {
     out
 }
 
-fn render_buttons_group(block: &Block) -> Result<String, RenderError> {
+fn render_buttons_group(
+    block: &Block,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<String, RenderError> {
+    let Some(children) = items_open_at(block, now) else {
+        return Ok(String::new());
+    };
     let mut buttons = Vec::new();
-    for child in &block.children {
+    for child in children {
         if child.kind == BlockKind::Button {
             buttons.push(render_button(&child.attrs)?);
         }
@@ -800,9 +833,12 @@ fn render_buttons_group(block: &Block) -> Result<String, RenderError> {
     ))
 }
 
-fn render_footnotes(block: &Block) -> String {
+fn render_footnotes(block: &Block, now: chrono::DateTime<chrono::Utc>) -> String {
+    let Some(children) = items_open_at(block, now) else {
+        return String::new();
+    };
     let mut items = Vec::new();
-    for child in &block.children {
+    for child in children {
         items.push(format!("<li>{}</li>", inline_text(&child.attrs, "text")));
     }
     format!(
