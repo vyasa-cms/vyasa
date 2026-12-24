@@ -110,24 +110,24 @@ pub async fn terms_for(pool: &sqlx::PgPool, post_id: i64) -> Vec<String> {
 }
 
 /// How many entries the index should hold right now: published, not
-/// password-protected, of a type that is publicly searchable — the same
-/// predicate `doc_for` applies, so a protected post or a private type does
+/// password-protected, not marked `seo_noindex`, of a type that is publicly
+/// searchable — the same predicate `doc_for` applies, so a protected post or a private type does
 /// not make the index look behind forever.
 ///
 /// # Errors
 /// Propagates the repository error.
 pub async fn searchable_count(state: &AppState) -> Result<i64, vyasa_common::AppError> {
     let served = served_custom_types(state).await;
-    let filter = PostFilter {
-        status: Some(PostStatus::Published),
-        readable_types: Some(served.into_iter().collect()),
-        limit: 1,
-        ..PostFilter::default()
-    };
-    // `all = false` adds the "published and not protected" clause.
-    vyasa_db::repo::PostsRepo::new(state.pool.clone())
-        .count_visible(&filter, false, None)
-        .await
+    sqlx::query_scalar(
+        "SELECT COUNT(*) FROM posts
+         WHERE status = 'published' AND password_hash IS NULL
+           AND (type IN ('post', 'page') OR type = ANY($1))
+           AND (meta -> 'seo_noindex') IS DISTINCT FROM 'true'::jsonb",
+    )
+    .bind(served.into_iter().collect::<Vec<String>>())
+    .fetch_one(&state.pool)
+    .await
+    .map_err(|e| vyasa_common::AppError::db(format!("searchable entry count failed: {e}")))
 }
 
 /// The custom post types (plugins' and administrators') currently served

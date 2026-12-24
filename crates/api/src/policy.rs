@@ -12,7 +12,7 @@ use vyasa_core::user::{cap_name, Capability};
 use vyasa_db::content_models::{MediaRow, PostRow, PostStatus, PostType};
 use vyasa_db::models::UserRow;
 
-use crate::error::ApiResult;
+use crate::error::{ApiError, ApiResult};
 use crate::middleware::auth::CurrentUser;
 use crate::middleware::Principal;
 use crate::rest::roles::RoleChoice;
@@ -142,6 +142,21 @@ pub async fn may_read_type(
 ) -> bool {
     reads_every_type(principal)
         || crate::entry_fields::publicly_served(&state.plugin_surface, &state.pool, post_type).await
+}
+
+/// Whether a search may show `post` to `principal`: published, without a
+/// password, and of a type they may read. A search never unlocks anything,
+/// so an editor's drafts are not in it either.
+pub async fn may_find(state: &AppState, principal: Option<&Principal>, post: &PostRow) -> bool {
+    post.status == PostStatus::Published
+        && post.password_hash.is_none()
+        && may_read_type(state, principal, post.post_type).await
+}
+
+/// Whether anyone at all may open `post`, signed in or not. The one test
+/// for handing an entry's text to something that acts for the public.
+pub async fn is_public_entry(state: &AppState, post: &PostRow) -> bool {
+    may_find(state, None, post).await
 }
 
 /// Whether `principal` may edit `post` — for details only an editor of
@@ -751,6 +766,39 @@ pub fn demo_route(state: &AppState, method: &str, matched_path: &str) -> Result<
         Some((_, _, what)) => Err(demo_refusal(what)),
         None => Ok(()),
     }
+}
+
+/// Whether `principal` may write the target of a proposal directly: who
+/// may not, may not see, make, accept or reject a proposal of it.
+///
+/// A post that no longer exists has no owner to check: an editor of others'
+/// posts may still see its proposals and reject them.
+///
+/// # Errors
+/// `Forbidden`, or `NotFound` for a missing post and a caller without
+/// `EditOthers`.
+pub async fn proposal_target(
+    state: &AppState,
+    principal: &Principal,
+    target: &vyasa_core::proposal::Target,
+) -> ApiResult<()> {
+    use vyasa_core::proposal::Target;
+    // The routes' declared floor; each target then asks for its own rights.
+    principal.ensure(Capability::EditPosts)?;
+    match target {
+        Target::Post(id) => match post_for_edit(state, principal, *id).await {
+            Ok(_) => {}
+            Err(ApiError(AppError::NotFound { .. }))
+                if principal.ensure(Capability::EditOthers).is_ok() => {}
+            Err(err) => return Err(err),
+        },
+        Target::Term(_) => principal.ensure(Capability::ManageCategories)?,
+        Target::Option(key) => {
+            principal.ensure(Capability::ManageOptions)?;
+            option_write(principal, [key.as_str()])?;
+        }
+    }
+    Ok(())
 }
 
 /// A demo refuses writing the options that redirect mail, links, updates
