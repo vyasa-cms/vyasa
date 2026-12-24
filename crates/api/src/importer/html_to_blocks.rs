@@ -278,13 +278,16 @@ impl<'w> Flow<'w> {
 
     fn link(&mut self, handle: &Handle) {
         let href = attr(handle, "href").filter(|h| !is_script_url(h));
-        if has_class(handle, "wp-block-button__link") {
+        // A button block has a label and no picture: a picture alone takes the
+        // picture path below, and one beside the words follows the button.
+        if has_class(handle, "wp-block-button__link") && only_image(handle).is_none() {
             if let Some(href) = href.as_deref().filter(|h| is_link_url(h)) {
-                let (label, _) = self.inline_of(handle);
+                let (label, rest) = self.inline_of(handle);
                 self.push(block(
                     "button",
                     serde_json::json!({ "label": label, "href": href }),
                 ));
+                self.out.extend(rest);
                 return;
             }
         }
@@ -1389,6 +1392,21 @@ mod tests {
     fn a_lightbox_button_leaves_a_picture_an_image_block() {
         let html = "<figure><img src=\"https://e.com/a.jpg\"><button><svg></svg></button><figcaption>C</figcaption></figure>";
         assert_eq!(kinds(html), ["image"]);
+    }
+
+    #[test]
+    fn a_picture_button_beside_a_frame_keeps_its_picture_and_link() {
+        let html = "<figure><a class=\"wp-block-button__link\" href=\"/page\"><img src=\"https://e.com/a.jpg\"></a><iframe src=\"https://e.com/x\"></iframe></figure>";
+        let v = blocks(html).to_string();
+        assert!(v.contains("https://e.com/a.jpg"), "{v}");
+        assert!(v.contains("/page"), "{v}");
+        assert_eq!(kinds(html), ["html", "embed"]);
+    }
+
+    #[test]
+    fn a_picture_beside_a_button_label_follows_the_button() {
+        let html = "<a class=\"wp-block-button__link\" href=\"/page\">Buy<img src=\"https://e.com/a.jpg\"></a>";
+        assert_eq!(kinds(html), ["button", "image"]);
     }
 
     #[test]
