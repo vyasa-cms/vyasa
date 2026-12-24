@@ -310,11 +310,7 @@ impl Cache {
                 .get(path)
                 .map_or(Lookup::Missing, |to| Lookup::Redirect(to.clone())));
         }
-        let stem = if path.is_empty() {
-            "_root"
-        } else if safe_segments(path).is_some() {
-            path
-        } else {
+        let Some(stem) = page_stem(path) else {
             return Ok(Lookup::Missing);
         };
         let pages = self.dir.join(bundle_id).join("pages");
@@ -327,6 +323,41 @@ impl Cache {
         })?;
         Ok(Lookup::Page(Box::new(page)))
     }
+
+    /// Whether a search may offer the page at `path`: the bundle has it and its author did not mark it `noindex`.
+    /// Metadata that is not JSON is logged and counts as no, since such a page cannot be served either.
+    ///
+    /// # Errors
+    /// Not found when the bundle is not unpacked; internal when the metadata of a listed page cannot be read or its
+    /// body is not there.
+    pub fn offers_page(&self, bundle_id: &str, path: &str) -> Result<bool, AppError> {
+        if !self.index(bundle_id)?.has_page(path) {
+            return Ok(false);
+        }
+        let Some(stem) = page_stem(path) else {
+            return Ok(false);
+        };
+        let pages = self.dir.join(bundle_id).join("pages");
+        let body = pages.join(format!("{stem}.html"));
+        std::fs::metadata(&body).map_err(|e| io(&body, &e))?;
+        let file = pages.join(format!("{stem}.json"));
+        let meta = std::fs::read(&file).map_err(|e| io(&file, &e))?;
+        match serde_json::from_slice(&meta) {
+            Ok(meta) => Ok(!super::chrome::is_noindex(&meta)),
+            Err(error) => {
+                tracing::warn!(%error, bundle_id, path, "a docs page with unreadable metadata is left out of the search");
+                Ok(false)
+            }
+        }
+    }
+}
+
+/// The file name, without its extension, of the page at `path` below `pages/`; `None` for an unsafe path.
+fn page_stem(path: &str) -> Option<&str> {
+    if path.is_empty() {
+        return Some("_root");
+    }
+    safe_segments(path).map(|_| path)
 }
 
 #[cfg(test)]
@@ -341,6 +372,36 @@ mod tests {
         unpack(bytes.as_slice(), dir.path(), Some(&id)).expect("unpacks");
         let cache = Cache::new(dir.path());
         (dir, cache, id)
+    }
+
+    #[test]
+    fn a_search_is_offered_the_listed_pages_only() {
+        let (dir, cache, id) = cache_with(&[
+            ("pages/_root.html", "<p>root</p>"),
+            ("pages/_root.json", r#"{"title":"Root"}"#),
+            ("pages/a/hidden.html", "<p>hidden</p>"),
+            (
+                "pages/a/hidden.json",
+                r#"{"title":"Hidden","noindex":true}"#,
+            ),
+            ("pages/a/open.html", "<p>open</p>"),
+            ("pages/a/open.json", r#"{"title":"Open","noindex":false}"#),
+        ]);
+        let offers = |path| cache.offers_page(&id, path);
+        assert!(offers("").expect("root"));
+        assert!(offers("a/open").expect("open"));
+        for path in ["a/hidden", "a/gone", "../a/open"] {
+            assert!(!offers(path).expect(path), "{path}");
+        }
+        let file = dir.path().join(&id).join("pages/a/open.json");
+        std::fs::remove_file(&file).expect("remove");
+        assert!(offers("a/open").is_err(), "an unread page is not a no");
+        std::fs::write(&file, "not json").expect("write");
+        assert!(!offers("a/open").expect("not json"));
+        std::fs::write(&file, r#"{"title":"Open"}"#).expect("write");
+        assert!(offers("a/open").expect("whole again"));
+        std::fs::remove_file(file.with_extension("html")).expect("remove");
+        assert!(offers("a/open").is_err(), "a page without its body");
     }
 
     #[test]

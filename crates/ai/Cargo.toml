@@ -27,7 +27,9 @@ sarathi-provider = { git = "https://github.com/KrishivAI/sarathi", rev = "e200b0
 sarathi-tools = { git = "https://github.com/KrishivAI/sarathi", rev = "e200b08458c04f4a88f9ff0cd60d3a7dbee4e71f" }
 serde = "1.0.229"
 serde_json = "1.0.151"
+tokio = { version = "1.53.1", features = ["time"] }
 tracing = "0.1"
 
 [dev-dependencies]
-tokio = { version = "1.53.1", features = ["macros", "rt", "net", "io-util"] }
+tokio = { version = "1.53.1", features = ["macros", "rt", "net", "io-util", "test-util"] }
+tracing-subscriber = "0.3"

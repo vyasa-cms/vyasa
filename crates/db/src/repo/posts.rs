@@ -359,6 +359,22 @@ impl PostsRepo {
         self.list_visible(filter, true, None).await
     }
 
+    /// Opens a read-only `REPEATABLE READ` transaction so multi-page reads
+    /// observe one consistent snapshot without rows shifting between queries.
+    ///
+    /// # Errors
+    /// Returns [`AppError::Db`] on database failure.
+    pub async fn begin_repeatable_read(
+        &self,
+    ) -> Result<sqlx::Transaction<'static, sqlx::Postgres>, AppError> {
+        let mut tx = self.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            .execute(&mut *tx)
+            .await
+            .map_err(|err| AppError::db(format!("repeatable read tx failed: {err}")))?;
+        Ok(tx)
+    }
+
     /// Lists matching posts, restricted to unprotected published rows and
     /// the supplied author unless `all` is true. Visibility precedes pagination.
     ///
@@ -370,6 +386,24 @@ impl PostsRepo {
         all: bool,
         author: Option<i64>,
     ) -> Result<Vec<PostRow>, AppError> {
+        Self::list_visible_in(&self.pool, filter, all, author).await
+    }
+
+    /// Lists matching posts against `executor` (a pool or transaction),
+    /// restricted to unprotected published rows and the supplied author unless
+    /// `all` is true. Visibility precedes pagination.
+    ///
+    /// # Errors
+    /// Returns [`AppError::Db`] on database failure.
+    pub async fn list_visible_in<'e, E>(
+        executor: E,
+        filter: &PostFilter,
+        all: bool,
+        author: Option<i64>,
+    ) -> Result<Vec<PostRow>, AppError>
+    where
+        E: sqlx::PgExecutor<'e>,
+    {
         let order = filter.sort.order_sql();
         let sticky = if filter.sticky_first {
             "p.sticky DESC, "
@@ -412,7 +446,7 @@ impl PostsRepo {
         .bind(author)
         .bind(filter.readable_types.as_deref())
         .bind(filter.sticky)
-        .fetch_all(&self.pool)
+        .fetch_all(executor)
         .await
         .map_err(|err| AppError::db(format!("post list failed: {err}")))
     }
@@ -1107,6 +1141,23 @@ impl PostsRepo {
 }
 
 impl PostsRepo {
+    /// The published entries, readable by anyone, that hold a timed block at
+    /// any depth.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::Db`] on database failure.
+    pub async fn published_with_timed_blocks(&self) -> Result<Vec<i64>, AppError> {
+        sqlx::query_scalar::<_, i64>(
+            r#"SELECT id FROM posts
+               WHERE status = 'published' AND password_hash IS NULL
+                 AND jsonb_path_exists(content, '$.** ? (@.kind == "timed")')"#,
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|err| AppError::db(format!("timed block lookup failed: {err}")))
+    }
+
     /// Finds a post id whose meta records the given importer key.
     ///
     /// # Errors
