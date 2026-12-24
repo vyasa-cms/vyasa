@@ -16,6 +16,7 @@ mod ai_features;
 mod ai_jobs;
 mod ai_registry;
 mod analytics;
+mod ask_pages;
 mod audit;
 mod authz;
 mod boot;
