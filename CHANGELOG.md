@@ -8,6 +8,7 @@ follows [semantic versioning](https://semver.org) as described in
 ## [Unreleased]
 
 ### Added
+- Writing assistant (API only, off by default; turn it on with `VYASA_CMS_ASSISTANT=true`): ask for a draft, rewrite, shorten, expand, continue or fix of some blocks of a post. The answer is a proposal to review; the post is not written. An edit that drops a link, media, form, pattern or code block, adds a form, pattern, plugin or code block, or adds an address nobody wrote, is refused. A post has one request running at a time.
 - An entry can have its own text for `llms.txt` (SEO panel, "AI answer engines"). It replaces the excerpt there and nowhere else; without one the excerpt is used as before.
 - A group block with the role `faq` marks its Details blocks as the entry's questions and answers.
 - A picture can be marked as decorative and a table as a layout table, in the editor and in the blocks API. A screen reader then skips the picture and reads the table as plain text, and the accessibility checks stop asking for alt text or a header row. A picture with alt text, or a table with a header row, cannot have the mark.
