@@ -2,7 +2,7 @@
 use super::*;
 use crate::harness::sarathi::tests::{anthropic, Scripted};
 use crate::harness::sarathi::{run_policed, Wire};
-use sarathi_core::driver::ModelProfile;
+use sarathi_core::ModelProfile;
 use serde_json::json;
 use std::collections::BTreeMap;
 
