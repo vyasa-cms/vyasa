@@ -288,6 +288,29 @@ impl TermService {
         self.terms.set_post_terms(post_id, &deduped).await
     }
 
+    /// Files a post under `add` and takes it out of `remove`, leaving its
+    /// other terms alone.
+    ///
+    /// # Errors
+    ///
+    /// [`AppError::NotFound`] when the post or a term to add is gone, or a
+    /// database error.
+    pub async fn change_post_terms(
+        &self,
+        post_id: i64,
+        add: &[i64],
+        remove: &[i64],
+    ) -> Result<(), AppError> {
+        self.posts.get(post_id).await?;
+        let mut add = add.to_vec();
+        add.sort_unstable();
+        add.dedup();
+        for term_id in &add {
+            self.terms.get(*term_id).await?;
+        }
+        self.terms.change_post_terms(post_id, &add, remove).await
+    }
+
     /// Lists term ids for a post.
     ///
     /// # Errors

@@ -85,6 +85,12 @@ async fn personal_data_is_exported_and_then_erased() {
         .await
         .unwrap();
 
+    sqlx::query("INSERT INTO subscribers (id, email, status, token) VALUES ($1, 'Ada@Example.com', 'confirmed', 'tok-ada')")
+        .bind(vyasa_common::next_id_i64())
+        .execute(db.pool())
+        .await
+        .unwrap();
+
     let data = json_body(http(
         ureq::get(format!("{base}/api/v1/privacy/export?email=Ada%40example.com").as_str())
             .set("cookie", &session)
@@ -95,6 +101,7 @@ async fn personal_data_is_exported_and_then_erased() {
     assert!(data["account"].get("password_hash").is_none());
     assert_eq!(data["comments"].as_array().unwrap().len(), 1);
     assert_eq!(data["submissions"].as_array().unwrap().len(), 1);
+    assert_eq!(data["subscriptions"].as_array().unwrap().len(), 1, "{data}");
 
     let done = json_body(http(
         ureq::post(format!("{base}/api/v1/privacy/erase").as_str())
@@ -103,6 +110,7 @@ async fn personal_data_is_exported_and_then_erased() {
     ));
     assert_eq!(done["comments_anonymised"], 1);
     assert_eq!(done["submissions_deleted"], 1);
+    assert_eq!(done["subscriptions_deleted"], 1, "{done}");
     assert_eq!(done["account_deleted"], true, "{done}");
 
     let after = json_body(http(
@@ -117,6 +125,11 @@ async fn personal_data_is_exported_and_then_erased() {
         "anonymised, no longer findable"
     );
     assert_eq!(after["submissions"].as_array().unwrap().len(), 0);
+    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM subscribers")
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    assert_eq!(left, 0, "the address is gone from the list");
     let name: String = sqlx::query_scalar("SELECT author_name FROM comments WHERE post_id = $1")
         .bind(post_id)
         .fetch_one(db.pool())
