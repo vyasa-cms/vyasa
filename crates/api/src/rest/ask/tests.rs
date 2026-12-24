@@ -238,12 +238,37 @@ fn an_address_has_its_questions_for_the_day() {
     }
     let refusal = over_a_limit(&limiter, "198.51.100.1").unwrap();
     assert_eq!(refusal.status(), StatusCode::TOO_MANY_REQUESTS);
-    // What is left of the day that began with the first question.
+    assert!(over_a_limit(&limiter, "198.51.100.2").is_none());
+}
+
+#[test]
+fn the_limit_of_a_day_says_when_it_is_over() {
+    // A "day" of a minute, so that what is left is not a whole day.
+    let limits = vec![
+        (rate_limit::ASK_SITE, 9, 60),
+        (rate_limit::ASK_SITE_DAY, 1, 60),
+    ];
+    let limiter = rate_limit::RateLimiter::new(limits);
+    assert!(over_a_limit(&limiter, "198.51.100.1").is_none());
+    let refusal = over_a_limit(&limiter, "198.51.100.1").unwrap();
     let wait: u64 = refusal.headers()[header::RETRY_AFTER]
         .to_str()
         .unwrap()
         .parse()
         .unwrap();
-    assert!((86_000..=86_400).contains(&wait), "{wait}");
-    assert!(over_a_limit(&limiter, "198.51.100.2").is_none());
+    assert!((1..=60).contains(&wait), "{wait}");
+
+    let header = |wait| too_many_today(wait).headers()[header::RETRY_AFTER].clone();
+    assert_eq!(header(Duration::from_millis(41_200)), "42");
+    assert_eq!(header(Duration::ZERO), "1");
+}
+
+#[tokio::test]
+async fn a_run_that_panics_gives_nothing_and_goes_no_further() {
+    assert_eq!(unless_it_panics(async { 1 }).await, Some(1));
+    let panics = async {
+        tokio::task::yield_now().await;
+        panic!("in the run");
+    };
+    assert_eq!(unless_it_panics::<()>(panics).await, None);
 }

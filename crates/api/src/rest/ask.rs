@@ -268,6 +268,13 @@ fn over_a_limit(limiter: &rate_limit::RateLimiter, client: &str) -> Option<Respo
     None
 }
 
+/// What `run` gives, or `None` when it panicked, so that a panic does not
+/// lose what the calls before it cost. Nothing the run borrows is left half
+/// changed: the pages are only read, and [`Usage`] adds whole rows.
+async fn unless_it_panics<T>(run: impl std::future::Future<Output = T>) -> Option<T> {
+    AssertUnwindSafe(run).catch_unwind().await.ok()
+}
+
 /// 429 for an address that has asked its questions for the day, which is
 /// over after `wait`.
 fn too_many_today(wait: Duration) -> Response {
@@ -302,8 +309,7 @@ async fn with_place(state: &AppState, question: &str) -> AskSiteResponse {
     };
     let pages = SitePages(state);
     let answering = vyasa_ai::ask::ask(question, &pages, Some(models), &usage);
-    // A panic must not lose what the calls before it cost.
-    let reply = AssertUnwindSafe(answering).catch_unwind().await.ok();
+    let reply = unless_it_panics(answering).await;
     let rows = run.rows(usage, reply.as_ref());
     if let Err(e) = state.ask_desk.write(&logs, rows).await {
         tracing::error!(error = %e, "ask: usage not recorded; no answers until it is");
