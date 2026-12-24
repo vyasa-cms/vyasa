@@ -512,26 +512,22 @@ pub fn faq_pairs(post: &PostRow) -> Vec<(String, String)> {
         .and_then(serde_json::Value::as_str)
         == Some("faq");
     let mut out = Vec::new();
-    collect_faq(&doc.blocks, whole_post, chrono::Utc::now(), &mut out);
+    collect_faq(
+        &vyasa_themes::blocks_open_now(&doc.blocks),
+        whole_post,
+        &mut out,
+    );
     out
 }
 
 /// Walks `blocks` for [`faq_pairs`]; `in_faq` says whether a details block
 /// here is a question.
-fn collect_faq(
-    blocks: &[vyasa_core::block::Block],
-    in_faq: bool,
-    now: chrono::DateTime<chrono::Utc>,
-    out: &mut Vec<(String, String)>,
-) {
+fn collect_faq(blocks: &[vyasa_core::block::Block], in_faq: bool, out: &mut Vec<(String, String)>) {
     use vyasa_core::block::BlockKind;
     let text = |v: Option<&serde_json::Value>| {
         strip_tags(v.and_then(serde_json::Value::as_str).unwrap_or(""))
     };
     for b in blocks {
-        if b.kind == BlockKind::Timed && !vyasa_themes::timed_is_open(&b.attrs, now) {
-            continue;
-        }
         if in_faq && b.kind == BlockKind::Details {
             let q = text(b.attrs.get("summary"));
             let a = b
@@ -547,7 +543,7 @@ fn collect_faq(
         }
         let faq_group = b.kind == BlockKind::Group
             && b.attrs.get("role").and_then(serde_json::Value::as_str) == Some("faq");
-        collect_faq(&b.children, in_faq || faq_group, now, out);
+        collect_faq(&b.children, in_faq || faq_group, out);
     }
 }
 

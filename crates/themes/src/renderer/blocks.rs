@@ -4,6 +4,7 @@
 //! escaped; inline-HTML-bearing fields go through the ammonia allowlist in
 //! [`super`]. Container kinds recurse into their children.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
@@ -143,37 +144,68 @@ fn render_blocks_in(blocks: &[Block], ctx: &DocContext<'_>) -> Result<String, Re
     Ok(out)
 }
 
-/// Whether any timed block in `blocks` opens or closes within `secs`
-/// from now, which is when a cached page would go stale.
+/// When a timed block in `blocks`, at any depth, next opens or closes: until
+/// then what they show stays the same.
 #[must_use]
-pub fn timed_boundary_within(blocks: &[Block], secs: i64) -> bool {
-    let now = chrono::Utc::now();
-    timed_boundary_between(blocks, now, now + chrono::Duration::seconds(secs))
+pub fn next_timed_boundary(blocks: &[Block]) -> Option<chrono::DateTime<chrono::Utc>> {
+    next_boundary_after(blocks, chrono::Utc::now())
 }
 
-fn timed_boundary_between(
+fn next_boundary_after(
     blocks: &[Block],
     now: chrono::DateTime<chrono::Utc>,
-    soon: chrono::DateTime<chrono::Utc>,
-) -> bool {
-    blocks.iter().any(|b| {
-        let near = b.kind == BlockKind::Timed
-            && ["from", "until"].iter().any(|key| {
-                b.attrs
-                    .get(*key)
-                    .and_then(serde_json::Value::as_str)
-                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-                    .map(|d| d.with_timezone(&chrono::Utc))
-                    .is_some_and(|d| d > now && d <= soon)
-            });
-        near || timed_boundary_between(&b.children, now, soon)
-    })
+) -> Option<chrono::DateTime<chrono::Utc>> {
+    let own = |b: &Block| {
+        ["from", "until"]
+            .iter()
+            .filter(|_| b.kind == BlockKind::Timed)
+            .filter_map(|key| b.attrs.get(*key)?.as_str())
+            .filter_map(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+            .map(|d| d.with_timezone(&chrono::Utc))
+            .filter(|d| *d > now)
+            .min()
+    };
+    blocks
+        .iter()
+        .flat_map(|b| [own(b), next_boundary_after(&b.children, now)])
+        .flatten()
+        .min()
+}
+
+/// `blocks` without the timed blocks, at any depth, that are outside their
+/// window now: what the page shows. For every public output that is not the
+/// page itself (Markdown, an excerpt).
+#[must_use]
+pub fn blocks_open_now(blocks: &[Block]) -> Cow<'_, [Block]> {
+    blocks_open_at(blocks, chrono::Utc::now())
+}
+
+fn blocks_open_at(blocks: &[Block], now: chrono::DateTime<chrono::Utc>) -> Cow<'_, [Block]> {
+    fn closed(b: &Block, now: chrono::DateTime<chrono::Utc>) -> bool {
+        b.kind == BlockKind::Timed && !timed_is_open(&b.attrs, now)
+    }
+    fn any_closed(blocks: &[Block], now: chrono::DateTime<chrono::Utc>) -> bool {
+        blocks
+            .iter()
+            .any(|b| closed(b, now) || any_closed(&b.children, now))
+    }
+    fn drop_closed(blocks: &mut Vec<Block>, now: chrono::DateTime<chrono::Utc>) {
+        blocks.retain(|b| !closed(b, now));
+        for block in blocks {
+            drop_closed(&mut block.children, now);
+        }
+    }
+    if !any_closed(blocks, now) {
+        return Cow::Borrowed(blocks);
+    }
+    let mut open = blocks.to_vec();
+    drop_closed(&mut open, now);
+    Cow::Owned(open)
 }
 
 /// Whether a timed block is inside its window at `now`. A bound that is
 /// missing or unreadable does not bound.
-#[must_use]
-pub fn timed_is_open(attrs: &serde_json::Value, now: chrono::DateTime<chrono::Utc>) -> bool {
+fn timed_is_open(attrs: &serde_json::Value, now: chrono::DateTime<chrono::Utc>) -> bool {
     let bound = |key: &str| {
         attrs
             .get(key)

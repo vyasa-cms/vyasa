@@ -117,6 +117,7 @@ fn text_hash(text: &str) -> String {
 }
 
 /// Title plus body text, the way every text-consuming feature sees a post.
+/// A timed block outside its window is left out, as on the page.
 fn post_text(post: &PostRow, budget: usize) -> String {
     let blocks: Vec<vyasa_core::block::Block> = post
         .content
@@ -124,7 +125,7 @@ fn post_text(post: &PostRow, budget: usize) -> String {
         .cloned()
         .and_then(|b| serde_json::from_value(b).ok())
         .unwrap_or_default();
-    let body = extract_text(&blocks, budget);
+    let body = extract_text(&vyasa_themes::blocks_open_now(&blocks), budget);
     format!("{}\n\n{body}", post.title)
 }
 
@@ -309,7 +310,7 @@ fn extract_text_of(post: &PostRow, budget: usize) -> String {
         .cloned()
         .and_then(|b| serde_json::from_value(b).ok())
         .unwrap_or_default();
-    extract_text(&blocks, budget)
+    extract_text(&vyasa_themes::blocks_open_now(&blocks), budget)
 }
 
 /* ---------------------------------------------------------- embeddings */

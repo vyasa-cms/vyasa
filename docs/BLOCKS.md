@@ -99,7 +99,7 @@ every `details` a question.
 |---|---|---|---|
 | `toc` | `depth` 2..6 (default 3) | — | Renders the document's headings as a list of anchors; nothing when there are none. |
 | `callout` | `tone` note\|tip\|warning\|danger, `title` (inline HTML) | blocks | A tinted aside with a left rule in the tone's colour. |
-| `timed` | `from`, `until` (RFC 3339) | blocks | Rendered only inside the window; nothing at all outside it. Rendered pages are cached, so a boundary shows through within the cache TTL. |
+| `timed` | `from`, `until` (RFC 3339) | blocks | Rendered only inside the window; nothing at all outside it. A cached page, a CDN's copy and the site search follow the window too. |
 
 ## Legacy shapes
 
