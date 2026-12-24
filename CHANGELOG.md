@@ -10,6 +10,9 @@ follows [semantic versioning](https://semver.org) as described in
 ### Added
 - Writing assistant (API only, off by default; turn it on with `VYASA_CMS_ASSISTANT=true`): ask for a draft, rewrite, shorten, expand, continue or fix of some blocks of a post. The answer is a proposal to review; the post is not written. An edit that drops a link, media, form, pattern or code block, adds a form, pattern, plugin or code block, or adds an address nobody wrote, is refused. A post has one request running at a time.
 
+### Changed
+- Search: the words of HTML blocks are now searchable (an entry is indexed again when it is next saved).
+
 ### Fixed
 - WordPress and HTML import: content the converter used to lose or change is kept (headings and rules inside lists and tables, stray text in nested lists, links on pictures that point to another host, a player's fallback links); what no block can hold stays as an HTML block. A picture in kept HTML whose address the site cannot show loses that address, and the import warns about it.
 
@@ -31,7 +34,6 @@ follows [semantic versioning](https://semver.org) as described in
 ### Changed
 - Admin: the core of plain-language admin is in the tree: a closed list of 15 site changes (status, schedule, pin, categories and tags, comments), the check of a plan against the rights of the user, and a preview that names every item that changes. It writes nothing, and no route or page uses it yet.
 - Admin: a checked plan can be stored and carried out (migration 0065). Nothing changes before its owner accepts it. The accept checks the rights, every named item and open editors again, and then makes the changes one by one through the same calls as a change by hand, with an audit entry for each; before each one it reads the owner's session and rights again, and whether somebody else has changed or opened the item; the first failure stops the run and the result names what was changed, what failed and what was not tried. A run also stops when a change cannot be written to the audit log. A planned publish time is the moment the preview showed, also when the site's time zone changes afterwards. A plan can be accepted for one hour and is deleted after 30 days. No route or page uses it yet.
-- Search: the words of HTML blocks are now searchable (an entry is indexed again when it is next saved).
 - Search: `/api/v1/search`, the docs search and the Markdown mirror of an entry share their rules with a new internal module that searches and reads only what a visitor who is not signed in can open (posts, pages and docs in one list). Search answers are unchanged, and no route is added.
 - AI: the core of "Ask this site" is in the tree: it answers a question only from the site's public pages, and names the pages it read. No route or block uses it yet.
 - The page composer follows the `ai_harness` option (Settings > AI "Agent harness"), as Theme Studio does: with `sarathi` it runs on Sarathi, calling the registry's primary text model with native tool use, and must `look` at the rendered page after its last edit before it may finish. A site that already set the option to `sarathi` for Theme Studio switches its page composer too. The default, `vyasa`, is unchanged, and so is the response.
