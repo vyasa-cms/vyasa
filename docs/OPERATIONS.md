@@ -122,10 +122,13 @@ stored as a suggestion in `newsroom_feed_suggestions`. Suggestions are never
 shown to visitors and never become content by themselves; a dismissed one
 stays dismissed.
 
-There is no admin page for this yet, and nothing is polled until the table
-`newsroom_feed_sources` has a row. A source is polled every 15 minutes to
-once a day (`poll_minutes`, 60 by default). After failures the wait grows, up
-to once a day. To see what is failing:
+**There is no supported way to add a source yet:** no admin page, API route
+or command. Until one exists nothing is polled, and there is nothing to set
+up. The rest of this section says how the polling works.
+
+Sources are rows of `newsroom_feed_sources`. Each is polled every 15 to 1440
+minutes (`poll_minutes`, 60 by default). Each failure in a row doubles the
+wait, up to a day; a success resets it. To see what is failing:
 
 ```sql
 SELECT id, kind, name, failures, last_error
@@ -152,8 +155,11 @@ their time runs out.
   `/atom.xml`, the neighbours and related entries that link to it, and its
   social cards. Other listing pages (archives, a documentation sidebar) can
   stay old until their time runs out.
-- A change to an option or a menu, or a permanent delete, purges everything.
-  So does any change while no site URL is set.
+- These purge everything: a change to an option or a menu, a permanent
+  delete, a content type becoming public or private or gaining or losing its
+  archive, and switching or rolling back a documentation version
+  (`docs/DOCS-BUNDLES.md`). So does any change while no site URL is set, or
+  when changes come faster than the server can follow them one by one.
 - A failed purge is logged (`edge purge refused` or `edge purge failed`) and
   not retried.
 - A page with a timed block is not kept past the block's next opening or
