@@ -9,6 +9,7 @@ pub mod components;
 pub mod frontmatter;
 pub mod github;
 pub mod nav;
+pub mod pending;
 pub mod plan;
 pub mod render;
 pub mod routes;

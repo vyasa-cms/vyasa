@@ -8,11 +8,13 @@ pub mod audience;
 pub mod audit;
 pub mod comments;
 pub mod content_fields;
+pub mod content_proposals;
 pub mod content_types;
 pub mod docs_bundles;
 pub mod managed;
 pub mod media;
 pub mod menus;
+pub mod newsroom_feeds;
 pub mod options;
 pub mod plugins;
 pub mod posts;
@@ -35,6 +37,9 @@ pub use audience::{AudienceRepo, FormSubmissionRow, SubscriberRow, ViewRow};
 pub use audit::{AuditRepo, AuditRow};
 pub use comments::{CommentsRepo, NewComment};
 pub use content_fields::{ContentFieldRow, ContentFieldUpdate, ContentFieldsRepo, NewContentField};
+pub use content_proposals::{
+    ContentProposalRow, ContentProposalsRepo, NewContentProposal, ProposalGuard,
+};
 pub use content_types::{
     ContentTypeRow, ContentTypeUpdate, ContentTypesRepo, NewContentType, TypeDeletion,
 };
@@ -45,6 +50,9 @@ pub use docs_bundles::{
 pub use managed::{ManagedInfoRow, ManagedKeyLock, ManagedPostSnapshot, ManagedRepo, ManagedRow};
 pub use media::{MediaFilter, MediaRepo, MediaStats, NewMedia};
 pub use menus::{MenuItemPatch, MenuItemRow, MenuRow, MenusRepo, NewMenuItem};
+pub use newsroom_feeds::{
+    FeedSourceRow, FeedSuggestionRow, NewFeedSource, NewFeedSuggestion, NewsroomFeedsRepo,
+};
 pub use options::OptionsRepo;
 pub use plugins::{PluginAuditRow, PluginRow, PluginsRepo};
 pub use posts::{
