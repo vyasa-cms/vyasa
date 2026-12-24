@@ -8,6 +8,7 @@
 //! fails stops the run; what was changed before it stays changed.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use serde::de::DeserializeOwned;
@@ -29,7 +30,25 @@ use crate::state::AppState;
 use crate::{audit, locks, policy, post_workflow, rest};
 
 /// How often plans are swept.
-const SWEEP_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
+const SWEEP_EVERY: Duration = Duration::from_secs(60);
+
+/// How long to wait before each further try to write an audit entry.
+const LOG_AGAIN: [Duration; 2] = [Duration::from_millis(200), Duration::from_secs(1)];
+
+/// Names of fields in the state of an item, as [`AdminPlansRepo::fingerprints`]
+/// gives it.
+type Fields = &'static [&'static str];
+const POST: Fields = &[
+    "status",
+    "pinned",
+    "scheduled_for",
+    "published_at",
+    "updated_at",
+    "terms",
+];
+const TERM: Fields = &["name", "slug", "parent", "posts", "children"];
+const NAMED: Fields = &["name", "slug"];
+const COMMENT: Fields = &["status", "text"];
 
 pub(super) const CHANGED_SINCE: &str = "Something in this plan has changed since the preview, \
     so nothing was changed. Ask again to see the plan as it would be now.";
@@ -37,6 +56,8 @@ pub(super) const RIGHTS_CHANGED: &str = "Your rights have changed since the prev
     so nothing was changed. Ask again to see what you can do now.";
 const NOT_READ: &str = "The site could not be read, so nothing was changed. Please try again.";
 const NOT_RECORDED: &str = "The progress could not be saved, so the run stopped. \
+    What was changed before stays changed.";
+pub(super) const NOT_LOGGED: &str = "The audit log could not be written, so the run stopped. \
     What was changed before stays changed.";
 pub(super) const FAILED: &str = "A change failed, so the run stopped. \
     What was changed before it stays changed.";
@@ -46,6 +67,8 @@ const NOT_KEPT: &str = "The stored plan could not be read, so nothing was change
     Please ask again.";
 pub(super) const SIGNED_OUT: &str = "Your sign-in could not be confirmed any more, \
     so this was not changed.";
+pub(super) const SIGNED_OUT_BEFORE: &str = "Your sign-in could not be confirmed any more, \
+    so nothing was changed. Sign in and accept the plan again.";
 pub(super) const NOT_ALLOWED: &str = "You may no longer do this, so it was not changed.";
 const NOT_READABLE: &str = "It could not be read, so it was not changed.";
 pub(super) const CHANGED_MEANWHILE: &str = "it was changed by someone else while the plan ran";
@@ -132,12 +155,14 @@ pub async fn prepare(
     let repo = AdminPlansRepo::new(state.pool.clone());
     // Before the check: a change that comes between the two then shows as a
     // difference at the accept, and is not taken for what was previewed.
-    let fingerprints = fingerprints(&repo, steps).await?;
+    let mut fingerprints = fingerprints(&repo, steps).await?;
     let plan = match super::check(state, principal, steps).await? {
         Err(refusal) => return Ok(Prepared::Refused(refusal)),
         Ok(Checked::Nothing) => return Ok(Prepared::Nothing),
         Ok(Checked::Plan(plan)) => plan,
     };
+    let changes = changes(&plan)?;
+    fingerprints["times"] = times(&changes);
     let row = repo
         .insert(NewAdminPlan {
             owner_id: principal.user().id,
@@ -146,7 +171,7 @@ pub async fn prepare(
             preview: to_json(&plan.preview)?,
             fingerprints,
             rights: rights(principal),
-            results: to_json(&entries(&changes(&plan)))?,
+            results: to_json(&entries(&changes))?,
         })
         .await?;
     Ok(Prepared::Ready(view_of(row)?))
@@ -300,7 +325,7 @@ async fn fingerprints(repo: &AdminPlansRepo, steps: &[Action]) -> Result<Value, 
 #[derive(Clone, Debug)]
 enum Change {
     Status(i64, PostStatus),
-    Schedule(i64, chrono::NaiveDateTime),
+    Schedule(i64, DateTime<Utc>),
     Trash(i64),
     Restore(i64),
     Pin(i64, bool),
@@ -313,7 +338,7 @@ enum Change {
 }
 
 /// The writes of `plan` in order, each with the number of its step.
-fn changes(plan: &Plan) -> Vec<(usize, Change)> {
+fn changes(plan: &Plan) -> Result<Vec<(usize, Change)>, AppError> {
     let each = |ids: &[i64], change: &dyn Fn(i64) -> Change| -> Vec<Change> {
         ids.iter().map(|id| change(*id)).collect()
     };
@@ -323,7 +348,11 @@ fn changes(plan: &Plan) -> Vec<(usize, Change)> {
             Action::Publish { posts } => {
                 each(posts, &|id| Change::Status(id, PostStatus::Published))
             }
-            Action::Schedule { posts, at } => each(posts, &|id| Change::Schedule(id, *at)),
+            Action::Schedule { posts, at } => {
+                let at = admin_plan::instant(plan.zone, *at)
+                    .ok_or_else(|| AppError::validation("this time does not exist here"))?;
+                each(posts, &|id| Change::Schedule(id, at))
+            }
             Action::Draft { posts } => each(posts, &|id| Change::Status(id, PostStatus::Draft)),
             Action::Trash { posts } => each(posts, &Change::Trash),
             Action::Restore { posts } => each(posts, &Change::Restore),
@@ -350,7 +379,17 @@ fn changes(plan: &Plan) -> Vec<(usize, Change)> {
         };
         all.extend(of_step.into_iter().map(|change| (step.number, change)));
     }
-    all
+    Ok(all)
+}
+
+/// The moments that `changes` schedule entries for. The preview shows clock
+/// times, which stay the same when the time zone of the site changes.
+fn times(changes: &[(usize, Change)]) -> Value {
+    let times = changes.iter().filter_map(|(_, change)| match change {
+        Change::Schedule(_, at) => Some(at.timestamp()),
+        _ => None,
+    });
+    json!(times.collect::<Vec<_>>())
 }
 
 fn entries(changes: &[(usize, Change)]) -> Vec<Entry> {
@@ -446,13 +485,12 @@ impl From<ApiError> for Halt {
 async fn run(state: AppState, principal: Principal, repo: AdminPlansRepo, row: AdminPlanRow) {
     let id = row.id;
     let ended = match confirm(&state, &principal, &repo, &row).await {
-        Ok(changes) => {
+        Ok((principal, changes)) => {
             let site = Writer {
                 state: &state,
                 principal,
                 repo: &repo,
-                before: &row.fingerprints,
-                written: BTreeSet::new(),
+                expected: row.fingerprints,
                 made: BTreeMap::new(),
             };
             carry_out(site, id, &changes).await
@@ -466,15 +504,34 @@ async fn run(state: AppState, principal: Principal, repo: AdminPlansRepo, row: A
     }
 }
 
+/// The owner of a plan with their session and rights read again, as every
+/// request by hand does; otherwise why they cannot be used.
+async fn signed_in(state: &AppState, principal: &Principal) -> Result<Principal, &'static str> {
+    let Principal::Session(current) = principal else {
+        return Err(NOT_ALLOWED);
+    };
+    let session = state.auth.resolve(&current.token).await.map_err(|err| {
+        tracing::warn!("the owner of an accepted plan is not signed in: {err}");
+        SIGNED_OUT
+    })?;
+    Ok(Principal::Session(CurrentUser {
+        token: session.token,
+        user: session.user,
+    }))
+}
+
 /// Checks that the plan would still do exactly what its owner was shown, and
-/// gives its writes.
+/// gives its writes, with the owner as they are now.
 async fn confirm(
     state: &AppState,
     principal: &Principal,
     repo: &AdminPlansRepo,
     row: &AdminPlanRow,
-) -> Result<Vec<(usize, Change)>, Halt> {
-    if rights(principal) != row.rights {
+) -> Result<(Principal, Vec<(usize, Change)>), Halt> {
+    let principal = signed_in(state, principal)
+        .await
+        .map_err(|_| Halt::Release(SIGNED_OUT_BEFORE.to_string()))?;
+    if rights(&principal) != row.rights {
         return Err(Halt::Stop(RIGHTS_CHANGED));
     }
     // Reading it again would fail in the same way, so it is not released.
@@ -482,10 +539,10 @@ async fn confirm(
         tracing::warn!(plan = row.id, "a stored plan could not be read: {err}");
         Halt::Stop(NOT_KEPT)
     })?;
-    let Ok(Checked::Plan(plan)) = super::check(state, principal, &steps).await? else {
+    let Ok(Checked::Plan(plan)) = super::check(state, &principal, &steps).await? else {
         return Err(Halt::Stop(CHANGED_SINCE));
     };
-    let changes = changes(&plan);
+    let changes = changes(&plan)?;
     if to_json(&plan.preview)? != row.preview || to_json(&entries(&changes))? != row.results {
         return Err(Halt::Stop(CHANGED_SINCE));
     }
@@ -495,10 +552,12 @@ async fn confirm(
         return Err(Halt::Release(open_elsewhere(&plan.preview, &open)));
     }
     // Last, so that a change made during the checks above is noticed.
-    if fingerprints(repo, &steps).await? != row.fingerprints {
+    let mut now = fingerprints(repo, &steps).await?;
+    now["times"] = times(&changes);
+    if now != row.fingerprints {
         return Err(Halt::Stop(CHANGED_SINCE));
     }
-    Ok(changes)
+    Ok((principal, changes))
 }
 
 /// Names who has which entry open.
@@ -544,7 +603,9 @@ async fn carry_out(
         match site.make(*step, change).await {
             Ok(item) => {
                 results[at].outcome = Outcome::Changed;
-                site.log(id, *step, change, item).await;
+                if !site.log(id, *step, change, item).await {
+                    return site.end(id, &results, Some(NOT_LOGGED)).await;
+                }
             }
             Err(why) => {
                 results[at].outcome = Outcome::Failed;
@@ -562,10 +623,9 @@ struct Writer<'a> {
     /// The owner with the rights they had at the last change.
     principal: Principal,
     repo: &'a AdminPlansRepo,
-    /// Every named item as it was at the preview.
-    before: &'a Value,
-    /// Items this run has changed: they differ from the preview by its doing.
-    written: BTreeSet<Item>,
+    /// Every item of the plan as the next change should find it: as it was at
+    /// the preview, with what this run has changed since.
+    expected: Value,
     /// The terms this run has made, by the number of their step.
     made: BTreeMap<usize, i64>,
 }
@@ -579,7 +639,7 @@ impl Writer<'_> {
     /// Makes one change, and gives the item with its real id.
     async fn make(&mut self, step: usize, change: &Change) -> Result<Item, String> {
         self.allowed(change).await?;
-        self.unchanged(&change.uses(step)).await?;
+        let before = self.unchanged(step, change).await?;
         let item = self.write(step, change).await.map_err(|ApiError(err)| {
             tracing::warn!(change = change.name(), "a change of a plan failed: {err}");
             match err {
@@ -587,30 +647,14 @@ impl Writer<'_> {
                 err => err.client_message(),
             }
         })?;
-        self.written.insert(item);
+        self.take_over(change, item, &before).await;
         Ok(item)
     }
 
-    /// Reads the owner's session and rights again, as every request by hand
-    /// does, and refuses what the owner may not do any more. Whether they may
+    /// Reads the owner's session and rights again and refuses what the owner may not do any more. Whether they may
     /// edit an entry is [`Self::editable`]'s to say.
     async fn allowed(&mut self, change: &Change) -> Result<(), String> {
-        let Principal::Session(current) = &self.principal else {
-            return Err(NOT_ALLOWED.to_string());
-        };
-        let session = self
-            .state
-            .auth
-            .resolve(&current.token)
-            .await
-            .map_err(|err| {
-                tracing::warn!("the owner of a running plan is not signed in: {err}");
-                SIGNED_OUT.to_string()
-            })?;
-        self.principal = Principal::Session(CurrentUser {
-            token: session.token,
-            user: session.user,
-        });
+        self.principal = signed_in(self.state, &self.principal).await?;
         let rights = policy::plan_rights(&self.principal);
         let held = match change {
             Change::Status(_, PostStatus::Published) | Change::Schedule(..) => rights.publish,
@@ -632,54 +676,118 @@ impl Writer<'_> {
         }
     }
 
-    /// Refuses items that somebody else changed since the preview, and
-    /// entries that somebody else has opened by now. The write follows as its
-    /// own statement, so a save in the moment between the two is not seen: the
-    /// last write wins there, as for a change by hand.
-    async fn unchanged(&self, items: &[Item]) -> Result<(), String> {
-        let (mut posts, mut terms, mut comments) = (Vec::new(), Vec::new(), Vec::new());
-        for item in items.iter().filter(|item| !self.written.contains(item)) {
-            match *item {
-                Item::Post(id) => posts.push(id),
-                Item::Term(TermRef::Id(id)) => terms.push(id),
-                Item::Term(TermRef::Step(_)) => {}
-                Item::Comment(id) => comments.push(id),
+    /// Every item of the plan as it is now, with `made` if a term was just
+    /// made.
+    async fn read(&self, made: Option<i64>) -> Result<Value, AppError> {
+        let ids = |group: &str| -> Vec<i64> {
+            let named = self.expected[group].as_object();
+            named
+                .into_iter()
+                .flat_map(|items| items.keys().filter_map(|id| id.parse().ok()))
+                .collect()
+        };
+        let mut terms = ids("terms");
+        terms.extend(made);
+        self.repo
+            .fingerprints(&ids("posts"), &terms, &ids("comments"))
+            .await
+    }
+
+    /// Refuses a change whose items somebody else has changed since the
+    /// preview, or opened by now, and gives all items as they are. The write
+    /// follows as its own statement, so a save in the moment between the two
+    /// is not seen: the last write wins there, as for a change by hand.
+    async fn unchanged(&self, step: usize, change: &Change) -> Result<Value, String> {
+        let now = self.read(None).await.map_err(|err| {
+            tracing::warn!("an item of a plan could not be read: {err}");
+            NOT_READABLE.to_string()
+        })?;
+        let items = change.uses(step);
+        for item in &items {
+            let (group, id, fields) = match *item {
+                Item::Post(id) => ("posts", id, POST),
+                Item::Comment(id) => ("comments", id, COMMENT),
+                Item::Term(term) => {
+                    let id = self.term(term).map_err(|err| err.client_message())?;
+                    // A merge takes the whole term away. Any other change
+                    // needs only that it is still the same term.
+                    let whole = matches!(change, Change::MergeTerms(from, _) if *from == term);
+                    ("terms", id, if whole { TERM } else { NAMED })
+                }
+            };
+            let id = id.to_string();
+            let (then, now) = (&self.expected[group][&id], &now[group][&id]);
+            if now.is_null() || fields.iter().any(|field| then[*field] != now[*field]) {
+                return Err(CHANGED_MEANWHILE.to_string());
             }
         }
-        let now = self
-            .repo
-            .fingerprints(&posts, &terms, &comments)
-            .await
-            .map_err(|err| {
-                tracing::warn!("an item of a plan could not be read: {err}");
-                NOT_READABLE.to_string()
-            })?;
-        // The term lists of entries and the entry lists of terms are left out
-        // on purpose: this run may have changed them itself (a merge moves
-        // entries it does not name), and adding or removing terms touches only
-        // the terms it names.
-        let same = |group: &str, id: i64, own: &[&str]| {
-            let id = id.to_string();
-            let (then, now) = (&self.before[group][&id], &now[group][&id]);
-            !now.is_null() && own.iter().all(|field| then[*field] == now[*field])
+        self.closed(&items).await?;
+        Ok(now)
+    }
+
+    /// Takes what `change` did into what the next changes expect to find.
+    /// Only the fields that it can move are read again, and only where
+    /// `before`, the state just before it, was as expected: what somebody
+    /// else changed still counts as a difference.
+    async fn take_over(&mut self, change: &Change, item: Item, before: &Value) {
+        let made = match (change, item) {
+            (Change::CreateTerm(..), Item::Term(TermRef::Id(id))) => Some(id),
+            _ => None,
         };
-        let entry = [
-            "status",
-            "pinned",
-            "scheduled_for",
-            "published_at",
-            "updated_at",
-        ];
-        if posts.iter().all(|id| same("posts", *id, &entry))
-            && terms.iter().all(|id| same("terms", *id, &["name", "slug"]))
-            && comments
-                .iter()
-                .all(|id| same("comments", *id, &["status", "text"]))
-        {
-            self.closed(items).await
-        } else {
-            Err(CHANGED_MEANWHILE.to_string())
+        let after = match self.read(made).await {
+            Ok(after) => after,
+            // The next change of the same item then stops the run.
+            Err(err) => {
+                tracing::warn!("a changed item of a plan could not be read again: {err}");
+                return;
+            }
+        };
+        for (group, id, fields) in self.moved(change, item) {
+            let now = &after[group][&id];
+            if now.is_null() {
+                if let Some(items) = self.expected[group].as_object_mut() {
+                    items.remove(&id);
+                }
+                continue;
+            }
+            for field in fields {
+                if self.expected[group][&id][*field] == before[group][&id][*field] {
+                    self.expected[group][&id][*field] = now[*field].clone();
+                }
+            }
         }
+    }
+
+    /// The fields that `change`, made to `item`, can have moved.
+    fn moved(&self, change: &Change, item: Item) -> Vec<(&'static str, String, Fields)> {
+        let all = |group: &'static str, fields: Fields| {
+            let items = self.expected[group].as_object();
+            items
+                .into_iter()
+                .flat_map(|items| items.keys().cloned())
+                .map(move |id| (group, id, fields))
+                .collect::<Vec<_>>()
+        };
+        let mut moved = match (change, item) {
+            // It moves entries and child terms the change does not name.
+            (Change::MergeTerms(..), _) => {
+                let mut moved = all("posts", &["terms"]);
+                moved.extend(all("terms", &["parent", "posts", "children"]));
+                moved
+            }
+            (Change::RenameTerm(..), Item::Term(TermRef::Id(id))) => {
+                vec![("terms", id.to_string(), NAMED)]
+            }
+            (_, Item::Term(TermRef::Id(id))) => vec![("terms", id.to_string(), TERM)],
+            (_, Item::Term(TermRef::Step(_))) => Vec::new(),
+            (_, Item::Post(id)) => vec![("posts", id.to_string(), POST)],
+            (_, Item::Comment(id)) => vec![("comments", id.to_string(), COMMENT)],
+        };
+        if let Change::AddTerms(_, terms) | Change::RemoveTerms(_, terms) = change {
+            let named = terms.iter().filter_map(|term| self.term(*term).ok());
+            moved.extend(named.map(|id| ("terms", id.to_string(), &["posts"] as Fields)));
+        }
+        moved
     }
 
     /// Refuses entries that somebody else has open.
@@ -718,11 +826,9 @@ impl Writer<'_> {
                 self.save(*id, wanted).await?;
             }
             Change::Schedule(id, at) => {
-                let at = admin_plan::instant(super::zone(state).await?, *at)
-                    .ok_or_else(|| AppError::validation("this time does not exist here"))?;
                 let wanted = UpdatePost {
                     status: Some(PostStatus::Scheduled),
-                    scheduled_for: Some(at),
+                    scheduled_for: Some(*at),
                     ..Default::default()
                 };
                 self.save(*id, wanted).await?;
@@ -807,8 +913,9 @@ impl Writer<'_> {
         terms.iter().map(|term| self.term(*term)).collect()
     }
 
-    /// Writes the change to the audit log, in the name of the plan's owner.
-    async fn log(&self, plan: i64, step: usize, change: &Change, item: Item) {
+    /// Writes the change to the audit log, in the name of the plan's owner,
+    /// and tries again when that fails. `false` when it could not be written.
+    async fn log(&self, plan: i64, step: usize, change: &Change, item: Item) -> bool {
         let target = match item {
             Item::Post(id) => format!("post:{id}"),
             Item::Comment(id) => format!("comment:{id}"),
@@ -821,6 +928,24 @@ impl Writer<'_> {
             "change": change.name(),
         });
         let actor = self.principal.user();
-        audit::record_now(self.state, actor, "admin_plan.change", &target, detail).await;
+        let mut waits = LOG_AGAIN.iter();
+        loop {
+            let entry = detail.clone();
+            let action = "admin_plan.change";
+            let Err(err) = audit::record_now(self.state, actor, action, &target, entry).await
+            else {
+                return true;
+            };
+            let Some(wait) = waits.next() else {
+                tracing::error!(
+                    plan,
+                    step,
+                    "a change of a plan is not in the audit log: {err}"
+                );
+                return false;
+            };
+            tracing::warn!(plan, step, "audit write failed, trying again: {err}");
+            tokio::time::sleep(*wait).await;
+        }
     }
 }

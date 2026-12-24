@@ -11,6 +11,8 @@
 //! exception is a plan the assistant wrote and a user accepted: every item
 //! it changed is recorded, with the plan's id.
 
+use vyasa_common::AppError;
+
 use crate::state::AppState;
 
 /// Best-effort audit write.
@@ -33,21 +35,26 @@ pub fn record(
     let action = action.to_owned();
     let target = target.into();
     tokio::spawn(async move {
-        write(pool, actor_id, &actor_name, &action, &target, detail).await;
+        if let Err(err) = write(pool, actor_id, &actor_name, &action, &target, detail).await {
+            tracing::warn!(action = %action, "audit write failed: {err}");
+        }
     });
 }
 
 /// The same write, awaited: for work that no response waits for, where the
-/// order of the entries matters.
+/// order of the entries matters and a missing entry is the caller's to handle.
+///
+/// # Errors
+/// [`AppError::Db`] when the entry could not be written.
 pub async fn record_now(
     state: &AppState,
     actor: &vyasa_db::models::UserRow,
     action: &str,
     target: &str,
     detail: serde_json::Value,
-) {
+) -> Result<(), AppError> {
     let pool = state.pool.clone();
-    write(pool, actor.id, &actor.display_name, action, target, detail).await;
+    write(pool, actor.id, &actor.display_name, action, target, detail).await
 }
 
 async fn write(
@@ -57,13 +64,10 @@ async fn write(
     action: &str,
     target: &str,
     detail: serde_json::Value,
-) {
-    let written = vyasa_db::repo::AuditRepo::new(pool)
+) -> Result<(), AppError> {
+    vyasa_db::repo::AuditRepo::new(pool)
         .record(Some(actor_id), actor_name, action, target, detail, "")
-        .await;
-    if let Err(err) = written {
-        tracing::warn!(action = %action, "audit write failed: {err}");
-    }
+        .await
 }
 
 #[cfg(test)]

@@ -302,10 +302,13 @@ impl TermService {
         remove: &[i64],
     ) -> Result<(), AppError> {
         self.posts.get(post_id).await?;
-        for term_id in add {
+        let mut add = add.to_vec();
+        add.sort_unstable();
+        add.dedup();
+        for term_id in &add {
             self.terms.get(*term_id).await?;
         }
-        self.terms.change_post_terms(post_id, add, remove).await
+        self.terms.change_post_terms(post_id, &add, remove).await
     }
 
     /// Lists term ids for a post.

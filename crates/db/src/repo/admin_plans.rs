@@ -314,6 +314,11 @@ impl AdminPlansRepo {
                             SELECT md5(COALESCE(
                                 string_agg(r.post_id::text, ',' ORDER BY r.post_id), ''))
                             FROM term_relationships r WHERE r.term_id = t.id
+                        ),
+                        'children', (
+                            SELECT md5(COALESCE(
+                                string_agg(c.id::text, ',' ORDER BY c.id), ''))
+                            FROM terms c WHERE c.parent_id = t.id
                         )
                     )), '{}')
                     FROM terms t WHERE t.id = ANY($2)

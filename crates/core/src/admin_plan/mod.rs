@@ -319,6 +319,8 @@ pub struct Plan {
     pub steps: Vec<Step>,
     /// One line for each item that will be different.
     pub preview: Vec<Line>,
+    /// The time zone the site had at the check, in which its times are meant.
+    pub zone: Tz,
 }
 
 /// A step of a checked plan.
@@ -631,6 +633,7 @@ pub fn check(site: &Site, steps: &[Action]) -> Result<Checked, Refusal> {
         return Ok(Checked::Plan(Plan {
             steps: kept,
             preview,
+            zone: site.zone,
         }));
     }
 }

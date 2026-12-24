@@ -433,6 +433,45 @@ async fn term_hierarchy_never_cycles() {
 }
 
 #[tokio::test]
+async fn a_term_named_twice_is_added_once() {
+    let ctx = setup().await;
+    let terms = TermService::new(
+        TermsRepo::new(ctx.pool.clone()),
+        PostsRepo::new(ctx.pool.clone()),
+    );
+    let author = user(&ctx.pool, Role::Author).await;
+    let post = ctx
+        .posts
+        .create(new_post(author, "Filed", None))
+        .await
+        .unwrap();
+    let term = terms
+        .create(Taxonomy::Category, &uniq("t"), None, None, None)
+        .await
+        .unwrap();
+    let filed = || async {
+        sqlx::query_scalar::<_, i64>("SELECT term_id FROM term_relationships WHERE post_id = $1")
+            .bind(post.id)
+            .fetch_all(&ctx.pool)
+            .await
+            .unwrap()
+    };
+
+    let err = terms
+        .change_post_terms(post.id, &[term.id, -42, term.id], &[])
+        .await
+        .expect_err("a term that is not there");
+    assert!(matches!(err, AppError::NotFound { .. }), "{err:?}");
+    assert_eq!(filed().await, []);
+
+    terms
+        .change_post_terms(post.id, &[term.id, term.id], &[])
+        .await
+        .unwrap();
+    assert_eq!(filed().await, [term.id]);
+}
+
+#[tokio::test]
 async fn deleting_an_author_requires_a_new_owner_for_their_content() {
     let ctx = setup().await;
     let users = UsersService::new(UsersRepo::new(ctx.pool.clone()));
