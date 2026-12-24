@@ -7,8 +7,13 @@ follows [semantic versioning](https://semver.org) as described in
 
 ## [Unreleased]
 
+### Added
+- Proposals: a suggested change to a post, page, term or setting is stored for review and written only when a person accepts it. New admin page **Proposals** and `/api/v1/proposals` routes. An accept is refused when the target changed after the proposal was made; a rejection keeps the proposal and its reason. Nothing creates proposals on its own yet.
+- `ai-eval replay DIR` replays recorded writing, SEO, audit, docs sync and analytics briefs offline.
+
 ### Changed
 - Search: `/api/v1/search`, the docs search and the Markdown mirror of an entry share their rules with a new internal module that searches and reads only what a visitor who is not signed in can open (posts, pages and docs in one list). Search answers are unchanged, and no route is added.
+- AI: the core of "Ask this site" is in the tree: it answers a question only from the site's public pages, and names the pages it read. No route or block uses it yet.
 - The page composer follows the `ai_harness` option (Settings > AI "Agent harness"), as Theme Studio does: with `sarathi` it runs on Sarathi, calling the registry's primary text model with native tool use, and must `look` at the rendered page after its last edit before it may finish. A site that already set the option to `sarathi` for Theme Studio switches its page composer too. The default, `vyasa`, is unchanged, and so is the response.
 
 ### Security
@@ -21,6 +26,11 @@ follows [semantic versioning](https://semver.org) as described in
 - Search index: an entry marked `seo_noindex` no longer makes the index look behind, which rebuilt it at every start and showed it as behind in site health.
 - Plugins: `delete-entry` marks the managed entry explicitly as plugin-deleted (separate from `source_hash`, and cleared on any Admin status change), and `put-entry`/`delete-entry` serialize per `(plugin, key)` with a transaction-scoped advisory lock. A key the plugin deleted and later puts again with the same hash (including an empty hash) comes back out of the trash, while an entry an author trashed (or restored and re-trashed) in Admin stays in the trash until its source changes.
 - Search and derived excerpts: `blocks_to_text` now strips inline HTML tags (`<code>`, `<em>`, links) and decodes entities from block text rather than leaving raw tags in fallback excerpts, and `search.html` renders `post.excerpt` consistently with `index.html` and `archive.html` instead of double-escaping it when a hit falls back to the excerpt (for example a title-only match).
+- Docs plugin 0.1.20: a push that arrives while a sync runs is imported by the next run instead of being forgotten when the sync ends, and GitHub's etag is kept only beside the commit it was given for, so an unimported commit can no longer be answered "not modified".
+- `/llms.txt` and `/llms-full.txt` list up to 5,000 entries in total, over every public type (pages, then posts, then custom types), instead of the newest 500. A list that is cut short says so and points at `/sitemap.xml`, without calling the sitemap complete.
+
+### Added
+- Docs plugin 0.1.20: a section can name its own GitHub repository (`slug = Title | folder | https://github.com/owner/name`); its pages, images and edit links come from there, and pushes to it start a sync.
 
 ## [0.4.9] - 2026-12-11
 

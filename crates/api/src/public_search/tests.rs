@@ -12,17 +12,21 @@ use vyasa_db::repo::{NewPost, NewUser, PostsRepo, UsersRepo};
 use vyasa_testkit::TestDb;
 
 use super::{read, search, DocsVersions, Missing, PageRef, Results};
+
 use crate::middleware::auth::CurrentUser;
 use crate::middleware::principal::MaybePrincipal;
 use crate::middleware::Principal;
 use crate::public::docs_bundles::DocsBundles;
 use crate::state::AppState;
 
+/// Every active version.
+const ALL: DocsVersions<'static> = DocsVersions::DefaultAnd(&|_| true);
+
 const EDITOR: i64 = 95_001;
 
 /// A site with its own database, search index and docs cache.
-struct Site {
-    state: AppState,
+pub(crate) struct Site {
+    pub(crate) state: AppState,
     db: TestDb,
     dir: tempfile::TempDir,
 }
@@ -62,7 +66,7 @@ fn config(dir: &std::path::Path) -> VyasaConfig {
     }
 }
 
-async fn site() -> Site {
+pub(crate) async fn site() -> Site {
     let db = TestDb::new().await;
     let dir = tempfile::tempdir().expect("tempdir");
     for sub in ["media", "index", "registry", "run", "docs"] {
@@ -85,7 +89,7 @@ async fn site() -> Site {
     Site { state, db, dir }
 }
 
-fn entry(id: i64, words: &str) -> NewPost {
+pub(crate) fn entry(id: i64, words: &str) -> NewPost {
     NewPost {
         id,
         post_type: PostType::Post,
@@ -112,7 +116,7 @@ fn entry(id: i64, words: &str) -> NewPost {
 impl Site {
     /// Stores `post` and puts `words` in the index for it, whatever its state: an index that is behind, or wrong,
     /// proposes what the rule has to refuse.
-    async fn add(&self, post: NewPost, words: &str) {
+    pub(crate) async fn add(&self, post: NewPost, words: &str) {
         self.index(&post, words);
         PostsRepo::new(self.db.pool().clone())
             .insert(&post)
@@ -153,7 +157,12 @@ impl Site {
 
     /// Stores a version of the engine docs whose front page says `word`; `latest` is `None` for one that is stored
     /// but not activated. Returns its bundle id.
-    async fn docs_version(&self, slug: &str, word: &str, latest: Option<bool>) -> String {
+    pub(crate) async fn docs_version(
+        &self,
+        slug: &str,
+        word: &str,
+        latest: Option<bool>,
+    ) -> String {
         use vyasa_core::media::StorageBackend as _;
         let docs = self.docs();
         let url = format!("/docs/engine/{slug}");
@@ -213,7 +222,7 @@ impl Site {
         id
     }
 
-    fn build(&self, bundle_id: &str) {
+    pub(crate) fn build(&self, bundle_id: &str) {
         let docs = self.docs();
         docs.search
             .ensure(&docs.cache, bundle_id)
@@ -232,7 +241,7 @@ fn ids(found: &Results) -> Vec<i64> {
         .collect()
 }
 
-fn docs_page(version: &str) -> PageRef {
+pub(crate) fn docs_page(version: &str) -> PageRef {
     PageRef::Docs {
         product: "engine".to_owned(),
         version: version.to_owned(),
@@ -396,7 +405,7 @@ async fn docs_hits_name_their_version() {
     assert_eq!(found.pages[1].url, "/docs/engine/0-3");
     assert_eq!(found.pages[1].title, "Engine");
 
-    let every = search(&site.state, "sameword", DocsVersions::All, 10)
+    let every = search(&site.state, "sameword", ALL, 10)
         .await
         .expect("search");
     let pages: Vec<_> = every.pages.iter().map(|p| p.page.clone()).collect();
@@ -405,7 +414,7 @@ async fn docs_hits_name_their_version() {
         [PageRef::Entry(100), docs_page("0-3"), docs_page("0-2")],
         "the default version comes before the others"
     );
-    let two = search(&site.state, "sameword", DocsVersions::All, 2)
+    let two = search(&site.state, "sameword", ALL, 2)
         .await
         .expect("search");
     assert_eq!(two.pages, every.pages[..2]);
@@ -426,7 +435,7 @@ async fn an_inactive_docs_bundle_is_not_searched() {
     let stored = site.docs_version("0-4", "storedword", None).await;
     site.build(&active);
     site.build(&stored);
-    let found = search(&site.state, "storedword", DocsVersions::All, 10)
+    let found = search(&site.state, "storedword", ALL, 10)
         .await
         .expect("search");
     assert_eq!(found, Results::default());
@@ -466,7 +475,7 @@ async fn only_the_docs_bundle_served_now_is_searched_and_read() {
     // A version that serves nothing.
     site.sql("UPDATE docs_channels SET active_bundle = NULL, latest = false")
         .await;
-    let found = search(&site.state, "firstword", DocsVersions::All, 10)
+    let found = search(&site.state, "firstword", ALL, 10)
         .await
         .expect("search");
     assert_eq!(found, Results::default());
@@ -488,7 +497,7 @@ async fn a_product_without_a_default_version_is_reported() {
         building: false,
     };
     assert_eq!(found.missing, [missing]);
-    let all = search(&site.state, "sameword", DocsVersions::All, 10)
+    let all = search(&site.state, "sameword", ALL, 10)
         .await
         .expect("search");
     assert_eq!((all.pages.len(), all.missing), (1, vec![]));
@@ -628,6 +637,25 @@ async fn a_docs_page_marked_noindex_is_not_found_but_can_be_read() {
     };
     let page = read(&site.state, &unlisted).await.expect("read");
     assert_eq!(page.expect("open").text, "Open by its address.");
+}
+
+#[tokio::test]
+async fn docs_pages_that_are_not_offered_do_not_take_the_place_of_one_that_is() {
+    let site = site().await;
+    let id = site.docs_version("0-3", "sameword", Some(true)).await;
+    site.build(&id);
+    // The titles of the two that are not offered match, so they rank first.
+    let found = search(
+        &site.state,
+        "sameword gone unlisted",
+        DocsVersions::Default,
+        1,
+    )
+    .await
+    .expect("search");
+    assert_eq!(found.missing, []);
+    let pages: Vec<_> = found.pages.iter().map(|p| p.page.clone()).collect();
+    assert_eq!(pages, [docs_page("0-3")]);
 }
 
 #[tokio::test]

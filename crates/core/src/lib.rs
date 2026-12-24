@@ -14,6 +14,7 @@ pub mod menu;
 pub mod notify;
 pub mod options;
 pub mod post;
+pub mod proposal;
 pub mod social_card;
 pub mod taxonomy;
 pub mod user;
