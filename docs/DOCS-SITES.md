@@ -81,7 +81,16 @@ app = The App | docs
 cli = Command line | docs | https://github.com/owner/cli
 ```
 
-The pages, images and edit links of `cli` then come from that repository.
+The pages, images and edit links of `cli` then come from that repository,
+from the branch set under **Branch** for the main repository (`main` unless
+changed), not from the default branch of `cli`'s own. If that branch does not
+exist there, the sync stops with an error; name the right one after the
+folder:
+
+```text
+cli = Command line | docs @ master | https://github.com/owner/cli
+```
+
 Add the same webhook there, with the same secret, so that a push starts a
 sync; without it, changes arrive with the next scheduled check, every hour
 by default. One access token serves all sections, so for a private repository

@@ -372,7 +372,10 @@ An entry that the plugin itself trashed with `delete-entry` comes back when
 the plugin puts the same key again, even with the same `source-hash` (since
 0.4.10). If somebody changes the entry's status in Admin after the delete,
 the normal rule above applies again. Calls for the same plugin and key run
-one after the other.
+one after the other, except for one step: terms that do not exist yet are
+created before a call waits its turn. When two calls name the same new term
+at the same time, one of them can fail without writing its entry; call it
+again, and it finds the term.
 
 ### Child slots
 

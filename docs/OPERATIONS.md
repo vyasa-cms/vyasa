@@ -155,6 +155,9 @@ their time runs out.
   `/atom.xml`, the neighbours and related entries that link to it, and its
   social cards. Other listing pages (archives, a documentation sidebar) can
   stay old until their time runs out.
+- When an entry's address changes, only the new address is purged. The old
+  one can keep serving the cached page until its time runs out, so purge it
+  by hand in Cloudflare after a rename or a move.
 - These purge everything: a change to an option or a menu, a permanent
   delete, a content type becoming public or private, gaining or losing its
   archive, or being switched between hierarchical and flat, and switching or
@@ -211,8 +214,11 @@ reindexes every entry of that type for search, inline, inside the request.
 On `post` or `page` of a large site that is the whole blog, so do it at a
 quiet time. Since 0.4.10 the index is written once per 200 entries, which
 makes this much faster. If the reindex fails, the change itself stands and
-the log says `search reindex after a content type change failed`; rebuild the
-index as described under "Search results are stale or missing".
+the log says `search reindex after a content type change failed`. If the
+request runs out of time first (30 seconds, HTTP 504 "request timed out"),
+the change can stand too, with the index only partly updated and no such line
+in the log: check in Admin whether the change was made. In both cases rebuild
+the index as described under "Search results are stale or missing".
 
 **Run a single instance.** The content-type registry (which slugs parse
 as a type, which are public, which have an archive) is loaded at start and
