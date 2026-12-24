@@ -71,6 +71,10 @@ counted as skipped. Without `--media-url` no media is fetched.
   HTML blocks, each with a warning. A link to the picture's own file is left out.
 - A gallery's captions are kept on its image blocks, but the gallery block does not show them (a warning says so).
 - Shortcodes stay in the text as written. Scripts and styles are dropped with a warning.
+- Pictures, players and embeds need an `http(s)` address or a path from the site root (`//host` becomes
+  `https://host`). Others, such as `data:` or relative ones, are left out with a warning.
+- Elements nested more than 128 deep are read as their text. A post the editor would not save again (for example,
+  text containing `javascript:`) is imported and reported with a warning.
 
 ### Dry runs, warnings and re-runs
 

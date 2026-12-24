@@ -23,18 +23,62 @@ pub fn convert(html: &str) -> (vyasa_core::BlockDocument, Vec<String>) {
     let dom = html5ever::parse_document(RcDom::default(), html5ever::ParseOpts::default())
         .one(html.to_owned());
     let mut warnings = Vec::new();
+    if limit_depth(&dom.document) {
+        warnings.push("content nested too deeply was reduced to its text".to_owned());
+    }
     // Block-editor content marks each block with a comment; without them it
     // is classic-editor content, where newlines break lines and paragraphs.
     let mut flow = Flow::new(!html.contains("<!-- wp:"), &mut warnings);
     flow.children(&dom.document);
-    let blocks = flow.finish();
-    (
-        vyasa_core::BlockDocument {
-            schema_version: 1,
-            blocks,
-        },
-        warnings,
-    )
+    let doc = vyasa_core::BlockDocument {
+        schema_version: 1,
+        blocks: flow.finish(),
+    };
+    // The importer writes the document as it is; say now what the editor
+    // would refuse at the first save.
+    if let Err(e) = doc.validate() {
+        warnings.push(format!("needs fixing before it can be saved again: {e}"));
+    }
+    (doc, warnings)
+}
+
+/// How deep the source may nest before the rest is read as plain text. The
+/// walkers below recurse, and imported HTML is not trusted.
+const MAX_NESTING: usize = 128;
+
+/// Flattens everything below [`MAX_NESTING`] to its text, without recursion.
+/// Returns whether anything was flattened.
+fn limit_depth(root: &Handle) -> bool {
+    let mut cut = false;
+    let mut stack = vec![(root.clone(), 0)];
+    while let Some((node, depth)) = stack.pop() {
+        if depth < MAX_NESTING {
+            stack.extend(
+                node.children
+                    .borrow()
+                    .iter()
+                    .map(|c| (c.clone(), depth + 1)),
+            );
+            continue;
+        }
+        if node.children.borrow().iter().all(|c| tag_of(c).is_none()) {
+            continue;
+        }
+        // Children are moved out rather than cloned: dropping a node empties
+        // every node still listed under it.
+        let mut rest: Vec<Handle> = node.children.borrow_mut().drain(..).rev().collect();
+        let mut texts = Vec::new();
+        while let Some(n) = rest.pop() {
+            if matches!(n.data, NodeData::Text { .. }) {
+                texts.push(n);
+            } else if !matches!(tag_of(&n).as_deref(), Some("script" | "style")) {
+                rest.extend(n.children.borrow_mut().drain(..).rev());
+            }
+        }
+        *node.children.borrow_mut() = texts;
+        cut = true;
+    }
+    cut
 }
 
 /// Elements that end the running paragraph and hold further content.
@@ -52,6 +96,9 @@ struct Flow<'w> {
     open: Vec<(String, String)>,
     /// Whether newlines in text mean anything (classic-editor content).
     classic: bool,
+    /// Whether a `<br>` element was the last thing written; the newline
+    /// after it in the source is the same break.
+    after_br: bool,
     warnings: &'w mut Vec<String>,
 }
 
@@ -62,6 +109,7 @@ impl<'w> Flow<'w> {
             run: String::new(),
             open: Vec::new(),
             classic,
+            after_br: false,
             warnings,
         }
     }
@@ -131,7 +179,7 @@ impl<'w> Flow<'w> {
         }
         let text = text.replace("\r\n", "\n");
         for (i, line) in text.split('\n').enumerate() {
-            if i > 0 {
+            if i > 0 && !std::mem::take(&mut self.after_br) {
                 // A second newline with nothing but space since the first
                 // is a blank line.
                 let before = self.run.trim_end_matches([' ', '\t']);
@@ -141,6 +189,9 @@ impl<'w> Flow<'w> {
                 } else if has_text(before) {
                     self.run.push_str("<br>");
                 }
+            }
+            if !line.trim().is_empty() {
+                self.after_br = false;
             }
             self.run.push_str(&esc(line));
         }
@@ -175,16 +226,13 @@ impl<'w> Flow<'w> {
             "figure" => self.figure(handle),
             "img" => self.image(handle),
             "a" => self.link(handle),
-            "br" => self.run.push_str("<br>"),
+            "br" => {
+                self.run.push_str("<br>");
+                self.after_br = true;
+            }
             "hr" => self.push(block("separator", serde_json::json!({}))),
             "video" | "audio" => self.player(handle, &tag),
-            "iframe" => match attr(handle, "src") {
-                Some(src) => self.push(block(
-                    "embed",
-                    serde_json::json!({ "url": src, "title": null }),
-                )),
-                None => self.warn("iframe without src dropped"),
-            },
+            "iframe" => self.iframe(handle),
             "table" => self.table(handle, None),
             "script" | "style" | "noscript" | "template" => {
                 self.warn(format!("<{tag}> dropped"));
@@ -243,6 +291,16 @@ impl<'w> Flow<'w> {
         match href {
             Some(href) => self.wrap(handle, "a", format!("<a href=\"{}\">", esc_attr(&href))),
             None => self.children(handle),
+        }
+    }
+
+    fn iframe(&mut self, handle: &Handle) {
+        match attr(handle, "src").and_then(|s| media_url(&s)) {
+            Some(src) => self.push(block(
+                "embed",
+                serde_json::json!({ "url": src, "title": null }),
+            )),
+            None => self.warn("iframe without a web address dropped"),
         }
     }
 
@@ -343,7 +401,7 @@ impl<'w> Flow<'w> {
     fn image(&mut self, handle: &Handle) {
         match image_attrs(handle) {
             Some(attrs) => self.push(block("image", attrs)),
-            None => self.warn("image without src dropped"),
+            None => self.warn(NO_IMAGE),
         }
     }
 
@@ -351,8 +409,8 @@ impl<'w> Flow<'w> {
     /// that leads somewhere stays as HTML; a link to the picture's own
     /// file (WordPress's default) adds nothing and is left out.
     fn linked_image(&mut self, img: &Handle, href: Option<&str>, caption: &str) {
-        let Some(src) = attr(img, "src") else {
-            self.warn("image without src dropped");
+        let Some(src) = attr(img, "src").and_then(|s| media_url(&s)) else {
+            self.warn(NO_IMAGE);
             return;
         };
         if let Some(href) = href.filter(|h| is_link_url(h) && !is_image_url(h)) {
@@ -386,16 +444,20 @@ impl<'w> Flow<'w> {
             Some(c) => self.inline_of(&c).0,
             None => String::new(),
         };
+        if has_class(handle, "wp-block-embed") && self.wp_embed(handle, &caption) {
+            return;
+        }
+        // Tables first: the pictures in their cells belong to them.
         let images = descendants(handle, "img");
-        if images.len() > 1 {
+        if let Some(table) = descendants(handle, "table").first() {
+            if descendants(table, "img").len() == images.len() {
+                self.table(table, Some(caption));
+                return;
+            }
+        } else if images.len() > 1 {
             self.gallery(handle);
             return;
-        }
-        if let Some(table) = descendants(handle, "table").first() {
-            self.table(table, Some(caption));
-            return;
-        }
-        if let Some(img) = images.first() {
+        } else if let Some(img) = images.first() {
             let href = descendants(handle, "a")
                 .into_iter()
                 .find(|a| only_image(a).is_some())
@@ -425,6 +487,24 @@ impl<'w> Flow<'w> {
             }
         }
         self.out.extend(blocks);
+    }
+
+    /// The block editor saves an embed as its address in a wrapper.
+    fn wp_embed(&mut self, handle: &Handle, caption: &str) -> bool {
+        let url = descendants(handle, "div")
+            .iter()
+            .find(|d| has_class(d, "wp-block-embed__wrapper"))
+            .and_then(|d| media_url(raw_text(d).trim()))
+            .filter(|u| !u.contains(char::is_whitespace));
+        let Some(url) = url else {
+            return false;
+        };
+        let mut attrs = serde_json::json!({ "url": url, "title": null });
+        if !caption.is_empty() {
+            attrs["caption"] = caption.into();
+        }
+        self.push(block("embed", attrs));
+        true
     }
 
     /// Every image under `handle`, in order, as one gallery block.
@@ -460,7 +540,7 @@ impl<'w> Flow<'w> {
             match tag_of(child).as_deref() {
                 Some("img") => match image_attrs(child) {
                     Some(attrs) => items.push(block("image", attrs)),
-                    None => self.warn("image without src dropped"),
+                    None => self.warn(NO_IMAGE),
                 },
                 Some("figure" | "dl") => {
                     let before = items.len();
@@ -497,19 +577,24 @@ impl<'w> Flow<'w> {
                 .iter()
                 .find_map(|s| attr(s, "src"))
         });
-        match src.filter(|s| !s.is_empty()) {
+        match src.and_then(|s| media_url(&s)) {
             Some(src) => self.push(block(tag, serde_json::json!({ "url": src }))),
-            None => self.warn(format!("<{tag}> without src dropped")),
+            None => self.warn(format!("<{tag}> without a web address dropped")),
         }
     }
 
     /// A table block, or sanitized HTML when cells are merged or hold more
     /// than text (the table block cannot say either).
     fn table(&mut self, handle: &Handle, figcaption: Option<String>) {
-        let caption = match child_named(handle, "caption") {
+        let own = match child_named(handle, "caption") {
             Some(c) => self.inline_of(&c).0,
-            None => figcaption.clone().unwrap_or_default(),
+            None => String::new(),
         };
+        let caption = [own.as_str(), figcaption.as_deref().unwrap_or_default()]
+            .into_iter()
+            .filter(|c| !c.is_empty())
+            .collect::<Vec<_>>()
+            .join("<br>");
         // Rows with whether each is a heading row; footer rows go last.
         let mut rows = Vec::new();
         let mut foot = Vec::new();
@@ -624,7 +709,7 @@ fn only_image(handle: &Handle) -> Option<Handle> {
 }
 
 fn image_attrs(handle: &Handle) -> Option<serde_json::Value> {
-    let src = attr(handle, "src").filter(|s| !s.is_empty())?;
+    let src = media_url(&attr(handle, "src")?)?;
     Some(serde_json::json!({ "url": src, "alt": attr(handle, "alt").unwrap_or_default() }))
 }
 
@@ -648,6 +733,23 @@ fn is_script_url(url: &str) -> bool {
     ["javascript:", "vbscript:", "data:"]
         .iter()
         .any(|s| scheme.starts_with(s))
+}
+
+const NO_IMAGE: &str = "image dropped: it has no address the site can show";
+
+/// The address of a picture, player or embed, in a form the renderer takes:
+/// http(s) or a path from the site root. It refuses anything else, and fails
+/// the whole page over it.
+fn media_url(url: &str) -> Option<String> {
+    let url = url.trim();
+    if url.starts_with("//") {
+        Some(format!("https:{url}"))
+    } else {
+        ["https://", "http://", "/"]
+            .iter()
+            .any(|p| url.starts_with(p))
+            .then(|| url.to_owned())
+    }
 }
 
 /// The addresses a button block accepts.
@@ -710,7 +812,8 @@ fn sanitize_table(html: &str) -> String {
     ammonia::Builder::default()
         .tags(HashSet::from([
             "table", "caption", "thead", "tbody", "tfoot", "tr", "td", "th", "p", "br", "ul", "ol",
-            "li", "a", "img", "b", "i", "em", "strong", "code", "s", "u", "sub", "sup",
+            "li", "a", "img", "b", "i", "em", "strong", "code", "s", "u", "sub", "sup", "del",
+            "ins", "mark",
         ]))
         .tag_attributes(HashMap::from([
             ("a", HashSet::from(["href", "title"])),
@@ -973,5 +1076,71 @@ mod tests {
         let (doc, warnings) = convert("<p>ok</p><script>alert(1)</script>");
         assert_eq!(doc.blocks.len(), 1);
         assert_eq!(warnings, ["<script> dropped"]);
+    }
+
+    #[test]
+    fn only_web_addresses_reach_media_and_embed_blocks() {
+        let (doc, warnings) = convert(concat!(
+            r#"<iframe src="javascript:alert(1)"></iframe>"#,
+            r#"<p>x <img src="data:image/png;base64,AAAA"> y</p>"#,
+            r#"<video src="clip.mp4"></video>"#,
+            r#"<img src="//cdn.example/a.jpg">"#,
+        ));
+        let out = serde_json::to_string(&doc).unwrap();
+        assert!(
+            !out.contains("javascript:") && !out.contains("data:"),
+            "{out}"
+        );
+        assert!(!out.contains("clip.mp4"), "{out}");
+        assert!(out.contains("https://cdn.example/a.jpg"), "{out}");
+        assert_eq!(warnings.len(), 3, "{warnings:?}");
+    }
+
+    #[test]
+    fn a_table_with_several_pictures_stays_a_table() {
+        let (doc, _) = convert(concat!(
+            r#"<figure class="wp-block-table"><table><tr>"#,
+            r#"<td><img src="https://e/1.jpg"> Red</td><td><img src="https://e/2.jpg"> Blue</td>"#,
+            r#"</tr></table><figcaption>Colours</figcaption></figure>"#,
+        ));
+        let out = serde_json::to_string(&doc).unwrap();
+        assert!(out.contains("Red") && out.contains("Blue"), "{out}");
+        assert!(out.contains("<table>") && out.contains("Colours"), "{out}");
+    }
+
+    #[test]
+    fn deep_nesting_keeps_the_text() {
+        let html = format!("{}deep words", "<div><span>".repeat(50_000));
+        let (doc, warnings) = convert(&html);
+        assert!(serde_json::to_string(&doc).unwrap().contains("deep words"));
+        assert!(warnings.iter().any(|w| w.contains("nested too deeply")));
+    }
+
+    #[test]
+    fn a_break_element_and_its_newline_are_one_break() {
+        let (doc, _) = convert("Line one<br />\nLine two\n\nNext");
+        assert_eq!(doc.blocks.len(), 2);
+        assert_eq!(doc.blocks[0].attrs["text"], "Line one<br>Line two");
+    }
+
+    #[test]
+    fn a_block_editor_embed_becomes_an_embed() {
+        let (doc, warnings) = convert(concat!(
+            "<!-- wp:embed --><figure class=\"wp-block-embed\">",
+            "<div class=\"wp-block-embed__wrapper\">\nhttps://youtube.com/watch?v=x\n</div>",
+            "</figure><!-- /wp:embed -->",
+        ));
+        assert_eq!(doc.blocks[0].kind.as_str(), "embed");
+        assert_eq!(doc.blocks[0].attrs["url"], "https://youtube.com/watch?v=x");
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    #[test]
+    fn what_the_editor_would_refuse_is_reported() {
+        let (_, warnings) = convert("<p>Avoid javascript: URLs</p>");
+        assert!(
+            warnings.iter().any(|w| w.contains("saved again")),
+            "{warnings:?}"
+        );
     }
 }
