@@ -14,8 +14,6 @@ follows [semantic versioning](https://semver.org) as described in
 
 ### Changed
 - A page has at most one `FAQPage` in its structured data. The entry's questions and the questions of the FAQ sections on the page go into it together; before, each FAQ section wrote its own next to the entry's.
-
-### Changed
 - Search: the words of HTML blocks are now searchable (an entry is indexed again when it is next saved).
 
 ### Fixed
