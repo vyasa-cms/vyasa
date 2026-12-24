@@ -694,6 +694,28 @@ fn fill_field_refs(
     }
 }
 
+/// Every section the renderer walks for a template slot (`resolve_sections`):
+/// every top-level section of `layout.for_template(template)` and all nested
+/// descendants.
+pub fn template_sections_iter(
+    layout: &Layout,
+    template: TemplateType,
+) -> impl Iterator<Item = &Section> {
+    layout.for_template(template).iter().flat_map(Section::walk)
+}
+
+/// Every section the renderer walks for an entry rendered with `layout`,
+/// `template`, and its own/type `entry_sections`: both the template tree
+/// resolved into `regions` (`resolve_sections`) and the entry's body tree
+/// (`render_page_sections`).
+pub fn resolved_sections_iter<'a>(
+    layout: &'a Layout,
+    template: TemplateType,
+    entry_sections: &'a [Section],
+) -> impl Iterator<Item = &'a Section> {
+    template_sections_iter(layout, template).chain(entry_sections.iter().flat_map(Section::walk))
+}
+
 /// Resolves every section in a template, nested ones included, to HTML.
 async fn resolve_sections(
     layout: &Layout,
@@ -705,11 +727,7 @@ async fn resolve_sections(
     let mut regions = serde_json::Map::new();
     // Walk the tree: a nested section still needs resolving, and its id is
     // what the composed renderer looks it up by.
-    let all: Vec<&crate::layout::Section> = layout
-        .for_template(template)
-        .iter()
-        .flat_map(crate::layout::Section::walk)
-        .collect();
+    let all: Vec<&crate::layout::Section> = template_sections_iter(layout, template).collect();
     for section in all {
         let payload = if crate::layout::STATIC_REGIONS.contains(&section.kind.as_str()) {
             BlockPayload::Empty

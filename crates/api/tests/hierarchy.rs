@@ -1021,6 +1021,69 @@ async fn llms_txt_uses_the_entry_text_and_falls_back_to_the_excerpt() {
 }
 
 #[tokio::test]
+async fn concurrent_parent_rename_and_child_create_keep_consistent_paths() {
+    let (_db, server, a) = site().await;
+    let base = server.base().to_owned();
+    let parent_id = post(&base, &a, "guide", "Guides", None);
+
+    let b1 = base.clone();
+    let c1 = a.clone();
+    let pid1 = parent_id.clone();
+    let rename = tokio::task::spawn_blocking(move || {
+        call(
+            "PUT",
+            &b1,
+            &c1,
+            &format!("/api/v1/posts/{pid1}"),
+            Some(json!({"slug": "docs"})),
+        )
+    });
+
+    let b2 = base.clone();
+    let c2 = a.clone();
+    let pid2: i64 = parent_id.parse().unwrap();
+    let create_child = tokio::task::spawn_blocking(move || {
+        call(
+            "POST",
+            &b2,
+            &c2,
+            "/api/v1/posts",
+            Some(json!({
+                "type": "guide",
+                "status": "published",
+                "title": "Install",
+                "slug": "install",
+                "content": doc("Install body"),
+                "parent_id": pid2
+            })),
+        )
+    });
+
+    let (r_res, c_res) = tokio::join!(rename, create_child);
+    let (rs, rb) = r_res.unwrap();
+    let (cs, cb) = c_res.unwrap();
+    assert_eq!(rs, 200, "parent rename failed: {rb}");
+    assert_eq!(cs, 201, "child create failed: {cb}");
+
+    let child_id = sid(&cb["id"]);
+    let (ps, parent_now) = call(
+        "GET",
+        &base,
+        &a,
+        &format!("/api/v1/posts/{parent_id}"),
+        None,
+    );
+    let (gs, child_now) = call("GET", &base, &a, &format!("/api/v1/posts/{child_id}"), None);
+    assert_eq!(ps, 200, "{parent_now}");
+    assert_eq!(gs, 200, "{child_now}");
+    assert_eq!(parent_now["path"], "docs", "{parent_now}");
+    assert_eq!(
+        child_now["path"], "docs/install",
+        "child path must reflect parent rename regardless of interleaving: {child_now}"
+    );
+}
+
+#[tokio::test]
 async fn llms_files_list_pages_and_posts_first_and_page_past_500_docs() {
     let (db, server, a) = site().await;
     let base = server.base();
