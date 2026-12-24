@@ -71,6 +71,33 @@ search scope; `/docs/app/` is the first line (the latest). When no section
 named `app` is configured, a hidden root page `app` is made for the
 versions to hang under.
 
+### Sections from another repository
+
+A section can come from its own GitHub repository (docs plugin 0.1.20 or
+later). Put the repository's address in a third part:
+
+```text
+app = The App | docs
+cli = Command line | docs | https://github.com/owner/cli
+```
+
+The pages, images and edit links of `cli` then come from that repository,
+from the branch set under **Branch** for the main repository (`main` unless
+changed), even if that repository has another default branch. If the branch
+does not exist there, the sync stops with an error; name the right one after
+the folder:
+
+```text
+cli = Command line | docs @ master | https://github.com/owner/cli
+```
+
+Add the same webhook there, with the same secret, so that a push starts a
+sync; without it, changes arrive with the next scheduled check, every hour
+by default. One access token serves all sections, so for a private repository
+it must be allowed to read that one too. If the
+repository is renamed on GitHub, update its address in the settings, because
+pushes are matched by that address.
+
 ### Components
 
 Seven tags, at the start of a line, are understood; everything else is
@@ -133,6 +160,13 @@ The search box submits to the site's own search, limited to documentation
 and to the version being read (`/search?type=doc&term=doc-version:v2`). Every
 page is also served as Markdown at its address plus `.md`, and listed in
 `/llms.txt`, for tools that read documentation rather than render it.
+
+`/llms.txt` and `/llms-full.txt` each hold up to 5,000 entries: pages first,
+then posts, then the other public types, documentation included. Entries kept
+out of search engines are left out, but at most 10,000 published entries are
+looked at, so a site with many of those can be cut earlier. A list that is
+cut short says so and points at `/sitemap.xml`, which has a
+limit of its own.
 
 ## Behind the scenes
 
