@@ -176,7 +176,9 @@ fn source(attrs: &Value, out: &mut Inventory) {
 
 fn attrs(kind: BlockKind, attrs: &Value, out: &mut Inventory) {
     let inline_names: &[&str] = match kind {
-        BlockKind::Paragraph | BlockKind::Heading => &["text"],
+        BlockKind::Paragraph | BlockKind::Heading | BlockKind::Cover | BlockKind::MediaText => {
+            &["text"]
+        }
         BlockKind::Quote => &["text", "citation"],
         BlockKind::Table
         | BlockKind::Image
@@ -184,7 +186,6 @@ fn attrs(kind: BlockKind, attrs: &Value, out: &mut Inventory) {
         | BlockKind::Audio
         | BlockKind::File
         | BlockKind::Embed => &["caption"],
-        BlockKind::Cover | BlockKind::MediaText => &["text"],
         BlockKind::Callout => &["title"],
         BlockKind::Button => &["label"],
         BlockKind::Details => &["summary"],
