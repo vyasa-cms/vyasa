@@ -6,6 +6,7 @@
 //! idempotent re-runs, and downloads media attachments with bounded
 //! concurrency.
 
+mod addresses;
 pub mod html_to_blocks;
 pub mod media;
 pub mod pg_source;
@@ -219,6 +220,7 @@ pub async fn run<S: wp::WpSource>(
     // ---- posts (+ pages), newest last so parents pre-exist ----
     let author_fallback = first_admin_id(dest).await?;
     let mut post_map: HashMap<i64, i64> = HashMap::new();
+    let mut addresses: HashMap<i64, Vec<String>> = source.addresses().await?.into_iter().collect();
     for wp in source.posts().await? {
         let key = import_meta_key("post", wp.id);
         if let Some(existing) = dest_pool.find_id_by_import_key(&key).await? {
@@ -296,6 +298,7 @@ pub async fn run<S: wp::WpSource>(
                 },
                 &wp.content_html,
                 &warnings,
+                &addresses.remove(&wp.id).unwrap_or_default(),
             )
             .await
         {
@@ -935,6 +938,21 @@ mod wp_import_tests {
             published_at,
             Some(chrono::Utc.with_ymd_and_hms(2024, 5, 4, 10, 30, 0).unwrap())
         );
+        let kept = vyasa_db::repo::imported_sources::ImportedSourcesRepo::new(pool.clone());
+        assert_eq!(
+            kept.addresses_of(post_id).await.expect("addresses"),
+            [
+                "https://old.example.com/2024/05/hello-world/",
+                "https://old.example.com/?p=3"
+            ]
+        );
+        let about = "https://old.example.com/about/".to_owned();
+        let found = kept
+            .posts_at(&[about.clone(), "https://old.example.com/about".into()])
+            .await
+            .expect("lookup");
+        assert_eq!(found.len(), 1, "exact addresses only: {found:?}");
+        assert_eq!(found[0].0, about);
         let draft_slug: String = sqlx::query_scalar(
             "SELECT slug FROM posts WHERE title = 'A draft' AND status = 'draft'",
         )

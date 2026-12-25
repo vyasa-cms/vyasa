@@ -48,15 +48,37 @@ async fn an_entry_whose_source_cannot_be_kept_is_not_saved_either() {
 
     let kept = entry(author);
     posts
-        .insert_imported(&kept, "<p>old</p>", &["one".to_owned()])
+        .insert_imported(
+            &kept,
+            "<p>old</p>",
+            &["one".to_owned()],
+            &["https://old.example/?p=1".to_owned()],
+        )
         .await
         .expect("insert");
     let row = sources.get(kept.id).await.expect("get").expect("kept");
     assert_eq!(row.html, "<p>old</p>");
+    assert_eq!(
+        sources.addresses_of(kept.id).await.expect("addresses"),
+        ["https://old.example/?p=1"]
+    );
 
     // Postgres takes no NUL in text, so the source insert fails.
     let mut lost = entry(author);
     lost.slug = "lost".to_owned();
-    assert!(posts.insert_imported(&lost, "a\0b", &[]).await.is_err());
+    assert!(posts
+        .insert_imported(&lost, "a\0b", &[], &[])
+        .await
+        .is_err());
+    assert!(posts.get(lost.id).await.is_err(), "rolled back with it");
+
+    // Nor one whose old addresses cannot be kept.
+    let mut lost = entry(author);
+    lost.slug = "lost-too".to_owned();
+    let bad = ["a\0b".to_owned()];
+    assert!(posts
+        .insert_imported(&lost, "<p>old</p>", &[], &bad)
+        .await
+        .is_err());
     assert!(posts.get(lost.id).await.is_err(), "rolled back with it");
 }

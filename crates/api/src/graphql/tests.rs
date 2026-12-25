@@ -66,6 +66,7 @@ fn dummy_config() -> VyasaConfig {
         docs_release_prefixes: Vec::new(),
         cms_assistant: false,
         cms_freshness: false,
+        cms_import_cleanup: false,
         demo: vyasa_common::config::DemoConfig::default(),
     }
 }

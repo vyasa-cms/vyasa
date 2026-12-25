@@ -166,6 +166,7 @@ unless the setting `ask_site` is on and the caller has `edit_posts`.
 | POST | /posts/{id}/duplicate | edit_posts |
 | POST | /posts/{id}/embed | edit_posts |
 | POST | /posts/{id}/freshness | edit_posts |
+| POST | /posts/{id}/import-cleanup | edit_posts |
 | DELETE | /posts/{id}/import-source | edit_posts |
 | GET | /posts/{id}/import-source | edit_posts |
 | GET | /posts/{id}/language | authenticated |

@@ -163,18 +163,21 @@ impl PostsRepo {
     }
 
     /// Inserts an imported entry together with what it was converted from
-    /// (`imported_sources`), in one transaction: a later import skips the
-    /// entry, so it must not exist without its source.
+    /// (`imported_sources`) and the addresses it had before
+    /// (`imported_addresses`; one already recorded keeps the entry it has),
+    /// in one transaction: a later import skips the entry, so it must not
+    /// exist without them.
     ///
     /// # Errors
     ///
-    /// As [`Self::insert`]; a source the database refuses rolls the entry
-    /// back with it.
+    /// As [`Self::insert`]; a source or address the database refuses rolls the
+    /// entry back with it.
     pub async fn insert_imported(
         &self,
         post: &NewPost,
         html: &str,
         warnings: &[String],
+        old_addresses: &[String],
     ) -> Result<PostRow, AppError> {
         let mut tx = self.begin().await?;
         let row = insert_in(&mut tx, post, &post.slug, post.path_prefix.as_deref(), None).await?;
@@ -185,6 +188,15 @@ impl PostsRepo {
             .execute(&mut *tx)
             .await
             .map_err(|err| AppError::db(format!("keeping the source failed: {err}")))?;
+        sqlx::query(
+            "INSERT INTO imported_addresses (address, post_id) \
+             SELECT a, $1 FROM unnest($2::text[]) AS a ON CONFLICT DO NOTHING",
+        )
+        .bind(row.id)
+        .bind(old_addresses)
+        .execute(&mut *tx)
+        .await
+        .map_err(|err| AppError::db(format!("keeping the old addresses failed: {err}")))?;
         commit(tx).await?;
         Ok(row)
     }
