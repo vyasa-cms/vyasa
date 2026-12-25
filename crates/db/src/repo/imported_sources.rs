@@ -79,24 +79,6 @@ impl ImportedSourcesRepo {
         Ok(done.rows_affected() == 1)
     }
 
-    /// Records the old addresses of an imported entry. An address already
-    /// recorded keeps the entry it has.
-    ///
-    /// # Errors
-    /// [`AppError::Db`].
-    pub async fn add_addresses(&self, post_id: i64, addresses: &[String]) -> Result<(), AppError> {
-        sqlx::query(
-            "INSERT INTO imported_addresses (address, post_id)
-             SELECT a, $1 FROM unnest($2::text[]) AS a ON CONFLICT DO NOTHING",
-        )
-        .bind(post_id)
-        .bind(addresses)
-        .execute(&self.pool)
-        .await
-        .map_err(|e| AppError::db(e.to_string()))?;
-        Ok(())
-    }
-
     /// The old addresses recorded for an entry.
     ///
     /// # Errors

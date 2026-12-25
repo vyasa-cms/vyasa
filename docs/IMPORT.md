@@ -82,6 +82,8 @@ counted as skipped. Without `--media-url` no media is fetched.
 ### The original HTML is kept
 
 Each imported post and page keeps the HTML it was converted from, with the converter's warnings for it.
+The two are saved together with the entry: if the source cannot be saved, neither is the entry, and the next run
+tries it again.
 `GET /api/v1/posts/{id}/import-source` reads them and `DELETE /api/v1/posts/{id}/import-source` removes them once the
 entry has been cleaned up; whoever may edit the entry may do both. The HTML is the old site's markup as it was,
 scripts included, so show it as text, never as a page. It is kept until it is removed or the entry is deleted for

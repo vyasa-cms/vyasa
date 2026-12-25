@@ -2224,7 +2224,7 @@ export interface paths {
          *
          *     401/403; 404 when there is no such entry or nothing is kept for it.
          */
-        get: operations["get"];
+        get: operations["get_import_source"];
         put?: never;
         post?: never;
         /**
@@ -2234,7 +2234,7 @@ export interface paths {
          *
          *     401/403; 404 when there is no such entry or nothing is kept for it.
          */
-        delete: operations["delete"];
+        delete: operations["delete_import_source"];
         options?: never;
         head?: never;
         patch?: never;
@@ -11545,7 +11545,7 @@ export interface operations {
             };
         };
     };
-    get: {
+    get_import_source: {
         parameters: {
             query?: never;
             header?: never;
@@ -11595,7 +11595,7 @@ export interface operations {
             };
         };
     };
-    delete: {
+    delete_import_source: {
         parameters: {
             query?: never;
             header?: never;
