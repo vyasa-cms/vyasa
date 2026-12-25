@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { render, screen, waitFor } from "@testing-library/react";
+import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { api } from "@/api/client";
@@ -96,5 +96,29 @@ describe("proposal review", () => {
     await waitFor(() =>
       expect(mocked.rejectProposal).toHaveBeenCalledWith("7", "Out of date"),
     );
+  });
+});
+
+describe("search repairs", () => {
+  it("shows one line per repair, and opens from a link", async () => {
+    const repair = {
+      ...proposal,
+      task_kind: "seo",
+      summary: "Describe image a.png\nLink the words to another post",
+      change: { meta: { description: "d" } },
+    };
+    mocked.getProposal.mockResolvedValue({ proposal: repair, current: { meta: {} }, moved: false });
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={client}>
+        <ProposalsPage review="7" />
+      </QueryClientProvider>,
+    );
+    const lines = await screen.findByRole("list", { name: "Repairs" });
+    expect(within(lines).getAllByRole("listitem").map((li) => li.textContent)).toEqual([
+      "Describe image a.png",
+      "Link the words to another post",
+    ]);
+    expect(mocked.getProposal).toHaveBeenCalledWith("7");
   });
 });
