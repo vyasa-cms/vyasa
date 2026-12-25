@@ -4,6 +4,8 @@ import * as React from "react";
 import { createFileRoute, Link, useNavigate } from "@tanstack/react-router";
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Copy, ExternalLink, FileText, Pin, PlusCircle, SquarePen, Trash2 } from "lucide-react";
+import { BULK_REPAIRS_MAX, BulkRepairs } from "@/components/assistant/BulkRepairs";
+import { useAssistant } from "@/components/assistant/useAssistant";
 import { api, type ListPostsQuery, type PostResponse } from "@/api/client";
 import { buttonVariants, Button } from "@/components/ui/button";
 import { DataList, FilterSelect, type Column } from "@/components/ui/data-list";
@@ -44,6 +46,7 @@ function PostsPage() {
   const [term, setTerm] = React.useState("");
   const [status, setStatus] = React.useState("");
   const [selected, setSelected] = React.useState<Set<string | number>>(new Set());
+  const [repairing, setRepairing] = React.useState<{ id: string; title: string }[] | null>(null);
 
   // Debounce so typing doesn't fire a request per keystroke.
   const [debounced, setDebounced] = React.useState("");
@@ -142,6 +145,9 @@ function PostsPage() {
   const items = posts.data?.items ?? [];
   const byId = new Map(items.map((p) => [p.id, p]));
 
+  // Asked about one listed post, to learn whether the assistant is on here.
+  const assistant = useAssistant(items[0]?.id, undefined);
+
   const columns: Column<PostResponse>[] = [
     {
       key: "title",
@@ -203,6 +209,8 @@ function PostsPage() {
         }
       />
 
+      {repairing === null ? null : <BulkRepairs posts={repairing} onClose={() => setRepairing(null)} />}
+
       <DataList
         testId="posts-table"
         rowTestId="post-row"
@@ -245,6 +253,21 @@ function PostsPage() {
                     {act("draft", "Unpublish")}
                     {act("pin", "Pin")}
                     {act("unpin", "Unpin")}
+                    {assistant.available ? (
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        className="h-7"
+                        disabled={ids.length > BULK_REPAIRS_MAX}
+                        title={ids.length > BULK_REPAIRS_MAX ? `Select at most ${BULK_REPAIRS_MAX} posts` : undefined}
+                        onClick={() => {
+                          setRepairing(ids.map((id) => ({ id, title: byId.get(id)?.title ?? "" })));
+                          setSelected(new Set());
+                        }}
+                      >
+                        Suggest repairs
+                      </Button>
+                    ) : null}
                     <Button
                       size="sm"
                       variant="outline"
