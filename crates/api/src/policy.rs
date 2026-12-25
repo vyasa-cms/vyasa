@@ -686,6 +686,7 @@ pub const DEMO_REFUSED_ROUTES: &[(&str, &str, &str)] = &[
         "/api/v1/admin-plans/{id}/accept",
         "Changing the site by asking",
     ),
+    ("POST", "/api/v1/ask", "Asking the site"),
     ("POST", "/api/v1/updates/apply", "Updating the site"),
     ("PUT", "/api/v1/media/storage", "Changing media storage"),
     (

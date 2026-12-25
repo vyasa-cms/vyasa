@@ -239,20 +239,21 @@ impl AudienceRepo {
 
     /// Records a submission that waits for the submitter's confirmation.
     /// It stays out of the inbox, the CSV and the counts until
-    /// [`Self::confirm_submission`] is called with the same token.
+    /// [`Self::confirm_submission`] is called with the same token. Returns
+    /// when it was recorded.
     ///
     /// # Errors
     /// [`AppError::Db`] on failure.
     pub async fn add_pending_submission(
         &self,
         sub: &PendingSubmission<'_>,
-    ) -> Result<i64, AppError> {
-        let id = vyasa_common::next_id_i64();
-        sqlx::query(
+    ) -> Result<chrono::DateTime<chrono::Utc>, AppError> {
+        sqlx::query_scalar(
             "INSERT INTO form_submissions (id, form, name, email, message, path, data, token)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+             RETURNING created_at",
         )
-        .bind(id)
+        .bind(vyasa_common::next_id_i64())
         .bind(sub.form)
         .bind(sub.name)
         .bind(sub.email)
@@ -260,10 +261,33 @@ impl AudienceRepo {
         .bind(sub.path)
         .bind(sub.data)
         .bind(sub.token)
-        .execute(&self.pool)
+        .fetch_one(&self.pool)
         .await
-        .map_err(|e| AppError::db(format!("pending submission: {e}")))?;
-        Ok(id)
+        .map_err(|e| AppError::db(format!("pending submission: {e}")))
+    }
+
+    /// The submission a token can still confirm, unchanged: `None` for an
+    /// unknown token, one already confirmed or one older than
+    /// `max_age_days`.
+    ///
+    /// # Errors
+    /// [`AppError::Db`] on failure.
+    pub async fn held_submission(
+        &self,
+        token: &str,
+        max_age_days: i32,
+    ) -> Result<Option<FormSubmissionRow>, AppError> {
+        sqlx::query_as(
+            "SELECT id, form, name, email, message, path, created_at, data, read_at
+             FROM form_submissions
+             WHERE token = $1 AND confirmed_at IS NULL
+               AND created_at > now() - make_interval(days => $2)",
+        )
+        .bind(token)
+        .bind(max_age_days)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| AppError::db(format!("held submission: {e}")))
     }
 
     /// How many entries of the form `form` count: every entry of a form
@@ -318,25 +342,6 @@ impl AudienceRepo {
             .map_err(|e| AppError::db(format!("delete by token: {e}")))?
             .rows_affected()
             > 0)
-    }
-
-    /// Drops the held (unconfirmed) entries of one address on one form, so a
-    /// repeat submission replaces them instead of piling up.
-    ///
-    /// # Errors
-    /// [`AppError::Db`] on failure.
-    pub async fn drop_pending_for(&self, form: &str, email: &str) -> Result<u64, AppError> {
-        Ok(sqlx::query(
-            "DELETE FROM form_submissions
-             WHERE form = $1 AND lower(email) = lower($2)
-               AND token IS NOT NULL AND confirmed_at IS NULL",
-        )
-        .bind(form)
-        .bind(email)
-        .execute(&self.pool)
-        .await
-        .map_err(|e| AppError::db(format!("drop pending: {e}")))?
-        .rows_affected())
     }
 
     /// Deletes pending submissions older than `days`. Returns how many.
