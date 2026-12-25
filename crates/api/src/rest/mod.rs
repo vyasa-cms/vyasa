@@ -16,6 +16,7 @@ pub mod docs_bundles;
 pub mod embed_preview;
 pub mod export;
 pub mod forms;
+pub mod import_source;
 pub mod language;
 pub mod link_suggest;
 pub mod locks;
@@ -180,6 +181,10 @@ fn post_routes() -> Guarded {
         })
         .at("/posts/{id}/revisions/{rid}/restore", |r| {
             r.post(Cap(EditPosts), posts::restore_revision)
+        })
+        .at("/posts/{id}/import-source", |r| {
+            r.get(Cap(EditPosts), import_source::get)
+                .delete(Cap(EditPosts), import_source::delete)
         })
         .at("/posts/{id}/autosave", |r| {
             r.put(Cap(EditPosts), posts::autosave)

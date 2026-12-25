@@ -108,6 +108,7 @@ pub async fn run<S: wp::WpSource>(
     let users_repo = vyasa_db::repo::UsersRepo::new(dest.clone());
     let terms_repo = vyasa_db::repo::TermsRepo::new(dest.clone());
     let comments_repo = vyasa_db::repo::CommentsRepo::new(dest.clone());
+    let sources_repo = vyasa_db::repo::ImportedSourcesRepo::new(dest.clone());
 
     // ---- users ----
     let mut user_map: HashMap<i64, i64> = HashMap::new();
@@ -230,7 +231,7 @@ pub async fn run<S: wp::WpSource>(
         }
         let (doc, warnings) = html_to_blocks::convert(&wp.content_html);
         if !warnings.is_empty() && !opts.dry_run {
-            for w in warnings {
+            for w in &warnings {
                 report
                     .warnings
                     .push(format!("post {} ({}): {w}", wp.id, wp.slug));
@@ -297,6 +298,17 @@ pub async fn run<S: wp::WpSource>(
             Ok(row) => {
                 post_map.insert(wp.id, row.id);
                 report.posts += 1;
+                // A later run skips this post, so a source not kept now is
+                // not kept at all; the report says so.
+                if let Err(e) = sources_repo
+                    .insert(row.id, &wp.content_html, &warnings)
+                    .await
+                {
+                    report.warnings.push(format!(
+                        "post {} ({}): the original HTML was not kept: {e}",
+                        wp.id, wp.slug
+                    ));
+                }
                 let term_ids: Vec<i64> = wp
                     .term_ids
                     .iter()
@@ -542,6 +554,34 @@ mod wp_import_tests {
     }
 
     #[tokio::test]
+    async fn a_post_that_converted_with_warnings_keeps_them_with_its_source() {
+        let db = TestDb::new().await;
+        let pool = db.pool().clone();
+        sqlx::query(
+            "INSERT INTO users (id, email, username, display_name, role, email_verified_at)
+             VALUES (83_101, 'a@example.com', 'a', 'A', 'admin', now())",
+        )
+        .execute(&pool)
+        .await
+        .expect("admin");
+        let mut source = fixture();
+        source.posts[1].content_html = "<p>Body</p><script>old()</script>".into();
+
+        run(&source, &pool, &opts(false)).await.expect("import");
+
+        let (html, warnings): (String, serde_json::Value) = sqlx::query_as(
+            "SELECT s.html, s.warnings FROM imported_sources s JOIN posts p ON p.id = s.post_id
+             WHERE p.slug = 'about-page'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("source");
+        assert_eq!(html, source.posts[1].content_html);
+        assert!(warnings[0].as_str().is_some(), "{warnings}");
+        pool.close().await;
+    }
+
+    #[tokio::test]
     async fn wp_import_counts_blocks_and_idempotency() {
         let db = TestDb::new().await;
         let pool = db.pool().clone();
@@ -608,6 +648,20 @@ mod wp_import_tests {
         let para_s = para.to_string();
         assert!(para_s.contains("<strong>bold</strong>"), "{para_s}");
         assert!(para_s.contains("https://example.com"), "{para_s}");
+
+        // The HTML each post was converted from is kept beside it.
+        let kept: Vec<(String, String)> = sqlx::query_as(
+            "SELECT p.slug, s.html FROM imported_sources s JOIN posts p ON p.id = s.post_id
+             ORDER BY p.slug",
+        )
+        .fetch_all(&pool)
+        .await
+        .expect("sources");
+        assert_eq!(
+            kept,
+            [("about-page", 1), ("wp-hello", 0)]
+                .map(|(slug, i)| (slug.to_owned(), source.posts[i].content_html.clone()))
+        );
 
         // Re-run is idempotent.
         let rerun = run(&source, &pool, &opts(false)).await.expect("rerun");
