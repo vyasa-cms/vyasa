@@ -410,15 +410,36 @@ fn addresses_in(text: &str, out: &mut BTreeSet<String>) {
         let word = word
             .trim_start_matches(['(', '['])
             .trim_end_matches(['.', ',', ';', ':', '!', '?', ')', ']']);
-        let lower = word.to_ascii_lowercase();
-        if word.starts_with('/')
-            || lower.contains("://")
-            || lower.starts_with("mailto:")
-            || (lower.len() > 4 && lower.starts_with("www."))
-        {
-            out.insert(word.to_owned());
+        if let Some(address) = address_in(word) {
+            out.insert(address.to_owned());
         }
     }
+}
+
+/// The path or web address `word` holds. A web address can have text stuck to
+/// its front (`See:https://…`), which is not part of it.
+fn address_in(word: &str) -> Option<&str> {
+    if word.starts_with('/') {
+        return Some(word);
+    }
+    let lower = word.to_ascii_lowercase();
+    let scheme = lower.find("://").map(|at| {
+        lower[..at]
+            .trim_end_matches(|c: char| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+            .len()
+    });
+    let starts = |prefix: &'static str| {
+        lower
+            .match_indices(prefix)
+            .map(|(at, _)| at)
+            .find(|&at| !lower[..at].ends_with(|c: char| c.is_alphanumeric() || c == '.'))
+    };
+    let www = starts("www.").filter(|&at| lower.len() - at > 4);
+    let from = [scheme, starts("mailto:"), www]
+        .into_iter()
+        .flatten()
+        .min()?;
+    word.get(from..)
 }
 
 /// `text` with the character references that can spell or end an address

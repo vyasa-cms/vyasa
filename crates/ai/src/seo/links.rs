@@ -74,10 +74,9 @@ pub(super) fn places(html: &str, words: &str) -> Result<Vec<Range<usize>>, Unlin
 /// semicolon), so any run of name characters after a `&` counts as one.
 fn inside_reference(html: &str, at: usize) -> bool {
     let name = |c: char| c.is_ascii_alphanumeric() || c == '#';
-    let Some((_, before)) = html[..at].rsplit_once('&') else {
-        return false;
-    };
-    before.chars().all(name)
+    // Looks back over the run of name characters only: this is asked for every
+    // match, so reading the whole of what stands before would be quadratic.
+    html[..at].trim_end_matches(name).ends_with('&')
         && html[at..]
             .chars()
             .next()

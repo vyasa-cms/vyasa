@@ -203,6 +203,8 @@ async fn an_address_written_as_text_is_refused_too() {
         "See //elsewhere.example/x.",
         "Go to https&#58;//elsewhere.example/x today.",
         "Go to https&#x3A;&sol;&sol;elsewhere.example/x today.",
+        "Reference:https://elsewhere.example/x",
+        "Write to me:mailto:a@elsewhere.example",
     ] {
         let refused = replace(&mut toolbox, json!([para(bad)])).await;
         assert!(
@@ -216,6 +218,12 @@ async fn an_address_written_as_text_is_refused_too() {
     )
     .await
     .expect("the post's own address");
+    replace(
+        &mut toolbox,
+        json!([para("Reference:https://known.example/a")]),
+    )
+    .await
+    .expect("the post's own address with a word stuck to it");
 }
 
 #[test]
