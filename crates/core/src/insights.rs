@@ -308,7 +308,7 @@ fn change(before: u64, now: u64) -> Option<f64> {
 
 #[expect(
     clippy::cast_precision_loss,
-    reason = "a view count is nowhere near 2^52"
+    reason = "a view count is nowhere near 2^53"
 )]
 fn count(n: u64) -> f64 {
     n as f64

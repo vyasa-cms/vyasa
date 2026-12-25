@@ -44,7 +44,7 @@ impl Site {
         .await
         .unwrap();
         if left < 120 {
-            std::thread::sleep(Duration::from_secs(u64::try_from(left).unwrap() + 1));
+            tokio::time::sleep(Duration::from_secs(u64::try_from(left).unwrap() + 1)).await;
         }
         let user = seed_user(db.pool(), Role::Admin).await;
         let server = server(&db, assistant);

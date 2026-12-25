@@ -51,9 +51,14 @@ pub async fn start(state: &AppState) -> Result<Option<InsightNoteRow>, AppError>
     };
     let payload = json!({ "note_id": note.id });
     if let Err(error) = vyasa_jobs::queue::enqueue(&state.pool, JOB_KIND, payload, None).await {
-        notes(state)
+        // The enqueue error is the one to report; a note left running is
+        // ended later as abandoned.
+        if let Err(also) = notes(state)
             .fail(note.id, "the run could not be queued")
-            .await?;
+            .await
+        {
+            tracing::warn!(error = %also, "insight note left running");
+        }
         return Err(error);
     }
     state.publisher_notify.notify_one();

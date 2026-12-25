@@ -22,15 +22,19 @@ async fn one_note_a_week_and_one_run_at_a_time() {
     assert!(repo.start(week(2)).await.unwrap().is_none());
 
     assert!(repo.finish(first.id, &json!({"n": 1})).await.unwrap());
-    // Run again for the same week: the same note, written anew.
+    // Run again for the same week: the week's one note, written anew under
+    // a new id, so the replaced run cannot read or end it.
     let again = repo.start(week(1)).await.unwrap().expect("starts again");
-    assert_eq!(again.id, first.id);
+    assert_ne!(again.id, first.id);
     assert!(again.findings.is_none());
+    assert!(repo.get(first.id).await.unwrap().is_none());
+    assert!(!repo.finish(first.id, &json!({})).await.unwrap());
+    assert!(!repo.fail(first.id, "late").await.unwrap());
     assert!(repo.fail(again.id, "it broke").await.unwrap());
     // What has ended cannot end a second time.
     assert!(!repo.finish(again.id, &json!({})).await.unwrap());
 
-    let stored = repo.get(first.id).await.unwrap().expect("kept");
+    let stored = repo.get(again.id).await.unwrap().expect("kept");
     assert_eq!(
         (stored.status.as_str(), stored.not_done.as_deref()),
         ("failed", Some("it broke"))
