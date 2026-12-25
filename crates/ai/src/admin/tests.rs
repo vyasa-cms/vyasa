@@ -100,7 +100,7 @@ pub(crate) fn request() -> AdminRequest {
 }
 
 /// A model reply that calls one tool.
-fn call(tool: &str, input: Value) -> String {
+fn call(tool: &str, input: &Value) -> String {
     json!({"thought": "", "tool": tool, "input": input, "reply": ""}).to_string()
 }
 
@@ -212,10 +212,10 @@ async fn steps_with_ids_the_run_looked_up_become_a_plan() {
     let out = play(
         &host,
         &[
-            call("find_posts", json!({"status": "draft"})),
+            call("find_posts", &json!({"status": "draft"})),
             call(
                 "propose",
-                json!({"steps": [{"action": "publish", "posts": [7, 8]}]}),
+                &json!({"steps": [{"action": "publish", "posts": [7, 8]}]}),
             ),
         ],
     )
@@ -233,7 +233,7 @@ async fn steps_that_change_nothing_are_told_apart_from_a_plan() {
     let host = FakeHost::with_posts(&[(7, "One")]).verdicts([Verdict::Nothing]);
     let out = play(
         &host,
-        &[call("find_posts", json!({})), call("propose", trash(7))],
+        &[call("find_posts", &json!({})), call("propose", &trash(7))],
     )
     .await
     .expect("runs");
@@ -249,9 +249,9 @@ async fn a_step_with_an_id_no_tool_gave_is_refused() {
     let out = play(
         &host,
         &[
-            call("find_posts", json!({})),
-            call("propose", trash(9)),
-            call("propose", trash(9)),
+            call("find_posts", &json!({})),
+            call("propose", &trash(9)),
+            call("propose", &trash(9)),
         ],
     )
     .await
@@ -283,10 +283,10 @@ async fn steps_that_fail_the_check_go_back_once() {
         reason: reason.into(),
     };
     let twice = [
-        call("find_posts", json!({})),
-        call("propose", trash(7)),
-        call("propose", trash(7)),
-        call("propose", trash(7)),
+        call("find_posts", &json!({})),
+        call("propose", &trash(7)),
+        call("propose", &trash(7)),
+        call("propose", &trash(7)),
     ];
     let host = FakeHost::with_posts(&[(7, "One")]).verdicts([no("first"), no("second")]);
     let out = play(&host, &twice).await.expect("runs");
@@ -315,9 +315,9 @@ async fn a_missing_right_ends_the_run_as_a_refusal() {
     let out = play(
         &host,
         &[
-            call("find_posts", json!({})),
-            call("propose", trash(7)),
-            call("propose", trash(7)),
+            call("find_posts", &json!({})),
+            call("propose", &trash(7)),
+            call("propose", &trash(7)),
         ],
     )
     .await
@@ -337,9 +337,9 @@ async fn two_answers_are_not_accepted() {
     let out = play(
         &host,
         &[
-            call("find_posts", json!({})),
-            call("refuse", json!({"reason": "There is no such page."})),
-            call("propose", trash(7)),
+            call("find_posts", &json!({})),
+            call("refuse", &json!({"reason": "There is no such page."})),
+            call("propose", &trash(7)),
         ],
     )
     .await
@@ -370,7 +370,7 @@ async fn a_question_has_two_to_five_readings() {
         &host,
         &[call(
             "ask",
-            json!({"question": " Which Anna? ", "readings": ["Anna B.", "Anna K."]}),
+            &json!({"question": " Which Anna? ", "readings": ["Anna B.", "Anna K."]}),
         )],
     )
     .await
@@ -387,17 +387,19 @@ async fn a_question_has_two_to_five_readings() {
 #[tokio::test]
 async fn a_run_without_an_answer_is_not_a_refusal() {
     let host = FakeHost::default();
-    let done = play(&host, &[call("done", json!({}))]).await.expect("runs");
+    let done = play(&host, &[call("done", &json!({}))])
+        .await
+        .expect("runs");
     assert_eq!(done, AdminOutcome::Stopped);
 
-    let turns = vec![call("find_posts", json!({})); MAX_STEPS + 2];
+    let turns = vec![call("find_posts", &json!({})); MAX_STEPS + 2];
     let capped = play(&host, &turns).await.expect("runs");
     assert_eq!(capped, AdminOutcome::Stopped);
     assert_eq!(host.searches.lock().expect("lock").len(), MAX_STEPS);
 
     // The provider goes away after the first turn.
     let host = FakeHost::with_posts(&[(7, "One")]);
-    let gone = play(&host, &[call("find_posts", json!({}))]).await;
+    let gone = play(&host, &[call("find_posts", &json!({}))]).await;
     assert!(gone.is_err(), "{gone:?}");
 }
 
