@@ -3,11 +3,11 @@
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 
 use sarathi_eval::ask::{AskCheck, AskScore};
-use sarathi_eval::brief::{Brief, parse_brief_set};
+use sarathi_eval::brief::{parse_brief_set, Brief};
 use sarathi_eval::config::{RunConfig, SlotConfig};
 use sarathi_eval::measure::{CostTolerance, Judging};
 use sarathi_eval::pass::{Pass, PassKind, Summary};
@@ -20,7 +20,7 @@ use sarathi_eval::writing::WritingCheck;
 use vyasa_core::ai_models::ProviderId;
 
 use crate::ask::{self, AskArm};
-use crate::harness::{Arm, HARNESSES, Target, check_briefs};
+use crate::harness::{check_briefs, Arm, Target, HARNESSES};
 use crate::seo::{self, SeoArm};
 use crate::writing::{self, WritingArm};
 
@@ -532,7 +532,6 @@ fn ladder<A>(
     Box::new(arm(target, slot.to_owned(), then))
 }
 
-/// Refuses a brief set that the task cannot run.
 /// What an SEO pass counts beside the report.
 fn print_scores(scores: &seo::Scores, out: &mut dyn Write) -> std::io::Result<()> {
     let lines = seo::score_lines(&crate::tasks::lock(scores));
