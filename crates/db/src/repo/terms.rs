@@ -274,9 +274,19 @@ impl TermsRepo {
             .begin()
             .await
             .map_err(|err| AppError::db(format!("tx begin failed: {err}")))?;
+        // The children are written too, so they join the one id-ordered lock.
         // Held to the end, so a reader of a post's terms waits for this.
-        sqlx::query("SELECT id FROM terms WHERE id = ANY($1) ORDER BY id FOR UPDATE")
+        // A plain delete lets a writer of those terms still take its key
+        // share: the writer holds rows that are deleted below. A merge
+        // keeps writers out, or an assignment made meanwhile would be lost.
+        let lock = if reassign_to.is_some() {
+            "SELECT id FROM terms WHERE id = ANY($1) OR parent_id = $2 ORDER BY id FOR UPDATE"
+        } else {
+            "SELECT id FROM terms WHERE id = ANY($1) OR parent_id = $2 ORDER BY id FOR NO KEY UPDATE"
+        };
+        sqlx::query(lock)
             .bind([id, reassign_to.unwrap_or(id)].as_slice())
+            .bind(id)
             .execute(&mut *tx)
             .await
             .map_err(|err| AppError::db(format!("term lock failed: {err}")))?;

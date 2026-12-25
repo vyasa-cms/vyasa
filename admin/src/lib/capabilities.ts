@@ -175,7 +175,7 @@ export const CAPABILITIES: Record<string, CapabilityInfo> = {
       "custom roles — creating, editing and deleting them",
       "a person's personal data — exporting or erasing it",
       "password resets, second-factor resets and signing someone out everywhere",
-      "agent accounts — creating, editing and switching them off, and undoing what they did",
+      "agent accounts — creating, editing and switching them off",
     ],
     areas: ["agents", "privacy", "roles", "users"],
   },
