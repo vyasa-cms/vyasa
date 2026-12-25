@@ -215,6 +215,7 @@ fn an_old_address_with_an_exact_entry_is_replaced_and_others_are_reported() {
     let addresses = Addresses {
         old_site: Some("https://old.example".into()),
         map: BTreeMap::from([("https://old.example/?p=4".to_string(), "/menu".to_string())]),
+        ..Addresses::default()
     };
     let button = Block::new(BlockKind::Buttons, json!({}));
     let mut button = button;
@@ -368,4 +369,34 @@ fn the_librarys_alt_is_copied_as_it_is() {
     // The library's words are the site owner's: a camera name does not stop them.
     set_library_alt(&mut blocks, 0, " The 2019 fair ");
     assert_eq!(blocks[0].attrs["alt"], "The 2019 fair");
+}
+
+#[test]
+fn a_newline_after_a_break_tag_adds_no_line_to_code() {
+    let out = run(
+        &[p("cd /srv<br />\nmake<br> \r\n<br>\nrun")],
+        &[Repair::Code { first: 0, last: 0 }],
+    );
+    assert_eq!(out.blocks[0].attrs, json!({"code": "cd /srv\nmake\n\nrun"}));
+}
+
+#[test]
+fn a_shortcode_keeps_its_words_as_written() {
+    let button = run(
+        &[p("[button url=\"/b\"] A &lt;br&gt; &amp; B [/button]")],
+        &[Repair::Shortcode { first: 0, last: 0 }],
+    );
+    assert_eq!(
+        button.blocks[0].children[0].attrs["label"],
+        "A &lt;br&gt; &amp; B"
+    );
+    let captioned = run(
+        &[
+            p("[caption id=\"a\"]"),
+            image(json!({"url": "/c.jpg", "alt": ""})),
+            p("The &lt;main&gt; tag[/caption]"),
+        ],
+        &[Repair::Shortcode { first: 0, last: 2 }],
+    );
+    assert_eq!(captioned.blocks[0].attrs["caption"], "The &lt;main&gt; tag");
 }

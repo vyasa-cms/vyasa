@@ -59,11 +59,24 @@ pub(super) fn balanced(html: &str) -> bool {
 /// The lines of a rich text, split at `<br>` and newlines.
 pub(super) fn lines(html: &str) -> Vec<String> {
     let mut lines = vec![String::new()];
+    // The newline that follows a `<br>` in the source is the same line break.
+    let mut after_break = false;
     for piece in pieces(html) {
+        let follows = std::mem::take(&mut after_break);
         match piece {
-            Piece::Tag(tag) if tag_name(tag).0 == "br" => lines.push(String::new()),
+            Piece::Tag(tag) if tag_name(tag).0 == "br" => {
+                after_break = true;
+                lines.push(String::new());
+            }
             Piece::Tag(tag) => lines.last_mut().into_iter().for_each(|l| l.push_str(tag)),
-            Piece::Text(text) => {
+            Piece::Text(mut text) => {
+                if follows {
+                    if let Some((before, rest)) = text.split_once('\n') {
+                        if before.trim().is_empty() {
+                            text = rest;
+                        }
+                    }
+                }
                 for (i, part) in text.split('\n').enumerate() {
                     if i > 0 {
                         lines.push(String::new());

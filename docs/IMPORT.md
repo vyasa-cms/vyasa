@@ -95,7 +95,8 @@ earlier release have none.
 Off by default; turn it on with `VYASA_CMS_IMPORT_CLEANUP=true`. `POST /api/v1/posts/{id}/import-cleanup` asks the
 site's text model what in an imported entry needs repair: a bold line that is really a heading, a typed list, loose
 code and old shortcodes it knows. Vyasa makes those repairs itself, so the model does not rewrite the text. It also
-points links at the old site to the imported entry (only addresses the import recorded; none is guessed), writes a
+points links at the old site to the imported entry (only addresses the import recorded; none is guessed, and a
+link to an entry that is not published stays and is reported), writes a
 missing excerpt, and fills empty `alt` texts from the media library, the caption or the file name. An excerpt or
 `alt` with a number, name or address the post does not have is dropped and reported.
 

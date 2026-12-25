@@ -91,7 +91,6 @@ pub(super) fn code(blocks: &[Block]) -> Result<Vec<Block>, &'static str> {
     let code = texts
         .iter()
         .flat_map(|t| lines(t))
-        // A newline that only follows a `<br>` in the source is not a line of its own.
         .map(|line| plain(&line).replace('\u{a0}', " "))
         .collect::<Vec<_>>()
         .join("\n");
@@ -119,7 +118,7 @@ fn buttons(text: &str) -> Option<Vec<Block>> {
         }
         found.push(Block::new(
             BlockKind::Button,
-            json!({ "label": plain(label).trim(), "href": href }),
+            json!({ "label": label.trim(), "href": href }),
         ));
         rest = after[end + "[/button]".len()..].trim_start();
         while let Some(Piece::Tag(tag)) = pieces(rest).into_iter().next() {
@@ -153,7 +152,7 @@ fn caption(blocks: &[Block]) -> Option<Block> {
     image
         .attrs
         .as_object_mut()?
-        .insert("caption".into(), plain(words).trim().into());
+        .insert("caption".into(), words.trim().into());
     Some(image)
 }
 

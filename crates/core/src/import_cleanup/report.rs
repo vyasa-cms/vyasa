@@ -1,6 +1,6 @@
 //! What is left for a person: old addresses and shortcodes.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value;
 
@@ -14,6 +14,8 @@ pub struct Addresses {
     pub old_site: Option<String>,
     /// Exact old address to new path.
     pub map: BTreeMap<String, String>,
+    /// Old addresses whose new page is not published. Their links stay.
+    pub unpublished: BTreeSet<String>,
 }
 
 impl Addresses {
@@ -29,14 +31,18 @@ impl Addresses {
                 .is_some_and(|rest| rest.is_empty() || rest.starts_with(['/', '?', '#']))
     }
 
-    /// Point the block and its children at the new paths. Returns the old
-    /// site's addresses that have no entry.
+    /// Point the block and its children at the new paths. Returns what to say
+    /// about the old addresses that stay.
     pub(super) fn rewrite(&self, block: &mut Block) -> Vec<String> {
         let mut missing = Vec::new();
         visit_block(block, &mut |address| {
             let found = self.map.get(address).cloned();
-            if found.is_none() && self.on_old_site(address) {
-                missing.push(address.to_string());
+            if self.unpublished.contains(address) {
+                missing.push(format!(
+                    "old address whose new page is not published: {address}"
+                ));
+            } else if found.is_none() && self.on_old_site(address) {
+                missing.push(format!("old address without a new one: {address}"));
             }
             found
         });

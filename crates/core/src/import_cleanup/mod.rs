@@ -156,11 +156,8 @@ pub fn apply(blocks: &[Block], repairs: &[Repair], addresses: &Addresses) -> Cle
         })
         .collect();
     for (at, block) in out.iter_mut().enumerate() {
-        for address in addresses.rewrite(block) {
-            left.push(Left {
-                block: at,
-                reason: format!("old address without a new one: {address}"),
-            });
+        for reason in addresses.rewrite(block) {
+            left.push(Left { block: at, reason });
         }
         if let Some(shortcode) = report::shortcode_left(block) {
             if !left.iter().any(|l| l.block == at) {

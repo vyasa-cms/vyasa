@@ -5,7 +5,7 @@
 //! texts. Code makes the repairs and checks the words, and the result is one
 //! proposal in the review queue; nothing here writes to the post.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use axum::extract::{Path, State};
 use axum::Json;
@@ -160,16 +160,25 @@ async fn addresses(
     let old_site = old_site(&sources.addresses_of(post.id).await?);
     let found = sources.posts_at(&links(blocks)).await?;
     let mut map = BTreeMap::new();
+    let mut unpublished = BTreeSet::new();
     if !found.is_empty() {
         let pattern = crate::permalinks::pattern(state).await;
         for (address, id) in found {
             let target = state.posts.get(id).await?;
-            if target.status != PostStatus::Trash {
+            // A link to an unpublished page would break, and its new path
+            // would tell the reader of this post its title.
+            if target.status == PostStatus::Published {
                 map.insert(address, pattern.path_for(&target));
+            } else {
+                unpublished.insert(address);
             }
         }
     }
-    Ok(Addresses { old_site, map })
+    Ok(Addresses {
+        old_site,
+        map,
+        unpublished,
+    })
 }
 
 /// Gives each image that is in the media library the `alt` it has there.
@@ -388,7 +397,17 @@ pub async fn run(
             Err(note) => notes.push(note),
         }
     }
-    let addresses = addresses(&state, &sources, &post, &blocks.blocks).await?;
+    // The repairs make links of their own (a button from a shortcode), so the
+    // links are read from the repaired blocks.
+    let repaired = apply(&blocks.blocks, &repairs, &Addresses::default()).blocks;
+    let addresses = addresses(&state, &sources, &post, &repaired).await?;
+    if addresses.old_site.is_none() && links(&repaired).iter().any(|a| a.contains("://")) {
+        notes.push(
+            "the old site's address is not known, so links to it without a new address \
+             were not checked"
+                .to_string(),
+        );
+    }
     let Cleaned {
         blocks: cleaned,
         left,
