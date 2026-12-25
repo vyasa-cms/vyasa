@@ -101,6 +101,18 @@ async fn seed(pool: &PgPool) {
         })
         .await
         .expect("admin");
+    vyasa_db::repo::UsersRepo::new(pool.clone())
+        .insert(&NewUser {
+            id: ADMIN + 1,
+            email: "card-reader@example.com",
+            username: "cardreader",
+            display_name: "Card Reader",
+            password_hash: Some(&hash),
+            role: Role::Subscriber,
+            bio: "",
+        })
+        .await
+        .expect("subscriber");
     let wasm = std::fs::read(DOCS_WASM).expect("docs plugin fixture");
     let repo = vyasa_db::repo::PluginsRepo::new(pool.clone());
     let row = repo
@@ -166,9 +178,13 @@ async fn seed(pool: &PgPool) {
 }
 
 fn login(base: &str) -> String {
+    login_as(base, "card-admin@example.com")
+}
+
+fn login_as(base: &str, email: &str) -> String {
     let login = http(
         ureq::post(&format!("{base}/api/v1/auth/login"))
-            .send_json(json!({"email": "card-admin@example.com", "password": "pw-secret-1"})),
+            .send_json(json!({"email": email, "password": "pw-secret-1"})),
     );
     assert_eq!(login.status(), 200);
     let token = login
@@ -531,6 +547,43 @@ async fn a_non_public_type_gets_no_card_and_an_unknown_type_is_a_notice() {
     .unwrap();
     assert_eq!(status["available"], true, "{status}");
     assert_eq!(status["unknown_post_types"], json!(["nosuch"]), "{status}");
+
+    // A draft card from text alone, and a refusal instead of a cut.
+    let draft = |title: &str| {
+        http(
+            ureq::post(&format!("{base}/api/v1/social-cards/draft"))
+                .set("Cookie", &cookie)
+                .send_json(json!({ "title": title })),
+        )
+    };
+    let drawn = draft("Release notes");
+    assert_eq!(drawn.status(), 200);
+    assert_eq!(drawn.content_type(), "image/png");
+    assert!(body(drawn).starts_with(b"\x89PNG"));
+    let long = draft(&"streaming ".repeat(19));
+    assert_eq!(long.status(), 400);
+    let long: serde_json::Value = long.into_json().unwrap();
+    assert!(
+        long["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("does not fit")),
+        "{long}"
+    );
+
+    // Refused: a body over the route's limit, a role that cannot edit
+    // posts, and a request from another origin.
+    assert_eq!(draft(&"x".repeat(9 * 1024)).status(), 413);
+    let post = |cookie: &str, origin: &str| {
+        http(
+            ureq::post(&format!("{base}/api/v1/social-cards/draft"))
+                .set("Cookie", cookie)
+                .set("Origin", origin)
+                .send_json(json!({ "title": "Release notes" })),
+        )
+        .status()
+    };
+    assert_eq!(post(&login_as(base, "card-reader@example.com"), base), 403);
+    assert_eq!(post(&cookie, "https://other.example"), 403);
 
     // In scope, but not publicly openable: no card.
     assert_eq!(

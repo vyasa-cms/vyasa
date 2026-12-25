@@ -140,11 +140,16 @@ pub const REGISTER: &str = "register";
 /// hour.
 pub const REGISTER_RESEND: &str = "register-resend";
 
-/// Confirmation mails one email address may be sent an hour, whichever
+/// Registration confirmation mails one email address may be sent an hour, whichever
 /// route and client address ask. Keyed by the address ([`address_key`]),
 /// not the client. A password-reset request for an unconfirmed account
 /// counts here too.
 pub const CONFIRMATION_MAIL: &str = "confirmation-mail";
+
+/// Form confirmation mails one email address may be sent an hour, over all
+/// forms. Keyed by [`address_key`]. Apart from [`CONFIRMATION_MAIL`], so
+/// form entries and registrations never use up each other's mails.
+pub const FORM_CONFIRMATION_MAIL: &str = "form-confirmation-mail";
 
 /// Password-reset requests (`/auth/forgot`) one email address may make an
 /// hour, whatever the account and whoever asks. Keyed by
@@ -221,10 +226,10 @@ impl RateLimiter {
 /// far more tightly than ordinary reads.
 ///
 /// `(bucket, max requests, window seconds)`. [`REGISTER`],
-/// [`REGISTER_RESEND`], [`CONFIRMATION_MAIL`], [`RESET_MAIL`],
-/// [`ASK_SITE`] and [`ASK_SITE_DAY`] are not picked by [`bucket_for`]:
-/// handlers check them where the key is known.
-pub const DEFAULT_LIMITS: [(&str, u32, u64); 11] = [
+/// [`REGISTER_RESEND`], [`CONFIRMATION_MAIL`], [`FORM_CONFIRMATION_MAIL`],
+/// [`RESET_MAIL`], [`ASK_SITE`] and [`ASK_SITE_DAY`] are not picked by
+/// [`bucket_for`]: handlers check them where the key is known.
+pub const DEFAULT_LIMITS: [(&str, u32, u64); 12] = [
     (ASK_SITE, 5, 60),
     (ASK_SITE_DAY, 30, 86_400),
     // Credential endpoints: enough for a person who mistypes, not enough to
@@ -243,6 +248,7 @@ pub const DEFAULT_LIMITS: [(&str, u32, u64); 11] = [
     (REGISTER, 5, 3600),
     (REGISTER_RESEND, 5, 3600),
     (CONFIRMATION_MAIL, 3, 3600),
+    (FORM_CONFIRMATION_MAIL, 3, 3600),
     (RESET_MAIL, 3, 3600),
 ];
 
@@ -628,6 +634,7 @@ mod tests {
             package_trusted_keys: Vec::new(),
             docs_release_prefixes: Vec::new(),
             cms_assistant: false,
+            cms_freshness: false,
             plugin_quotas: Vec::new(),
             marketplace: vyasa_common::config::SourceConfig::default(),
             updates: vyasa_common::config::SourceConfig::default(),

@@ -260,6 +260,8 @@ const BLIND_ROUTES: &[(&str, &str)] = &[
     ("/posts/{id}/detach", "POST"),
     ("/posts/{id}/duplicate", "POST"),
     ("/posts/{id}/embed", "POST"),
+    // Content freshness is off in the matrix (404) too.
+    ("/posts/{id}/freshness", "POST"),
     ("/posts/{id}/language", "GET"),
     ("/posts/{id}/language", "PUT"),
     ("/posts/{id}/link-check", "GET"),
@@ -295,6 +297,7 @@ const BLIND_ROUTES: &[(&str, &str)] = &[
     ("/setup/mail/test", "POST"),
     ("/setup/site", "POST"),
     ("/setup/verify-url", "GET"),
+    ("/social-cards/draft", "POST"),
     ("/terms", "POST"),
     ("/terms/merge", "POST"),
     ("/terms/{id}", "GET"),

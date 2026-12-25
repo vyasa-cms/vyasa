@@ -426,6 +426,11 @@ pub struct VyasaConfig {
     /// its routes answer `404`.
     #[serde(default)]
     pub cms_assistant: bool,
+    /// Content freshness (`VYASA_CMS_FRESHNESS=true`): comparing a post
+    /// with the facts sheet, with corrections as a proposal. Off by
+    /// default: its route answers `404`.
+    #[serde(default)]
+    pub cms_freshness: bool,
 }
 
 /// Default [`VyasaConfig::social_card_cache_bytes`]: 32 MiB.
@@ -527,6 +532,7 @@ struct RawConfig {
     docs_cache_dir: Option<PathBuf>,
     docs_release_prefixes: Option<Vec<String>>,
     cms_assistant: Option<bool>,
+    cms_freshness: Option<bool>,
 }
 
 impl TryFrom<RawConfig> for VyasaConfig {
@@ -628,6 +634,7 @@ impl TryFrom<RawConfig> for VyasaConfig {
             }),
             docs_release_prefixes,
             cms_assistant: raw.cms_assistant.unwrap_or(false),
+            cms_freshness: raw.cms_freshness.unwrap_or(false),
         })
     }
 }
