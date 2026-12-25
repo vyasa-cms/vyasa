@@ -356,7 +356,8 @@ async fn post_revision(conn: &mut PgConnection, id: i64, by: i64) -> Result<(), 
 /// id order, as a merge locks its two.
 ///
 /// # Errors
-/// Returns [`AppError::Db`] on database failure.
+/// Returns [`AppError::Conflict`] when a term merge put a term on the post
+/// while the locks were waited for, [`AppError::Db`] on database failure.
 pub async fn post_terms_snapshot(
     conn: &mut PgConnection,
     post_id: i64,
@@ -375,23 +376,31 @@ pub async fn post_terms_snapshot(
         return Ok(None);
     }
     // A term being merged or deleted is waited for.
-    sqlx::query(
+    let locked: Vec<i64> = sqlx::query_scalar(
         "SELECT id FROM terms WHERE id = ANY($2) OR id IN \
          (SELECT term_id FROM term_relationships WHERE post_id = $1) \
          ORDER BY id FOR SHARE",
     )
     .bind(post_id)
     .bind(also)
-    .execute(&mut *conn)
+    .fetch_all(&mut *conn)
     .await
     .map_err(|e| db_err(&e))?;
-    fetch_snapshot(
-        conn,
-        "SELECT COALESCE(jsonb_agg(term_id ORDER BY term_id), '[]'::jsonb) \
-         FROM term_relationships WHERE post_id = $1",
-        post_id,
+    let current: Vec<i64> = sqlx::query_scalar(
+        "SELECT term_id FROM term_relationships WHERE post_id = $1 ORDER BY term_id",
     )
+    .bind(post_id)
+    .fetch_all(&mut *conn)
     .await
+    .map_err(|e| db_err(&e))?;
+    // A merge finished during the wait can leave a term here that is not
+    // locked, and merging that one away would change the set under us.
+    if current.iter().any(|term| !locked.contains(term)) {
+        return Err(AppError::conflict(
+            "the post's terms changed just now, try again",
+        ));
+    }
+    Ok(Some(Value::from(current)))
 }
 
 /// Writes a [`post_terms_snapshot`] back.
@@ -417,6 +426,19 @@ pub async fn post_terms_restore(
         ));
     }
     crate::repo::terms::replace_post_terms(conn, post_id, &ids).await
+}
+
+/// Locks terms in id order, as a term update locks a term and its new parent.
+///
+/// # Errors
+/// Returns [`AppError::Db`] on database failure.
+pub async fn lock_terms(conn: &mut PgConnection, ids: &[i64]) -> Result<(), AppError> {
+    sqlx::query("SELECT id FROM terms WHERE id = ANY($1) ORDER BY id FOR UPDATE")
+        .bind(ids)
+        .execute(conn)
+        .await
+        .map_err(|e| db_err(&e))?;
+    Ok(())
 }
 
 /// A term's fields and how many posts use it, with the term locked.

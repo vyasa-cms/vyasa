@@ -201,10 +201,20 @@ impl TermsRepo {
             .begin()
             .await
             .map_err(|err| AppError::db(format!("tx begin failed: {err}")))?;
+        // The term and its new parent in one id-ordered statement, before
+        // anything else locks either.
+        let parent_id = parent.flatten();
+        if parent_id.is_some() || guard.is_some() {
+            sqlx::query("SELECT id FROM terms WHERE id = ANY($1) ORDER BY id FOR UPDATE")
+                .bind([id, parent_id.unwrap_or(id)].as_slice())
+                .execute(&mut *tx)
+                .await
+                .map_err(|err| AppError::db(format!("term lock failed: {err}")))?;
+        }
         if let Some(guard) = guard {
             content_proposals::claim(&mut tx, guard).await?;
             let current: TermRow = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-                "SELECT {TERM_COLUMNS} FROM terms WHERE id = $1 FOR UPDATE"
+                "SELECT {TERM_COLUMNS} FROM terms WHERE id = $1"
             )))
             .bind(id)
             .fetch_optional(&mut *tx)
@@ -217,11 +227,6 @@ impl TermsRepo {
         }
         if let Some(parent_id) = parent {
             if let Some(pid) = parent_id {
-                sqlx::query("SELECT id FROM terms WHERE id = ANY($1) ORDER BY id FOR UPDATE")
-                    .bind([id, pid].as_slice())
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(|err| AppError::db(format!("term lock failed: {err}")))?;
                 if pid == id || ancestors_of(&mut *tx, pid).await?.contains(&id) {
                     return Err(AppError::validation("term parent would create a cycle"));
                 }

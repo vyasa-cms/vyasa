@@ -88,6 +88,11 @@ async fn an_archive_round_trips_and_a_second_import_adds_nothing() {
         archive["site"].get("smtp_password").is_none(),
         "secrets never leave"
     );
+    assert_eq!(
+        archive["site"].get("agents_daily_cost_cap_usd"),
+        Some(&Value::Null),
+        "an unset agent cap is carried, so an import sets the zero budget"
+    );
 
     // WXR carries the rendered HTML and the WordPress status vocabulary.
     let wxr = body(http(

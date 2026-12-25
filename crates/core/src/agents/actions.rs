@@ -124,6 +124,18 @@ impl Undoable for Term {
         store::term_snapshot(tx, id).await
     }
 
+    async fn snapshot_to_restore(
+        tx: &mut Tx,
+        id: i64,
+        before: Option<&Value>,
+    ) -> Result<Option<Value>, AppError> {
+        // The restore takes a key share on the earlier parent.
+        if let Some(parent) = before.and_then(|b| b["parent_id"].as_i64()) {
+            store::lock_terms(tx, &[id, parent]).await?;
+        }
+        Self::snapshot(tx, id).await
+    }
+
     async fn restore(
         tx: &mut Tx,
         id: i64,

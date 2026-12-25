@@ -334,3 +334,107 @@ async fn a_comment_gets_its_status_back() {
         "pending"
     );
 }
+
+/// Returns once another session of this database waits for a lock.
+async fn someone_waits(db: &TestDb) {
+    for _ in 0..500 {
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity \
+             WHERE datname = current_database() AND wait_event_type = 'Lock'",
+        )
+        .fetch_one(db.pool())
+        .await
+        .expect("activity");
+        if waiting > 0 {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("nothing waited");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn undo_of_a_reparent_does_not_deadlock_with_a_term_update() {
+    let site = Site::new().await;
+    site.run(
+        "INSERT INTO terms (id, taxonomy, name, slug) VALUES \
+         (10, 'category', 'P', 'p'), (20, 'category', 'C', 'c')",
+    )
+    .await;
+    site.run("UPDATE terms SET parent_id = 10 WHERE id = 20")
+        .await;
+    let moved = site
+        .actions
+        .apply::<Term, _>(
+            call("move"),
+            Some(20),
+            sql(20, "UPDATE terms SET parent_id = NULL WHERE id = 20"),
+        )
+        .await
+        .expect("move");
+
+    // An update of the two terms, which locks in id order.
+    let mut update = site.db.pool().begin().await.expect("tx");
+    sqlx::query("SELECT id FROM terms WHERE id = 10 FOR UPDATE")
+        .execute(&mut *update)
+        .await
+        .expect("parent lock");
+    let actions = site.actions.clone();
+    let undo = tokio::spawn(async move { actions.undo(moved.id, PERSON, "").await });
+    someone_waits(&site.db).await;
+    sqlx::query("SELECT id FROM terms WHERE id = 20 FOR UPDATE")
+        .execute(&mut *update)
+        .await
+        .expect("child lock");
+    update.commit().await.expect("commit");
+    let answer = undo.await.expect("join").expect("undo");
+    assert_eq!(refused(&answer), None);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn undo_of_post_terms_gives_up_when_a_merge_lands_while_it_waits() {
+    let site = Site::new().await;
+    site.run(
+        "INSERT INTO terms (id, taxonomy, name, slug) VALUES \
+         (30, 'tag', 'A', 'a'), (31, 'tag', 'B', 'b')",
+    )
+    .await;
+    let tagged = site
+        .actions
+        .apply::<PostTerms, _>(
+            call("tag"),
+            Some(10),
+            sql(
+                10,
+                "INSERT INTO term_relationships (post_id, term_id) VALUES (10, 31)",
+            ),
+        )
+        .await
+        .expect("tag");
+    // The post is on A when the undo starts and on B, what the action left,
+    // once the merge of A into B commits.
+    site.run("UPDATE term_relationships SET term_id = 30 WHERE post_id = 10")
+        .await;
+    let mut merge = site.db.pool().begin().await.expect("tx");
+    for statement in [
+        "SELECT id FROM terms WHERE id IN (30, 31) ORDER BY id FOR UPDATE",
+        "UPDATE term_relationships SET term_id = 31 WHERE term_id = 30",
+        "DELETE FROM terms WHERE id = 30",
+    ] {
+        sqlx::query(statement)
+            .execute(&mut *merge)
+            .await
+            .expect("merge");
+    }
+    let actions = site.actions.clone();
+    let undo = tokio::spawn(async move { actions.undo(tagged.id, PERSON, "").await });
+    someone_waits(&site.db).await;
+    merge.commit().await.expect("commit");
+    let answer = undo.await.expect("join");
+    assert!(
+        matches!(answer, Err(AppError::Conflict { .. })),
+        "{answer:?}"
+    );
+    // Nothing moved, so trying again works.
+    assert_eq!(refused(&site.undo(tagged.id).await), None);
+}
