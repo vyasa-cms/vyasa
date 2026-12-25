@@ -1,6 +1,8 @@
 //! The rules that pick what a weekly traffic note is about, over seeded
 //! histories of 56 days with a written key, and at their edges.
 
+#![allow(clippy::pedantic, clippy::unwrap_used)]
+
 use chrono::{Days, NaiveDate};
 use vyasa_core::insights::{judge, Finding, History, Kind, Metric, Report, Series, DAYS};
 
@@ -112,27 +114,24 @@ fn a_short_history_gets_no_note() {
 
 #[test]
 fn a_moved_entry_is_judged_on_one_series() {
-    // Twenty a day under the old address, then twenty a day under the new one:
-    // neither a rise nor a fall.
-    let mut old = series("/old/", 20, 0);
-    let new = series("/new/", 0, 20);
-    let mut h = history(vec![new.clone()], vec![]);
-    h.paths.push(old.clone());
-    assert_eq!(kinds(&judge(&h).unwrap()), []);
-    // The same through an address in between, written without its slash.
+    // Twenty a day all along, most of them under the old address until the
+    // entry moved: neither a rise nor a fall.
+    let old = series("/old/", 19, 0);
+    let new = series("/new/", 1, 20);
+    let mut h = history(vec![new], vec![]);
+    h.paths.push(old);
+    let rising = [(Kind::Rising, "/new/".to_owned())];
+    assert_eq!(kinds(&judge(&h).unwrap()), rising);
+    // Through an address in between, written without its slash.
     h.redirects = vec![
         ("/old".to_owned(), "/between/".to_owned()),
         ("/between/".to_owned(), "/new/".to_owned()),
     ];
     assert_eq!(kinds(&judge(&h).unwrap()), []);
-    h.redirects.clear();
-    assert_eq!(kinds(&judge(&h).unwrap()), []);
+    // An old address that an entry uses again is that entry's.
     h.entries.push("/old/".to_owned());
-    old.name = "/old/".to_owned();
-    assert_eq!(
-        kinds(&judge(&h).unwrap()),
-        [(Kind::Falling, "/old/".to_owned())]
-    );
+    let both = [rising[0].clone(), (Kind::Falling, "/old/".to_owned())];
+    assert_eq!(kinds(&judge(&h).unwrap()), both);
 }
 
 #[test]
