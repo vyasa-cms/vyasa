@@ -106,12 +106,7 @@ fn render_blocks_in_ctx(
     // What a block may need from the document around it: the headings,
     // for a table of contents, the time, for a block with a window, and
     // the known media `srcset`s when resolved by the caller.
-    let ctx = DocContext {
-        toc: toc_from_blocks(blocks),
-        now: chrono::Utc::now(),
-        headings: std::cell::Cell::new(0),
-        media,
-    };
+    let ctx = DocContext::new(toc_from_blocks(blocks), media);
     render_blocks_in(blocks, &ctx)
 }
 
@@ -124,14 +119,72 @@ struct DocContext<'a> {
     /// process-wide counter that never reset, so every table of contents
     /// pointed at ids from some earlier render.
     headings: std::cell::Cell<usize>,
+    slug_counts: std::cell::RefCell<HashMap<String, usize>>,
+    used_ids: std::cell::RefCell<std::collections::HashSet<String>>,
     media: Option<&'a dyn MediaSrcsetMap>,
 }
 
-impl DocContext<'_> {
-    fn next_heading_id(&self) -> String {
+fn is_vy_heading_id(id: &str) -> bool {
+    id.strip_prefix("vy-h-")
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// GitHub-style heading anchor slug: strip inline HTML tags and decode entities,
+/// trim outer whitespace, lowercase, keep letters/digits/`-`/`_`, turn spaces
+/// into `-`, drop punctuation, and trim outer `-`.
+fn heading_slug(raw: &str) -> String {
+    let text = super::strip_inline_html(raw);
+    let mut out = String::with_capacity(text.len());
+    for ch in text.trim().chars() {
+        for lower in ch.to_lowercase() {
+            if lower.is_alphanumeric() || matches!(lower, '-' | '_') {
+                out.push(lower);
+            } else if lower.is_whitespace() {
+                out.push('-');
+            }
+        }
+    }
+    out.trim_matches('-').to_owned()
+}
+
+impl<'a> DocContext<'a> {
+    fn new(
+        toc: Vec<super::super::dynblocks::queries::TocEntryData>,
+        media: Option<&'a dyn MediaSrcsetMap>,
+    ) -> Self {
+        Self {
+            toc,
+            now: chrono::Utc::now(),
+            headings: std::cell::Cell::new(0),
+            slug_counts: std::cell::RefCell::new(HashMap::new()),
+            used_ids: std::cell::RefCell::new(std::collections::HashSet::new()),
+            media,
+        }
+    }
+
+    fn next_heading_ids(&self, raw_text: &str) -> (String, Option<String>) {
         let n = self.headings.get() + 1;
         self.headings.set(n);
-        format!("vy-h-{n}")
+        let vy_id = format!("vy-h-{n}");
+        let base = heading_slug(raw_text);
+        if base.is_empty() || is_vy_heading_id(&base) {
+            return (vy_id, None);
+        }
+        let mut counts = self.slug_counts.borrow_mut();
+        let mut used = self.used_ids.borrow_mut();
+        let count = counts.entry(base.clone()).or_insert(0);
+        let mut candidate = if *count == 0 {
+            base.clone()
+        } else {
+            format!("{base}-{count}")
+        };
+        while used.contains(&candidate) || is_vy_heading_id(&candidate) {
+            *count += 1;
+            candidate = format!("{base}-{count}");
+        }
+        *count += 1;
+        used.insert(candidate.clone());
+        (candidate, Some(vy_id))
     }
 }
 
@@ -468,12 +521,7 @@ fn inline_text(attrs: &serde_json::Value, field: &str) -> String {
 /// # Errors
 /// See [`render_blocks`].
 pub fn render_block(block: &Block) -> Result<String, RenderError> {
-    let ctx = DocContext {
-        toc: toc_from_blocks(std::slice::from_ref(block)),
-        now: chrono::Utc::now(),
-        headings: std::cell::Cell::new(0),
-        media: None,
-    };
+    let ctx = DocContext::new(toc_from_blocks(std::slice::from_ref(block)), None);
     render_block_in(block, &ctx)
 }
 
@@ -490,11 +538,19 @@ fn render_block_in(block: &Block, ctx: &DocContext<'_>) -> Result<String, Render
                 .and_then(serde_json::Value::as_u64)
                 .unwrap_or(2)
                 .clamp(2, 6);
-            format!(
-                "<h{level} class=\"vy-h\" id=\"{}\">{}</h{level}>",
-                ctx.next_heading_id(),
-                inline_text(attrs, "text")
-            )
+            let raw = attrs
+                .get("text")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            let (id, fallback) = ctx.next_heading_ids(raw);
+            let body = inline_text(attrs, "text");
+            match fallback {
+                Some(vy_id) => format!(
+                    "<h{level} class=\"vy-h\" id=\"{}\"><span class=\"vy-h-anchor\" id=\"{vy_id}\" aria-hidden=\"true\"></span>{body}</h{level}>",
+                    super::esc(&id),
+                ),
+                None => format!("<h{level} class=\"vy-h\" id=\"{id}\">{body}</h{level}>"),
+            }
         }
         BlockKind::List => render_list(block, ctx.now),
         BlockKind::Quote => render_quote(attrs),

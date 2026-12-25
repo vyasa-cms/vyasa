@@ -98,4 +98,30 @@ mod tests {
             .unwrap_or_default();
         assert!(err.starts_with("docs/tabs:"), "{err}");
     }
+
+    #[test]
+    fn duplicate_headings_and_in_page_slug_links_resolve_through_docs_policy() {
+        let rendered = render(&[
+            json!({ "kind": "heading", "attrs": { "level": 2, "text": "Setup" }, "children": [] }),
+            json!({ "kind": "heading", "attrs": { "level": 2, "text": "Setup" }, "children": [] }),
+            json!({
+                "kind": "paragraph",
+                "attrs": { "text": "<a href=\"#setup\">one</a> <a href=\"#setup-1\">two</a>" },
+                "children": []
+            }),
+        ])
+        .expect("renders");
+        let sanitized = vyasa_themes::sanitize_docs_html(&rendered.html);
+        assert_eq!(vyasa_themes::sanitize_docs_html(&sanitized), sanitized);
+        for needle in [
+            "id=\"setup\"",
+            "id=\"setup-1\"",
+            "id=\"vy-h-1\"",
+            "id=\"vy-h-2\"",
+            "href=\"#setup\"",
+            "href=\"#setup-1\"",
+        ] {
+            assert!(sanitized.contains(needle), "missing {needle}: {sanitized}");
+        }
+    }
 }

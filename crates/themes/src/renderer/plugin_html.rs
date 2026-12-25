@@ -141,13 +141,27 @@ fn filter_attribute<'u>(
     let keep = || Some(Cow::Owned(v.to_owned()));
     match (element, attribute) {
         (_, "id") => {
+            let heading = matches!(element, "h1" | "h2" | "h3" | "h4" | "h5" | "h6");
+            let max_len = if heading && matches!(ids, Ids::Docs) {
+                256
+            } else {
+                64
+            };
             let ok = !v.is_empty()
-                && v.len() <= 64
-                && v.chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'));
+                && v.len() <= max_len
+                && v.chars().all(|c| {
+                    let alnum = if heading && matches!(ids, Ids::Docs) {
+                        c.is_alphanumeric()
+                    } else {
+                        c.is_ascii_alphanumeric()
+                    };
+                    alnum || matches!(c, '-' | '_')
+                });
             if !ok {
                 None
-            } else if v.starts_with("pl-") || (matches!(ids, Ids::Docs) && is_heading_anchor(v)) {
+            } else if v.starts_with("pl-")
+                || (matches!(ids, Ids::Docs) && (is_heading_anchor(v) || heading))
+            {
                 keep()
             } else {
                 Some(Cow::Owned(format!("pl-{v}")))
@@ -381,10 +395,11 @@ mod tests {
     }
 
     #[test]
-    fn docs_html_keeps_the_renderers_heading_ids_only() {
+    fn docs_html_keeps_heading_slugs_and_vy_h_anchors() {
         let out = sanitize_docs_html(
-            r#"<h2 id="vy-h-12">A</h2><div id="x"></div><div id="vy-h-"></div><div id="vy-h-1a"></div><div id="pl-y"></div>"#,
+            r#"<h2 id="grants-in-a-library-session"><span class="vy-h-anchor" id="vy-h-12" aria-hidden="true"></span>A</h2><div id="x"></div><div id="vy-h-"></div><div id="vy-h-1a"></div><div id="pl-y"></div>"#,
         );
+        assert!(out.contains("id=\"grants-in-a-library-session\""), "{out}");
         assert!(out.contains("id=\"vy-h-12\""), "{out}");
         assert!(out.contains("id=\"pl-x\""), "{out}");
         assert!(out.contains("id=\"pl-vy-h-\""), "{out}");
@@ -392,6 +407,7 @@ mod tests {
         assert!(out.contains("id=\"pl-y\""), "{out}");
         // The plugin policy itself is unchanged: a heading id is prefixed there.
         assert!(sanitize_plugin_html(r#"<h2 id="vy-h-1">A</h2>"#).contains("id=\"pl-vy-h-1\""));
+        assert!(sanitize_plugin_html(r#"<h2 id="grants">A</h2>"#).contains("id=\"pl-grants\""));
     }
 
     #[test]

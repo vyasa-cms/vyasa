@@ -1142,10 +1142,17 @@ fn heading_ids_stay_in_document_order_across_plugin_children() {
     };
     let blocks = vec![h("Before"), wrap, h("After")];
     let html = vyasa_themes::render_blocks(&blocks).expect("renders");
-    let order: Vec<usize> = ["vy-h-1\">Before", "vy-h-2\">Inside", "vy-h-3\">After"]
-        .iter()
-        .map(|n| html.find(n).unwrap_or_else(|| panic!("{n} in {html}")))
-        .collect();
+    let order: Vec<usize> = [
+        "id=\"before\"",
+        "id=\"vy-h-1\"",
+        "id=\"inside\"",
+        "id=\"vy-h-2\"",
+        "id=\"after\"",
+        "id=\"vy-h-3\"",
+    ]
+    .iter()
+    .map(|n| html.find(n).unwrap_or_else(|| panic!("{n} in {html}")))
+    .collect();
     assert!(order.windows(2).all(|w| w[0] < w[1]), "{html}");
     let toc = vyasa_themes::toc_of(&blocks);
     assert_eq!(
@@ -1234,4 +1241,40 @@ fn a_finished_page_links_bundled_files_and_custom_css_by_hash() {
         html.contains("<link rel=\"stylesheet\" href=\"/custom.css\">"),
         "{html}"
     );
+}
+
+#[test]
+fn headings_get_unique_github_slug_ids_while_keeping_vy_h_anchors() {
+    let h = |t: &str| {
+        block(
+            BlockKind::Heading,
+            serde_json::json!({"level": 2, "text": t}),
+        )
+    };
+    let doc = vec![
+        h("Overview"),
+        h("The <code>remote(&quot;local&quot;)</code> call"),
+        h("Overview"),
+        h("A &amp; B"),
+        block(
+            BlockKind::Paragraph,
+            serde_json::json!({"text": "<a href=\"#overview\">first</a> and <a href=\"#overview-1\">second</a>"}),
+        ),
+    ];
+    let html = render_blocks(&doc).expect("renders");
+    let clean = vyasa_themes::sanitize_docs_html(&html);
+    for needle in [
+        "id=\"overview\"",
+        "id=\"the-remotelocal-call\"",
+        "id=\"overview-1\"",
+        "id=\"a--b\"",
+        "id=\"vy-h-1\"",
+        "id=\"vy-h-2\"",
+        "id=\"vy-h-3\"",
+        "id=\"vy-h-4\"",
+        "href=\"#overview\"",
+        "href=\"#overview-1\"",
+    ] {
+        assert!(clean.contains(needle), "missing {needle} in {clean}");
+    }
 }
