@@ -69,23 +69,29 @@ const TREE_PREFIX: &str = "treecache/";
 const PACK_MAX_BYTES: usize = 40_000;
 /// Largest single cached text; a bigger one is read again next time.
 const PACK_MAX_ENTRY: usize = 20_000;
+/// Key prefix of the packed entry-key -> site-path cache.
+const PATH_PACK_PREFIX: &str = "pathpack/";
+/// Largest single cached site path.
+const PATH_MAX_ENTRY: usize = 1_024;
 /// Old one-key-per-page cache entries removed per finished sync.
 const LEGACY_SCAN_DELETES: usize = 100;
 
-/// Blob sha to cached scan (or `_meta.json` text), loaded in a few reads.
-struct ScanCache {
+/// Small key-value map packed into ~40 KB JSON chunks in the host store.
+struct PackedMap {
+    prefix: &'static str,
+    max_entry: usize,
     map: BTreeMap<String, String>,
     /// Pack keys that existed when loaded.
     packs: Vec<String>,
     dirty: bool,
 }
 
-impl ScanCache {
+impl PackedMap {
     /// Reads every pack. A refused read stops the load: a cache that looked
     /// empty because the host said "not now" made a throttled sync fetch
     /// every page again, and never finish.
-    fn load<E: Env>(env: &mut E) -> Result<Self, String> {
-        let mut packs = env.kv_list(PACK_PREFIX)?;
+    fn load<E: Env>(env: &mut E, prefix: &'static str, max_entry: usize) -> Result<Self, String> {
+        let mut packs = env.kv_list(prefix)?;
         packs.sort();
         let mut map = BTreeMap::new();
         for k in &packs {
@@ -97,15 +103,23 @@ impl ScanCache {
             }
         }
         Ok(Self {
+            prefix,
+            max_entry,
             map,
             packs,
             dirty: false,
         })
     }
 
-    fn insert(&mut self, sha: &str, text: &str) {
-        if text.len() <= PACK_MAX_ENTRY && self.map.get(sha).map(String::as_str) != Some(text) {
-            self.map.insert(sha.to_owned(), text.to_owned());
+    fn insert(&mut self, key: &str, text: &str) {
+        if text.len() <= self.max_entry && self.map.get(key).map(String::as_str) != Some(text) {
+            self.map.insert(key.to_owned(), text.to_owned());
+            self.dirty = true;
+        }
+    }
+
+    fn remove(&mut self, key: &str) {
+        if self.map.remove(key).is_some() {
             self.dirty = true;
         }
     }
@@ -142,7 +156,7 @@ impl ScanCache {
             if c.is_empty() {
                 continue;
             }
-            let key = format!("{PACK_PREFIX}{i:03}");
+            let key = format!("{}{i:03}", self.prefix);
             let json = serde_json::to_string(c).unwrap_or_default();
             if env.kv_set(&key, &json).is_err() {
                 return;
@@ -358,6 +372,10 @@ impl Report {
             Put::Updated => self.updated += 1,
             Put::Unchanged => self.unchanged += 1,
         }
+    }
+
+    fn writes(&self) -> u32 {
+        self.created + self.updated + self.deleted
     }
 }
 
@@ -1056,7 +1074,7 @@ fn sync<E: Env>(cx: &mut Ctx<E>, hint: Option<&str>) -> Result<(), Stop> {
     // The cache is read once (a few packs), kept in memory, and written back
     // when this phase ends, however it ends, so a run cut short by the
     // request budget resumes where it stopped.
-    let mut cache = ScanCache::load(cx.env)?;
+    let mut cache = PackedMap::load(cx.env, PACK_PREFIX, PACK_MAX_ENTRY)?;
     let scanned: Result<(), Stop> = (|| {
         for f in &files {
             let is_meta = f.path == "_meta.json" || f.path.ends_with("/_meta.json");
@@ -1106,58 +1124,23 @@ fn sync<E: Env>(cx: &mut Ctx<E>, hint: Option<&str>) -> Result<(), Stop> {
     cx.report.warnings.extend(p.warnings.clone());
     let sig = plan_signature(&p.entries);
 
-    // 5. Phase B: write what changed, parents first.
-    let managed: BTreeMap<String, String> = cx
+    // 5. Phase B: write what the site lacks (parents first), trash unwanted
+    //    pages, and rewrite remaining changed entries; except when sections are
+    //    configured for the first time, where legacy unversioned pages are
+    //    pruned before any section tree is created.
+    let mut managed: BTreeMap<String, String> = cx
         .env
         .list_managed()?
         .into_iter()
         .map(|m| (m.key, m.source_hash))
         .collect();
-    // Trash what no current page or section owns FIRST, so pages from an
-    // earlier configuration (before the sections were set) leave the site and
-    // its sitemap now, not when a long import finally ends.
     let wanted: BTreeSet<&str> = p.entries.iter().map(|e| e.planned.key.as_str()).collect();
-    // Managed rows stay listed after they are trashed, so a cursor (the last
-    // key handled) lets a budget-limited run carry on where the last stopped,
-    // and the plan signature says the whole set was already done.
-    if cx.env.kv_get("sync/pruned")?.as_deref() != Some(sig.as_str()) {
-        let cursor = cx.env.kv_get("sync/prune-cursor")?.unwrap_or_default();
-        let mut last: Option<String> = None;
-        // The cursor is saved when the run stops here (for its write count, its
-        // clock or a refusal) and every PRUNE_CURSOR_EVERY deletes. A folder
-        // change makes every page of the old folder unwanted, and each trash is
-        // a database write: on a busy site 500 of them outlasted the host's
-        // one-minute deadline. That run was interrupted with nothing saved, so
-        // every later run started over, and three traps in ten minutes turned
-        // the plugin off.
-        let pruned = (|| -> Result<(), Stop> {
-            for key in managed.keys().filter(|k| k.as_str() > cursor.as_str()) {
-                if wanted.contains(key.as_str()) {
-                    continue;
-                }
-                if cx.report.deleted >= cx.budget.max_writes || cx.out_of_time() {
-                    return Err(Stop::Budget);
-                }
-                cx.timed(|env| env.delete_entry(key))?;
-                cx.report.deleted += 1;
-                last = Some(key.clone());
-                if cx.report.deleted.is_multiple_of(PRUNE_CURSOR_EVERY) {
-                    cx.env.kv_set("sync/prune-cursor", key)?;
-                }
-            }
-            Ok(())
-        })();
-        if let Err(stop) = pruned {
-            if let Some(last) = &last {
-                // Best effort: a refused save only repeats some deletes, which
-                // are no-ops for a page already in the trash.
-                let _ = cx.env.kv_set("sync/prune-cursor", last);
-            }
-            return Err(stop);
-        }
-        cx.env.kv_set("sync/pruned", &sig)?;
-        let _ = cx.env.kv_delete("sync/prune-cursor");
-    }
+    let prune_first = !cx.cfg.sections.is_empty()
+        && !managed.is_empty()
+        && !managed
+            .keys()
+            .any(|k| k.starts_with("@section/") || k.starts_with("s:"));
+    let mut path_cache = PackedMap::load(cx.env, PATH_PACK_PREFIX, PATH_MAX_ENTRY)?;
     let today = civil_date(cx.env.now_ms());
     let mut problems = Problems::load(cx.env)?;
     let mut refused = Refused::load(cx.env)?;
@@ -1168,241 +1151,104 @@ fn sync<E: Env>(cx: &mut Ctx<E>, hint: Option<&str>) -> Result<(), Stop> {
     let mut retried = Refused::from_stored(RETRY_SIMPLER_KEY, retry_stored.as_deref());
     let due_stored = cx.env.kv_get(SIMPLER_DUE_KEY)?;
     let mut due = Refused::from_stored(SIMPLER_DUE_KEY, due_stored.as_deref());
-    // Entries the site does not have after this run: their children are
-    // refused too, so they are listed without being read or offered.
     let mut absent: BTreeSet<String> = BTreeSet::new();
-    let wrote = (|| -> Result<(), Stop> {
-        for pe in &p.entries {
-            let key = &pe.planned.key;
-            let hash_basis = match &pe.source {
-                // A page of an unreleased version is `noindex`; the flag is
-                // in its hash, only where set, so releasing the version
-                // rewrites its pages without it (and every other page keeps
-                // the hash it had). Sections with their own repository also
-                // carry that repository in their hash so switching forks
-                // rewrites their links without touching other pages.
-                Source::Page(f) => {
-                    let mut basis = format!("{FORMAT}:{}:{sig}", f.sha);
-                    if cx.cfg.unreleased.contains(&pe.version) {
-                        basis.push_str("|unreleased");
-                    }
-                    if let Some(repo) = section_repo_for_entry(cx.cfg, pe) {
-                        basis.push_str(&format!("|repo:{}/{}", repo.owner, repo.name));
-                    }
-                    basis
-                }
-                Source::Generated => {
-                    let mut basis = generated_basis(cx.cfg, pe, &p.entries, &infos);
-                    // Only where it is set, so the hash of every other
-                    // generated entry stays as it was and is not rewritten.
-                    if generated_noindex(cx.cfg, pe) {
-                        basis.push_str("|noindex");
-                    }
-                    format!("{FORMAT}:{basis}")
-                }
-            };
-            let hash = hex(&Sha256::digest(hash_basis.as_bytes()));
-            if managed.get(key) == Some(&hash) {
-                cx.report.unchanged += 1;
-                continue;
-            }
-            // What the problems list calls it.
-            let name = match &pe.source {
-                Source::Page(f) => join_repo_path(&f.tree.folder, &f.path),
-                Source::Generated => key.clone(),
-            };
-            let simpler = match pe.source {
-                Source::Page(_) => "imported as plain text",
-                Source::Generated => "imported as a list of its pages",
-            };
-            // On the site in its simpler form at this version: unchanged too,
-            // and listed again if it fell off a full list.
-            let fallback_hash = simpler_hash(&hash);
-            let retry_digest = Refused::digest(key, &fallback_hash, &combined);
-            if managed.get(key) == Some(&fallback_hash) && (!retry || retried.check(&retry_digest))
-            {
-                cx.report.unchanged += 1;
-                if !problems.contains(key) {
-                    problems.set(key, &name, simpler, "refused at this version");
-                }
-                continue;
-            }
-            // An older version may still be on the site.
-            let on_site = managed.contains_key(key);
-            let left_out = if on_site {
-                "not updated"
-            } else {
-                "not imported"
-            };
-            if let Some(parent) = pe
-                .planned
-                .parent_key
-                .as_deref()
-                .filter(|k| absent.contains(*k))
-            {
-                if !on_site {
-                    absent.insert(key.clone());
-                }
-                let why = format!("its parent {parent} is not on the site");
-                problems.set(key, &name, left_out, &why);
-                continue;
-            }
-            // Refused outright at this version by an earlier run of this
-            // sync: not read or offered again.
-            let digest = Refused::digest(key, &hash, &combined);
-            if refused.check(&digest) {
-                if !on_site {
-                    absent.insert(key.clone());
-                }
-                if !problems.contains(key) {
-                    problems.set(key, &name, left_out, "refused at this version");
-                }
-                continue;
-            }
-            if cx.report.created + cx.report.updated >= cx.budget.max_writes || cx.out_of_time() {
-                return Err(Stop::Budget);
-            }
-            // The entry, and what to write instead when the host refuses it.
-            let (entry, fallback) = match &pe.source {
-                Source::Page(f) => {
-                    let url = github::raw_url(&f.tree.repo, &f.tree.commit, &name);
-                    let body = match bodies.remove(&f.sha) {
-                        Some(b) => b,
-                        None => cx.get(&url, "text/plain", None)?.body,
-                    };
-                    let entry = build_page_entry(
-                        cx.cfg,
-                        &f.tree.commit,
-                        f,
-                        &body,
-                        pe,
-                        &p,
-                        &hash,
-                        &today,
-                        &infos,
-                    );
-                    let fallback = plain_text_entry(&entry, frontmatter::split(&body).body);
-                    (entry, Some(fallback))
-                }
-                Source::Generated => {
-                    // A root with its own top-level index page shows that page.
-                    let overview = match overview_of(pe, &p) {
-                        Some((o, f)) => {
-                            let body = match bodies.get(&f.sha) {
-                                Some(b) => b.clone(),
-                                None => {
-                                    let url = github::raw_url(
-                                        &f.tree.repo,
-                                        &f.tree.commit,
-                                        &join_repo_path(&f.tree.folder, &f.path),
-                                    );
-                                    cx.get(&url, "text/plain", None)?.body
-                                }
-                            };
-                            Some(
-                                build_page_entry(
-                                    cx.cfg,
-                                    &f.tree.commit,
-                                    f,
-                                    &body,
-                                    o,
-                                    &p,
-                                    &hash,
-                                    &today,
-                                    &infos,
-                                )
-                                .blocks_json,
-                            )
-                        }
-                        None => None,
-                    };
-                    // Without the overview it is a list of cards.
-                    let fallback = overview
-                        .is_some()
-                        .then(|| build_generated_entry(cx.cfg, pe, &p, &hash, &infos, None));
-                    (
-                        build_generated_entry(cx.cfg, pe, &p, &hash, &infos, overview),
-                        fallback,
-                    )
-                }
-            };
-            // A page the host refuses is imported in a simpler form, or left
-            // out, and listed; it never stops the rest of the sync.
-            // A run that was refused the full form at this version and stopped before the simpler one
-            // left it due: straight to the simpler form, or a slow refusal would stop every run here.
-            let refusal = if fallback.is_some() && due.knows(&digest) {
-                "refused at this version".to_owned()
-            } else {
-                match cx.timed(|env| env.put_entry(&entry)) {
-                    Ok(put) => {
-                        cx.report.count(put);
-                        problems.clear(key);
-                        continue;
-                    }
-                    Err(e) if is_refusal(&e) => e,
-                    Err(e) => return Err(e.into()),
-                }
-            };
-            let Some(fallback) = fallback else {
-                refused.note(&digest);
-                if !on_site {
-                    absent.insert(key.clone());
-                }
-                problems.set(key, &name, left_out, &refusal);
-                continue;
-            };
-            // Written with a marked hash, so later runs know it is the
-            // simpler form and list it again when the list has room. Listed,
-            // and saved, before it is written, so a stop right after it
-            // still names the reason.
-            let fallback = Entry {
-                source_hash: fallback_hash,
-                ..fallback
-            };
-            // The refused put took time too: the simpler form starts only with room for it and the list's
-            // save, like any other write. The page is left due, so the next run skips the full put and
-            // writes the simpler form first.
-            if cx.out_of_time() {
-                due.note(&digest);
-                return Err(Stop::Budget);
-            }
-            problems.set(key, &name, simpler, &refusal);
-            problems.save(cx.env)?;
-            match cx.timed(|env| env.put_entry(&fallback)) {
-                Ok(put) => {
-                    cx.report.count(put);
-                    // Tried again since "Sync now": not again until the next.
-                    if retry {
-                        retried.note(&retry_digest);
-                    }
-                }
-                Err(e) if is_refusal(&e) => {
-                    refused.note(&digest);
-                    if !on_site {
-                        absent.insert(key.clone());
-                    }
-                    problems.set(key, &name, left_out, &refusal);
-                }
-                Err(e) => return Err(e.into()),
-            }
+    let mut handled: BTreeSet<String> = BTreeSet::new();
+
+    if prune_first {
+        let pruned = prune_unwanted(cx, &sig, &wanted, &mut managed, &mut path_cache);
+        if pruned.is_err() {
+            path_cache.flush(cx.env);
         }
-        problems.retain(&wanted);
-        Ok(())
-    })();
-    problems.relist(wrote.is_ok());
-    // The refused entries are remembered only beside a saved list, so a page
-    // that is not offered again is always named.
-    if problems.save(cx.env).is_ok() {
-        refused.save(cx.env, wrote.is_ok());
-        due.save(cx.env, wrote.is_ok());
-        if retry && wrote.is_ok() {
-            let _ = cx.env.kv_delete(RETRY_SIMPLER_KEY);
-        } else if retry {
-            retried.save(cx.env, false);
+        pruned?;
+    } else {
+        let blocked =
+            trash_address_blockers(cx, &p.entries, &wanted, &mut managed, &mut path_cache);
+        if blocked.is_err() {
+            path_cache.flush(cx.env);
         }
+        blocked?;
+
+        let added = write_entries(WritePass {
+            cx,
+            p: &p,
+            bodies: &mut bodies,
+            infos: &infos,
+            sig: &sig,
+            combined: &combined,
+            today: &today,
+            managed: &mut managed,
+            path_cache: &mut path_cache,
+            problems: &mut problems,
+            refused: &mut refused,
+            due: &mut due,
+            retry,
+            retried: &mut retried,
+            absent: &mut absent,
+            handled: &mut handled,
+            only_new: true,
+        });
+        if added.is_err() {
+            finish_problems(
+                cx,
+                &mut problems,
+                &mut refused,
+                &mut due,
+                &mut retried,
+                retry,
+                false,
+            );
+            path_cache.flush(cx.env);
+        }
+        added?;
+
+        let pruned = prune_unwanted(cx, &sig, &wanted, &mut managed, &mut path_cache);
+        if pruned.is_err() {
+            finish_problems(
+                cx,
+                &mut problems,
+                &mut refused,
+                &mut due,
+                &mut retried,
+                retry,
+                false,
+            );
+            path_cache.flush(cx.env);
+        }
+        pruned?;
     }
-    cx.report.problems = Some(problems.lines());
-    cx.report.more_problems = problems.full;
+
+    let wrote = write_entries(WritePass {
+        cx,
+        p: &p,
+        bodies: &mut bodies,
+        infos: &infos,
+        sig: &sig,
+        combined: &combined,
+        today: &today,
+        managed: &mut managed,
+        path_cache: &mut path_cache,
+        problems: &mut problems,
+        refused: &mut refused,
+        due: &mut due,
+        retry,
+        retried: &mut retried,
+        absent: &mut absent,
+        handled: &mut handled,
+        only_new: false,
+    });
+    finish_problems(
+        cx,
+        &mut problems,
+        &mut refused,
+        &mut due,
+        &mut retried,
+        retry,
+        wrote.is_ok(),
+    );
+    if wrote.is_ok() {
+        path_cache.retain_live(&wanted);
+    }
+    path_cache.flush(cx.env);
     wrote?;
 
     // 7. Done: remember it, and forget what is no longer in the repository.
@@ -1453,6 +1299,396 @@ fn sync<E: Env>(cx: &mut Ctx<E>, hint: Option<&str>) -> Result<(), Stop> {
     cx.env
         .kv_set("sync/last-ok-ms", &cx.env.now_ms().to_string())?;
     Ok(())
+}
+
+fn approx_site_path(key: &str) -> Option<String> {
+    if let Some(slug) = key.strip_prefix("@section/") {
+        return Some(format!("/{BASE}/{}", slug.replace('.', "-")));
+    }
+    if let Some(dir) = key.strip_prefix("@dir/main/") {
+        return Some(format!("/{BASE}/{dir}"));
+    }
+    let rel = key.strip_prefix("main:")?;
+    let stem = rel
+        .strip_suffix(".mdx")
+        .or_else(|| rel.strip_suffix(".md"))
+        .unwrap_or(rel);
+    let trimmed = stem
+        .strip_suffix("/index")
+        .or_else(|| stem.strip_suffix("/README"))
+        .unwrap_or(stem);
+    Some(format!("/{BASE}/{trimmed}"))
+}
+
+fn trash_address_blockers<E: Env>(
+    cx: &mut Ctx<'_, E>,
+    entries: &[PlannedEntry],
+    wanted: &BTreeSet<&str>,
+    managed: &mut BTreeMap<String, String>,
+    path_cache: &mut PackedMap,
+) -> Result<(), Stop> {
+    let needed: BTreeSet<&str> = entries
+        .iter()
+        .filter(|pe| !managed.contains_key(&pe.planned.key))
+        .map(|pe| pe.planned.site_path.as_str())
+        .collect();
+    if needed.is_empty() {
+        return Ok(());
+    }
+    let blockers: Vec<String> = managed
+        .keys()
+        .filter(|k| !wanted.contains(k.as_str()))
+        .filter(|k| {
+            let known = path_cache
+                .map
+                .get(*k)
+                .cloned()
+                .or_else(|| approx_site_path(k));
+            known.as_deref().is_some_and(|p| needed.contains(p))
+        })
+        .cloned()
+        .collect();
+    for key in blockers {
+        if cx.report.writes() >= cx.budget.max_writes || cx.out_of_time() {
+            return Err(Stop::Budget);
+        }
+        cx.timed(|env| env.delete_entry(&key))?;
+        cx.report.deleted += 1;
+        path_cache.remove(&key);
+        managed.remove(&key);
+    }
+    Ok(())
+}
+
+fn prune_unwanted<E: Env>(
+    cx: &mut Ctx<'_, E>,
+    sig: &str,
+    wanted: &BTreeSet<&str>,
+    managed: &mut BTreeMap<String, String>,
+    path_cache: &mut PackedMap,
+) -> Result<(), Stop> {
+    if cx.env.kv_get("sync/pruned")?.as_deref() == Some(sig) {
+        return Ok(());
+    }
+    let cursor = cx.env.kv_get("sync/prune-cursor")?.unwrap_or_default();
+    let mut last: Option<String> = None;
+    let keys: Vec<String> = managed
+        .keys()
+        .filter(|k| k.as_str() > cursor.as_str() && !wanted.contains(k.as_str()))
+        .cloned()
+        .collect();
+    let pruned = (|| -> Result<(), Stop> {
+        for key in keys {
+            if cx.report.writes() >= cx.budget.max_writes || cx.out_of_time() {
+                return Err(Stop::Budget);
+            }
+            cx.timed(|env| env.delete_entry(&key))?;
+            cx.report.deleted += 1;
+            path_cache.remove(&key);
+            managed.remove(&key);
+            last = Some(key.clone());
+            if cx.report.deleted.is_multiple_of(PRUNE_CURSOR_EVERY) {
+                cx.env.kv_set("sync/prune-cursor", &key)?;
+            }
+        }
+        Ok(())
+    })();
+    if let Err(stop) = pruned {
+        if let Some(last) = &last {
+            let _ = cx.env.kv_set("sync/prune-cursor", last);
+        }
+        return Err(stop);
+    }
+    cx.env.kv_set("sync/pruned", sig)?;
+    let _ = cx.env.kv_delete("sync/prune-cursor");
+    Ok(())
+}
+
+struct WritePass<'a, 'b, E: Env> {
+    cx: &'a mut Ctx<'b, E>,
+    p: &'a FullPlan,
+    bodies: &'a mut BTreeMap<String, String>,
+    infos: &'a BTreeMap<String, Scan>,
+    sig: &'a str,
+    combined: &'a str,
+    today: &'a str,
+    managed: &'a mut BTreeMap<String, String>,
+    path_cache: &'a mut PackedMap,
+    problems: &'a mut Problems,
+    refused: &'a mut Refused,
+    due: &'a mut Refused,
+    retry: bool,
+    retried: &'a mut Refused,
+    absent: &'a mut BTreeSet<String>,
+    handled: &'a mut BTreeSet<String>,
+    only_new: bool,
+}
+
+fn entry_hashes(
+    cfg: &Config,
+    pe: &PlannedEntry,
+    entries: &[PlannedEntry],
+    infos: &BTreeMap<String, Scan>,
+    sig: &str,
+    combined: &str,
+) -> (String, String, String, String) {
+    let hash_basis = match &pe.source {
+        Source::Page(f) => {
+            let mut basis = format!("{FORMAT}:{}:{sig}", f.sha);
+            if cfg.unreleased.contains(&pe.version) {
+                basis.push_str("|unreleased");
+            }
+            if let Some(repo) = section_repo_for_entry(cfg, pe) {
+                basis.push_str(&format!("|repo:{}/{}", repo.owner, repo.name));
+            }
+            basis
+        }
+        Source::Generated => {
+            let mut basis = generated_basis(cfg, pe, entries, infos);
+            if generated_noindex(cfg, pe) {
+                basis.push_str("|noindex");
+            }
+            format!("{FORMAT}:{basis}")
+        }
+    };
+    let hash = hex(&Sha256::digest(hash_basis.as_bytes()));
+    let fallback_hash = simpler_hash(&hash);
+    let key = &pe.planned.key;
+    let digest = Refused::digest(key, &hash, combined);
+    let retry_digest = Refused::digest(key, &fallback_hash, combined);
+    (hash, fallback_hash, digest, retry_digest)
+}
+
+fn write_entries<E: Env>(w: WritePass<'_, '_, E>) -> Result<(), Stop> {
+    let wanted: BTreeSet<&str> = w.p.entries.iter().map(|e| e.planned.key.as_str()).collect();
+    let outcome = (|| -> Result<(), Stop> {
+        for pe in &w.p.entries {
+            let key = &pe.planned.key;
+            if !w.only_new && w.handled.contains(key) {
+                continue;
+            }
+            if w.only_new && w.managed.contains_key(key) {
+                continue;
+            }
+            let (hash, fallback_hash, digest, retry_digest) =
+                entry_hashes(w.cx.cfg, pe, &w.p.entries, w.infos, w.sig, w.combined);
+            if !w.only_new && w.managed.get(key) == Some(&hash) {
+                w.cx.report.unchanged += 1;
+                w.path_cache.insert(key, &pe.planned.site_path);
+                continue;
+            }
+            let name = match &pe.source {
+                Source::Page(f) => join_repo_path(&f.tree.folder, &f.path),
+                Source::Generated => key.clone(),
+            };
+            let simpler = match pe.source {
+                Source::Page(_) => "imported as plain text",
+                Source::Generated => "imported as a list of its pages",
+            };
+            if !w.only_new
+                && w.managed.get(key) == Some(&fallback_hash)
+                && (!w.retry || w.retried.check(&retry_digest))
+            {
+                w.cx.report.unchanged += 1;
+                w.path_cache.insert(key, &pe.planned.site_path);
+                if !w.problems.contains(key) {
+                    w.problems
+                        .set(key, &name, simpler, "refused at this version");
+                }
+                continue;
+            }
+            let on_site = w.managed.contains_key(key);
+            let left_out = if on_site {
+                "not updated"
+            } else {
+                "not imported"
+            };
+            if let Some(parent) = pe
+                .planned
+                .parent_key
+                .as_deref()
+                .filter(|k| w.absent.contains(*k))
+            {
+                if !on_site {
+                    w.absent.insert(key.clone());
+                }
+                let why = format!("its parent {parent} is not on the site");
+                w.problems.set(key, &name, left_out, &why);
+                if w.only_new {
+                    w.handled.insert(key.clone());
+                }
+                continue;
+            }
+            if w.refused.check(&digest) {
+                if !on_site {
+                    w.absent.insert(key.clone());
+                }
+                if !w.problems.contains(key) {
+                    w.problems
+                        .set(key, &name, left_out, "refused at this version");
+                }
+                if w.only_new {
+                    w.handled.insert(key.clone());
+                }
+                continue;
+            }
+            if w.cx.report.writes() >= w.cx.budget.max_writes || w.cx.out_of_time() {
+                return Err(Stop::Budget);
+            }
+            let (entry, fallback) = match &pe.source {
+                Source::Page(f) => {
+                    let url = github::raw_url(&f.tree.repo, &f.tree.commit, &name);
+                    let body = match w.bodies.remove(&f.sha) {
+                        Some(b) => b,
+                        None => w.cx.get(&url, "text/plain", None)?.body,
+                    };
+                    let entry = build_page_entry(
+                        w.cx.cfg,
+                        &f.tree.commit,
+                        f,
+                        &body,
+                        pe,
+                        w.p,
+                        &hash,
+                        w.today,
+                        w.infos,
+                    );
+                    let fallback = plain_text_entry(&entry, frontmatter::split(&body).body);
+                    (entry, Some(fallback))
+                }
+                Source::Generated => {
+                    let overview = match overview_of(pe, w.p) {
+                        Some((o, f)) => {
+                            let body = match w.bodies.get(&f.sha) {
+                                Some(b) => b.clone(),
+                                None => {
+                                    let url = github::raw_url(
+                                        &f.tree.repo,
+                                        &f.tree.commit,
+                                        &join_repo_path(&f.tree.folder, &f.path),
+                                    );
+                                    w.cx.get(&url, "text/plain", None)?.body
+                                }
+                            };
+                            Some(
+                                build_page_entry(
+                                    w.cx.cfg,
+                                    &f.tree.commit,
+                                    f,
+                                    &body,
+                                    o,
+                                    w.p,
+                                    &hash,
+                                    w.today,
+                                    w.infos,
+                                )
+                                .blocks_json,
+                            )
+                        }
+                        None => None,
+                    };
+                    let fallback = overview
+                        .is_some()
+                        .then(|| build_generated_entry(w.cx.cfg, pe, w.p, &hash, w.infos, None));
+                    (
+                        build_generated_entry(w.cx.cfg, pe, w.p, &hash, w.infos, overview),
+                        fallback,
+                    )
+                }
+            };
+            let refusal = if fallback.is_some() && w.due.knows(&digest) {
+                "refused at this version".to_owned()
+            } else {
+                match w.cx.timed(|env| env.put_entry(&entry)) {
+                    Ok(put) => {
+                        w.cx.report.count(put);
+                        w.problems.clear(key);
+                        w.managed.insert(key.clone(), hash);
+                        w.path_cache.insert(key, &pe.planned.site_path);
+                        if w.only_new {
+                            w.handled.insert(key.clone());
+                        }
+                        continue;
+                    }
+                    Err(e) if is_refusal(&e) => e,
+                    Err(e) => return Err(e.into()),
+                }
+            };
+            let Some(fallback) = fallback else {
+                w.refused.note(&digest);
+                if !on_site {
+                    w.absent.insert(key.clone());
+                }
+                w.problems.set(key, &name, left_out, &refusal);
+                if w.only_new {
+                    w.handled.insert(key.clone());
+                }
+                continue;
+            };
+            let fallback = Entry {
+                source_hash: fallback_hash.clone(),
+                ..fallback
+            };
+            if w.cx.out_of_time() {
+                w.due.note(&digest);
+                return Err(Stop::Budget);
+            }
+            w.problems.set(key, &name, simpler, &refusal);
+            w.problems.save(w.cx.env)?;
+            match w.cx.timed(|env| env.put_entry(&fallback)) {
+                Ok(put) => {
+                    w.cx.report.count(put);
+                    w.managed.insert(key.clone(), fallback_hash);
+                    w.path_cache.insert(key, &pe.planned.site_path);
+                    if w.only_new {
+                        w.handled.insert(key.clone());
+                    }
+                    if w.retry {
+                        w.retried.note(&retry_digest);
+                    }
+                }
+                Err(e) if is_refusal(&e) => {
+                    w.refused.note(&digest);
+                    if !on_site {
+                        w.absent.insert(key.clone());
+                    }
+                    w.problems.set(key, &name, left_out, &refusal);
+                    if w.only_new {
+                        w.handled.insert(key.clone());
+                    }
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        if !w.only_new {
+            w.problems.retain(&wanted);
+        }
+        Ok(())
+    })();
+    outcome
+}
+
+fn finish_problems<E: Env>(
+    cx: &mut Ctx<'_, E>,
+    problems: &mut Problems,
+    refused: &mut Refused,
+    due: &mut Refused,
+    retried: &mut Refused,
+    retry: bool,
+    all_seen: bool,
+) {
+    problems.relist(all_seen);
+    if problems.save(cx.env).is_ok() {
+        refused.save(cx.env, all_seen);
+        due.save(cx.env, all_seen);
+        if retry && all_seen {
+            let _ = cx.env.kv_delete(RETRY_SIMPLER_KEY);
+        } else if retry {
+            retried.save(cx.env, false);
+        }
+    }
+    cx.report.problems = Some(problems.lines());
+    cx.report.more_problems = problems.full;
 }
 
 #[derive(Clone)]
@@ -2338,6 +2574,11 @@ mod tests {
         quota_after_put: Option<String>,
         /// Whether `refuse_writes_from` has been reached.
         refusing_writes: std::cell::Cell<bool>,
+        /// Chronological write/delete calls: `("put" | "delete", key)`.
+        ops: Vec<(String, String)>,
+        /// When enabled, emulate the host's unique `(parent_key, slug)` check
+        /// on create by suffixing `-2`, `-3`, ... on collision.
+        unique_slugs: bool,
         /// Milliseconds one `delete_entry` takes (a trash on a busy site).
         delete_ms: u64,
         /// Milliseconds one `put_entry` takes (a write on a busy database).
@@ -2610,13 +2851,26 @@ mod tests {
             match f.entries.get(&e.key) {
                 Some((_, h)) if *h == e.source_hash => Ok(Put::Unchanged),
                 Some(_) => {
+                    f.ops.push(("put".into(), e.key.clone()));
                     f.entries
                         .insert(e.key.clone(), (e.clone(), e.source_hash.clone()));
                     Ok(Put::Updated)
                 }
                 None => {
+                    let mut stored = e.clone();
+                    if f.unique_slugs {
+                        let base = stored.slug.clone();
+                        let mut n = 2usize;
+                        while f.entries.values().any(|(existing, _)| {
+                            existing.parent_key == stored.parent_key && existing.slug == stored.slug
+                        }) {
+                            stored.slug = format!("{base}-{n}");
+                            n += 1;
+                        }
+                    }
+                    f.ops.push(("put".into(), stored.key.clone()));
                     f.entries
-                        .insert(e.key.clone(), (e.clone(), e.source_hash.clone()));
+                        .insert(stored.key.clone(), (stored, e.source_hash.clone()));
                     Ok(Put::Created)
                 }
             }
@@ -2635,6 +2889,7 @@ mod tests {
         }
         fn delete_entry(&mut self, key: &str) -> Result<(), String> {
             let mut f = self.0.borrow_mut();
+            f.ops.push(("delete".into(), key.to_owned()));
             f.entries.remove(key);
             f.now += f.delete_ms;
             f.deletes += 1;
@@ -5285,5 +5540,172 @@ mod tests {
         let (url, headers) = &spy.0[0];
         assert!(url.starts_with("https://api.github.com/"));
         assert!(headers.contains(&("authorization".to_owned(), "Bearer tok".to_owned())));
+    }
+
+    #[test]
+    fn a_moved_page_is_created_before_its_old_copy_is_trashed() {
+        let mut files = Files::new();
+        files.insert("docs/intro.md".into(), "# Intro\n".into());
+        files.insert(
+            "docs/guides/observability.md".into(),
+            "# Observability\n".into(),
+        );
+        let f = fake_with(files);
+        let b = budget(&f);
+        assert!(run(&mut Wrap(&f), &cfg(), None, b).unwrap().finished);
+
+        {
+            let mut fk = f.borrow_mut();
+            let mut moved = Files::new();
+            moved.insert("docs/intro.md".into(), "# Intro\n".into());
+            moved.insert(
+                "docs/deploy/observability.md".into(),
+                "# Observability\n".into(),
+            );
+            fk.commits.insert(SHA2.into(), moved);
+            fk.head = SHA2.into();
+            fk.ops.clear();
+        }
+        let b = budget(&f);
+        assert!(run(&mut Wrap(&f), &cfg(), None, b).unwrap().finished);
+
+        let mut present: BTreeSet<String> = [
+            "main:intro.md",
+            "main:guides/observability.md",
+            "@dir/main/guides",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        for (op, key) in &f.borrow().ops {
+            match op.as_str() {
+                "put" => {
+                    present.insert(key.clone());
+                }
+                "delete" => {
+                    present.remove(key);
+                }
+                _ => {}
+            }
+            if !present.contains("main:guides/observability.md") {
+                assert!(
+                    present.contains("main:deploy/observability.md"),
+                    "old moved page disappeared before new one was written; ops: {:?}",
+                    f.borrow().ops
+                );
+            }
+        }
+        assert!(f
+            .borrow()
+            .entries
+            .contains_key("main:deploy/observability.md"));
+        assert!(!f
+            .borrow()
+            .entries
+            .contains_key("main:guides/observability.md"));
+    }
+
+    #[test]
+    fn a_budgeted_move_over_multiple_runs_keeps_the_old_page_until_the_new_one_is_written() {
+        let mut files = Files::new();
+        files.insert("docs/intro.md".into(), "# Intro\n".into());
+        for i in 0..4 {
+            files.insert(format!("docs/guides/page{i}.md"), format!("# Page {i}\n"));
+        }
+        files.insert(
+            "docs/guides/observability.md".into(),
+            "# Observability\n".into(),
+        );
+        let f = fake_with(files);
+        let b = budget(&f);
+        assert!(run(&mut Wrap(&f), &cfg(), None, b).unwrap().finished);
+
+        let mut present: BTreeSet<String> = f.borrow().entries.keys().cloned().collect();
+        {
+            let mut fk = f.borrow_mut();
+            let mut moved = fk.commits[SHA1].clone();
+            moved.remove("docs/guides/observability.md");
+            moved.insert(
+                "docs/deploy/observability.md".into(),
+                "# Observability\n".into(),
+            );
+            fk.commits.insert(SHA2.into(), moved);
+            fk.head = SHA2.into();
+            fk.ops.clear();
+        }
+
+        let mut finished = false;
+        for _ in 0..12 {
+            let tight = Budget {
+                deadline_ms: f.borrow().now + 60_000,
+                max_requests: 200,
+                max_writes: 1,
+            };
+            let report = run(&mut Wrap(&f), &cfg(), None, tight).unwrap();
+            let ops = std::mem::take(&mut f.borrow_mut().ops);
+            for (op, key) in ops {
+                match op.as_str() {
+                    "put" => {
+                        present.insert(key);
+                    }
+                    "delete" => {
+                        present.remove(&key);
+                    }
+                    _ => {}
+                }
+                if !present.contains("main:guides/observability.md") {
+                    assert!(
+                        present.contains("main:deploy/observability.md"),
+                        "old moved page disappeared before new one was written"
+                    );
+                }
+            }
+            if report.finished {
+                finished = true;
+                break;
+            }
+        }
+        assert!(finished, "budgeted move did not finish in 12 runs");
+        assert!(f
+            .borrow()
+            .entries
+            .contains_key("main:deploy/observability.md"));
+        assert!(!f
+            .borrow()
+            .entries
+            .contains_key("main:guides/observability.md"));
+    }
+
+    #[test]
+    fn an_unwanted_page_holding_the_new_pages_address_is_trashed_first() {
+        let mut files = Files::new();
+        files.insert("docs/intro.md".into(), "# Intro\n".into());
+        files.insert(
+            "docs/old.md".into(),
+            "---\ntitle: Old\nslug: observability\n---\nOld\n".into(),
+        );
+        let f = fake_with(files);
+        f.borrow_mut().unique_slugs = true;
+        let b = budget(&f);
+        assert!(run(&mut Wrap(&f), &cfg(), None, b).unwrap().finished);
+        assert_eq!(f.borrow().entries["main:old.md"].0.slug, "observability");
+
+        {
+            let mut fk = f.borrow_mut();
+            let mut next = Files::new();
+            next.insert("docs/intro.md".into(), "# Intro\n".into());
+            next.insert(
+                "docs/observability.md".into(),
+                "# Observability\nNew\n".into(),
+            );
+            fk.commits.insert(SHA2.into(), next);
+            fk.head = SHA2.into();
+            fk.ops.clear();
+        }
+        let b = budget(&f);
+        assert!(run(&mut Wrap(&f), &cfg(), None, b).unwrap().finished);
+        let fk = f.borrow();
+        assert!(!fk.entries.contains_key("main:old.md"));
+        assert_eq!(fk.entries["main:observability.md"].0.slug, "observability");
     }
 }
