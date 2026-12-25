@@ -143,20 +143,20 @@ impl CommentsRepo {
         // Qualify all columns in the first branch to avoid ambiguity.
         let rows = sqlx::query_as::<_, CommentRow>(
             "WITH RECURSIVE thread AS (
-                SELECT c.id, c.post_id, c.author_user_id, c.author_name, c.author_email, c.content, c.parent_id, c.status, c.created_at,
+                SELECT c.id, c.post_id, c.author_user_id, c.author_name, c.author_email, c.content, c.parent_id, c.status, c.created_at, c.author_is_agent,
                        ARRAY[c.id] AS path, 0 AS depth
                 FROM comments c WHERE c.post_id = $1 AND c.parent_id IS NULL AND c.status = 'approved'
                 UNION ALL
-                SELECT c.id, c.post_id, c.author_user_id, c.author_name, c.author_email, c.content, c.parent_id, c.status, c.created_at,
+                SELECT c.id, c.post_id, c.author_user_id, c.author_name, c.author_email, c.content, c.parent_id, c.status, c.created_at, c.author_is_agent,
                        thread.path || c.id, thread.depth + 1
                 FROM comments c JOIN thread ON c.parent_id = thread.id
                 WHERE c.post_id = $1 AND c.status = 'approved' AND thread.depth < 8
              )
              SELECT t.id, t.post_id, t.author_user_id,
-                    CASE WHEN u.account_kind = 'agent'
+                    CASE WHEN t.author_is_agent
                          THEN t.author_name || ' (AI agent)' ELSE t.author_name END AS author_name,
                     t.author_email, t.content, t.parent_id, t.status, t.created_at
-             FROM thread t LEFT JOIN users u ON u.id = t.author_user_id
+             FROM thread t
              ORDER BY t.path",
         )
         .bind(post_id)

@@ -24,6 +24,9 @@ pub const SITE_OPTION_KEYS: &[&str] = &[
     "posts_per_page",
     "edge_cache_seconds",
     "ai_month_cap_usd",
+    // Agent accounts: what all of them may spend in a day, and the off switch.
+    "agents_daily_cost_cap_usd",
+    "agents_global_paused",
     "comment_moderation",
     "custom_css",
     // Durable context for the assistants: who the site is for and how it
@@ -473,6 +476,22 @@ pub fn brand_kit_prompt_of(value: Option<&serde_json::Value>) -> String {
     out
 }
 
+fn agent_option(key: &str, value: &serde_json::Value) -> Result<(), AppError> {
+    match key {
+        "agents_daily_cost_cap_usd"
+            if !value.is_null() && !value.as_f64().is_some_and(|n| n >= 0.0) =>
+        {
+            Err(AppError::validation(
+                "agents_daily_cost_cap_usd must be a non-negative number, or null for none",
+            ))
+        }
+        "agents_global_paused" if !value.is_boolean() => Err(AppError::validation(
+            "agents_global_paused must be true or false",
+        )),
+        _ => Ok(()),
+    }
+}
+
 fn validate_site_url(raw: &str) -> Result<(), AppError> {
     let rest = raw
         .strip_prefix("https://")
@@ -584,6 +603,7 @@ impl OptionsService {
                     ));
                 }
             }
+            k if k.starts_with("agents_") => return agent_option(k, value),
             "edge_cache_seconds" => {
                 let n = value.as_u64().unwrap_or(0);
                 // A day is the practical ceiling: past that, a purge that

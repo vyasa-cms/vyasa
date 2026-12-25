@@ -17,8 +17,7 @@ pub type Tx = Transaction<'static, Postgres>;
 /// What a write returns: the id of the item it changed or created.
 pub type Write<'t> = Pin<Box<dyn Future<Output = Result<i64, AppError>> + Send + 't>>;
 
-/// How long an action can be undone.
-pub const UNDO_DAYS: i64 = 90;
+pub use vyasa_db::repo::agent_actions::UNDO_DAYS;
 
 /// A kind of item an agent may change. A tool can be on an agent's list only
 /// if its item kind is one of these.

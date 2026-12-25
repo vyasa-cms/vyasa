@@ -7,6 +7,25 @@ use serde_json::Value;
 use sqlx::PgConnection;
 use vyasa_common::AppError;
 
+/// How long an action can be undone, and how long its `before` is kept.
+pub const UNDO_DAYS: i64 = 90;
+
+/// Drops the `before` of every action too old to undo. Returns how many.
+///
+/// # Errors
+/// Returns [`AppError::Db`] on database failure.
+pub async fn clear_expired_before(pool: &sqlx::PgPool) -> Result<u64, AppError> {
+    let cutoff = Utc::now() - chrono::Duration::days(UNDO_DAYS);
+    let done = sqlx::query(
+        "UPDATE agent_actions SET before = NULL WHERE before IS NOT NULL AND created_at < $1",
+    )
+    .bind(cutoff)
+    .execute(pool)
+    .await
+    .map_err(|e| db_err(&e))?;
+    Ok(done.rows_affected())
+}
+
 /// One logged write.
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct AgentActionRow {
@@ -340,14 +359,25 @@ pub async fn post_terms_snapshot(
 ) -> Result<Option<Value>, AppError> {
     // Lock first, read second: one statement would read the terms as they
     // were before a writer that the lock then waits for.
-    let found: Option<i64> = sqlx::query_scalar("SELECT id FROM posts WHERE id = $1 FOR UPDATE")
-        .bind(post_id)
-        .fetch_optional(&mut *conn)
-        .await
-        .map_err(|e| db_err(&e))?;
+    // NO KEY: a writer's insert takes a key share on the post.
+    let found: Option<i64> =
+        sqlx::query_scalar("SELECT id FROM posts WHERE id = $1 FOR NO KEY UPDATE")
+            .bind(post_id)
+            .fetch_optional(&mut *conn)
+            .await
+            .map_err(|e| db_err(&e))?;
     if found.is_none() {
         return Ok(None);
     }
+    // A term being merged or deleted is waited for.
+    sqlx::query(
+        "SELECT id FROM terms WHERE id IN \
+         (SELECT term_id FROM term_relationships WHERE post_id = $1) FOR SHARE",
+    )
+    .bind(post_id)
+    .execute(&mut *conn)
+    .await
+    .map_err(|e| db_err(&e))?;
     fetch_snapshot(
         conn,
         "SELECT COALESCE(jsonb_agg(term_id ORDER BY term_id), '[]'::jsonb) \
@@ -441,14 +471,16 @@ pub async fn term_restore(
     .await
 }
 
-/// Deletes a term an agent created; `false` while a post uses it.
+/// Deletes a term an agent created; `false` while a post uses it or another
+/// term is below it.
 ///
 /// # Errors
 /// Returns [`AppError::Db`] on database failure.
 pub async fn term_delete_unused(conn: &mut PgConnection, id: i64) -> Result<bool, AppError> {
     let done = sqlx::query(
         "DELETE FROM terms WHERE id = $1 \
-         AND NOT EXISTS (SELECT 1 FROM term_relationships WHERE term_id = $1)",
+         AND NOT EXISTS (SELECT 1 FROM term_relationships WHERE term_id = $1) \
+         AND NOT EXISTS (SELECT 1 FROM terms WHERE parent_id = $1)",
     )
     .bind(id)
     .execute(conn)

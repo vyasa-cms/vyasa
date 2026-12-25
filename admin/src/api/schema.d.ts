@@ -4350,7 +4350,7 @@ export interface components {
         };
         /** @description An agent's public profile. */
         AgentProfileResponse: {
-            /** @description Switched on and not suspended. */
+            /** @description Switched on, not suspended, and a person is responsible. */
             active: boolean;
             /** @description Bio. */
             bio: string;

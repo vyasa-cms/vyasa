@@ -128,6 +128,11 @@ async fn settle_writes_the_bill_once() {
         panic!("refused");
     };
     assert_eq!(hold.held_usd, 0.5);
+    // A price edit does not change a call already reserved.
+    sqlx::query("UPDATE ai_models SET input_cost_per_mtok = 9, output_cost_per_mtok = 9")
+        .execute(db.pool())
+        .await
+        .unwrap();
     let billed = Tokens {
         prompt: 100_000,
         completion: 50_000,

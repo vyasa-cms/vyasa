@@ -52,6 +52,8 @@ pub struct AgentProfileRow {
     pub responsible_user_id: Option<i64>,
     /// Their name.
     pub responsible_name: Option<String>,
+    /// A person who is not suspended is responsible.
+    pub has_responsible: bool,
 }
 
 /// An agent account to create.
@@ -106,7 +108,9 @@ pub struct AgentLogRow {
 const PROFILE_SQL: &str = "\
 SELECT u.id AS user_id, u.username::text AS username, u.display_name, u.bio, u.role,
        u.custom_role, u.suspended_at IS NOT NULL AS suspended, a.enabled, a.daily_cap_usd,
-       a.job, a.model, a.responsible_user_id, r.display_name AS responsible_name
+       a.job, a.model, a.responsible_user_id, r.display_name AS responsible_name,
+       EXISTS (SELECT 1 FROM users p WHERE p.id = a.responsible_user_id
+                  AND p.account_kind = 'person' AND p.suspended_at IS NULL) AS has_responsible
   FROM agent_accounts a
   JOIN users u ON u.id = a.user_id AND u.account_kind = 'agent'
   LEFT JOIN users r ON r.id = a.responsible_user_id AND r.email_verified_at IS NOT NULL";
@@ -130,6 +134,19 @@ pub struct NewHold<'a> {
     pub completion_tokens: i32,
     /// Most the call may cost.
     pub cost_usd: f64,
+    /// Input and output USD per million tokens, kept for the bill.
+    pub price: (f64, f64),
+}
+
+/// A hold that is not settled yet.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct OpenHold {
+    /// Provider name.
+    pub provider: String,
+    /// Input USD per million tokens when the money was held.
+    pub held_input_price: f64,
+    /// Output USD per million tokens when the money was held.
+    pub held_output_price: f64,
 }
 
 /// Agent runs and spend.
@@ -402,21 +419,24 @@ impl AgentsRepo {
         })
     }
 
-    /// Provider and model of a hold that is not settled yet.
+    /// A hold that is not settled yet.
     ///
     /// # Errors
     ///
     /// Returns [`AppError::Db`] on database failure.
-    pub async fn open_hold(&self, id: i64) -> Result<Option<(String, String)>, AppError> {
-        sqlx::query_as("SELECT provider, model FROM ai_logs WHERE id = $1 AND held")
-            .bind(id)
-            .fetch_optional(&self.pool)
-            .await
-            .map_err(|e| db_err(&e))
+    pub async fn open_hold(&self, id: i64) -> Result<Option<OpenHold>, AppError> {
+        sqlx::query_as(
+            "SELECT provider, held_input_price, held_output_price FROM ai_logs \
+             WHERE id = $1 AND held",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| db_err(&e))
     }
 
     /// Replaces a hold with the bill. A settled row is left alone. With no
-    /// `cost_usd` (the price is gone), the held amount stays.
+    /// `cost_usd` (the bill cannot be priced), the held amount stays.
     ///
     /// # Errors
     ///
@@ -466,8 +486,9 @@ impl AgentLedger {
         let id = vyasa_common::next_id_i64();
         sqlx::query(
             "INSERT INTO ai_logs (id, provider, model, purpose, prompt_tokens, \
-             completion_tokens, cost_usd, agent_user_id, run_id, held) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, true)",
+             completion_tokens, cost_usd, agent_user_id, run_id, held, held_input_price, \
+             held_output_price) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, true, $10, $11)",
         )
         .bind(id)
         .bind(new.provider)
@@ -478,6 +499,8 @@ impl AgentLedger {
         .bind(new.cost_usd)
         .bind(new.agent_user_id)
         .bind(new.run_id)
+        .bind(new.price.0)
+        .bind(new.price.1)
         .execute(&mut *self.tx)
         .await
         .map_err(|e| db_err(&e))?;

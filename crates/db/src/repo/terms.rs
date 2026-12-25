@@ -274,17 +274,18 @@ impl TermsRepo {
             .begin()
             .await
             .map_err(|err| AppError::db(format!("tx begin failed: {err}")))?;
+        // Held to the end, so a reader of a post's terms waits for this.
+        sqlx::query("SELECT id FROM terms WHERE id = ANY($1) FOR UPDATE")
+            .bind([id, reassign_to.unwrap_or(id)].as_slice())
+            .execute(&mut *tx)
+            .await
+            .map_err(|err| AppError::db(format!("term lock failed: {err}")))?;
         if let Some(target) = reassign_to {
             // Children are handed to the target below. When the target
             // sits under this term, that hands the target's own ancestors
             // to it as children: a cycle. Checked inside the transaction,
             // with the chain locked, so a concurrent reparent cannot slip
             // one in between the check and the write.
-            sqlx::query("SELECT id FROM terms WHERE id = ANY($1) FOR UPDATE")
-                .bind([id, target].as_slice())
-                .execute(&mut *tx)
-                .await
-                .map_err(|err| AppError::db(format!("term lock failed: {err}")))?;
             if target == id || ancestors_of(&mut *tx, target).await?.contains(&id) {
                 return Err(AppError::validation(
                     "cannot move a term's posts and children into itself or one of its descendants",
@@ -382,6 +383,7 @@ impl TermsRepo {
             .begin()
             .await
             .map_err(|err| AppError::db(format!("begin change post terms failed: {err}")))?;
+        lock_post(&mut tx, post_id).await?;
         sqlx::query("DELETE FROM term_relationships WHERE post_id = $1 AND term_id = ANY($2)")
             .bind(post_id)
             .bind(remove)
@@ -542,6 +544,17 @@ where
     .map_err(|err| AppError::db(format!("ancestors query failed: {err}")))
 }
 
+/// Every writer of a post's terms takes this first, so an agent undo cannot
+/// read them while one is half done.
+async fn lock_post(conn: &mut sqlx::PgConnection, post_id: i64) -> Result<(), AppError> {
+    sqlx::query("SELECT id FROM posts WHERE id = $1 FOR NO KEY UPDATE")
+        .bind(post_id)
+        .execute(conn)
+        .await
+        .map_err(|err| AppError::db(format!("lock post for terms failed: {err}")))?;
+    Ok(())
+}
+
 /// Replaces a post's term assignments inside the caller's transaction.
 ///
 /// # Errors
@@ -553,6 +566,7 @@ pub(crate) async fn replace_post_terms(
     post_id: i64,
     term_ids: &[i64],
 ) -> Result<(), AppError> {
+    lock_post(conn, post_id).await?;
     sqlx::query("DELETE FROM term_relationships WHERE post_id = $1")
         .bind(post_id)
         .execute(&mut *conn)

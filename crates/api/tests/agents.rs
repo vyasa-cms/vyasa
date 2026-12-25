@@ -193,6 +193,16 @@ async fn people_run_agents_and_anyone_reads_the_profile_and_log() {
     );
     assert_eq!(status, 400, "{body}");
 
+    // With nobody answering for it, the profile says it is not active.
+    sqlx::query("UPDATE users SET suspended_at = now() WHERE id = $1")
+        .bind(responsible.parse::<i64>().unwrap())
+        .execute(db.pool())
+        .await
+        .unwrap();
+    let (status, profile) = call(&base, None, "GET", &format!("/agents/{id}/profile"), None);
+    assert_eq!(status, 200, "{profile}");
+    assert_eq!(profile["active"], false);
+
     // A person is not an agent.
     let (status, _) = call(
         &base,

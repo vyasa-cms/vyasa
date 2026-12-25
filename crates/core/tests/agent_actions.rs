@@ -199,6 +199,15 @@ async fn undo_refuses_what_it_would_overwrite_or_cannot_reach() {
         refused(&site.undo(old.id).await),
         Some(UndoRefusal::Expired)
     );
+    let cleared = vyasa_db::repo::agent_actions::clear_expired_before(site.db.pool())
+        .await
+        .expect("sweep");
+    assert!(cleared > 0);
+    assert_eq!(
+        site.text("SELECT count(*)::text FROM agent_actions WHERE before IS NOT NULL")
+            .await,
+        "0"
+    );
 
     let gone = site.retitle("d").await.expect("fourth");
     site.run("DELETE FROM posts WHERE id = 10").await;
@@ -286,6 +295,13 @@ async fn terms_of_a_post_go_back_and_a_used_new_term_stays() {
         .expect("tag");
     assert_eq!(refused(&site.undo(term.id).await), Some(UndoRefusal::InUse));
     assert_eq!(refused(&site.undo(tagged.id).await), None);
+    site.run(
+        "INSERT INTO terms (id, taxonomy, name, slug, parent_id) \
+         VALUES (31, 'tag', 'Child', 'child', 30)",
+    )
+    .await;
+    assert_eq!(refused(&site.undo(term.id).await), Some(UndoRefusal::InUse));
+    site.run("DELETE FROM terms WHERE id = 31").await;
     assert_eq!(refused(&site.undo(term.id).await), None);
     assert_eq!(
         site.text("SELECT count(*)::text FROM terms WHERE id = 30")

@@ -146,7 +146,7 @@ pub struct AgentProfileResponse {
     pub may_do: Vec<String>,
     /// The person responsible.
     pub responsible_name: Option<String>,
-    /// Switched on and not suspended.
+    /// Switched on, not suspended, and a person is responsible.
     pub active: bool,
     /// Where its log is.
     pub log: String,
@@ -374,7 +374,7 @@ pub async fn profile(
         model: agent.model,
         may_do,
         responsible_name: agent.responsible_name,
-        active: agent.enabled && !agent.suspended,
+        active: agent.enabled && !agent.suspended && agent.has_responsible,
         log: format!("/api/v1/agents/{id}/log"),
     }))
 }
@@ -413,9 +413,15 @@ pub async fn log(
         // The repository gives a post id only while anyone may read the post.
         let mut link = None;
         if let Some(post_id) = row.post_id {
-            let post = state.posts.get(post_id).await?;
-            if types.opens(post.post_type) {
-                link = Some(permalinks.path_for(&post));
+            match state.posts.get(post_id).await {
+                Ok(post) => {
+                    if types.opens(post.post_type) && policy::is_public_entry(&state, &post).await {
+                        link = Some(permalinks.path_for(&post));
+                    }
+                }
+                // Deleted since the log was read.
+                Err(AppError::NotFound { .. }) => {}
+                Err(err) => return Err(err.into()),
             }
         }
         entries.push(AgentLogEntry {

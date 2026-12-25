@@ -27,6 +27,9 @@ ALTER TABLE ai_logs ADD COLUMN agent_user_id BIGINT;
 ALTER TABLE ai_logs ADD COLUMN run_id BIGINT;
 -- True while a row holds the most a call may cost and the bill is not in.
 ALTER TABLE ai_logs ADD COLUMN held BOOLEAN NOT NULL DEFAULT false;
+-- The prices a hold was made at, so a price edit cannot move its bill.
+ALTER TABLE ai_logs ADD COLUMN held_input_price DOUBLE PRECISION;
+ALTER TABLE ai_logs ADD COLUMN held_output_price DOUBLE PRECISION;
 CREATE INDEX ai_logs_agent_idx ON ai_logs (created_at, agent_user_id)
     WHERE agent_user_id IS NOT NULL;
 
@@ -55,3 +58,16 @@ CREATE TABLE agent_actions (
 
 CREATE INDEX agent_actions_agent_idx ON agent_actions (agent_user_id, created_at DESC);
 CREATE INDEX agent_actions_item_idx ON agent_actions (item_kind, item_id, created_at DESC);
+
+-- Kept on the comment, so the label outlives the account.
+ALTER TABLE comments ADD COLUMN author_is_agent BOOLEAN NOT NULL DEFAULT false;
+CREATE FUNCTION comments_mark_agent() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM users WHERE id = NEW.author_user_id AND account_kind = 'agent') THEN
+        NEW.author_is_agent := true;
+    END IF;
+    RETURN NEW;
+END
+$$;
+CREATE TRIGGER comments_mark_agent BEFORE INSERT OR UPDATE OF author_user_id ON comments
+    FOR EACH ROW EXECUTE FUNCTION comments_mark_agent();

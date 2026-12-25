@@ -218,7 +218,9 @@ impl AgentBudget {
             cache_written: call.max_prompt_tokens,
             cache_read: 0,
         };
-        let Some(held_usd) = price.and_then(|p| cost_usd(p, call.provider, most)) else {
+        let Some((price, held_usd)) =
+            price.and_then(|p| Some((p, cost_usd(p, call.provider, most)?)))
+        else {
             return Ok(Reserved::Refused(StopReason::UnpricedModel));
         };
         let over = |spent: f64, cap: f64| spent >= cap || spent + held_usd > cap;
@@ -238,6 +240,7 @@ impl AgentBudget {
                 prompt_tokens: column(call.max_prompt_tokens),
                 completion_tokens: column(call.max_output_tokens),
                 cost_usd: held_usd,
+                price,
             })
             .await?;
         Ok(Reserved::Held(Reservation { id, held_usd }))
@@ -250,16 +253,14 @@ impl AgentBudget {
     ///
     /// Returns [`AppError::Db`] on database failure.
     pub async fn settle(&self, reservation_id: i64, billed: Tokens) -> Result<(), AppError> {
-        let Some((provider, model)) = self.repo.open_hold(reservation_id).await? else {
+        let Some(hold) = self.repo.open_hold(reservation_id).await? else {
             return Ok(());
         };
         let cost = if billed == Tokens::default() {
             Some(0.0)
         } else {
-            self.repo
-                .text_price(&provider, &model)
-                .await?
-                .and_then(|p| cost_usd(p, &provider, billed))
+            let price = (hold.held_input_price, hold.held_output_price);
+            cost_usd(price, &hold.provider, billed)
         };
         self.repo
             .settle(

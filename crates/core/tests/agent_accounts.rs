@@ -176,4 +176,16 @@ async fn an_agent_is_marked_wherever_it_is_named() {
         .unwrap();
     let shown: Vec<&str> = thread.iter().map(|c| c.author_name.as_str()).collect();
     assert_eq!(shown, ["p", "a (AI agent)"]);
+
+    // Deleting the account leaves the label on what it wrote.
+    sqlx::query("DELETE FROM users WHERE id = 2")
+        .execute(db.pool())
+        .await
+        .unwrap();
+    let thread = CommentsRepo::new(db.pool().clone())
+        .list_approved_threaded(1)
+        .await
+        .unwrap();
+    let shown: Vec<&str> = thread.iter().map(|c| c.author_name.as_str()).collect();
+    assert_eq!(shown, ["p", "a (AI agent)"]);
 }
