@@ -5907,6 +5907,7 @@ name = "vyasa-ai"
 version = "0.4.10"
 dependencies = [
  "base64 0.23.1",
+ "chrono",
  "reqwest",
  "sarathi-core",
  "sarathi-eval",

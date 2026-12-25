@@ -278,13 +278,16 @@ impl<'w> Flow<'w> {
 
     fn link(&mut self, handle: &Handle) {
         let href = attr(handle, "href").filter(|h| !is_script_url(h));
-        if has_class(handle, "wp-block-button__link") {
+        // A button block has a label and no picture: a picture alone takes the
+        // picture path below, and one beside the words follows the button.
+        if has_class(handle, "wp-block-button__link") && only_image(handle).is_none() {
             if let Some(href) = href.as_deref().filter(|h| is_link_url(h)) {
-                let (label, _) = self.inline_of(handle);
+                let (label, rest) = self.inline_of(handle);
                 self.push(block(
                     "button",
                     serde_json::json!({ "label": label, "href": href }),
                 ));
+                self.out.extend(rest);
                 return;
             }
         }
@@ -506,7 +509,7 @@ impl<'w> Flow<'w> {
         // shortcuts below would leave out anything else the figure says.
         let images = descendants(handle, "img");
         let tables = descendants(handle, "table");
-        let alone = !has_loose_text(handle);
+        let alone = !has_other_content(handle);
         if let Some(table) = tables.first() {
             if alone && tables.len() == 1 && descendants(table, "img").len() == images.len() {
                 self.table(table, Some(caption));
@@ -622,15 +625,23 @@ impl<'w> Flow<'w> {
     }
 
     fn buttons(&mut self, handle: &Handle) {
-        let blocks = self.sub(handle);
+        let (buttons, mut others): (Vec<_>, Vec<_>) = self
+            .sub(handle)
+            .into_iter()
+            .enumerate()
+            .partition(|(_, b)| b.kind == BlockKind::Button);
         self.flush();
-        if !blocks.is_empty() && blocks.iter().all(|b| b.kind == BlockKind::Button) {
+        // One group where the first button stood; a picture beside a button's
+        // words does not break it up.
+        let at = buttons.first().map(|(i, _)| *i);
+        let after = others.split_off(others.partition_point(|(i, _)| Some(*i) < at));
+        self.out.extend(others.into_iter().map(|(_, b)| b));
+        if !buttons.is_empty() {
             let mut group = block("buttons", serde_json::json!({}));
-            group.children = blocks;
+            group.children = buttons.into_iter().map(|(_, b)| b).collect();
             self.out.push(group);
-        } else {
-            self.out.extend(blocks);
         }
+        self.out.extend(after.into_iter().map(|(_, b)| b));
     }
 
     fn player(&mut self, handle: &Handle, tag: &str) {
@@ -917,16 +928,16 @@ fn text_follows_list(handle: &Handle, seen: &mut bool) -> bool {
     })
 }
 
-/// Whether a figure has words outside its captions and tables.
-fn has_loose_text(handle: &Handle) -> bool {
+/// Whether a figure has words, a player or a frame outside its captions and
+/// tables.
+fn has_other_content(handle: &Handle) -> bool {
     handle.children.borrow().iter().any(|c| match &c.data {
         NodeData::Text { contents } => !contents.borrow().trim().is_empty(),
-        _ => {
-            !matches!(
-                tag_of(c).as_deref(),
-                Some("figcaption" | "dd" | "table" | "script" | "style")
-            ) && has_loose_text(c)
-        }
+        _ => match tag_of(c).as_deref() {
+            Some("figcaption" | "dd" | "table" | "script" | "style") => false,
+            Some("iframe" | "video" | "audio") => true,
+            _ => has_other_content(c),
+        },
     })
 }
 
@@ -1377,10 +1388,43 @@ mod tests {
             "<figure><p>Intro</p><table><tr><td>A</td></tr></table><p>Outro</p></figure>",
             "<figure><table><tr><td>Intro</td></tr></table><table><tr><td>Outro</td></tr></table></figure>",
             "<figure><p>Intro</p><img src=\"https://e.com/a.jpg\"><p>Outro</p></figure>",
+            "<figure><table><tr><td>Intro</td></tr></table><iframe src=\"https://e.com/Outro\"></iframe></figure>",
+            "<figure><img src=\"https://e.com/Intro.jpg\"><video src=\"https://e.com/Outro.mp4\"></video></figure>",
         ] {
             let out = serde_json::to_string(&blocks(html)).expect("json");
             assert!(out.contains("Intro") && out.contains("Outro"), "{out}");
         }
+    }
+
+    #[test]
+    fn a_lightbox_button_leaves_a_picture_an_image_block() {
+        let html = "<figure><img src=\"https://e.com/a.jpg\"><button><svg></svg></button><figcaption>C</figcaption></figure>";
+        assert_eq!(kinds(html), ["image"]);
+    }
+
+    #[test]
+    fn a_picture_button_beside_a_frame_keeps_its_picture_and_link() {
+        let html = "<figure><a class=\"wp-block-button__link\" href=\"/page\"><img src=\"https://e.com/a.jpg\"></a><iframe src=\"https://e.com/x\"></iframe></figure>";
+        let v = blocks(html).to_string();
+        assert!(v.contains("https://e.com/a.jpg"), "{v}");
+        assert!(v.contains("/page"), "{v}");
+        assert_eq!(kinds(html), ["html", "embed"]);
+    }
+
+    #[test]
+    fn a_picture_beside_a_button_label_follows_the_button() {
+        let html = "<a class=\"wp-block-button__link\" href=\"/page\">Buy<img src=\"https://e.com/a.jpg\"></a>";
+        assert_eq!(kinds(html), ["button", "image"]);
+    }
+
+    #[test]
+    fn a_picture_in_a_button_does_not_break_up_the_buttons() {
+        let html = "<div class=\"wp-block-buttons\"><a class=\"wp-block-button__link\" href=\"/a\">Buy<img src=\"https://e.com/a.jpg\"></a><a class=\"wp-block-button__link\" href=\"/b\">Two</a></div>";
+        assert_eq!(kinds(html), ["buttons", "image"]);
+        assert_eq!(
+            blocks(html)[0]["children"].as_array().map(Vec::len),
+            Some(2)
+        );
     }
 
     #[test]
