@@ -2,7 +2,7 @@ import * as React from "react";
 import { api, type WritingKind } from "@/api/client";
 import { Button } from "@/components/ui/button";
 import type { BlockSpan } from "@/components/editor/canvas/serialize";
-import { RunState } from "./RunState";
+import { RunState, SaveFirst } from "./RunState";
 import { useRequest } from "./useAssistant";
 
 const EDITS: { kind: WritingKind; label: string; text: string }[] = [
@@ -17,11 +17,17 @@ export function WritingPanel({
   postId,
   readHash,
   dirty,
+  live = false,
+  visual = true,
   span,
 }: {
   postId: string;
   readHash: string | undefined;
   dirty: boolean;
+  /** Readers see the post, so only "Update" writes it. */
+  live?: boolean;
+  /** The visual editor, the only one that says which blocks are selected. */
+  visual?: boolean;
   /** Null until the cursor is placed in the post. */
   span: BlockSpan | null;
 }) {
@@ -33,7 +39,7 @@ export function WritingPanel({
   if (dirty) {
     return (
       <div className="space-y-2">
-        <p className="text-xs">Save the post first: the assistant reads the saved post.</p>
+        <SaveFirst live={live} />
         <RunState run={run} onStop={stop} />
       </div>
     );
@@ -55,7 +61,9 @@ export function WritingPanel({
     <div className="space-y-2">
       {span === null ? (
         <p className="text-xs text-muted-foreground">
-          Select blocks to ask for an edit, or place the cursor to write there.
+          {visual
+            ? "Select blocks to ask for an edit, or place the cursor to write there."
+            : "Switch to the visual editor to choose where the change goes."}
         </p>
       ) : (
         <>

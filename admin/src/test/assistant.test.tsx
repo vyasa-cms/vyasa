@@ -1,6 +1,6 @@
 import * as React from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { render, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { api } from "@/api/client";
@@ -76,6 +76,29 @@ describe("WritingPanel", () => {
     await userEvent.click(await screen.findByRole("button", { name: "Stop waiting" }));
     expect(screen.queryByText("Working…")).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Ask for an edit" })).toBeEnabled();
+  });
+});
+
+describe("WritingPanel, when it cannot ask", () => {
+  it("asks for an update of a live post", async () => {
+    show(<WritingPanel postId="1" readHash="h" dirty live span={null} />);
+    expect(await screen.findByText(/Update the post first/)).toBeInTheDocument();
+  });
+
+  it("points to the visual editor", async () => {
+    show(<WritingPanel postId="1" readHash="h" dirty={false} visual={false} span={null} />);
+    expect(await screen.findByText(/Switch to the visual editor/)).toBeInTheDocument();
+  });
+
+  it("forgets a request stopped while it was still being sent", async () => {
+    let answer: (v: { id: string }) => void = () => {};
+    mocked.askWriting.mockReturnValue(new Promise((resolve) => (answer = resolve)));
+    show(<WritingPanel postId="1" readHash="h" dirty={false} span={{ start: 0, len: 1 }} />);
+    await userEvent.click(await screen.findByRole("button", { name: "Ask for an edit" }));
+    await userEvent.click(await screen.findByRole("button", { name: "Stop waiting" }));
+    await act(async () => answer({ id: "3" }));
+    expect(screen.queryByText("Working…")).not.toBeInTheDocument();
+    expect(mocked.assistantRequest).not.toHaveBeenCalled();
   });
 });
 

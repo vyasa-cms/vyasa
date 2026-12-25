@@ -247,6 +247,11 @@ describe("blockSpan", () => {
     expect(blockSpan(d, 1, 1, true)).toEqual({ start: 1, len: 0 });
   });
 
+  it("puts a gap cursor before the node after it", () => {
+    const d = doc(para("a"), para("b"), para("c"));
+    expect(blockSpan(d, 1, 0, true)).toEqual({ start: 1, len: 0 });
+  });
+
   it("stays inside the saved post past its last block", () => {
     expect(blockSpan(doc(para("")), 0, 0, true)).toEqual({ start: 0, len: 0 });
     expect(blockSpan(doc(para("a"), para("")), 1, 1, true)).toEqual({ start: 1, len: 0 });

@@ -2,6 +2,17 @@ import { Link } from "@tanstack/react-router";
 import { Button } from "@/components/ui/button";
 import type { Run } from "./useAssistant";
 
+/** Why nothing can be asked yet: the post is behind the editor. */
+export function SaveFirst({ live }: { live: boolean }) {
+  return (
+    <p className="text-xs">
+      {live
+        ? "Update the post first: the assistant reads what readers see."
+        : "Save the post first: the assistant reads the saved post."}
+    </p>
+  );
+}
+
 export function RunState({ run, onStop }: { run: Run; onStop?: () => void }) {
   return (
     <div role="status" className="space-y-1 text-xs">

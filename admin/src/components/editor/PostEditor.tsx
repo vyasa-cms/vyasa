@@ -369,7 +369,10 @@ export function PostEditor({ mode }: { mode: Mode }) {
   const chromeDirty =
     (!isNew && savedChrome !== null && chromeSnapshot !== savedChrome) || excerptDirty;
   const dirty = contentDirty || chromeDirty;
-  const assistant = useAssistant(postId, `${savedContent}\n${savedChrome}`);
+  // The assistant reads the post itself, which an autosave or a working copy
+  // does not write: compare with that, not with what was last kept safe.
+  const behindPost = liveContent === null || contentSnapshot !== liveContent || chromeDirty;
+  const assistant = useAssistant(postId, `${liveContent}\n${savedChrome}`);
   const [blockSpan, setBlockSpan] = React.useState<BlockSpan | null>(null);
   const [showWriting, setShowWriting] = React.useState(false);
   const unpublished = isLive && liveContent !== null && contentSnapshot !== liveContent;
@@ -452,6 +455,7 @@ export function PostEditor({ mode }: { mode: Mode }) {
     setLiveContent(null);
     setWorkingCopyAt(null);
     setSavedLiveExcerpt(null);
+    setBlockSpan(null);
     termsHydratedFor.current = null;
     offeredFor.current = null;
     historyRef.current = [];
@@ -1921,9 +1925,12 @@ export function PostEditor({ mode }: { mode: Mode }) {
                 {/* Kept mounted so a running request survives closing the card. */}
                 <div className="px-3 pb-3" hidden={!showWriting}>
                   <WritingPanel
+                    key={postId}
                     postId={postId}
                     readHash={assistant.readHash}
-                    dirty={dirty}
+                    dirty={behindPost}
+                    live={isLive}
+                    visual={editorMode === "canvas"}
                     span={editorMode === "canvas" ? blockSpan : null}
                   />
                 </div>
@@ -2009,7 +2016,7 @@ export function PostEditor({ mode }: { mode: Mode }) {
                   />
                   {assistant.available && postId !== undefined ? (
                     <div className="mt-2">
-                      <SearchRepairs postId={postId} readHash={assistant.readHash} dirty={dirty} />
+                      <SearchRepairs key={postId} postId={postId} readHash={assistant.readHash} dirty={behindPost} live={isLive} />
                     </div>
                   ) : null}
                 </div>

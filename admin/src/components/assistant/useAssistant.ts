@@ -48,9 +48,17 @@ function outcome(row: AssistantRequest): Run {
 /** One request about a post, from asking to its outcome. */
 export function useRequest(postId: string) {
   const [id, setId] = React.useState<number | string | null>(null);
+  // Counts asks and stops, so an answer nobody waits for is dropped.
+  const current = React.useRef(0);
   const ask = useMutation({
-    mutationFn: (send: () => Promise<{ id: number | string }>) => send(),
-    onSuccess: (queued) => setId(queued.id),
+    mutationFn: async (send: () => Promise<{ id: number | string }>) => {
+      const mine = current.current;
+      const queued = await send();
+      return { id: queued.id, mine };
+    },
+    onSuccess: ({ id: queued, mine }) => {
+      if (mine === current.current) setId(queued);
+    },
   });
   const poll = useQuery({
     queryKey: ["assistant-request", postId, String(id)],
@@ -73,11 +81,13 @@ export function useRequest(postId: string) {
   return {
     run,
     ask: (send: () => Promise<{ id: number | string }>) => {
+      current.current += 1;
       setId(null);
       ask.mutate(send);
     },
     /** Forgets the request. The server has no way to stop one. */
     stop: () => {
+      current.current += 1;
       setId(null);
       ask.reset();
     },

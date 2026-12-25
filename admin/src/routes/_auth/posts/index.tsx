@@ -145,8 +145,9 @@ function PostsPage() {
   const items = posts.data?.items ?? [];
   const byId = new Map(items.map((p) => [p.id, p]));
 
-  // Asked about one listed post, to learn whether the assistant is on here.
-  const assistant = useAssistant(items[0]?.id, undefined);
+  // Asked about one post, the first selected, to learn whether the assistant
+  // is on for what would be asked.
+  const assistant = useAssistant((items.find((p) => selected.has(p.id)) ?? items[0])?.id, undefined);
 
   const columns: Column<PostResponse>[] = [
     {

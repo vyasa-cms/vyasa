@@ -457,6 +457,8 @@ export function blockSpan(doc: PMNode, from: number, to: number, empty: boolean)
   const before = (index: number) =>
     Math.min(total, nodes.slice(0, index).filter((n) => nodeToBlock(n) !== null).length);
   if (empty) {
+    // A cursor in the gap between two nodes ends before it starts.
+    if (to < from) return { start: before(from), len: 0 };
     const node = nodes[from];
     const blank = node?.type === "paragraph" && (node.content ?? []).length === 0;
     return { start: before(blank ? from : from + 1), len: 0 };

@@ -1,6 +1,6 @@
 import { api } from "@/api/client";
 import { Button } from "@/components/ui/button";
-import { RunState } from "./RunState";
+import { RunState, SaveFirst } from "./RunState";
 import { useRequest } from "./useAssistant";
 
 /** "Suggest repairs" for the post being edited. */
@@ -8,16 +8,18 @@ export function SearchRepairs({
   postId,
   readHash,
   dirty,
+  live = false,
 }: {
   postId: string;
   readHash: string | undefined;
   dirty: boolean;
+  live?: boolean;
 }) {
   const { run, ask, stop } = useRequest(postId);
   return (
     <div className="space-y-2">
       {dirty ? (
-        <p className="text-xs">Save the post first: the assistant reads the saved post.</p>
+        <SaveFirst live={live} />
       ) : (
         <Button
           type="button"
