@@ -211,6 +211,7 @@ plugin's own route, public, decided by the plugin.
 | GET | /site-health | manage_options |
 | POST | /site-health/cleanup | manage_options |
 | GET | /social-cards | manage_options |
+| POST | /social-cards/draft | edit_posts |
 | GET | /terms | authenticated |
 | POST | /terms | manage_categories |
 | POST | /terms/merge | manage_categories |
