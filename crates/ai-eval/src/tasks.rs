@@ -295,8 +295,8 @@ pub fn messages_model(model: &str, base_url: &str, api_key: &str) -> SarathiMode
     }
 }
 
-/// A replay rebuilds its model with [`messages_model`], so a cassette can only
-/// be recorded with those settings.
+/// Refuses to record with settings a replay, which builds its model with
+/// [`messages_model`], cannot repeat.
 pub(crate) fn replayable(model: &SarathiModel) -> Result<(), String> {
     let replayed = messages_model(&model.model, &model.base_url, &model.api_key);
     if (
