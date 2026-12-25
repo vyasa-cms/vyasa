@@ -1235,3 +1235,39 @@ fn a_finished_page_links_bundled_files_and_custom_css_by_hash() {
         "{html}"
     );
 }
+
+#[test]
+fn image_pair_renders_light_and_dark_images_and_rejects_unsafe_dark_url() {
+    let pair = block(
+        BlockKind::Image,
+        serde_json::json!({
+            "url": "/docs/a/_assets/light.svg",
+            "darkUrl": "/docs/a/_assets/dark.svg",
+            "alt": "a \"b\"",
+        }),
+    );
+    let html = render_blocks(&[pair.clone()]).expect("renders");
+    assert_eq!(
+        html.trim_end(),
+        "<figure class=\"vy-image\"><img class=\"vy-img-light\" src=\"/docs/a/_assets/light.svg\" alt=\"a &quot;b&quot;\" loading=\"lazy\"><img class=\"vy-img-dark\" src=\"/docs/a/_assets/dark.svg\" alt=\"a &quot;b&quot;\" loading=\"lazy\"></figure>"
+    );
+    assert_eq!(vyasa_themes::sanitize_docs_html(&html), html);
+    assert_eq!(
+        vyasa_themes::renderer::markdown::blocks_to_markdown(&[pair]),
+        "![a \"b\"](/docs/a/_assets/light.svg)"
+    );
+
+    let unsafe_dark = block(
+        BlockKind::Image,
+        serde_json::json!({
+            "url": "/docs/a/_assets/light.svg",
+            "darkUrl": "javascript:alert(1)",
+            "alt": "plain",
+        }),
+    );
+    let plain_html = render_blocks(&[unsafe_dark]).expect("renders");
+    assert_eq!(
+        plain_html.trim_end(),
+        "<figure class=\"vy-image\"><img src=\"/docs/a/_assets/light.svg\" alt=\"plain\" loading=\"lazy\"></figure>"
+    );
+}

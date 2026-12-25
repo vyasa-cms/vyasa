@@ -32,7 +32,7 @@ pub fn base_css(tokens: &crate::tokens::TokenSet) -> String {
 const SM_MARKER: &str = "0sm";
 const MD_MARKER: &str = "0md";
 
-const BASE_CSS: &str = r"/* Vyasa base stylesheet — consumes the design tokens above. */
+const BASE_CSS: &str = r#"/* Vyasa base stylesheet — consumes the design tokens above. */
 *, *::before, *::after { box-sizing: border-box; }
 
 html { -webkit-text-size-adjust: 100%; }
@@ -221,6 +221,13 @@ code { font-size: 0.9em; }
   font-size: 0.85em;
   text-align: center;
 }
+.vy-image img.vy-img-dark { display: none; }
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .vy-image img.vy-img-light { display: none; }
+  :root:not([data-theme="light"]) .vy-image img.vy-img-dark { display: block; }
+}
+:root[data-theme="dark"] .vy-image img.vy-img-light { display: none; }
+:root[data-theme="dark"] .vy-image img.vy-img-dark { display: block; }
 
 .vy-separator {
   border: 0;
@@ -556,4 +563,4 @@ mark {
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { transition-duration: 0.01ms !important; }
 }
-";
+"#;

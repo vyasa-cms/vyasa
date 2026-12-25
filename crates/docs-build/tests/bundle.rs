@@ -351,3 +351,42 @@ fn a_broken_link_fails_the_build() {
     assert!(!err.contains("sarathi"), "{err}");
     std::fs::remove_dir_all(tmp).unwrap();
 }
+
+#[test]
+fn picture_pair_bundles_both_assets_without_raw_picture() {
+    use sha2::Digest;
+
+    let (tmp, options) = fixture("picture-pair");
+    let repo = PathBuf::from(&options.repo);
+    std::fs::create_dir_all(repo.join("docs/assets")).unwrap();
+    std::fs::write(repo.join("docs/assets/arch-light.svg"), "<svg>light</svg>").unwrap();
+    std::fs::write(repo.join("docs/assets/arch-dark.svg"), "<svg>dark</svg>").unwrap();
+    std::fs::write(
+        repo.join("docs/guides/arch.md"),
+        "# Architecture\n\n<picture>\n  <source media=\"(prefers-color-scheme: dark)\" srcset=\"../assets/arch-dark.svg\">\n  <img src=\"../assets/arch-light.svg\" alt=\"Diagram &amp; flow\">\n</picture>\n",
+    )
+    .unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "picture pair"]);
+    git(&repo, &["tag", "-f", "v1.2.0"]);
+
+    tool::build(&options).unwrap();
+    let dir = options.out.join("engine/1-2");
+    let html = std::fs::read_to_string(dir.join("pages/guides/arch.html")).unwrap();
+    let hash = |b: &[u8]| -> String {
+        sha2::Sha256::digest(b)
+            .iter()
+            .fold(String::new(), |s, byte| s + &format!("{byte:02x}"))
+    };
+    let light_asset = format!("/docs/engine/1-2/_assets/{}.svg", hash(b"<svg>light</svg>"));
+    let dark_asset = format!("/docs/engine/1-2/_assets/{}.svg", hash(b"<svg>dark</svg>"));
+    assert!(html.contains("class=\"vy-img-light\""), "{html}");
+    assert!(html.contains("class=\"vy-img-dark\""), "{html}");
+    assert!(html.contains(&light_asset), "{html}");
+    assert!(html.contains(&dark_asset), "{html}");
+    assert!(html.contains("alt=\"Diagram &amp; flow\""), "{html}");
+    assert!(!html.contains("<picture"), "{html}");
+    assert!(!html.contains("raw.githubusercontent.com"), "{html}");
+    assert_eq!(vyasa_themes::sanitize_docs_html(&html), html);
+    std::fs::remove_dir_all(tmp).unwrap();
+}

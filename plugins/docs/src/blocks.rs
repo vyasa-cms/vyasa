@@ -600,7 +600,12 @@ impl Builder<'_, '_> {
                 if let Some(h) = self.html.take() {
                     let t = h.trim();
                     if !(t.is_empty() || t.starts_with("<!--") && t.ends_with("-->")) {
-                        self.emit(block("html", json!({ "html": t })));
+                        if let Some(pic) = convert_picture_html(t, self.cx.links, &mut self.cx.warnings)
+                        {
+                            self.emit(pic);
+                        } else {
+                            self.emit(block("html", json!({ "html": t })));
+                        }
                     }
                 }
             }
@@ -848,6 +853,182 @@ fn group_code(blocks: Vec<Value>) -> Vec<Value> {
     }
     flush(&mut run, &mut out);
     out
+}
+
+    // ------------------------------------------------------------------ picture
+
+fn convert_picture_html(raw: &str, links: &Links, warnings: &mut Vec<String>) -> Option<Value> {
+    let inner = single_picture_inner(raw)?;
+    let mut rest = inner;
+    let mut sources: Vec<(Option<String>, Option<String>)> = Vec::new();
+    let mut imgs: Vec<(Option<String>, Option<String>)> = Vec::new();
+
+    while !rest.is_empty() {
+        rest = rest.trim_start();
+        if rest.is_empty() {
+            break;
+        }
+        if let Some(after_comment) = rest.strip_prefix("<!--") {
+            let end = after_comment.find("-->")?;
+            rest = &after_comment[end + 3..];
+            continue;
+        }
+        if !rest.starts_with('<') {
+            return None;
+        }
+        let end = find_tag_end(rest)?;
+        let tag_body = rest[1..end].trim_end_matches('/').trim();
+        rest = &rest[end + 1..];
+        let name_len = tag_body
+            .find(|c: char| c.is_whitespace())
+            .unwrap_or(tag_body.len());
+        let name = &tag_body[..name_len];
+        let attrs = parse_html_attrs(&tag_body[name_len..]);
+        if name.eq_ignore_ascii_case("source") {
+            sources.push((attr(&attrs, "media"), attr(&attrs, "srcset")));
+        } else if name.eq_ignore_ascii_case("img") {
+            imgs.push((attr(&attrs, "src"), attr(&attrs, "alt")));
+        } else {
+            return None;
+        }
+    }
+
+    if imgs.len() != 1 {
+        return None;
+    }
+    let (Some(src), alt) = imgs.into_iter().next()? else {
+        return None;
+    };
+    if src.trim().is_empty() {
+        return None;
+    }
+    let alt = alt.unwrap_or_default();
+    let resolved_light = resolve(links, &src, true);
+
+    let dark_url = (sources.len() == 1)
+        .then(|| {
+            let (media, srcset) = &sources[0];
+            let is_dark = media.as_deref().is_some_and(is_dark_media);
+            let single = srcset.as_deref().and_then(single_srcset_url);
+            match (is_dark, single) {
+                (true, Some(u)) => Some(resolve(links, u, true)),
+                _ => None,
+            }
+        })
+        .flatten();
+
+    if let Some(dark) = dark_url {
+        Some(block(
+            "image",
+            json!({ "url": resolved_light, "darkUrl": dark, "alt": alt }),
+        ))
+    } else {
+        warnings.push("<picture> kept only <img>; other sources were dropped".to_owned());
+        Some(block(
+            "image",
+            json!({ "url": resolved_light, "alt": alt }),
+        ))
+    }
+}
+
+fn single_picture_inner(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if !lower.starts_with("<picture") || !lower.ends_with("</picture>") {
+        return None;
+    }
+    let after_open = trimmed.get("<picture".len()..)?;
+    if !after_open.starts_with(|c: char| c.is_whitespace() || c == '>') {
+        return None;
+    }
+    let open_end = find_tag_end(trimmed)?;
+    let close_start = trimmed.len() - "</picture>".len();
+    if open_end >= close_start {
+        return None;
+    }
+    let inner = &trimmed[open_end + 1..close_start];
+    if inner.to_ascii_lowercase().contains("</picture>") {
+        return None;
+    }
+    Some(inner)
+}
+
+fn find_tag_end(s: &str) -> Option<usize> {
+    let mut quote: Option<u8> = None;
+    for (idx, b) in s.bytes().enumerate() {
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+        } else if b == b'"' || b == b'\'' {
+            quote = Some(b);
+        } else if b == b'>' {
+            return Some(idx);
+        }
+    }
+    None
+}
+
+fn parse_html_attrs(mut s: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    loop {
+        s = s.trim_start();
+        if s.is_empty() {
+            break;
+        }
+        let name_end = s
+            .find(|c: char| c.is_whitespace() || c == '=')
+            .unwrap_or(s.len());
+        if name_end == 0 {
+            s = &s[1..];
+            continue;
+        }
+        let name = s[..name_end].to_ascii_lowercase();
+        s = s[name_end..].trim_start();
+        let Some(after_eq) = s.strip_prefix('=') else {
+            out.push((name, String::new()));
+            continue;
+        };
+        s = after_eq.trim_start();
+        let (raw_val, rest) = if let Some(q) = s.chars().next().filter(|c| *c == '"' || *c == '\'') {
+            let inner = &s[1..];
+            match inner.find(q) {
+                Some(end) => (&inner[..end], &inner[end + 1..]),
+                None => (inner, ""),
+            }
+        } else {
+            match s.find(char::is_whitespace) {
+                Some(end) => (&s[..end], &s[end..]),
+                None => (s, ""),
+            }
+        };
+        out.push((name, crate::nav::decode_entities_once(raw_val)));
+        s = rest;
+    }
+    out
+}
+
+fn attr(attrs: &[(String, String)], key: &str) -> Option<String> {
+    attrs
+        .iter()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v.clone())
+}
+
+fn is_dark_media(media: &str) -> bool {
+    let norm: String = media
+        .trim()
+        .to_ascii_lowercase()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .replace(": ", ":");
+    norm == "(prefers-color-scheme:dark)"
+}
+
+fn single_srcset_url(srcset: &str) -> Option<&str> {
+    let s = srcset.trim();
+    (!s.is_empty() && !s.contains(',') && !s.chars().any(char::is_whitespace)).then_some(s)
 }
 
 // ------------------------------------------------------------------ links
@@ -1156,5 +1337,76 @@ mod tests {
         assert_eq!(resolve(&links, "https://e.com/a", false), "https://e.com/a");
         assert_eq!(resolve(&links, "javascript:alert(1)", false), "#");
         assert_eq!(resolve(&links, "../../../../etc", false), "../../../../etc");
+    }
+
+    #[test]
+    fn picture_with_dark_source_emits_image_pair_and_resolves_both() {
+        let mut links = Links {
+            folder: "docs".into(),
+            dir: "concepts".into(),
+            raw_base: "https://raw.githubusercontent.com/o/r/abc/".into(),
+            ..Links::default()
+        };
+        let src = r#"<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="../assets/diagrams/arch-dark.svg">
+  <img src="../assets/diagrams/arch-light.svg" alt="a &quot;b&quot;">
+</picture>"#;
+        let c = convert(src, &links);
+        assert!(c.warnings.is_empty(), "{:?}", c.warnings);
+        assert_eq!(kinds(&c), ["image"]);
+        assert_eq!(
+            c.blocks[0]["attrs"],
+            json!({
+                "url": "https://raw.githubusercontent.com/o/r/abc/docs/assets/diagrams/arch-light.svg",
+                "darkUrl": "https://raw.githubusercontent.com/o/r/abc/docs/assets/diagrams/arch-dark.svg",
+                "alt": "a \"b\"",
+            })
+        );
+
+        // Swapped attribute order, single quotes, multi-line attributes, and `/>`.
+        let swapped = "<picture>\n  <img alt='x' src='img/l.png'\n  />\n  <source srcset='img/d.png'\n    media='(prefers-color-scheme: dark)' />\n</picture>\n";
+        links.dir = "guides".into();
+        let c2 = convert(swapped, &links);
+        assert!(c2.warnings.is_empty(), "{:?}", c2.warnings);
+        assert_eq!(
+            c2.blocks[0]["attrs"],
+            json!({
+                "url": "https://raw.githubusercontent.com/o/r/abc/docs/guides/img/l.png",
+                "darkUrl": "https://raw.githubusercontent.com/o/r/abc/docs/guides/img/d.png",
+                "alt": "x",
+            })
+        );
+    }
+
+    #[test]
+    fn other_pictures_keep_img_with_warning_and_non_img_html_stays_html() {
+        let links = Links {
+            folder: "docs".into(),
+            raw_base: "https://raw.githubusercontent.com/o/r/abc/".into(),
+            ..Links::default()
+        };
+        for md in [
+            "<picture><img src=\"a.png\" alt=\"plain\"></picture>",
+            "<picture><source media=\"(min-width: 800px)\" srcset=\"w.png\"><img src=\"a.png\" alt=\"wide\"></picture>",
+            "<picture><source media=\"(prefers-color-scheme: dark)\" srcset=\"d.png 2x\"><img src=\"a.png\" alt=\"2x\"></picture>",
+            "<picture><source media=\"(prefers-color-scheme: dark)\" srcset=\"d1.png, d2.png 2x\"><img src=\"a.png\" alt=\"list\"></picture>",
+            "<picture><source media=\"(prefers-color-scheme: dark)\" srcset=\"d.png\"><source media=\"(prefers-color-scheme: light)\" srcset=\"l.png\"><img src=\"a.png\" alt=\"two\"></picture>",
+        ] {
+            let c = convert(md, &links);
+            assert_eq!(kinds(&c), ["image"], "{md}");
+            assert_eq!(
+                c.blocks[0]["attrs"]["url"],
+                "https://raw.githubusercontent.com/o/r/abc/docs/a.png"
+            );
+            assert!(c.blocks[0]["attrs"].get("darkUrl").is_none(), "{md}");
+            assert_eq!(c.warnings.len(), 1, "{md}: {:?}", c.warnings);
+        }
+
+        let no_img = plain("<picture><source media=\"(prefers-color-scheme: dark)\" srcset=\"d.png\"></picture>\n");
+        assert_eq!(kinds(&no_img), ["html"]);
+        assert!(no_img.warnings.is_empty());
+
+        let details = plain("<details><summary>More</summary>\n<p>Hi</p>\n</details>\n");
+        assert_eq!(kinds(&details), ["html"]);
     }
 }

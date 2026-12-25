@@ -403,11 +403,15 @@ pub fn media_src_of(attrs: &serde_json::Value) -> Option<String> {
     Some(format!("/api/v1/media/{id}/raw"))
 }
 
+fn safe_media_url(u: &str) -> Option<String> {
+    let root_relative = u.starts_with('/') && !u.starts_with("//");
+    (u.starts_with("https://") || u.starts_with("http://") || root_relative).then(|| esc(u))
+}
+
 fn media_src(attrs: &serde_json::Value) -> Option<String> {
     if let Some(u) = attrs.get("url").and_then(serde_json::Value::as_str) {
-        let root_relative = u.starts_with('/') && !u.starts_with("//");
-        if u.starts_with("https://") || u.starts_with("http://") || root_relative {
-            return Some(esc(u));
+        if let Some(safe) = safe_media_url(u) {
+            return Some(safe);
         }
     }
     let id = attrs.get("mediaId").and_then(serde_json::Value::as_u64)?;
@@ -728,13 +732,30 @@ fn render_media(block: &Block, ctx: &DocContext<'_>) -> Result<String, RenderErr
         format!("<figcaption>{caption_text}</figcaption>")
     };
     Ok(match block.kind {
-        BlockKind::Image => format!(
-            "<figure class=\"vy-image\"><img src=\"{src}\" alt=\"{}\" loading=\"lazy\"\
-             {}{}>{figcaption}</figure>",
-            alt_text(attrs),
-            dimensions(attrs),
-            responsive_attrs(&src, ctx.media)
-        ),
+        BlockKind::Image => {
+            let alt = alt_text(attrs);
+            let dims = dimensions(attrs);
+            if let Some(dark) = attrs
+                .get("darkUrl")
+                .and_then(serde_json::Value::as_str)
+                .and_then(safe_media_url)
+            {
+                format!(
+                    "<figure class=\"vy-image\">\
+                     <img class=\"vy-img-light\" src=\"{src}\" alt=\"{alt}\" loading=\"lazy\"{dims}{}>\
+                     <img class=\"vy-img-dark\" src=\"{dark}\" alt=\"{alt}\" loading=\"lazy\"{dims}{}>\
+                     {figcaption}</figure>",
+                    responsive_attrs(&src, ctx.media),
+                    responsive_attrs(&dark, ctx.media)
+                )
+            } else {
+                format!(
+                    "<figure class=\"vy-image\"><img src=\"{src}\" alt=\"{alt}\" loading=\"lazy\"\
+                     {dims}{}>{figcaption}</figure>",
+                    responsive_attrs(&src, ctx.media)
+                )
+            }
+        }
         BlockKind::Video => format!(
             "<figure class=\"vy-video\"><video controls preload=\"metadata\" src=\"{src}\"></video>{figcaption}</figure>"
         ),

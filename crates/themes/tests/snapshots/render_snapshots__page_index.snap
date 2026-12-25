@@ -244,6 +244,13 @@ code { font-size: 0.9em; }
   font-size: 0.85em;
   text-align: center;
 }
+.vy-image img.vy-img-dark { display: none; }
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .vy-image img.vy-img-light { display: none; }
+  :root:not([data-theme="light"]) .vy-image img.vy-img-dark { display: block; }
+}
+:root[data-theme="dark"] .vy-image img.vy-img-light { display: none; }
+:root[data-theme="dark"] .vy-image img.vy-img-dark { display: block; }
 
 .vy-separator {
   border: 0;

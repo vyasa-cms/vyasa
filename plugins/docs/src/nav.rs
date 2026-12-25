@@ -682,7 +682,7 @@ fn match_inline_tag(text: &str, start: usize) -> Option<usize> {
 
 /// Single-pass HTML entity decoder: decodes one entity layer and never
 /// re-scans the decoded replacement (`&amp;lt;` becomes `&lt;`, not `<`).
-fn decode_entities_once(text: &str) -> String {
+pub(crate) fn decode_entities_once(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
     let mut i = 0;

@@ -47,24 +47,38 @@ impl Assets {
     ) {
         for b in blocks {
             if b["kind"] == "image" {
-                let path = b["attrs"]["url"]
-                    .as_str()
-                    .and_then(|u| u.strip_prefix(raw))
-                    .map(crate::percent_decode);
-                if let Some(path) = path {
-                    match read(&path) {
-                        Ok(bytes) => {
-                            let name = format!("{}{}", crate::pack::sha256(&bytes), ext(&path));
-                            b["attrs"]["url"] = Value::String(format!("{base}/_assets/{name}"));
-                            self.files.insert(name, bytes);
-                        }
-                        Err(e) => bad.push(format!("image {path}: {e}")),
-                    }
-                }
+                self.rewrite_attr(b, "url", raw, base, read, bad);
+                self.rewrite_attr(b, "darkUrl", raw, base, read, bad);
             }
             if let Some(kids) = b.get_mut("children").and_then(Value::as_array_mut) {
                 self.walk(kids, raw, base, read, bad);
             }
+        }
+    }
+
+    fn rewrite_attr(
+        &mut self,
+        block: &mut Value,
+        key: &str,
+        raw: &str,
+        base: &str,
+        read: &mut dyn FnMut(&str) -> Result<Vec<u8>, String>,
+        bad: &mut Vec<String>,
+    ) {
+        let path = block["attrs"][key]
+            .as_str()
+            .and_then(|u| u.strip_prefix(raw))
+            .map(crate::percent_decode);
+        let Some(path) = path else {
+            return;
+        };
+        match read(&path) {
+            Ok(bytes) => {
+                let name = format!("{}{}", crate::pack::sha256(&bytes), ext(&path));
+                block["attrs"][key] = Value::String(format!("{base}/_assets/{name}"));
+                self.files.insert(name, bytes);
+            }
+            Err(e) => bad.push(format!("image {path}: {e}")),
         }
     }
 }
@@ -130,6 +144,76 @@ mod tests {
             .err()
             .unwrap_or_default();
         assert_eq!(e, "image docs/gone.svg: not in the repository");
+
+        // Both light (`url`) and dark (`darkUrl`) repo images are copied and rewritten,
+        // while external URLs are left untouched.
+        let mut pair = vec![
+            json!({
+                "kind": "image",
+                "attrs": {
+                    "url": format!("{raw}docs/img/light.svg"),
+                    "darkUrl": format!("{raw}docs/img/dark.svg"),
+                    "alt": "arch"
+                }
+            }),
+            json!({
+                "kind": "image",
+                "attrs": {
+                    "url": "https://other.example/light.svg",
+                    "darkUrl": "https://other.example/dark.svg"
+                }
+            }),
+        ];
+        let mut read_pair = |p: &str| match p {
+            "docs/img/light.svg" => Ok(b"light".to_vec()),
+            "docs/img/dark.svg" => Ok(b"dark".to_vec()),
+            _ => Err("not in the repository".to_owned()),
+        };
+        assert!(assets
+            .rewrite(&mut pair, raw, "/docs/e/1", &mut read_pair)
+            .is_ok());
+        assert_eq!(
+            pair[0]["attrs"]["url"],
+            format!("/docs/e/1/_assets/{}.svg", crate::pack::sha256(b"light"))
+        );
+        assert_eq!(
+            pair[0]["attrs"]["darkUrl"],
+            format!("/docs/e/1/_assets/{}.svg", crate::pack::sha256(b"dark"))
+        );
+        assert_eq!(pair[1]["attrs"]["url"], "https://other.example/light.svg");
+        assert_eq!(
+            pair[1]["attrs"]["darkUrl"],
+            "https://other.example/dark.svg"
+        );
+
+        let mut missing_dark = vec![json!({
+            "kind": "image",
+            "attrs": {
+                "url": format!("{raw}docs/img/light.svg"),
+                "darkUrl": format!("{raw}docs/img/no-dark.svg")
+            }
+        })];
+        let dark_err = assets
+            .rewrite(&mut missing_dark, raw, "/docs/e/1", &mut read_pair)
+            .err()
+            .unwrap_or_default();
+        assert_eq!(dark_err, "image docs/img/no-dark.svg: not in the repository");
+
+        let mut missing_both = vec![json!({
+            "kind": "image",
+            "attrs": {
+                "url": format!("{raw}docs/img/no-light.svg"),
+                "darkUrl": format!("{raw}docs/img/no-dark.svg")
+            }
+        })];
+        let both_err = assets
+            .rewrite(&mut missing_both, raw, "/docs/e/1", &mut read_pair)
+            .err()
+            .unwrap_or_default();
+        assert_eq!(
+            both_err,
+            "image docs/img/no-light.svg: not in the repository\nimage docs/img/no-dark.svg: not in the repository"
+        );
     }
 
     #[test]
