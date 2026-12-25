@@ -25,6 +25,9 @@ use crate::state::AppState;
 
 /// Renders allowed at once, process-wide.
 const MAX_RENDERS: usize = 2;
+/// Draft cards drawn at once, apart from [`MAX_RENDERS`] so that drafts
+/// never delay a page's card.
+const MAX_DRAFT_RENDERS: usize = 1;
 /// Card URLs remembered for edge purges.
 const MAX_RECORDED_URLS: u64 = 10_000;
 
@@ -205,6 +208,15 @@ fn parse_file(file: &str) -> Option<(i64, &str)> {
 
 type RenderResult = Option<Result<Bytes, ()>>;
 
+/// Why a draft card was not drawn.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum DraftError {
+    /// The draft renders are all in use.
+    Busy,
+    /// The render failed.
+    Failed,
+}
+
 /// A served card path as [`SocialCards::peek_urls`] saw it.
 pub struct ServedUrl {
     /// The public path of the card.
@@ -222,6 +234,7 @@ pub struct SocialCards {
     generation: AtomicU64,
     in_flight: Mutex<HashMap<String, tokio::sync::watch::Receiver<RenderResult>>>,
     permits: Arc<tokio::sync::Semaphore>,
+    draft_permits: Arc<tokio::sync::Semaphore>,
 }
 
 impl std::fmt::Debug for SocialCards {
@@ -245,6 +258,7 @@ impl SocialCards {
             generation: AtomicU64::new(0),
             in_flight: Mutex::new(HashMap::new()),
             permits: Arc::new(tokio::sync::Semaphore::new(MAX_RENDERS)),
+            draft_permits: Arc::new(tokio::sync::Semaphore::new(MAX_DRAFT_RENDERS)),
         }
     }
 
@@ -343,6 +357,52 @@ impl SocialCards {
                 .map(|(_, k)| k)
             {
                 self.cache.invalidate(key);
+            }
+        }
+    }
+
+    /// A card for text that belongs to no entry. Pass the pair that
+    /// [`vyasa_core::social_card::CardTheme::fit`] returned. Drafts have a
+    /// render limit of their own and are not cached, so they cannot delay
+    /// or evict the cards of pages.
+    ///
+    /// # Errors
+    /// [`DraftError::Busy`] when another draft is being drawn;
+    /// [`DraftError::Failed`] when the render fails (the cause is logged).
+    pub(crate) async fn draft_png(
+        &self,
+        source: Arc<CardSource>,
+        title: String,
+        label: String,
+    ) -> Result<Bytes, DraftError> {
+        self.draft(move || source.theme.render(&title, &label))
+            .await
+    }
+
+    /// Runs one draft render, or refuses at once: nothing queues. The
+    /// permit goes with the render, so a dropped request does not free it
+    /// early.
+    async fn draft<F>(&self, render: F) -> Result<Bytes, DraftError>
+    where
+        F: FnOnce() -> Result<Vec<u8>, String> + Send + 'static,
+    {
+        let permit = Arc::clone(&self.draft_permits)
+            .try_acquire_owned()
+            .map_err(|_| DraftError::Busy)?;
+        let rendered = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            render()
+        })
+        .await;
+        match rendered {
+            Ok(Ok(png)) => Ok(Bytes::from(png)),
+            Ok(Err(e)) => {
+                tracing::warn!("draft social card failed: {e}");
+                Err(DraftError::Failed)
+            }
+            Err(e) => {
+                tracing::error!("draft social card panicked: {e}");
+                Err(DraftError::Failed)
             }
         }
     }
@@ -530,7 +590,7 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use super::{parse_file, SocialCards, MAX_RENDERS};
+    use super::{parse_file, DraftError, SocialCards, MAX_RENDERS};
 
     const KEY: &str = "0123456789abcdef";
 
@@ -637,6 +697,32 @@ mod tests {
         for key in keys {
             assert!(cards.cache.get(key).is_some(), "{key} cached");
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_second_draft_is_refused_and_page_cards_do_not_wait() {
+        let cards = Arc::new(SocialCards::new(1 << 20));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let gate = Arc::new(std::sync::Barrier::new(2));
+        let first = tokio::spawn({
+            let (cards, r) = (Arc::clone(&cards), gated(&calls, &gate));
+            async move { cards.draft(r).await }
+        });
+        until(|| calls.load(Ordering::SeqCst) == 1).await;
+        // The render outlives its request and keeps its permit.
+        first.abort();
+        let _ = first.await;
+        assert_eq!(cards.draft(|| Ok(vec![4])).await, Err(DraftError::Busy));
+        assert_eq!(*cards.png(KEY, || Ok(vec![9])).await.unwrap(), vec![9]);
+        gate.wait();
+        until(|| cards.draft_permits.available_permits() == 1).await;
+        assert_eq!(*cards.draft(|| Ok(vec![4])).await.unwrap(), vec![4]);
+        cards.cache.run_pending_tasks();
+        assert_eq!(cards.cache.entry_count(), 1, "only the page card");
+        assert_eq!(
+            cards.draft(|| Err("boom".to_owned())).await,
+            Err(DraftError::Failed)
+        );
     }
 
     #[tokio::test]

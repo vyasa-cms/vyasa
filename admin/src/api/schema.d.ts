@@ -2210,6 +2210,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/posts/{id}/freshness": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Compares a post with the facts sheet and proposes the corrections. */
+        post: operations["run"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/posts/{id}/language": {
         parameters: {
             query?: never;
@@ -3171,6 +3188,28 @@ export interface paths {
         get: operations["social_card_status"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/social-cards/draft": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * `POST /api/v1/social-cards/draft` — a PNG of the active theme's card
+         *     with the given text, to look at or save. Nothing is stored against an
+         *     entry or published. Text the card would cut is refused. It does not
+         *     need the `social_cards` option, which only governs pages' own cards.
+         */
+        post: operations["draft_social_card"];
         delete?: never;
         options?: never;
         head?: never;
@@ -5075,6 +5114,42 @@ export interface components {
             /** Format: int64 */
             unread: number;
         };
+        /** @description A value no entry covers. */
+        FreshnessCheck: {
+            /** @description Path of child indexes to the block. */
+            block: number[];
+            /** @description The value as it is written. */
+            words: string;
+        };
+        /** @description An outdated value and the entry that shows it. */
+        FreshnessEdit: {
+            /** @description Path of child indexes to the block. */
+            block: number[];
+            /** @description The day it was checked, `YYYY-MM-DD`. */
+            checked: string;
+            /** @description `id` of the entry. */
+            fact: string;
+            /** @description The words as they are. */
+            find: string;
+            /** @description The words proposed. */
+            replace: string;
+            /** @description What the entry was checked against. */
+            source: string;
+        };
+        /** @description What a run found. */
+        FreshnessResponse: {
+            /** @description Values to check by hand. */
+            check: components["schemas"]["FreshnessCheck"][];
+            /** @description The changes it holds. */
+            edits: components["schemas"]["FreshnessEdit"][];
+            /** @description Entries in the facts sheet. With none, values can only be listed. */
+            facts: number;
+            /**
+             * Format: int64
+             * @description The proposal to review, when anything is outdated.
+             */
+            proposal_id?: number | null;
+        };
         /** @description Image request. */
         ImageBody: {
             /** @description What to draw. */
@@ -6222,6 +6297,13 @@ export interface components {
             site_url_local: boolean;
             /** @description The address answers and it is this server. */
             site_url_verified: boolean;
+        };
+        /** @description The text of a card to draw. */
+        SocialCardDraft: {
+            /** @description The label line; the theme places it. Empty for none. */
+            subtitle?: string;
+            /** @description The large text. */
+            title: string;
         };
         /** @description Whether the active theme can draw social cards, for the settings page. */
         SocialCardStatus: {
@@ -11474,6 +11556,60 @@ export interface operations {
             };
         };
     };
+    run: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Post id */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FreshnessResponse"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+        };
+    };
     get: {
         parameters: {
             query?: never;
@@ -13493,6 +13629,84 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["SocialCardStatus"];
+                };
+            };
+        };
+    };
+    draft_social_card: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SocialCardDraft"];
+            };
+        };
+        responses: {
+            /** @description The card */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "image/png": components["schemas"]["RawBytes"];
+                };
+            };
+            /** @description The text does not fit, or the theme has no usable card layout */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Needs edit_posts, or the request is from another origin (that answer is plain text) */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description The body is over 8 KiB */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain": string;
+                };
+            };
+            /** @description Another draft card is being drawn: try again */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description The card could not be drawn */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
                 };
             };
         };

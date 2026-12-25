@@ -161,6 +161,7 @@ unless the setting `ask_site` is on and the caller has `edit_posts`.
 | POST | /posts/{id}/detach | edit_posts |
 | POST | /posts/{id}/duplicate | edit_posts |
 | POST | /posts/{id}/embed | edit_posts |
+| POST | /posts/{id}/freshness | edit_posts |
 | GET | /posts/{id}/language | authenticated |
 | PUT | /posts/{id}/language | edit_posts |
 | GET | /posts/{id}/link-check | edit_posts |
@@ -215,6 +216,7 @@ unless the setting `ask_site` is on and the caller has `edit_posts`.
 | GET | /site-health | manage_options |
 | POST | /site-health/cleanup | manage_options |
 | GET | /social-cards | manage_options |
+| POST | /social-cards/draft | edit_posts |
 | GET | /terms | authenticated |
 | POST | /terms | manage_categories |
 | POST | /terms/merge | manage_categories |

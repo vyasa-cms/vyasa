@@ -126,8 +126,9 @@ export const CAPABILITIES: Record<string, CapabilityInfo> = {
       "reviewing proposed changes to what they can edit",
       "reordering the entries of a hierarchical content type (the tree)",
       "browsing the media library to insert something (not uploading)",
+      "drafting a social card for a post before saving it",
     ],
-    areas: ["ai", "content-types", "embeds", "media", "patterns", "post-types", "posts", "proposals"],
+    areas: ["ai", "content-types", "embeds", "media", "patterns", "post-types", "posts", "proposals", "social-cards"],
   },
   publish_posts: {
     label: "Publish their own work",
