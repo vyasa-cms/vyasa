@@ -3724,6 +3724,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "quick-xml"
+version = "0.43.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d2163a4eb88ec81db00536d33b0a98bc395555c95c6df9da1e5e12b9733b40d7"
+dependencies = [
+ "memchr",
+]
+
+[[package]]
 name = "quinn"
 version = "0.11.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6032,7 +6041,7 @@ dependencies = [
  "image",
  "infer",
  "mime_guess",
- "quick-xml 0.42.0",
+ "quick-xml 0.43.0",
  "rand 0.8.8",
  "rustix",
  "serde",
