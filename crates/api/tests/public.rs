@@ -496,3 +496,93 @@ async fn page_zero_on_an_archive_is_answered_not_dropped() {
         );
     }
 }
+
+#[tokio::test]
+async fn the_sitemap_lists_all_pages_and_posts_past_a_thousand_docs_entries() {
+    let db = TestDb::new().await;
+    seed_admin(db.pool()).await;
+
+    // Older pages and posts that would fall past a 1000-row newest-first query.
+    for (id, post_type, slug) in [
+        (83001_i64, "page", "about-platform"),
+        (83002_i64, "page", "pricing-faq"),
+        (83003_i64, "post", "launch-story"),
+        (83004_i64, "post", "release-notes"),
+    ] {
+        sqlx::query(
+            "INSERT INTO posts (id, author_id, type, status, slug, title, content, published_at, created_at, updated_at)
+             VALUES ($1, 82001, $2, 'published', $3, $3,
+                     '{\"schema_version\":1,\"blocks\":[]}', now() - interval '30 days', now() - interval '30 days', now() - interval '30 days')",
+        )
+        .bind(id)
+        .bind(post_type)
+        .bind(slug)
+        .execute(db.pool())
+        .await
+        .expect("older page or post");
+    }
+
+    // Over 1,000 newer entries (plus noindex, canonical-elsewhere, and locked rows).
+    sqlx::query(
+        "INSERT INTO posts (id, author_id, type, status, slug, title, content, meta, password_hash, published_at, created_at, updated_at)
+         SELECT 84000 + g,
+                82001,
+                'post',
+                'published',
+                'doc-entry-' || g,
+                'Doc entry ' || g,
+                '{\"schema_version\":1,\"blocks\":[]}'::jsonb,
+                CASE
+                    WHEN g <= 10 THEN '{\"seo_noindex\":true}'::jsonb
+                    WHEN g <= 20 THEN '{\"seo_canonical_path\":\"/launch-story\"}'::jsonb
+                    ELSE '{}'::jsonb
+                END,
+                CASE WHEN g BETWEEN 21 AND 25 THEN 'locked-hash' ELSE NULL END,
+                now(),
+                now(),
+                now()
+         FROM generate_series(1, 1050) AS g",
+    )
+    .execute(db.pool())
+    .await
+    .expect("bulk entries");
+
+    let server = TestServer::start(common::BIN, &db);
+    let base = server.base();
+    let xml = body_text(http(
+        ureq::get(format!("{base}/sitemap.xml").as_str()).call(),
+    ));
+    assert!(xml.contains("/about-platform</loc>"), "missing page: {xml}");
+    assert!(xml.contains("/pricing-faq</loc>"), "missing page: {xml}");
+    assert!(
+        xml.contains("/post/launch-story</loc>"),
+        "missing post: {xml}"
+    );
+    assert!(
+        xml.contains("/post/release-notes</loc>"),
+        "missing post: {xml}"
+    );
+    assert!(
+        xml.contains("/post/doc-entry-26</loc>"),
+        "missing batch entry"
+    );
+    assert!(
+        xml.contains("/post/doc-entry-1050</loc>"),
+        "missing tail entry"
+    );
+    assert!(!xml.contains("/post/doc-entry-1</loc>"), "noindex leaked");
+    assert!(
+        !xml.contains("/post/doc-entry-11</loc>"),
+        "canonical-elsewhere leaked"
+    );
+    assert!(
+        !xml.contains("/post/doc-entry-21</loc>"),
+        "locked entry leaked"
+    );
+    // 1 home + 2 pages + 2 older posts + 1025 listed newer entries = 1030 URLs.
+    assert_eq!(xml.matches("<loc>").count(), 1030);
+
+    // Single-sitemap sites return 404 for /sitemap-1.xml.
+    let part = http(ureq::get(format!("{base}/sitemap-1.xml").as_str()).call());
+    assert_eq!(part.status(), 404);
+}

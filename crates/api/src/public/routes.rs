@@ -1770,6 +1770,9 @@ pub async fn single_page(
     if let Some(bare) = slug.strip_suffix(".md") {
         return markdown_mirror(&state, PostType::Page, bare, &headers).await;
     }
+    if let Some(part) = crate::public::seo::parse_sitemap_part(&slug) {
+        return crate::public::seo::sitemap_part(State(state), headers, part).await;
+    }
     if let Some(decl) =
         crate::entry_fields::served_type_by_base(&state.plugin_surface, &state.pool, &slug).await
     {

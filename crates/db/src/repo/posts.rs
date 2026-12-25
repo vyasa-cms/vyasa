@@ -4,7 +4,9 @@ use crate::repo::content_proposals::{self, ProposalGuard};
 use sqlx::PgPool;
 use vyasa_common::AppError;
 
-use crate::content_models::{ListingCandidateRow, PostRow, PostStatus, PostType};
+use crate::content_models::{
+    ListingCandidateRow, PostRow, PostStatus, PostType, SitemapCandidateRow,
+};
 
 const POST_COLUMNS: &str = "id, type AS post_type, status, slug, title, content, layout, excerpt,
                             author_id, parent_id, meta, published_at, scheduled_for,
@@ -451,6 +453,41 @@ impl PostsRepo {
         .fetch_all(&self.pool)
         .await
         .map_err(|err| AppError::db(format!("listing composed candidates failed: {err}")))
+    }
+
+    /// Lists lightweight projections of published, unprotected entries for
+    /// sitemap generation (`seo_noindex = true` excluded in SQL; heavy text
+    /// columns omitted). Returns at most `limit` rows with `id > after_id`,
+    /// ordered by `id ASC` inside an existing snapshot/executor.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::Db`] on database failure.
+    pub async fn published_sitemap_candidates_in<'e, E>(
+        executor: E,
+        after_id: i64,
+        limit: i64,
+    ) -> Result<Vec<SitemapCandidateRow>, AppError>
+    where
+        E: sqlx::PgExecutor<'e>,
+    {
+        sqlx::query_as(
+            "SELECT p.id, p.type AS post_type, p.slug, p.path, p.meta,
+                    p.published_at, p.created_at, p.updated_at
+             FROM posts p
+             WHERE p.status = 'published'
+               AND p.password_hash IS NULL
+               AND p.type <> 'block'
+               AND (p.meta->'seo_noindex') IS DISTINCT FROM 'true'::jsonb
+               AND p.id > $1
+             ORDER BY p.id ASC
+             LIMIT $2",
+        )
+        .bind(after_id)
+        .bind(limit)
+        .fetch_all(executor)
+        .await
+        .map_err(|err| AppError::db(format!("sitemap candidates failed: {err}")))
     }
 
     /// Opens a read-only `REPEATABLE READ` transaction so multi-page reads

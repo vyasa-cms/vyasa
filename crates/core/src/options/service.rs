@@ -223,6 +223,21 @@ impl PermalinkPattern {
         )
     }
 
+    /// Canonical public path for a lightweight sitemap candidate row.
+    #[must_use]
+    pub fn path_for_sitemap(
+        &self,
+        candidate: &vyasa_db::content_models::SitemapCandidateRow,
+    ) -> String {
+        self.path_for_parts(
+            candidate.post_type,
+            &candidate.slug,
+            candidate.path.as_deref(),
+            candidate.published_at,
+            candidate.created_at,
+        )
+    }
+
     fn path_for_parts(
         &self,
         post_type: vyasa_db::content_models::PostType,

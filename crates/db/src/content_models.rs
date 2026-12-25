@@ -713,6 +713,30 @@ pub struct ListingCandidateRow {
     pub created_at: DateTime<Utc>,
 }
 
+/// Lightweight projection of a published, unprotected `posts` row used by
+/// sitemap generation: omits heavy fields (`content`, `excerpt`, `layout`,
+/// `title`, etc.) and loads only URL, visibility-meta, and timestamp columns.
+#[derive(Clone, Debug, PartialEq, Eq, FromRow)]
+pub struct SitemapCandidateRow {
+    /// Snowflake id.
+    pub id: i64,
+    /// Content type (`post`, `page`, or custom type slug).
+    pub post_type: PostType,
+    /// URL slug.
+    pub slug: String,
+    /// Slash-joined path from the root; `None` unless the type is hierarchical.
+    #[sqlx(default)]
+    pub path: Option<String>,
+    /// Stored metadata JSON (checked for `seo_canonical` / `seo_canonical_path`).
+    pub meta: serde_json::Value,
+    /// First publication time (used by date-based post permalink patterns).
+    pub published_at: Option<DateTime<Utc>>,
+    /// Creation time fallback when `published_at` is `None`.
+    pub created_at: DateTime<Utc>,
+    /// Last modification time (`lastmod` in the sitemap).
+    pub updated_at: DateTime<Utc>,
+}
+
 /// A row of the `post_revisions` table.
 #[derive(Clone, Debug, FromRow, Serialize)]
 pub struct PostRevisionRow {
