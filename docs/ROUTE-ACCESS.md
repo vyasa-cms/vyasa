@@ -90,6 +90,9 @@ unless the setting `ask_site` is on and the caller has `edit_posts`.
 | GET | /forms/{id}/submissions | edit_others |
 | GET | /forms/{id}/submissions.csv | edit_others |
 | POST | /import | manage_options |
+| GET | /insights | edit_others |
+| POST | /insights | edit_others |
+| GET | /insights/{id} | edit_others |
 | GET | /mail/settings | manage_options |
 | PUT | /mail/settings | manage_options |
 | POST | /mail/test | manage_options |

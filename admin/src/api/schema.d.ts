@@ -1270,6 +1270,54 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/insights": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * `GET /api/v1/insights` — the notes kept, the latest week first.
+         * @description # Errors
+         *     401 without a session; 403 below Editor; 404 when not served.
+         */
+        get: operations["insights_list"];
+        put?: never;
+        /**
+         * `POST /api/v1/insights` — make this week's note now.
+         * @description # Errors
+         *     400 while the site has the note turned off or the history is too short;
+         *     409 while a run is running.
+         */
+        post: operations["insights_make"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/insights/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * `GET /api/v1/insights/{id}` — one note.
+         * @description # Errors
+         *     As the list; 404 for an unknown id.
+         */
+        get: operations["insights_read"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/mail/settings": {
         parameters: {
             query?: never;
@@ -5489,6 +5537,25 @@ export interface components {
              * @description Document schema version; unknown majors are refused.
              */
             schema?: number;
+        };
+        /** @description One note. */
+        InsightNote: {
+            /** @description When the run started, RFC 3339. */
+            created_at: string;
+            /** @description Id. */
+            id: string;
+            /** @description Why a part of the note is missing. */
+            not_done?: string | null;
+            /** @description What the rules found, once the run is done. */
+            report?: {
+                [key: string]: unknown;
+            } | null;
+            /** @description `running`, `done` or `failed`. */
+            status: string;
+            /** @description The note in words, when one was written. */
+            text?: string | null;
+            /** @description The last day the note looks at, `YYYY-MM-DD`. */
+            week_end: string;
         };
         /** @description What inspect returns: enough to decide. */
         Inspection: {
@@ -9791,6 +9858,114 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+        };
+    };
+    insights_list: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Notes */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InsightNote"][];
+                };
+            };
+            /** @description Not authenticated */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Not served */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+        };
+    };
+    insights_make: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Run queued */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InsightNote"];
+                };
+            };
+            /** @description Turned off, or too little history */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description A run is running */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+        };
+    };
+    insights_read: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Note id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Note */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["InsightNote"];
+                };
+            };
+            /** @description No such note */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
             };
         };
     };
