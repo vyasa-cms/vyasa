@@ -52,10 +52,15 @@ pub async fn stub() -> (String, Script, Arc<Mutex<Vec<Value>>>) {
                         .unwrap()
                         .push(serde_json::from_slice(&body).unwrap_or(Value::Null));
                     match answers.lock().unwrap().next() {
-                        Some(a) => match a.strip_prefix(REFUSED) {
-                            Some(error) => ("400 Bad Request", error.to_owned()),
-                            None => ("200 OK", a),
-                        },
+                        Some(a) => {
+                            if let Some(error) = a.strip_prefix(REFUSED) {
+                                ("400 Bad Request", error.to_owned())
+                            } else if let Some(error) = a.strip_prefix(BUSY) {
+                                ("503 Service Unavailable", error.to_owned())
+                            } else {
+                                ("200 OK", a)
+                            }
+                        }
                         // Over-calling shows up as a failed run, not a hang.
                         None => (
                             "400 Bad Request",
@@ -86,6 +91,17 @@ pub fn refused(message: &str) -> String {
         "error": {"type": "invalid_request_error", "message": message},
     });
     format!("{REFUSED}{error}")
+}
+
+const BUSY: &str = "busy:";
+
+/// The provider has no capacity: an error that a client may retry.
+pub fn busy() -> String {
+    let error = serde_json::json!({
+        "type": "error",
+        "error": {"type": "overloaded_error", "message": "Overloaded"},
+    });
+    format!("{BUSY}{error}")
 }
 
 const WAIT: &str = "wait-ms:";
@@ -124,6 +140,13 @@ pub fn answer(text: Option<&str>, calls: &[(&str, &str, Value)]) -> String {
         "usage": {"input_tokens": 12, "output_tokens": 5}
     })
     .to_string()
+}
+
+/// `answer` from a gateway that leaves out what the call used.
+pub fn without_usage(answer: &str) -> String {
+    let mut answer: Value = serde_json::from_str(answer).unwrap();
+    answer.as_object_mut().unwrap().remove("usage").unwrap();
+    answer.to_string()
 }
 
 pub const MODEL: &str = "claude-haiku-4-5";

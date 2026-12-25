@@ -9,7 +9,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use common::stub::{answer, load, refused, slow, stub, Script, MODEL};
+use common::stub::{answer, busy, load, refused, slow, stub, without_usage, Script, MODEL};
 use common::{login_cookie, seed_user};
 use serde_json::{json, Value};
 use sqlx::Row as _;
@@ -463,8 +463,64 @@ async fn a_call_without_usage_is_in_the_days_spending() {
             .await
             .unwrap();
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].get::<i32, _>(0), 30_000);
+    assert_eq!(rows[0].get::<i32, _>(0), 50_000);
     assert!(rows[0].get::<f64, _>(1) > 0.0);
+}
+
+/// A gateway may answer well and leave `usage` out. Read as zeros, such
+/// answers would cost nothing and the cap would never close.
+#[tokio::test(flavor = "multi_thread")]
+async fn answers_without_usage_reach_the_daily_cap() {
+    let site = Site::open(&[]).await;
+    site.option("ask_site_day_cap_usd", &json!(0.01));
+    load(
+        &site.script,
+        vec![
+            without_usage(&from_page_one("At seven.")),
+            from_page_one("At seven."),
+        ],
+    );
+    assert_eq!(site.ask("When does the bakery open?").outcome(), "answered");
+    let tokens: Vec<i32> =
+        sqlx::query_scalar("SELECT prompt_tokens FROM ai_logs WHERE purpose = 'ask_site'")
+            .fetch_all(site.db.pool())
+            .await
+            .unwrap();
+    assert_eq!(tokens, [50_000]);
+
+    let reply = site.ask("When does the bakery open?");
+    assert_eq!(reply.outcome(), "unavailable", "{}", reply.body);
+    assert_eq!(site.calls(), 1);
+}
+
+/// Each attempt may be charged for, so none is made that is not counted.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_busy_provider_is_not_asked_again_uncounted() {
+    let site = Site::open(&[]).await;
+    load(&site.script, vec![busy(), busy(), busy(), busy(), busy()]);
+    let reply = site.ask("When does the bakery open?");
+    assert_eq!(reply.outcome(), "unavailable", "{}", reply.body);
+    assert_eq!(i64::try_from(site.calls()).unwrap(), site.rows().await);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_body_that_is_no_question_counts_for_the_limit() {
+    let site = Site::open(&[]).await;
+    let send = || {
+        let sent = ureq::post(&format!("{}/api/v1/ask", site.server.base()))
+            .set("Cookie", &site.admin)
+            .set("Content-Type", "application/json")
+            .send_string("{");
+        match sent {
+            Ok(response) | Err(ureq::Error::Status(_, response)) => response.status(),
+            Err(err) => panic!("ask: {err}"),
+        }
+    };
+    for i in 0..5 {
+        assert_eq!(send(), 400, "body {i}");
+    }
+    assert_eq!(send(), 429);
+    assert_eq!(site.ask("bakery").status, 429);
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -4311,7 +4311,11 @@ export interface components {
             outcome: components["schemas"]["AskSiteOutcome"];
             /** @description The pages the search found, best first. */
             results: components["schemas"]["AskSiteLink"][];
-            /** @description The answer, or a line that says why there is none. Plain text. */
+            /**
+             * @description The answer, or a line that says why there is none. Show it as plain
+             *     text and make no links from it: a host name that stands on a page can
+             *     stand here too. The checked links are in `links`.
+             */
             text: string;
         };
         /** @description What to ask about a post first. */

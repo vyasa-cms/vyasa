@@ -28,7 +28,9 @@ use axum::Json;
 use chrono::{DateTime, NaiveTime, Utc};
 use futures_util::FutureExt as _;
 use serde::{Deserialize, Serialize};
-use vyasa_ai::ask::{Models, Outcome, Reply, Source, Unavailable, PURPOSE, QUESTION_MAX_CHARS};
+use vyasa_ai::ask::{
+    Models, Outcome, Reply, Source, Unavailable, CALLS_MAX, PURPOSE, QUESTION_MAX_CHARS,
+};
 use vyasa_ai::harness::sarathi::SarathiModel;
 use vyasa_ai::{Billed, ModelCost};
 use vyasa_common::AppError;
@@ -52,9 +54,10 @@ const PLACES: usize = 4;
 const DAY_CAP_USD: f64 = 1.0;
 
 /// What a call that was sent and never reported its usage is counted as
-/// having read, in tokens: more than the longest question, tools and pages
-/// a run can hold.
-const UNREPORTED_PROMPT: u32 = 30_000;
+/// having read, in tokens. A run holds at most eight blocks of pages with
+/// 6,000 characters each; this is a token for every one of them, as in
+/// Chinese or Japanese text. In English it is about four times too much.
+const UNREPORTED_PROMPT: u32 = 50_000;
 
 /// The places for answers, and the usage that could not be written yet.
 pub struct AskDesk {
@@ -142,7 +145,9 @@ pub struct AskSiteLink {
 pub struct AskSiteResponse {
     /// How it ended.
     pub outcome: AskSiteOutcome,
-    /// The answer, or a line that says why there is none. Plain text.
+    /// The answer, or a line that says why there is none. Show it as plain
+    /// text and make no links from it: a host name that stands on a page can
+    /// stand here too. The checked links are in `links`.
     pub text: String,
     /// The pages the answer was taken from; empty without an answer.
     pub links: Vec<AskSiteLink>,
@@ -194,14 +199,14 @@ async fn answer(
     if !from_this_site(headers) {
         return Err(AppError::forbidden("questions are asked from this site"));
     }
+    if let Some(refusal) = over_a_limit(&state.rate_limiter, client) {
+        return Ok(refusal);
+    }
     // Only now: to someone who may not ask, a bad body is a 404 like any other.
     let Json(request) = match request {
         Ok(request) => request,
         Err(rejection) => return Ok(rejection.into_response()),
     };
-    if let Some(refusal) = over_a_limit(&state.rate_limiter, client) {
-        return Ok(refusal);
-    }
     let question = request.question.trim().to_owned();
     if question.is_empty() || question.chars().count() > QUESTION_MAX_CHARS {
         return Err(AppError::validation(format!(
@@ -468,10 +473,15 @@ impl Run {
 
     /// The rows of a run that ended with `reply`: the calls that reported
     /// what they used, and an estimate for each that did not. A run that
-    /// panicked has no reply, and one call may have been on its way.
+    /// panicked has no reply to say how many it sent, so all it may send
+    /// count.
     fn rows<I>(&self, usage: Usage, reply: Option<&Reply<I>>) -> Vec<Row> {
         let mut rows = usage.into_rows();
-        let unreported = reply.map_or(1, |r| r.calls.saturating_sub(r.billed));
+        let unreported = reply.map_or_else(
+            // The strong model has one call of its own.
+            || (CALLS_MAX + 1).saturating_sub(u32::try_from(rows.len()).unwrap_or(u32::MAX)),
+            |r| r.calls.saturating_sub(r.billed),
+        );
         rows.extend((0..unreported).map(|_| self.unreported()));
         rows
     }

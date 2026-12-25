@@ -605,6 +605,8 @@ fn render_access_table(rules: &[RouteRule]) -> String {
          (`UPDATE_ROUTE_ACCESS=1` rewrites it). Do not edit by hand.\n\n\
          The `ANY /plugin/…` row is the one route registered outside `authz::Guarded`: a\n\
          plugin's own route, public, decided by the plugin.\n\n\
+         `POST /ask` is public in the table and stricter in its handler: it answers 404\n\
+         unless the setting `ask_site` is on and the caller has `edit_posts`.\n\n\
          | Method | Path | Access |\n|---|---|---|\n",
     );
     for (path, method, access) in rows {
