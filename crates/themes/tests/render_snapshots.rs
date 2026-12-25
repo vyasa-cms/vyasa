@@ -1142,7 +1142,13 @@ fn heading_ids_stay_in_document_order_across_plugin_children() {
         children: vec![h("Inside")],
     };
     let blocks = vec![h("Before"), wrap, h("After")];
-    let html = vyasa_themes::render_blocks(&blocks).expect("renders");
+    let html = vyasa_themes::render_blocks_with_options(
+        &blocks,
+        RenderOptions {
+            heading_slug_ids: true,
+        },
+    )
+    .expect("renders");
     let order: Vec<usize> = [
         "id=\"before\"",
         "id=\"vy-h-1\"",
@@ -1292,7 +1298,7 @@ fn post_with_comments_heading_and_comments_section_keeps_vy_h_and_no_duplicate_i
 }
 
 #[test]
-fn docs_headings_get_github_slugs_with_reserved_prefix_unicode_hyphens_and_author_id_dedup() {
+fn docs_headings_get_github_slugs_with_reserved_prefix_unicode_hyphens_and_plugin_id_dedup() {
     let h = |t: &str| {
         block(
             BlockKind::Heading,
@@ -1349,7 +1355,7 @@ fn docs_headings_get_github_slugs_with_reserved_prefix_unicode_hyphens_and_autho
         "id=\"-leading-\"",
         "id=\"---\"",
         "id=\"日本語\"",
-        "id=\"intro-1\"",
+        "id=\"intro\"",
         "id=\"pl-tip\"",
         "id=\"pl-tip-1\"",
         "href=\"#setup\"",
@@ -1357,8 +1363,42 @@ fn docs_headings_get_github_slugs_with_reserved_prefix_unicode_hyphens_and_autho
     ] {
         assert!(clean.contains(needle), "missing {needle} in {clean}");
     }
+    assert!(!clean.contains("id=\"intro-1\""), "{clean}");
+    assert_eq!(clean.matches("id=\"intro\"").count(), 1, "{clean}");
     assert!(!clean.contains("id=\"vy-c-name\""), "{clean}");
     assert!(!clean.contains("id=\"vy-f-email\""), "{clean}");
     assert_eq!(clean.matches("id=\"setup-1\"").count(), 1, "{clean}");
     assert_eq!(clean.matches("id=\"pl-tip\"").count(), 1, "{clean}");
+}
+
+#[test]
+fn docs_heading_slugs_over_byte_limit_fall_back_to_vy_h_anchors() {
+    let h = |t: &str| {
+        block(
+            BlockKind::Heading,
+            serde_json::json!({"level": 2, "text": t}),
+        )
+    };
+    let exact = "a".repeat(256);
+    let over = "b".repeat(257);
+    let doc = vec![h(&exact), h(&exact), h(&over)];
+    let html = render_blocks_with_options(
+        &doc,
+        RenderOptions {
+            heading_slug_ids: true,
+        },
+    )
+    .expect("renders");
+    let clean = vyasa_themes::sanitize_docs_html(&html);
+    assert_eq!(vyasa_themes::sanitize_docs_html(&clean), clean);
+    assert!(clean.contains(&format!("id=\"{exact}\"")), "{clean}");
+    assert!(clean.contains("id=\"vy-h-1\""), "{clean}");
+    assert!(
+        clean.contains(&format!("<h2 class=\"vy-h\" id=\"vy-h-2\">{exact}</h2>")),
+        "{clean}"
+    );
+    assert!(
+        clean.contains(&format!("<h2 class=\"vy-h\" id=\"vy-h-3\">{over}</h2>")),
+        "{clean}"
+    );
 }

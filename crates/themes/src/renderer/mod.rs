@@ -17,6 +17,10 @@ pub use blocks::{
 };
 pub use plugin_html::{fill_child_slots, sanitize_docs_html, sanitize_plugin_html};
 
+/// Maximum UTF-8 byte length of a docs heading slug id preserved by
+/// `sanitize_docs_html` and emitted by `render_blocks_with_options`.
+pub(crate) const DOCS_HEADING_ID_MAX_BYTES: usize = 256;
+
 /// Plain-text projection of a JSON value (strings kept, others blanked);
 /// used for TOC labels.
 pub(crate) fn plain_text(v: Option<&serde_json::Value>) -> String {

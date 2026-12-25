@@ -144,7 +144,7 @@ fn render_blocks_in_ctx(
     // What a block may need from the document around it: the headings,
     // for a table of contents, the time, for a block with a window,
     // the known media `srcset`s when resolved by the caller, and any
-    // existing author/plugin HTML ids so heading slugs never repeat them.
+    // existing plugin HTML ids so heading slugs never repeat them.
     let ctx = DocContext::new(toc_from_blocks(blocks), media, options, blocks);
     render_blocks_in(blocks, &ctx)
 }
@@ -269,15 +269,12 @@ fn collect_html_ids(html: &str, out: &mut HashSet<String>) {
     }
 }
 
-/// Collects ids from author-written HTML blocks and plugin-resolved blocks so
-/// those existing ids win over generated heading slugs when deduplicating.
+/// Collects ids from plugin-resolved blocks (the raw HTML block allowlist
+/// strips `id`, while plugin blocks preserve `pl-` ids) so existing plugin
+/// ids win over generated heading slugs when deduplicating.
 fn collect_block_ids(blocks: &[Block], out: &mut HashSet<String>) {
     for block in blocks {
-        if block.kind == BlockKind::Html {
-            if let Some(html) = block.attrs.get("html").and_then(serde_json::Value::as_str) {
-                collect_html_ids(html, out);
-            }
-        } else if block.kind == BlockKind::Plugin {
+        if block.kind == BlockKind::Plugin {
             if let Some(html) = block
                 .attrs
                 .get(RESOLVED_ATTR)
@@ -300,9 +297,9 @@ impl<'a> DocContext<'a> {
     ) -> Self {
         let mut used_ids = HashSet::new();
         if options.heading_slug_ids {
-            // Author-written (and plugin-emitted) HTML ids take precedence over
-            // heading slugs: pre-seeding `used_ids` forces any clashing heading
-            // to take `<slug>-1` (or the next unused suffix).
+            // Plugin-emitted HTML ids take precedence over heading slugs:
+            // pre-seeding `used_ids` forces any clashing heading to take
+            // `<slug>-1` (or the next unused suffix).
             collect_block_ids(blocks, &mut used_ids);
         }
         Self {
@@ -338,6 +335,9 @@ impl<'a> DocContext<'a> {
         while used.contains(&candidate) || is_reserved_theme_id(&candidate) {
             *count += 1;
             candidate = format!("{base}-{count}");
+        }
+        if candidate.len() > super::DOCS_HEADING_ID_MAX_BYTES {
+            return (vy_id, None);
         }
         *count += 1;
         used.insert(candidate.clone());

@@ -143,7 +143,7 @@ fn filter_attribute<'u>(
         (_, "id") => {
             let heading = matches!(element, "h1" | "h2" | "h3" | "h4" | "h5" | "h6");
             let max_len = if heading && matches!(ids, Ids::Docs) {
-                256
+                super::DOCS_HEADING_ID_MAX_BYTES
             } else {
                 64
             };
