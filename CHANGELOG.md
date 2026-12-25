@@ -16,6 +16,7 @@ follows [semantic versioning](https://semver.org) as described in
 - Search: the words of HTML blocks are now searchable (an entry is indexed again when it is next saved).
 
 ### Fixed
+- Docs "On this page" table of contents: headings containing inline formatting (emphasis, strong text, strikethrough, or links), HTML entities, or inline code no longer show raw tags or double-escaped entities; inline formatting tags are stripped, entities are decoded once, only paired `<code>…</code>` spans render as code, and unpaired `<code>` or other tags stay plain text.
 - WordPress and HTML import: content the converter used to lose or change is kept (headings and rules inside lists and tables, stray text in nested lists, links on pictures that point to another host, a player's fallback links); what no block can hold stays as an HTML block. A picture in kept HTML whose address the site cannot show loses that address, and the import warns about it.
 
 ## [0.4.10] - 2026-12-25
