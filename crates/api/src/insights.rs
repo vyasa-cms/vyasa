@@ -82,7 +82,12 @@ async fn write(state: &AppState, note: &InsightNoteRow) -> Result<(), AppError> 
         judge(&history).ok_or_else(|| AppError::validation("the view history is too short"))?;
     let report =
         serde_json::to_value(report).map_err(|e| AppError::internal(e, "insight report"))?;
-    notes(state).finish(note.id, &report).await?;
+    if !notes(state).finish(note.id, &report).await? {
+        tracing::warn!(
+            note_id = note.id,
+            "the traffic note had already ended; findings dropped"
+        );
+    }
     Ok(())
 }
 
@@ -150,6 +155,13 @@ async fn look(state: &AppState) -> Result<(), AppError> {
     }
     start(state).await?;
     Ok(())
+}
+
+/// Ends the notes a restart cut off. Call before the job workers start.
+pub async fn end_interrupted(state: &AppState) {
+    if let Err(error) = notes(state).end_interrupted().await {
+        tracing::warn!("ending the interrupted traffic notes failed: {error}");
+    }
 }
 
 /// Looks at the start and then every hour.

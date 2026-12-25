@@ -65,5 +65,9 @@ async fn a_run_nobody_finishes_is_marked_failed() {
     assert_eq!(repo.end_abandoned().await.unwrap(), 1);
     let stored = repo.get(note.id).await.unwrap().expect("kept");
     assert_eq!(stored.status, "failed");
-    assert!(repo.start(week(2)).await.unwrap().is_some());
+    // A restart cuts off a run however young it is.
+    let young = repo.start(week(2)).await.unwrap().expect("starts");
+    assert_eq!(repo.end_interrupted().await.unwrap(), 1);
+    let stored = repo.get(young.id).await.unwrap().expect("kept");
+    assert_eq!(stored.status, "failed");
 }

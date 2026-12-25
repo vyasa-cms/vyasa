@@ -1630,6 +1630,7 @@ async fn cmd_serve(config: &VyasaConfig) -> ExitCode {
     // Administration plans: a run that fell silent is marked as stopped,
     // plans nobody accepted expire, and old ones go.
     let _admin_plan_sweep = admin_plan::run::spawn_sweep(pg_pool.clone());
+    insights::end_interrupted(&state).await;
     let _insights_look = insights::spawn_look(state.clone());
     // Spawn the job queue workers for media derivatives etc.
     let _jobs = vyasa_jobs::runner::spawn(

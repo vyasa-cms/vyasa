@@ -147,7 +147,10 @@ pub fn judge(history: &History) -> Option<Report> {
             && sum(&views, WEEK) >= RISING_VIEWS
         {
             Some((Kind::Rising, sum(&views, WEEK)))
-        } else if week.saturating_mul(2) <= before && sum(&views, BASELINE) >= FALLING_VIEWS {
+        } else if before > 0
+            && week.saturating_mul(2) <= before
+            && sum(&views, BASELINE) >= FALLING_VIEWS
+        {
             Some((Kind::Falling, sum(&views, BASELINE)))
         } else {
             None

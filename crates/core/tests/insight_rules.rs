@@ -194,6 +194,10 @@ fn the_edges_of_the_rules() {
     assert_eq!(of(vec![series("/a/", 8, 4)], vec![]).len(), 1);
     assert_eq!(of(vec![series("/a/", 8, 5)], vec![]), []);
     assert_eq!(of(vec![series("/a/", 7, 0)], vec![]), []);
+    // One old spike is no fall: the usual day had no views to lose.
+    let mut spike = series("/a/", 0, 0);
+    spike.views[30] = 250;
+    assert_eq!(of(vec![spike], vec![]), []);
     // New referrer: 20 views on 3 days of the week, none before, and a host.
     let host = |name: &str, week: [u64; 7]| {
         let mut s = series(name, 0, 0);

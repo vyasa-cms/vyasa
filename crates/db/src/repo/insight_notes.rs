@@ -116,16 +116,29 @@ impl InsightNotesRepo {
         Ok(())
     }
 
-    /// Marks failed the runs that a restart or a lost job cut off.
+    /// Marks failed every running note. For the server's start, before any
+    /// job runs: whatever was running then has been cut off.
+    ///
+    /// # Errors
+    /// Returns [`AppError::Db`] on database failure.
+    pub async fn end_interrupted(&self) -> Result<u64, AppError> {
+        self.end_running_older_than(0).await
+    }
+
+    /// Marks failed the runs that a lost job left running.
     ///
     /// # Errors
     /// Returns [`AppError::Db`] on database failure.
     pub async fn end_abandoned(&self) -> Result<u64, AppError> {
+        self.end_running_older_than(STALE_MINUTES).await
+    }
+
+    async fn end_running_older_than(&self, minutes: i32) -> Result<u64, AppError> {
         Ok(sqlx::query(
             "UPDATE insight_notes SET status = 'failed', not_done = 'the run was cut off'
-             WHERE status = 'running' AND created_at < now() - make_interval(mins => $1)",
+             WHERE status = 'running' AND created_at <= now() - make_interval(mins => $1)",
         )
-        .bind(STALE_MINUTES)
+        .bind(minutes)
         .execute(&self.pool)
         .await
         .map_err(|e| AppError::db(format!("insight notes abandoned: {e}")))?
