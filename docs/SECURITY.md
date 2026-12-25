@@ -258,7 +258,9 @@ Two independent mechanisms, because each covers the other's gap:
   (60/60s, any mutating method), `api-key` (600/60s, `/api/v1/` except
   plugin routes and `/api/graphql` with `Authorization: Bearer vy_...`,
   separate from browsers' `write`/`global` buckets), `global` (300/60s),
-  plus the registration and reset buckets below. The bucket is chosen from
+  plus the registration and reset buckets below and two for `POST /ask`
+  (5/60s and 30 a day, charged with or without an `Origin` header; an
+  `Origin` that is not this site is refused). The bucket is chosen from
   the path and header prefix before verification; any route that does not
   reject an unknown key (`Access::Public` REST endpoints, public pages and
   forms, and `/api/graphql` when the key does not resolve) still charges
