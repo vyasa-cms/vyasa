@@ -110,6 +110,50 @@ async fn each_held_entry_keeps_its_own_confirmation_link() {
     );
 }
 
+/// Editing, disabling or deleting the form does not hide what a held entry
+/// says from the person asked to confirm it.
+#[tokio::test]
+async fn the_pages_show_the_saved_answers_after_the_form_changed() {
+    let db = TestDb::new().await;
+    let server = trial_site(&db).await;
+    let base = server.base();
+    enter(base, "%3Cb%3EAcme%3C%2Fb%3E");
+    let held = tokens(&db, "trial").await;
+    let open = || {
+        body(http(
+            ureq::get(&format!("{base}/form/confirm?token={}", held[0])).call(),
+        ))
+    };
+
+    // The company field is gone, another was added, and the form is off.
+    sqlx::query("UPDATE forms SET enabled = false, fields = $1 WHERE slug = 'trial'")
+        .bind(json!([
+            {"key": "email", "label": "Work email", "kind": "email", "required": true},
+            {"key": "phone_ok", "label": "Call me", "kind": "checkbox"}
+        ]))
+        .execute(db.pool())
+        .await
+        .unwrap();
+    let page = open();
+    for part in [
+        "<dt>Work email</dt><dd>ada@example.com</dd>",
+        "<dt>company</dt><dd>&lt;b&gt;Acme&lt;/b&gt;</dd>",
+    ] {
+        assert!(page.contains(part), "misses {part}: {page}");
+    }
+    assert!(!page.contains("Call me"), "never asked: {page}");
+
+    sqlx::query("DELETE FROM forms WHERE slug = 'trial'")
+        .execute(db.pool())
+        .await
+        .unwrap();
+    let page = open();
+    assert!(
+        page.contains("<dt>email</dt><dd>ada@example.com</dd>"),
+        "{page}"
+    );
+}
+
 /// The mail says when its entry was sent, and the pages behind its links show
 /// that entry's answers (escaped, never cached) until it is confirmed.
 #[tokio::test]

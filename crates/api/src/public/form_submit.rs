@@ -430,19 +430,11 @@ async fn entry_details(state: &AppState, token: &str) -> String {
         ("Sent".to_owned(), crate::forms::entry_time(row.created_at)),
         ("Page".to_owned(), row.path),
     ];
-    let fields: Vec<crate::forms::Field> = crate::forms::by_slug(state, &row.form)
+    let fields: Vec<crate::forms::Field> = crate::forms::any_by_slug(state, &row.form)
         .await
         .and_then(|form| serde_json::from_value(form.fields).ok())
         .unwrap_or_default();
-    for f in fields {
-        let given = row.data.get(&f.key).and_then(|v| v.as_str());
-        let answer = match (f.kind.as_str(), given.unwrap_or_default()) {
-            ("checkbox" | "consent", "") => "no",
-            ("checkbox" | "consent", _) => "yes",
-            (_, text) => text,
-        };
-        lines.push((f.label, answer.to_owned()));
-    }
+    lines.extend(saved_answers(&fields, &row.data));
     let mut html = String::from("<dl>");
     for (label, answer) in lines.iter().filter(|(_, answer)| !answer.is_empty()) {
         html.push_str("<dt>");
@@ -453,6 +445,44 @@ async fn entry_details(state: &AppState, token: &str) -> String {
     }
     html.push_str("</dl>");
     html
+}
+
+/// What an entry says, as (label, answer). The saved answers decide what is
+/// listed; the form as it is now only gives them labels and an order. An
+/// answer whose field has since been removed or renamed (or whose form is
+/// gone) follows under its saved key, and a field added later is left out:
+/// the sender never answered it.
+fn saved_answers(
+    fields: &[crate::forms::Field],
+    data: &serde_json::Value,
+) -> Vec<(String, String)> {
+    let Some(saved) = data.as_object() else {
+        return Vec::new();
+    };
+    let mut lines = Vec::new();
+    let mut listed = std::collections::HashSet::new();
+    for f in fields {
+        let Some(given) = saved.get(&f.key).and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let answer = match (f.kind.as_str(), given) {
+            ("checkbox" | "consent", "") => "no",
+            ("checkbox" | "consent", _) => "yes",
+            (_, text) => text,
+        };
+        lines.push((f.label.clone(), answer.to_owned()));
+        listed.insert(f.key.clone());
+        if f.kind == "consent" {
+            // The time the consent was given, stored next to it.
+            listed.insert(format!("{}_consent_at", f.key));
+        }
+    }
+    for (key, value) in saved.iter().filter(|(key, _)| !listed.contains(*key)) {
+        if let Some(text) = value.as_str() {
+            lines.push((key.clone(), text.to_owned()));
+        }
+    }
+    lines
 }
 
 fn esc(text: &str) -> String {
@@ -589,7 +619,7 @@ async fn site_name(state: &AppState) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{email_ok, extra_fields, wants_json, Outcome};
+    use super::{email_ok, extra_fields, saved_answers, wants_json, Outcome};
     use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 
     fn accept(values: &[&'static str]) -> HeaderMap {
@@ -616,6 +646,38 @@ mod tests {
             "text/html, application/json; Q=0.000"
         ])));
         assert!(wants_json(&accept(&["application/json;q=0.1"])));
+    }
+
+    #[test]
+    fn saved_answers_outlive_the_fields_they_were_given_to() {
+        let fields: Vec<crate::forms::Field> = serde_json::from_value(serde_json::json!([
+            {"key": "terms", "label": "I agree", "kind": "consent"},
+            {"key": "news", "label": "Newsletter", "kind": "checkbox"},
+            {"key": "email", "label": "Work email", "kind": "email"},
+            {"key": "added", "label": "Added later", "kind": "checkbox"}
+        ]))
+        .expect("fields");
+        let data = serde_json::json!({
+            "email": "ada@example.com", "terms": "on", "news": "",
+            "terms_consent_at": "2026-12-25T00:00:00Z", "company": "Acme"
+        });
+        let own = |list: &[(&str, &str)]| -> Vec<(String, String)> {
+            list.iter()
+                .map(|(l, a)| ((*l).to_owned(), (*a).to_owned()))
+                .collect()
+        };
+        assert_eq!(
+            saved_answers(&fields, &data),
+            own(&[
+                ("I agree", "yes"),
+                ("Newsletter", "no"),
+                ("Work email", "ada@example.com"),
+                ("company", "Acme"),
+            ])
+        );
+        // Without the form every saved value is still listed.
+        assert_eq!(saved_answers(&[], &data).len(), 5);
+        assert!(saved_answers(&fields, &serde_json::Value::Null).is_empty());
     }
 
     async fn json_of(outcome: Outcome) -> (StatusCode, serde_json::Value) {

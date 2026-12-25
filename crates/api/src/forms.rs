@@ -196,8 +196,14 @@ pub async fn get(state: &AppState, id: i64) -> Result<FormRow, AppError> {
 
 /// The enabled form behind a slug, if any.
 pub async fn by_slug(state: &AppState, slug: &str) -> Option<FormRow> {
+    any_by_slug(state, slug).await.filter(|form| form.enabled)
+}
+
+/// The form behind a slug, also when it is disabled: for entries it already
+/// took.
+pub async fn any_by_slug(state: &AppState, slug: &str) -> Option<FormRow> {
     sqlx::query_as::<_, FormRow>(sqlx::AssertSqlSafe(format!(
-        "SELECT {COLS} FROM forms WHERE slug = $1 AND enabled"
+        "SELECT {COLS} FROM forms WHERE slug = $1"
     )))
     .bind(slug)
     .fetch_optional(&state.pool)
