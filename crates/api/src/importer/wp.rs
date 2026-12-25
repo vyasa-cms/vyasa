@@ -104,4 +104,12 @@ pub trait WpSource {
     {
         std::future::ready(Ok(Vec::new()))
     }
+
+    /// Source post id and the exact addresses the old site served it at.
+    /// Empty by default.
+    fn addresses(
+        &self,
+    ) -> impl std::future::Future<Output = Result<Vec<(i64, Vec<String>)>, AppError>> + Send {
+        std::future::ready(Ok(Vec::new()))
+    }
 }

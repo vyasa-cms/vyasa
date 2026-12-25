@@ -102,6 +102,12 @@ impl WrapCaller for Meter {
             meter: self,
         }
     }
+
+    /// A provider may charge for an attempt that failed, and only calls are
+    /// counted, so each call is one attempt.
+    fn retries(&self) -> bool {
+        false
+    }
 }
 
 /// A model caller behind a [`Meter`].
@@ -184,6 +190,12 @@ impl AiUsageSink for Quiet<'_> {
     }
 
     fn log_billed(&self, provider: &str, model: &str, purpose: &str, billed: Billed, usable: bool) {
+        // A provider that leaves `usage` out of its answer is read as zeros.
+        // Every call reads and writes something, so that is no report: the
+        // call stays among those the caller has to estimate.
+        if billed.prompt == 0 || billed.completion == 0 {
+            return;
+        }
         self.tally.0.billed.fetch_add(1, Ordering::SeqCst);
         self.sink
             .log_billed(provider, model, purpose, billed, usable);
