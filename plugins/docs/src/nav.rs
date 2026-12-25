@@ -613,10 +613,24 @@ pub fn toc(page: &Page) -> String {
 /// literal `<code>…</code>` pairs.
 fn toc_text(text: &str) -> String {
     let stripped = strip_inline_tags(text);
-    let decoded = decode_entities_once(&stripped);
-    esc(&decoded)
-        .replace("&lt;code&gt;", "<code>")
-        .replace("&lt;/code&gt;", "</code>")
+    let plain = |s: &str| esc(&decode_entities_once(s));
+    let mut out = String::with_capacity(stripped.len());
+    let mut rest = stripped.as_str();
+    while let Some(open) = rest.find("<code>") {
+        out.push_str(&plain(&rest[..open]));
+        let after_open = &rest[open + "<code>".len()..];
+        if let Some(close) = after_open.find("</code>") {
+            out.push_str("<code>");
+            out.push_str(&plain(&after_open[..close]));
+            out.push_str("</code>");
+            rest = &after_open[close + "</code>".len()..];
+        } else {
+            out.push_str("&lt;code&gt;");
+            rest = after_open;
+        }
+    }
+    out.push_str(&plain(rest));
+    out
 }
 
 /// Drops inline formatting tags emitted by the docs importer (`em`,
@@ -1233,7 +1247,10 @@ mod tests {
             toc_text("<code>remote(&quot;local&quot;)</code> is not supported"),
             "<code>remote(&quot;local&quot;)</code> is not supported"
         );
-        assert_eq!(toc_text("<code>&lt;name&gt;</code>"), "<code>&lt;name&gt;</code>");
+        assert_eq!(
+            toc_text("<code>&lt;name&gt;</code>"),
+            "<code>&lt;name&gt;</code>"
+        );
         assert_eq!(toc_text("a &amp;lt; b"), "a &amp;lt; b");
         assert_eq!(toc_text("a < b & c"), "a &lt; b &amp; c");
         assert_eq!(toc_text("<em>x</em> y"), "x y");
@@ -1249,6 +1266,19 @@ mod tests {
             toc_text("<script>alert(1)</script>"),
             "&lt;script&gt;alert(1)&lt;/script&gt;"
         );
+        assert_eq!(
+            toc_text("The <code>&lt;code&gt;</code> element"),
+            "The <code>&lt;code&gt;</code> element"
+        );
+        assert_eq!(
+            toc_text("Using &lt;code&gt; in text"),
+            "Using &lt;code&gt; in text"
+        );
+        assert_eq!(
+            toc_text("<code>&lt;/code&gt;</code>"),
+            "<code>&lt;/code&gt;</code>"
+        );
+        assert_eq!(toc_text("<code>x"), "&lt;code&gt;x");
     }
 
     #[test]
