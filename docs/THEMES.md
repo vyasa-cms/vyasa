@@ -538,7 +538,8 @@ it expects.
      `[a-z0-9:_-]`, unique per template.
    - `templates/*.tera` (optional) — extends/includes limited to this
      package; compiled against the built-in set at install.
-2. Package: zip the four files at archive root (no directory nesting).
+2. Package: `vyasa theme pack themes-starter/community` writes
+   `community-1.vytheme` (name and version), with the files under `assets/`.
 3. Validate locally:
    ```bash
    cargo test -p vyasa-api theme_defaults   # embedded set sanity
@@ -546,9 +547,12 @@ it expects.
    ```
 4. Install on a running server:
    ```bash
-   curl -F file=@theme.vytheme -F signature=@theme.vytheme.sig \
-        -H "Cookie: $SESSION" http://localhost:8080/api/v1/themes
+   curl -F file=@community-1.vytheme \
+        -H "Cookie: $SESSION" http://localhost:3000/api/v1/themes
    ```
+   Use your own address if you changed `VYASA_BIND_ADDR`. A theme with a
+   script also needs a signature: pack it with `--key`, then add
+   `-F 'signature=<my-theme-1.vytheme.sig'` (`<` sends the file's contents).
 
 ### Renderer conventions
 
