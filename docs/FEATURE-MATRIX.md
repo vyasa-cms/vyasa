@@ -19,7 +19,9 @@ that the feature is unfinished in a vague way.
 | Typed layouts | done | A section tree per post type in `layout.json` (`types`), plugin default trees, a `composed.html` fallback |
 | Search scopes | done | `type` and `term` on REST, GraphQL and `/search`, applied inside the query |
 | Managed entries | done | `put-entry` for plugins that sync an outside source: idempotent, read-only in the editor until detached |
-| Proposals (0.4.10) | partial | A suggested change to an entry, term or option that a person accepts or rejects (with a reason) on the admin page **Proposals** or over `/api/v1/proposals`; needs the same rights as the direct write; accepting is refused when the target changed since. Proposals are created over the API; no built-in feature creates them yet |
+| Proposals (0.4.10) | partial | A suggested change to an entry, term or option that a person accepts or rejects (with a reason) on the admin page **Proposals** or over `/api/v1/proposals`; needs the same rights as the direct write; accepting is refused when the target changed since. The writing assistant and the content freshness and import cleanup routes create them; anything else does over the API |
+| Content freshness (0.4.10) | partial | With `VYASA_CMS_FRESHNESS` on, `POST /api/v1/posts/{id}/freshness` checks a post against the facts in the `facts_sheet` option and turns outdated values into a proposal; no admin screen yet |
+| Import cleanup | partial | With `VYASA_CMS_IMPORT_CLEANUP` on, `POST /api/v1/posts/{id}/import-cleanup` turns an imported entry's repairs into a proposal; no admin screen yet |
 | Watched feeds (0.4.10) | partial | RSS/Atom/JSON feeds, arXiv queries and GitHub releases, stored as suggestions; no supported way to add a source yet — `docs/OPERATIONS.md` |
 | Comments | done | Threading and moderation |
 | Media | done | Local storage, derivatives, blurhash |

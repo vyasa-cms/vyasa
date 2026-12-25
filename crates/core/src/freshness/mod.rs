@@ -5,11 +5,14 @@
 //! covers is listed to be checked, without an edit. No model, no network.
 
 mod scan;
+mod sheet;
 
 use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 
 use crate::block::types::{Block, BlockKind};
+
+pub use sheet::{apply, check_sheet, SHEET_OPTION};
 
 /// What a facts sheet entry is about.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
