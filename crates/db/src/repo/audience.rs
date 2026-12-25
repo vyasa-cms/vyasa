@@ -18,6 +18,15 @@ pub struct ViewRow {
     pub views: i64,
 }
 
+/// The day the database takes for today, and the first day with a view.
+#[derive(Debug, Clone, Copy, sqlx::FromRow)]
+pub struct ViewWindow {
+    /// The day still being counted.
+    pub today: NaiveDate,
+    /// The oldest day with a view, when there is any.
+    pub oldest: Option<NaiveDate>,
+}
+
 /// A lead-form submission.
 #[derive(Debug, Clone, Serialize, sqlx::FromRow)]
 pub struct FormSubmissionRow {
@@ -169,6 +178,66 @@ impl AudienceRepo {
         .await
         .map_err(|e| AppError::db(format!("top referrers: {e}")))?;
         Ok(rows)
+    }
+
+    /// Today and the oldest day with a view.
+    ///
+    /// # Errors
+    /// [`AppError::Db`] on failure.
+    pub async fn view_window(&self) -> Result<ViewWindow, AppError> {
+        sqlx::query_as("SELECT CURRENT_DATE AS today, (SELECT min(day) FROM page_views) AS oldest")
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|e| AppError::db(format!("view window: {e}")))
+    }
+
+    /// Views per day and path over the `days` complete days before `today`.
+    ///
+    /// # Errors
+    /// [`AppError::Db`] on failure.
+    pub async fn daily_path_views(
+        &self,
+        today: NaiveDate,
+        days: i32,
+    ) -> Result<Vec<(NaiveDate, String, i64)>, AppError> {
+        sqlx::query_as(
+            "SELECT day, path, sum(views)::BIGINT FROM page_views
+             WHERE day < $1 AND day >= $1 - $2::INT
+             GROUP BY day, path ORDER BY day, path",
+        )
+        .bind(today)
+        .bind(days)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| AppError::db(format!("daily path views: {e}")))
+    }
+
+    /// Views per day and referrer over the `days` complete days before
+    /// `today`, for the referrers that sent at least `floor` views in the
+    /// last seven of them.
+    ///
+    /// # Errors
+    /// [`AppError::Db`] on failure.
+    pub async fn daily_referrer_views(
+        &self,
+        today: NaiveDate,
+        days: i32,
+        floor: i64,
+    ) -> Result<Vec<(NaiveDate, String, i64)>, AppError> {
+        sqlx::query_as(
+            "SELECT day, referrer, sum(views)::BIGINT FROM page_views
+             WHERE day < $1 AND day >= $1 - $2::INT AND referrer IN (
+                 SELECT referrer FROM page_views
+                 WHERE day < $1 AND day >= $1 - 7 AND referrer <> ''
+                 GROUP BY referrer HAVING sum(views) >= $3)
+             GROUP BY day, referrer ORDER BY day, referrer",
+        )
+        .bind(today)
+        .bind(days)
+        .bind(floor)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| AppError::db(format!("daily referrer views: {e}")))
     }
 
     /// Stores one submission.

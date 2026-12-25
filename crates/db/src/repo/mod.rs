@@ -42,7 +42,7 @@ pub use ai_logs::AiLogRepo;
 pub use ai_models::{AiModelRow, AiModelUpdate, AiModelsRepo, AiProviderRow, NewAiModel};
 pub use api_keys::ApiKeysRepo;
 pub use assistant_requests::{AssistantRequestRow, AssistantRequestsRepo, NewAssistantRequest};
-pub use audience::{AudienceRepo, FormSubmissionRow, SubscriberRow, ViewRow};
+pub use audience::{AudienceRepo, FormSubmissionRow, SubscriberRow, ViewRow, ViewWindow};
 pub use audit::{AuditRepo, AuditRow};
 pub use comments::{CommentsRepo, NewComment};
 pub use content_fields::{ContentFieldRow, ContentFieldUpdate, ContentFieldsRepo, NewContentField};
