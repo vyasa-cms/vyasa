@@ -206,7 +206,8 @@ function PlanView({ plan, working, error, onAccept, onDiscard }: {
     <Panel title="Your last request" testId="plan">
       <div className="space-y-4 text-sm">
         <p className="whitespace-pre-wrap break-words text-muted-foreground">{plan.request}</p>
-        <p className="font-medium">{statusText(plan)}</p>
+        {/* Screen readers get this from the status line of the page. */}
+        <p aria-hidden="true" className="font-medium">{statusText(plan)}</p>
         {plan.reason ? (
           <p
             data-testid="plan-reason"

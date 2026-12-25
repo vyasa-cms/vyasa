@@ -233,7 +233,8 @@ pub async fn discard(state: &AppState, principal: &Principal, id: i64) -> ApiRes
     Err(not_ready(&repo, id, owner).await?.into())
 }
 
-/// Refuses an API key: only a signed-in person can accept.
+/// Refuses an API key. A plan is made with every right of the person who
+/// asked, so a key with fewer rights must neither run it nor read it.
 ///
 /// # Errors
 /// `Forbidden` for an API key.
@@ -241,7 +242,7 @@ pub fn ensure_session(principal: &Principal) -> ApiResult<()> {
     if matches!(principal, Principal::Session(_)) {
         return Ok(());
     }
-    Err(AppError::forbidden("an API key cannot accept a plan").into())
+    Err(AppError::forbidden("an API key cannot use this assistant").into())
 }
 
 /// Accepts the plan `id` of `principal` and starts its run, which goes on

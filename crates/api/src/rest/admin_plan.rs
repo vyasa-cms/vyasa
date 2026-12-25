@@ -2,8 +2,8 @@
 //! with it off every route here answers `404`.
 //!
 //! Asking makes a plan and changes nothing. Only the person who asked sees
-//! the plan, and only that person, signed in, can accept it. To everyone
-//! else, administrators included, it does not exist.
+//! the plan, and only signed in: an API key is refused on every route. To
+//! everyone else, administrators included, it does not exist.
 
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -235,7 +235,7 @@ pub async fn ask(
 ///
 /// `404` when the site has the assistant switched off.
 #[utoipa::path(get, path = "/api/v1/admin-plans", tag = "assistant",
-    security(("session_cookie" = []), ("api_key" = [])),
+    security(("session_cookie" = [])),
     responses(
         (status = 200, body = AdminPlanLatestResponse),
         (status = 403, body = ApiErrorBody),
@@ -245,13 +245,14 @@ pub async fn latest(
     principal: Principal,
 ) -> ApiResult<Json<AdminPlanLatestResponse>> {
     switched_on(&state)?;
+    run::ensure_session(&principal)?;
     let latest = run::latest(&state, &principal).await?.map(Into::into);
     Ok(Json(AdminPlanLatestResponse { latest }))
 }
 
 /// Your request: where it stands, its preview, and what became of it.
 #[utoipa::path(get, path = "/api/v1/admin-plans/{id}", tag = "assistant",
-    security(("session_cookie" = []), ("api_key" = [])),
+    security(("session_cookie" = [])),
     params(("id" = String, Path, description = "The request's id")),
     responses(
         (status = 200, body = AdminPlanResponse),
@@ -263,6 +264,7 @@ pub async fn get(
     Path(id): Path<i64>,
 ) -> ApiResult<Json<AdminPlanResponse>> {
     switched_on(&state)?;
+    run::ensure_session(&principal)?;
     Ok(Json(run::view(&state, &principal, id).await?.into()))
 }
 
@@ -306,7 +308,7 @@ pub async fn accept(
 /// Throw your plan away. Nothing was changed, and it cannot be accepted any
 /// more.
 #[utoipa::path(post, path = "/api/v1/admin-plans/{id}/discard", tag = "assistant",
-    security(("session_cookie" = []), ("api_key" = [])),
+    security(("session_cookie" = [])),
     params(("id" = String, Path, description = "The request's id")),
     responses(
         (status = 204, description = "Discarded"),
@@ -319,6 +321,7 @@ pub async fn discard(
     Path(id): Path<i64>,
 ) -> ApiResult<StatusCode> {
     switched_on(&state)?;
+    run::ensure_session(&principal)?;
     run::discard(&state, &principal, id).await?;
     Ok(StatusCode::NO_CONTENT)
 }

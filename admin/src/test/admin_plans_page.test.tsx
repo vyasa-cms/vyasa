@@ -2,7 +2,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { api, type AdminPlan } from "@/api/client";
+import { api, ApiError, type AdminPlan } from "@/api/client";
 import { canVisit } from "@/lib/capabilities";
 import { AdminPlansPage } from "@/routes/_auth/admin-plans/index";
 import { TestRouter } from "./TestRouter";
@@ -243,9 +243,9 @@ describe("who sees it", () => {
   });
 
   it("says so when the assistant is off", async () => {
+    // Before the page asks for the first time.
+    mocked.latestAdminPlan.mockRejectedValueOnce(new ApiError(404, null));
     mount(null);
-    const { ApiError } = await import("@/api/client");
-    mocked.latestAdminPlan.mockRejectedValue(new ApiError(404, null));
     expect(await screen.findByText("The assistant is off")).toBeInTheDocument();
     expect(screen.queryByRole("textbox")).toBeNull();
   });

@@ -500,7 +500,7 @@ async fn every_change_names_its_line_of_the_preview() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn an_api_key_cannot_accept() {
+async fn an_api_key_is_refused() {
     let site = Site::start(true).await;
     let post = site.post(&site.admin, "Sports day", "draft").await;
     let plan = site.run(
@@ -547,6 +547,16 @@ async fn an_api_key_cannot_accept() {
         let (status, refused) = site.send_as(key, "POST", &path, Some(body));
         assert_eq!(status, 403, "{refused}");
     }
+    // Nor read it: the preview shows what the key itself may not see. Nor
+    // throw it away.
+    let one = format!("{PLANS}/{}", plan["id"].as_str().unwrap());
+    let discard = format!("{one}/discard");
+    for (method, path) in [("GET", PLANS), ("GET", &one), ("POST", &discard)] {
+        let (status, refused) = site.send_as(key, method, path, None);
+        assert_eq!(status, 403, "{method} {path}: {refused}");
+        assert!(!refused.to_string().contains("Sports day"), "{refused}");
+    }
+    assert_eq!(site.ok("GET", &one, None)["status"], "ready");
     // Nor ask, and its attempts do not use up the requests of its owner.
     let ask = || Some(json!({"request": "Pin it"}));
     for _ in 0..11 {
