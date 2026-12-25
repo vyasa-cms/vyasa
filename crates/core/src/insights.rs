@@ -29,6 +29,12 @@ const FALLING_VIEWS: u64 = 4 * 50;
 const NEW_REFERRER_VIEWS: u64 = 20;
 const NEW_REFERRER_DAYS: usize = 3;
 
+/// Whether the oldest recorded day is old enough for a note on `today`.
+#[must_use]
+pub fn long_enough(today: NaiveDate, oldest: Option<NaiveDate>) -> bool {
+    oldest.is_some_and(|day| today.signed_duration_since(day).num_days() >= JUDGED_FROM)
+}
+
 /// The views of one path or referring host, a number for each of the
 /// [`DAYS`], oldest first. A day without a view is 0.
 #[derive(Debug, Clone, Default)]
@@ -110,7 +116,8 @@ pub struct Finding {
 }
 
 /// What the rules found.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Report {
     /// Grouped by kind, the largest first.
     pub findings: Vec<Finding>,
@@ -127,7 +134,7 @@ pub fn judge(history: &History) -> Option<Report> {
         .today
         .signed_duration_since(history.oldest?)
         .num_days();
-    if age < JUDGED_FROM {
+    if !long_enough(history.today, history.oldest) {
         return None;
     }
     let new_referrers_judged = age >= i64::try_from(DAYS).unwrap_or(i64::MAX);

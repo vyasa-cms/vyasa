@@ -132,6 +132,17 @@ impl InsightNotesRepo {
         .rows_affected())
     }
 
+    /// Every redirect, as the old address and where it leads.
+    ///
+    /// # Errors
+    /// Returns [`AppError::Db`] on database failure.
+    pub async fn redirects(&self) -> Result<Vec<(String, String)>, AppError> {
+        sqlx::query_as("SELECT from_path, to_path FROM redirects")
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| AppError::db(format!("insight redirects: {e}")))
+    }
+
     /// One note.
     ///
     /// # Errors
