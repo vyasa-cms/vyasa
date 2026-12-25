@@ -31,6 +31,8 @@ const requirements: Record<string, Requirement> = {
   comments: ["moderate_comments"], forms: ["edit_others"],
   // GET /proposals takes edit_posts and lists only what the caller may write.
   proposals: ["edit_posts"],
+  // Every /admin-plans route takes any one of the rights a plan can use.
+  "admin-plans": { anyOf: ["edit_posts", "publish_posts", "manage_categories", "moderate_comments"] },
   // GET /analytics/summary, /audience/submissions and /audience/subscribers all take edit_others;
   // deleting a submission or subscriber needs manage_options.
   audience: ["edit_others"],
@@ -44,9 +46,12 @@ const requirements: Record<string, Requirement> = {
   privacy: ["manage_users", "manage_options"], settings: ["manage_options"],
 };
 
-/** The first path segment under the admin (`/admin/posts/3` → `posts`). */
+/**
+ * The first path segment under the admin (`/admin/posts/3` → `posts`). Only
+ * a whole `/admin` segment is dropped: `/admin-plans` is a page of its own.
+ */
 function segmentOf(path: string): string {
-  return path.replace(/^\/admin\/?/, "").replace(/^\//, "").split("/")[0] ?? "";
+  return path.replace(/^\/admin(?=\/|$)/, "").replace(/^\//, "").split("/")[0] ?? "";
 }
 
 /**
@@ -128,14 +133,14 @@ export const CAPABILITIES: Record<string, CapabilityInfo> = {
       "reordering the entries of a hierarchical content type (the tree)",
       "browsing the media library to insert something (not uploading)",
       "drafting a social card for a post before saving it",
-      "asking the assistant to make changes they could make themselves, if the site has it switched on",
+      "asking the assistant to make changes they could make themselves, if the site has it switched on (signed in only, not with an API key)",
     ],
     areas: ["admin-plans", "ai", "content-types", "embeds", "media", "patterns", "post-types", "posts", "proposals", "social-cards"],
   },
   publish_posts: {
     label: "Publish their own work",
     description: "Make their own posts and pages live, not just draft them.",
-    also: ["asking the assistant to make changes they could make themselves, if the site has it switched on"],
+    also: ["asking the assistant to make changes they could make themselves, if the site has it switched on (signed in only, not with an API key)"],
     areas: ["admin-plans"],
   },
   edit_others: {
@@ -157,13 +162,13 @@ export const CAPABILITIES: Record<string, CapabilityInfo> = {
   manage_categories: {
     label: "Organize categories & tags",
     description: "Create, rename and remove categories and tags.",
-    also: ["asking the assistant to make changes they could make themselves, if the site has it switched on"],
+    also: ["asking the assistant to make changes they could make themselves, if the site has it switched on (signed in only, not with an API key)"],
     areas: ["admin-plans", "terms"],
   },
   moderate_comments: {
     label: "Moderate comments",
     description: "Approve, mark as spam, or remove comments.",
-    also: ["asking the assistant to make changes they could make themselves, if the site has it switched on"],
+    also: ["asking the assistant to make changes they could make themselves, if the site has it switched on (signed in only, not with an API key)"],
     areas: ["admin-plans", "comments"],
   },
   upload_media: {

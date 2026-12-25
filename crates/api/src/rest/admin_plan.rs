@@ -2,8 +2,8 @@
 //! with it off every route here answers `404`.
 //!
 //! Asking makes a plan and changes nothing. Only the person who asked sees
-//! the plan, and only that person, signed in, can accept it. To everyone
-//! else, administrators included, it does not exist.
+//! the plan, and only signed in: an API key is refused on every route. To
+//! everyone else, administrators included, it does not exist.
 
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -76,6 +76,9 @@ pub struct AdminPlanResult {
     pub kind: &'static str,
     /// The item's id. Missing for a term the plan was to create.
     pub id: Option<String>,
+    /// The step of the plan that creates the term, from 1. With `kind` and
+    /// `id` it names the line of the preview this belongs to.
+    pub new_in_step: Option<usize>,
     /// `waiting`, `changing`, `changed`, `failed`, `not_tried` or `unsure`
     /// (the run was cut off during it, so it may have been made).
     #[schema(value_type = String)]
@@ -111,12 +114,20 @@ pub struct AdminPlanResponse {
     pub question: Option<AdminPlanQuestion>,
     /// Every change the plan would make.
     pub preview: Vec<AdminPlanLine>,
-    /// What became of every change, once accepted.
+    /// Every change by step, `waiting` until accepted, then what became of it.
+    /// An item changed in several steps is here once for each.
     pub results: Vec<AdminPlanResult>,
     /// When you asked.
     pub created_at: DateTime<Utc>,
     /// Until when the plan can be accepted.
     pub expires_at: DateTime<Utc>,
+}
+
+/// Your newest request.
+#[derive(Debug, Serialize, utoipa::ToSchema)]
+pub struct AdminPlanLatestResponse {
+    /// Missing when you never asked for anything.
+    pub latest: Option<AdminPlanResponse>,
 }
 
 /// Kind, id, and the step that creates it. Ids are strings: they can be
@@ -148,11 +159,12 @@ impl From<Line> for AdminPlanLine {
 
 impl From<Entry> for AdminPlanResult {
     fn from(entry: Entry) -> Self {
-        let (kind, id, _) = item(entry.item);
+        let (kind, id, new_in_step) = item(entry.item);
         Self {
             step: entry.step,
             kind,
             id,
+            new_in_step,
             outcome: entry.outcome,
             error: entry.error,
         }
@@ -219,9 +231,28 @@ pub async fn ask(
     Ok((StatusCode::ACCEPTED, Json(queued)))
 }
 
+/// Your newest request, to go on with it after leaving the page.
+///
+/// `404` when the site has the assistant switched off.
+#[utoipa::path(get, path = "/api/v1/admin-plans", tag = "assistant",
+    security(("session_cookie" = [])),
+    responses(
+        (status = 200, body = AdminPlanLatestResponse),
+        (status = 403, body = ApiErrorBody),
+        (status = 404, body = ApiErrorBody)))]
+pub async fn latest(
+    State(state): State<AppState>,
+    principal: Principal,
+) -> ApiResult<Json<AdminPlanLatestResponse>> {
+    switched_on(&state)?;
+    run::ensure_session(&principal)?;
+    let latest = run::latest(&state, &principal).await?.map(Into::into);
+    Ok(Json(AdminPlanLatestResponse { latest }))
+}
+
 /// Your request: where it stands, its preview, and what became of it.
 #[utoipa::path(get, path = "/api/v1/admin-plans/{id}", tag = "assistant",
-    security(("session_cookie" = []), ("api_key" = [])),
+    security(("session_cookie" = [])),
     params(("id" = String, Path, description = "The request's id")),
     responses(
         (status = 200, body = AdminPlanResponse),
@@ -233,6 +264,7 @@ pub async fn get(
     Path(id): Path<i64>,
 ) -> ApiResult<Json<AdminPlanResponse>> {
     switched_on(&state)?;
+    run::ensure_session(&principal)?;
     Ok(Json(run::view(&state, &principal, id).await?.into()))
 }
 
@@ -258,6 +290,8 @@ pub async fn accept(
     Json(body): Json<AdminPlanAcceptRequest>,
 ) -> ApiResult<(StatusCode, Json<AdminPlanResponse>)> {
     switched_on(&state)?;
+    // Before the confirmation: no confirmation helps an API key.
+    run::ensure_session(&principal)?;
     // A stored preview never changes, so what is read here is what runs.
     let shown = run::view(&state, &principal, id).await?;
     if !body.confirm_permanent && shown.preview.iter().any(|line| line.cannot_be_undone) {
@@ -274,7 +308,7 @@ pub async fn accept(
 /// Throw your plan away. Nothing was changed, and it cannot be accepted any
 /// more.
 #[utoipa::path(post, path = "/api/v1/admin-plans/{id}/discard", tag = "assistant",
-    security(("session_cookie" = []), ("api_key" = [])),
+    security(("session_cookie" = [])),
     params(("id" = String, Path, description = "The request's id")),
     responses(
         (status = 204, description = "Discarded"),
@@ -287,6 +321,7 @@ pub async fn discard(
     Path(id): Path<i64>,
 ) -> ApiResult<StatusCode> {
     switched_on(&state)?;
+    run::ensure_session(&principal)?;
     run::discard(&state, &principal, id).await?;
     Ok(StatusCode::NO_CONTENT)
 }

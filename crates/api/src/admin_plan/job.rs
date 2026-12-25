@@ -17,7 +17,7 @@ use vyasa_db::repo::admin_plans::ANSWER_MINUTES;
 use vyasa_db::repo::{AdminPlanEnd, AdminPlanRow, AdminPlansRepo};
 
 use super::host::Host;
-use super::run::{prepare, to_json, Prepared, Question};
+use super::run::{ensure_session, prepare, to_json, Prepared, Question};
 use crate::error::{ApiError, ApiResult};
 use crate::middleware::auth::CurrentUser;
 use crate::middleware::Principal;
@@ -58,9 +58,7 @@ pub fn may_ask(principal: &Principal) -> bool {
 /// # Errors
 /// `Forbidden` for both.
 pub fn ensure_may_ask(principal: &Principal) -> ApiResult<()> {
-    if !matches!(principal, Principal::Session(_)) {
-        return Err(AppError::forbidden("an API key cannot use this assistant").into());
-    }
+    ensure_session(principal)?;
     if !may_ask(principal) {
         return Err(AppError::forbidden("you may not change posts, terms or comments").into());
     }
@@ -171,6 +169,8 @@ async fn run_started(state: &AppState, repo: &AdminPlansRepo, row: &AdminPlanRow
         return Err(AppError::forbidden("you may not change posts, terms or comments").into());
     }
 
+    // The month's cap is checked here, once: a run that starts below it may
+    // end above it, by its own few replies at most.
     let provider = ai_registry::chain(state, ModelKind::Text).await?;
     let sink = ai_registry::sink(state).await;
     let (harness, sarathi) = crate::theme_assistant::pick_harness(state, ModelKind::Text).await;

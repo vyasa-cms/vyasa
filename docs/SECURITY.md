@@ -260,7 +260,8 @@ Two independent mechanisms, because each covers the other's gap:
   separate from browsers' `write`/`global` buckets), `global` (300/60s),
   plus the registration and reset buckets below and two for `POST /ask`
   (5/60s and 30 a day, charged with or without an `Origin` header; an
-  `Origin` that is not this site is refused). The bucket is chosen from
+  `Origin` that is not this site is refused), and `admin-plan` (10/600s per
+  signed-in person, `POST /api/v1/admin-plans`). The bucket is chosen from
   the path and header prefix before verification; any route that does not
   reject an unknown key (`Access::Public` REST endpoints, public pages and
   forms, and `/api/graphql` when the key does not resolve) still charges
