@@ -100,7 +100,7 @@ export interface paths {
          *
          *     401 or 403 without `edit_posts`.
          */
-        get: operations["list"];
+        get: operations["list_agent_actions"];
         put?: never;
         post?: never;
         delete?: never;
@@ -126,7 +126,7 @@ export interface paths {
          *     403 without those rights, 404 for an unknown action, 409 when it can no
          *     longer be undone.
          */
-        post: operations["undo"];
+        post: operations["undo_agent_action"];
         delete?: never;
         options?: never;
         head?: never;
@@ -146,7 +146,7 @@ export interface paths {
          *
          *     403 without the capability.
          */
-        get: operations["list"];
+        get: operations["list_agents"];
         put?: never;
         /**
          * `POST /api/v1/agents` — create an agent, switched off (manage_users).
@@ -174,7 +174,7 @@ export interface paths {
          *
          *     403 without the capability, 404 when there is no such agent.
          */
-        get: operations["get"];
+        get: operations["get_agent"];
         /**
          * `PUT /api/v1/agents/{id}` — replace an agent's fields (manage_users).
          * @description # Errors
@@ -7743,7 +7743,7 @@ export interface operations {
             };
         };
     };
-    list: {
+    list_agent_actions: {
         parameters: {
             query?: {
                 /** @description Page number (1-based). */
@@ -7777,7 +7777,7 @@ export interface operations {
             };
         };
     };
-    undo: {
+    undo_agent_action: {
         parameters: {
             query?: never;
             header?: never;
@@ -7827,7 +7827,7 @@ export interface operations {
             };
         };
     };
-    list: {
+    list_agents: {
         parameters: {
             query?: never;
             header?: never;
@@ -7898,7 +7898,7 @@ export interface operations {
             };
         };
     };
-    get: {
+    get_agent: {
         parameters: {
             query?: never;
             header?: never;
