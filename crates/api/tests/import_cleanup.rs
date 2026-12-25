@@ -104,7 +104,7 @@ impl Site {
         row["id"].as_i64().unwrap()
     }
 
-    fn create(&self, title: &str, blocks: Value) -> i64 {
+    fn create(&self, title: &str, blocks: &Value) -> i64 {
         let post = self.ok(
             "POST",
             "/api/v1/posts",
@@ -132,7 +132,7 @@ impl Site {
     /// An imported post with a fake heading, a typed list, a link to another
     /// imported post and two images without `alt`.
     async fn imported_page(&self) -> i64 {
-        let about = self.create("About us", json!([]));
+        let about = self.create("About us", &json!([]));
         self.imported(
             about,
             &["https://old.example/?p=2", "https://old.example/about/"],
@@ -140,7 +140,7 @@ impl Site {
         .await;
         let post = self.create(
             "Visiting",
-            json!([
+            &json!([
                 {"kind": "paragraph", "attrs": {"text": "<strong>Opening hours</strong>"}},
                 {"kind": "paragraph", "attrs": {"text": "- tea<br>- coffee"}},
                 {"kind": "paragraph", "attrs": {"text":
@@ -226,7 +226,7 @@ async fn an_excerpt_with_a_new_number_is_dropped_and_said() {
     let site = Site::start(true).await;
     let post = site.create(
         "Plain",
-        json!([{"kind": "paragraph", "attrs": {"text": "We open in spring."}}]),
+        &json!([{"kind": "paragraph", "attrs": {"text": "We open in spring."}}]),
     );
     site.imported(post, &["https://old.example/?p=3"]).await;
 
@@ -243,7 +243,7 @@ async fn an_excerpt_with_a_new_number_is_dropped_and_said() {
 #[tokio::test(flavor = "multi_thread")]
 async fn only_an_imported_post_that_is_not_trashed_is_cleaned() {
     let site = Site::start(true).await;
-    let own = site.create("Written here", json!([]));
+    let own = site.create("Written here", &json!([]));
     let (status, body) = site.send("POST", &format!("/api/v1/posts/{own}/import-cleanup"), None);
     assert_eq!(status, 404, "{body}");
 
@@ -312,7 +312,7 @@ async fn an_image_from_the_library_gets_the_alt_it_has_there() {
     );
     let post = site.create(
         "Tickets",
-        json!([{"kind": "image", "attrs":
+        &json!([{"kind": "image", "attrs":
             {"url": "/uploads/IMG_2041.svg", "alt": "", "mediaId": id.to_string()}}]),
     );
     site.imported(post, &["https://old.example/?p=4"]).await;

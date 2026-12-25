@@ -249,7 +249,7 @@ async fn ask(state: &AppState, user: String) -> Result<Plan, AppError> {
             .map_err(|err| AppError::internal(err, "building the answer's shape failed"))?,
     };
     let sink = ai_registry::sink(state).await;
-    Ok(vyasa_ai::run_structured(&provider, &sink, &spec).await?)
+    vyasa_ai::run_structured(&provider, &sink, &spec).await
 }
 
 /// Writes the model's `alt` texts that pass the checks, and says which images
