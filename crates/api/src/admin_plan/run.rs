@@ -233,16 +233,25 @@ pub async fn discard(state: &AppState, principal: &Principal, id: i64) -> ApiRes
     Err(not_ready(&repo, id, owner).await?.into())
 }
 
+/// Refuses an API key: only a signed-in person can accept.
+///
+/// # Errors
+/// `Forbidden` for an API key.
+pub fn ensure_session(principal: &Principal) -> ApiResult<()> {
+    if matches!(principal, Principal::Session(_)) {
+        return Ok(());
+    }
+    Err(AppError::forbidden("an API key cannot accept a plan").into())
+}
+
 /// Accepts the plan `id` of `principal` and starts its run, which goes on
 /// when the caller goes away. The handle ends with the run.
 ///
 /// # Errors
-/// `Forbidden` for an API key: only a signed-in person can accept.
+/// `Forbidden` as in [`ensure_session`].
 /// `NotFound` as in [`view`]; `Conflict` when it is not waiting any more.
 pub async fn accept(state: &AppState, principal: &Principal, id: i64) -> ApiResult<JoinHandle<()>> {
-    if !matches!(principal, Principal::Session(_)) {
-        return Err(AppError::forbidden("an API key cannot accept a plan").into());
-    }
+    ensure_session(principal)?;
     let state = state.clone();
     let principal = principal.clone();
     // The claim is in a task of its own too. A caller that goes away between

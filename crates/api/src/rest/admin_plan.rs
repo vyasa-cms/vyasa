@@ -288,6 +288,8 @@ pub async fn accept(
     Json(body): Json<AdminPlanAcceptRequest>,
 ) -> ApiResult<(StatusCode, Json<AdminPlanResponse>)> {
     switched_on(&state)?;
+    // Before the confirmation: no confirmation helps an API key.
+    run::ensure_session(&principal)?;
     // A stored preview never changes, so what is read here is what runs.
     let shown = run::view(&state, &principal, id).await?;
     if !body.confirm_permanent && shown.preview.iter().any(|line| line.cannot_be_undone) {

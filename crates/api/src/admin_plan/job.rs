@@ -171,6 +171,8 @@ async fn run_started(state: &AppState, repo: &AdminPlansRepo, row: &AdminPlanRow
         return Err(AppError::forbidden("you may not change posts, terms or comments").into());
     }
 
+    // The month's cap is checked here, once: a run that starts below it may
+    // end above it, by its own few replies at most.
     let provider = ai_registry::chain(state, ModelKind::Text).await?;
     let sink = ai_registry::sink(state).await;
     let (harness, sarathi) = crate::theme_assistant::pick_harness(state, ModelKind::Text).await;

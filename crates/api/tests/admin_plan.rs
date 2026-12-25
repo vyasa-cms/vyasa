@@ -505,10 +505,14 @@ async fn an_api_key_cannot_accept() {
     let post = site.post(&site.admin, "Sports day", "draft").await;
     let plan = site.run(
         &site.admin,
-        "Put the sports day post online",
+        "Put the sports day post online and merge News into Events",
         vec![
             find("find_posts", &json!({})),
-            propose(&json!([{"action": "publish", "posts": [post]}])),
+            find("find_terms", &json!({})),
+            propose(&json!([
+                {"action": "publish", "posts": [post]},
+                {"action": "merge_terms", "term": {"id": NEWS}, "into": {"id": EVENTS}},
+            ])),
         ],
     );
     assert_eq!(plan["status"], "ready", "{plan}");
@@ -525,7 +529,12 @@ async fn an_api_key_cannot_accept() {
             owner,
             "plans",
             &hash,
-            &json!(["edit_posts", "publish_posts", "edit_others"]),
+            &json!([
+                "edit_posts",
+                "publish_posts",
+                "edit_others",
+                "manage_categories"
+            ]),
         )
         .await
         .expect("key");
@@ -533,8 +542,11 @@ async fn an_api_key_cannot_accept() {
     let key = ("Authorization", bearer.as_str());
 
     let path = format!("{PLANS}/{}/accept", plan["id"].as_str().unwrap());
-    let (status, refused) = site.send_as(key, "POST", &path, Some(json!({})));
-    assert_eq!(status, 403, "{refused}");
+    // Refused as a key, not asked to confirm the merge first.
+    for body in [json!({}), json!({"confirm_permanent": true})] {
+        let (status, refused) = site.send_as(key, "POST", &path, Some(body));
+        assert_eq!(status, 403, "{refused}");
+    }
     // Nor ask, and its attempts do not use up the requests of its owner.
     let ask = || Some(json!({"request": "Pin it"}));
     for _ in 0..11 {
