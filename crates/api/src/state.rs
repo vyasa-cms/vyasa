@@ -108,6 +108,8 @@ pub struct AppState {
     pub content_queries: std::sync::Arc<dyn vyasa_themes::ContentQueries>,
     /// Public-site render cache (phase 23); `None` until routes land.
     pub render_cache: Option<std::sync::Arc<crate::render_cache::RenderCache>>,
+    /// Bounded short-lived cache of built sitemap snapshots per base URL.
+    pub sitemap_cache: std::sync::Arc<crate::public::seo::SitemapCache>,
     /// Generated social cards: the PNG cache, renders in flight, permits.
     pub social_cards: std::sync::Arc<crate::social_card::SocialCards>,
     /// The `discourage_indexing` option, cached for the response middleware.
@@ -315,6 +317,7 @@ impl AppState {
                 .map(std::sync::Arc::new),
             content_queries,
             render_cache,
+            sitemap_cache: std::sync::Arc::new(crate::public::seo::SitemapCache::new()),
             social_cards,
             indexing_flag: std::sync::Arc::new(crate::middleware::demo::IndexingFlag::new()),
             rate_limiter: std::sync::Arc::new(crate::middleware::rate_limit::RateLimiter::new(

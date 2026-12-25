@@ -340,6 +340,7 @@ async fn plugin_slugs(state: &AppState) -> Vec<String> {
 /// Rendered pages list types and their archives, so a change to types
 /// makes every cached page stale.
 fn pages_changed(state: &AppState) {
+    state.sitemap_cache.invalidate();
     state
         .surface_epoch
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);

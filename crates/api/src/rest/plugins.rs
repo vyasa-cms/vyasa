@@ -211,6 +211,7 @@ pub(crate) async fn refresh(
     // the epoch changes every key rather than emptying the cache: entries
     // for the old epoch are unreachable and age out on their own, and a
     // site that toggles a plugin no longer re-renders from cold.
+    state.sitemap_cache.invalidate();
     state
         .surface_epoch
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);

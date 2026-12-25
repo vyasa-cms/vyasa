@@ -25,6 +25,7 @@ use crate::state::AppState;
 /// cards on needs no restart.
 pub fn spawn(state: &AppState) {
     let cache = state.render_cache.clone();
+    let sitemap_cache = std::sync::Arc::clone(&state.sitemap_cache);
     let cards = std::sync::Arc::clone(&state.social_cards);
     let themes = state.themes.clone();
     let theme_bundle = state.theme_bundle.clone();
@@ -38,8 +39,14 @@ pub fn spawn(state: &AppState) {
     let mut rx = events::subscribe();
 
     tokio::spawn(async move {
-        while let Some(first) =
-            recv_or_recover_lag(&mut rx, queries.as_ref(), cache.as_ref(), &purger).await
+        while let Some(first) = recv_or_recover_lag(
+            &mut rx,
+            queries.as_ref(),
+            cache.as_ref(),
+            Some(&sitemap_cache),
+            &purger,
+        )
+        .await
         {
             let mut batch = vec![first];
             let mut lagged = false;
@@ -53,6 +60,19 @@ pub fn spawn(state: &AppState) {
                     }
                     Err(_) => break,
                 }
+            }
+            if batch.iter().any(|ev| {
+                matches!(
+                    ev,
+                    events::Event::Published(_)
+                        | events::Event::Updated(_)
+                        | events::Event::Trashed(_)
+                        | events::Event::Restored(_)
+                        | events::Event::Deleted(_)
+                        | events::Event::OptionChanged(_)
+                )
+            }) {
+                sitemap_cache.invalidate();
             }
             let mut edge_inputs = Vec::with_capacity(batch.len());
             for event in &batch {
@@ -98,7 +118,13 @@ pub fn spawn(state: &AppState) {
             )
             .await;
             if lagged {
-                recover_lag(queries.as_ref(), cache.as_ref(), &purger).await;
+                recover_lag(
+                    queries.as_ref(),
+                    cache.as_ref(),
+                    Some(&sitemap_cache),
+                    &purger,
+                )
+                .await;
             }
         }
     });
@@ -107,9 +133,13 @@ pub fn spawn(state: &AppState) {
 async fn recover_lag(
     queries: &dyn vyasa_themes::ContentQueries,
     cache: Option<&Arc<RenderCache>>,
+    sitemap: Option<&Arc<crate::public::seo::SitemapCache>>,
     purger: &Arc<dyn Purger>,
 ) {
     queries.forget_trees();
+    if let Some(sitemap) = sitemap {
+        sitemap.invalidate();
+    }
     if let Some(cache) = cache {
         cache.invalidate_theme();
     }
@@ -126,6 +156,7 @@ async fn recv_or_recover_lag(
     rx: &mut tokio::sync::broadcast::Receiver<events::Event>,
     queries: &dyn vyasa_themes::ContentQueries,
     cache: Option<&Arc<RenderCache>>,
+    sitemap: Option<&Arc<crate::public::seo::SitemapCache>>,
     purger: &Arc<dyn Purger>,
 ) -> Option<events::Event> {
     loop {
@@ -135,7 +166,7 @@ async fn recv_or_recover_lag(
             // everything costs a re-render; guessing costs correctness.
             Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
                 tracing::warn!("cache invalidator lagged {n} events; purging everything");
-                recover_lag(queries, cache, purger).await;
+                recover_lag(queries, cache, sitemap, purger).await;
             }
             Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
         }
@@ -2357,7 +2388,7 @@ mod tests {
         tx.send(last.clone()).expect("send 3");
         drop(tx);
 
-        let received = recv_or_recover_lag(&mut rx, &queries, Some(&cache), &purger).await;
+        let received = recv_or_recover_lag(&mut rx, &queries, Some(&cache), None, &purger).await;
         assert_eq!(received, Some(last));
         assert_eq!(
             queries

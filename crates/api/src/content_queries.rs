@@ -66,7 +66,7 @@ impl std::fmt::Debug for ApiContentQueries {
 /// caller but not stored: it may have read the data before the change that
 /// caused the invalidation, and storing it would hand that stale value to
 /// every request queued behind it.
-struct BuildOnceCache<V> {
+pub(crate) struct BuildOnceCache<V> {
     cache: moka::sync::Cache<String, V>,
     gate: tokio::sync::Mutex<()>,
     /// Bumped by every [`BuildOnceCache::forget`].
@@ -74,7 +74,7 @@ struct BuildOnceCache<V> {
 }
 
 impl<V: Clone + Send + Sync + 'static> BuildOnceCache<V> {
-    fn new(cache: moka::sync::Cache<String, V>) -> Self {
+    pub(crate) fn new(cache: moka::sync::Cache<String, V>) -> Self {
         Self {
             cache,
             gate: tokio::sync::Mutex::new(()),
@@ -84,7 +84,7 @@ impl<V: Clone + Send + Sync + 'static> BuildOnceCache<V> {
 
     /// Drops every value, and keeps any build already running from storing
     /// its result.
-    fn forget(&self) {
+    pub(crate) fn forget(&self) {
         self.generation
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.cache.invalidate_all();
@@ -93,7 +93,7 @@ impl<V: Clone + Send + Sync + 'static> BuildOnceCache<V> {
     /// The value cached under `key`, or the one `build` returns (stored
     /// unless [`Self::forget`] ran while it was built). A failed build is
     /// not stored.
-    async fn get_or_build<F, Fut>(&self, key: &str, build: F) -> Result<V, String>
+    pub(crate) async fn get_or_build<F, Fut>(&self, key: &str, build: F) -> Result<V, String>
     where
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = Result<V, String>>,
@@ -119,6 +119,12 @@ impl<V: Clone + Send + Sync + 'static> BuildOnceCache<V> {
             }
         }
         Ok(value)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn entry_count(&self) -> u64 {
+        self.cache.run_pending_tasks();
+        self.cache.entry_count()
     }
 }
 

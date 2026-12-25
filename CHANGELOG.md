@@ -16,6 +16,7 @@ follows [semantic versioning](https://semver.org) as described in
 - Search: the words of HTML blocks are now searchable (an entry is indexed again when it is next saved).
 
 ### Fixed
+- Sitemap: `/sitemap.xml` now lists all published public entries instead of stopping at 500, and becomes a `<sitemapindex>` with `/sitemap-{n}.xml` parts once a site exceeds 50,000 addresses or 50 MB.
 - WordPress and HTML import: content the converter used to lose or change is kept (headings and rules inside lists and tables, stray text in nested lists, links on pictures that point to another host, a player's fallback links); what no block can hold stays as an HTML block. A picture in kept HTML whose address the site cannot show loses that address, and the import warns about it.
 
 ## [0.4.10] - 2026-12-25

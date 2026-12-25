@@ -401,19 +401,68 @@ async fn polled_documents_carry_a_validator_and_a_lifetime() {
 async fn the_sitemap_omits_noindex_and_canonical_elsewhere_entries() {
     let db = TestDb::new().await;
     seed_admin(db.pool()).await;
-    for (id, slug, meta) in [
-        (82110, "sm-listed", "{}"),
-        (82111, "sm-noindex", r#"{"seo_noindex":true}"#),
-        (82112, "sm-older", r#"{"seo_canonical_path":"/sm-listed"}"#),
+    sqlx::query(
+        "INSERT INTO content_types (slug, singular, plural, public, has_archive)
+         VALUES ('internalnote', 'Internal note', 'Internal notes', false, false)",
+    )
+    .execute(db.pool())
+    .await
+    .expect("content type");
+    for (id, post_type, status, slug, meta, published, scheduled) in [
+        (82110, "post", "published", "sm-listed", "{}", true, false),
+        (
+            82111,
+            "post",
+            "published",
+            "sm-noindex",
+            r#"{"seo_noindex":true}"#,
+            true,
+            false,
+        ),
+        (
+            82112,
+            "post",
+            "published",
+            "sm-older",
+            r#"{"seo_canonical_path":"/sm-listed"}"#,
+            true,
+            false,
+        ),
+        (82113, "post", "draft", "sm-draft", "{}", false, false),
+        (
+            82114,
+            "post",
+            "scheduled",
+            "sm-scheduled",
+            "{}",
+            false,
+            true,
+        ),
+        (82115, "post", "trash", "sm-trashed", "{}", true, false),
+        (
+            82116,
+            "internalnote",
+            "published",
+            "sm-private-type",
+            "{}",
+            true,
+            false,
+        ),
     ] {
         sqlx::query(
-            "INSERT INTO posts (id, author_id, type, status, slug, title, content, meta, published_at)
-             VALUES ($1, 82001, 'post', 'published', $2, $2,
-                     '{\"schema_version\":1,\"blocks\":[]}', $3::jsonb, now())",
+            "INSERT INTO posts (id, author_id, type, status, slug, title, content, meta, published_at, scheduled_for)
+             VALUES ($1, 82001, $2, $3, $4, $4,
+                     '{\"schema_version\":1,\"blocks\":[]}', $5::jsonb,
+                     CASE WHEN $6 THEN now() ELSE NULL END,
+                     CASE WHEN $7 THEN now() + interval '1 day' ELSE NULL END)",
         )
         .bind(id)
+        .bind(post_type)
+        .bind(status)
         .bind(slug)
         .bind(meta)
+        .bind(published)
+        .bind(scheduled)
         .execute(db.pool())
         .await
         .expect("post");
@@ -424,8 +473,16 @@ async fn the_sitemap_omits_noindex_and_canonical_elsewhere_entries() {
         ureq::get(format!("{base}/sitemap.xml").as_str()).call(),
     ));
     assert!(xml.contains("sm-listed"), "{xml}");
-    assert!(!xml.contains("sm-noindex"), "{xml}");
-    assert!(!xml.contains("sm-older"), "{xml}");
+    for omitted in [
+        "sm-noindex",
+        "sm-older",
+        "sm-draft",
+        "sm-scheduled",
+        "sm-trashed",
+        "sm-private-type",
+    ] {
+        assert!(!xml.contains(omitted), "{omitted} leaked: {xml}");
+    }
 }
 
 /// The sitemap has to name the page the site is actually at.
@@ -585,4 +642,137 @@ async fn the_sitemap_lists_all_pages_and_posts_past_a_thousand_docs_entries() {
     // Single-sitemap sites return 404 for /sitemap-1.xml.
     let part = http(ureq::get(format!("{base}/sitemap-1.xml").as_str()).call());
     assert_eq!(part.status(), 404);
+}
+
+#[tokio::test]
+async fn the_sitemap_index_and_parts_cover_every_entry_once_and_404_past_end() {
+    let db = TestDb::new().await;
+    seed_admin(db.pool()).await;
+    for (id, post_type, slug) in [
+        (85001_i64, "page", "alpha-page"),
+        (85002_i64, "page", "beta-page"),
+        (85003_i64, "post", "post-one"),
+        (85004_i64, "post", "post-two"),
+        (85005_i64, "post", "post-three"),
+        (85006_i64, "post", "post-four"),
+        (85007_i64, "post", "post-five"),
+    ] {
+        sqlx::query(
+            "INSERT INTO posts (id, author_id, type, status, slug, title, content, published_at)
+             VALUES ($1, 82001, $2, 'published', $3, $3, '{\"schema_version\":1,\"blocks\":[]}', now())",
+        )
+        .bind(id)
+        .bind(post_type)
+        .bind(slug)
+        .execute(db.pool())
+        .await
+        .expect("entry");
+    }
+
+    // 1 home + 7 entries = 8 URLs -> chunks of 3, 3, 2 across 3 parts.
+    let server = TestServer::builder(common::BIN, &db)
+        .env("VYASA_TESTONLY_SITEMAP_MAX_URLS", "3")
+        .start();
+    let base = server.base();
+
+    let index = body_text(http(
+        ureq::get(format!("{base}/sitemap.xml").as_str()).call(),
+    ));
+    assert!(index.contains("<sitemapindex"), "{index}");
+    assert!(!index.contains("<urlset"), "{index}");
+    for n in 1..=3 {
+        assert!(
+            index.contains(&format!("{base}/sitemap-{n}.xml</loc>")),
+            "{index}"
+        );
+    }
+    assert!(!index.contains("sitemap-4.xml"), "{index}");
+
+    let mut all_locs = Vec::new();
+    for n in 1..=3 {
+        let resp = http(ureq::get(format!("{base}/sitemap-{n}.xml").as_str()).call());
+        assert_eq!(resp.status(), 200);
+        let xml = body_text(resp);
+        assert!(xml.contains("<urlset"), "{xml}");
+        for seg in xml.split("<loc>").skip(1) {
+            let loc = seg.split("</loc>").next().expect("closing loc").to_owned();
+            all_locs.push(loc);
+        }
+    }
+    assert_eq!(
+        all_locs.len(),
+        8,
+        "expected 8 URLs across 3 parts: {all_locs:?}"
+    );
+    let unique: std::collections::BTreeSet<&str> = all_locs.iter().map(String::as_str).collect();
+    assert_eq!(unique.len(), 8, "duplicate URLs across parts: {all_locs:?}");
+    for expected in [
+        format!("{base}/"),
+        format!("{base}/alpha-page"),
+        format!("{base}/beta-page"),
+        format!("{base}/post/post-one"),
+        format!("{base}/post/post-five"),
+    ] {
+        assert!(
+            unique.contains(expected.as_str()),
+            "missing {expected} in {all_locs:?}"
+        );
+    }
+
+    let past_end = http(ureq::get(format!("{base}/sitemap-4.xml").as_str()).call());
+    assert_eq!(past_end.status(), 404);
+}
+
+#[tokio::test]
+async fn the_sitemap_caches_built_entries_until_invalidated() {
+    let db = TestDb::new().await;
+    let admin = common::seed_user(db.pool(), vyasa_db::models::Role::Admin).await;
+    sqlx::query(
+        "INSERT INTO posts (id, author_id, type, status, slug, title, content, published_at)
+         VALUES (85101, $1, 'post', 'published', 'sm-cached-entry', 'Cached entry',
+                 '{\"schema_version\":1,\"blocks\":[]}', now())",
+    )
+    .bind(admin.id)
+    .execute(db.pool())
+    .await
+    .expect("post");
+
+    let server = TestServer::start(common::BIN, &db);
+    let base = server.base();
+    let first = body_text(http(
+        ureq::get(format!("{base}/sitemap.xml").as_str()).call(),
+    ));
+    assert!(first.contains("/post/sm-cached-entry</loc>"), "{first}");
+
+    // Delete the row straight in SQL without emitting an event: a second request
+    // within the cache window must still return the cached list without
+    // re-querying entries, and `/sitemap-1.xml` returns 404 from the same snapshot.
+    sqlx::query("DELETE FROM posts WHERE id = 85101")
+        .execute(db.pool())
+        .await
+        .expect("delete");
+    let second = body_text(http(
+        ureq::get(format!("{base}/sitemap.xml").as_str()).call(),
+    ));
+    assert!(second.contains("/post/sm-cached-entry</loc>"), "{second}");
+    assert_eq!(
+        http(ureq::get(format!("{base}/sitemap-1.xml").as_str()).call()).status(),
+        404
+    );
+
+    // Updating an option invalidates `sitemap_cache`, so the next request rebuilds.
+    let cookie = common::login_cookie(base, &admin.email, &admin.password);
+    let put = http(
+        ureq::put(format!("{base}/api/v1/options/site_tagline").as_str())
+            .set("cookie", &cookie)
+            .send_json(serde_json::json!("Refreshed tagline")),
+    );
+    assert_eq!(put.status(), 204);
+    let after_invalidation = body_text(http(
+        ureq::get(format!("{base}/sitemap.xml").as_str()).call(),
+    ));
+    assert!(
+        !after_invalidation.contains("/post/sm-cached-entry</loc>"),
+        "{after_invalidation}"
+    );
 }
