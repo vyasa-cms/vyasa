@@ -156,6 +156,10 @@ pub const FORM_CONFIRMATION_MAIL: &str = "form-confirmation-mail";
 /// [`address_key`].
 pub const RESET_MAIL: &str = "reset-mail";
 
+/// Requests to the administration assistant one person may make in ten
+/// minutes. Keyed by the user, wherever they are signed in.
+pub const ADMIN_PLAN: &str = "admin-plan";
+
 /// Questions one client address may ask the site (`/api/v1/ask`) a minute.
 pub const ASK_SITE: &str = "ask-site";
 
@@ -227,9 +231,9 @@ impl RateLimiter {
 ///
 /// `(bucket, max requests, window seconds)`. [`REGISTER`],
 /// [`REGISTER_RESEND`], [`CONFIRMATION_MAIL`], [`FORM_CONFIRMATION_MAIL`],
-/// [`RESET_MAIL`], [`ASK_SITE`] and [`ASK_SITE_DAY`] are not picked by
-/// [`bucket_for`]: handlers check them where the key is known.
-pub const DEFAULT_LIMITS: [(&str, u32, u64); 12] = [
+/// [`RESET_MAIL`], [`ASK_SITE`], [`ASK_SITE_DAY`] and [`ADMIN_PLAN`] are not
+/// picked by [`bucket_for`]: handlers check them where the key is known.
+pub const DEFAULT_LIMITS: [(&str, u32, u64); 13] = [
     (ASK_SITE, 5, 60),
     (ASK_SITE_DAY, 30, 86_400),
     // Credential endpoints: enough for a person who mistypes, not enough to
@@ -250,6 +254,7 @@ pub const DEFAULT_LIMITS: [(&str, u32, u64); 12] = [
     (CONFIRMATION_MAIL, 3, 3600),
     (FORM_CONFIRMATION_MAIL, 3, 3600),
     (RESET_MAIL, 3, 3600),
+    (ADMIN_PLAN, 10, 600),
 ];
 
 /// Whether the request carries an API key (`Authorization: Bearer vy_...`).
