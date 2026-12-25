@@ -18,6 +18,7 @@ follows [semantic versioning](https://semver.org) as described in
 
 ### Changed
 - Search: the words of HTML blocks are now searchable (an entry is indexed again when it is next saved).
+- `quick-xml` 0.43, which reads uploaded SVG files.
 
 ### Fixed
 - Docs "On this page" table of contents: headings containing inline formatting (emphasis, strong text, strikethrough, or links), HTML entities, or inline code no longer show raw tags or double-escaped entities; inline formatting tags are stripped, entities are decoded once, only paired `<code>…</code>` spans render as code, and unpaired `<code>` or other tags stay plain text.
