@@ -7,6 +7,7 @@
 //! person's words, and nothing here shows the key to a model.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -23,7 +24,7 @@ use vyasa_core::block::{Block, BlockDocument};
 
 use crate::harness::{chain, sarathi_model, Target};
 use crate::probe::{Probe, ProbeWrap};
-use crate::tasks::{lock, messages_model, Record, Replay, Slot, REPLAY_BASE};
+use crate::tasks::{lock, messages_model, replayable, Record, Replay, Slot, REPLAY_BASE};
 use crate::usage::RunSink;
 
 /// Longest excerpt the site cuts from a post's text.
@@ -73,10 +74,11 @@ fn filled(text: Option<&str>) -> Option<&str> {
 
 /// The excerpt the site's listings show.
 fn excerpt_of(post: &SetPost, blocks: &[Block]) -> String {
-    match filled(Some(&post.excerpt)) {
-        Some(text) => vyasa_themes::strip_inline_html(text),
-        None => truncate_words(&vyasa_themes::blocks_to_text(blocks), EXCERPT_CHARS),
+    if let Some(text) = filled(Some(&post.excerpt)) {
+        return vyasa_themes::strip_inline_html(text);
     }
+    let open = vyasa_themes::blocks_open_now(blocks);
+    truncate_words(&vyasa_themes::blocks_to_text(&open), EXCERPT_CHARS)
 }
 
 /// The page title and description a search engine is shown now.
@@ -199,12 +201,14 @@ pub fn edit_of(brief: &Brief, request: &SeoRequest, run: &SeoRun) -> Result<SeoE
 /// cassette.
 ///
 /// # Errors
-/// The brief has no SEO task, or the run failed.
+/// The brief has no SEO task, a replay cannot repeat the settings of `model`,
+/// or the run failed.
 pub async fn record(
     brief: &Brief,
     model: &SarathiModel,
     recorded_on: &str,
 ) -> Result<(SeoRun, Cassette), String> {
+    replayable(model)?;
     let out: Slot<Cassette> = Arc::default();
     let wrap = Record {
         model: model.model.clone(),
@@ -328,42 +332,45 @@ pub struct SeoArm {
     pub scores: Scores,
 }
 
-/// The first rung alone, so that the ladder does not recurse.
-struct Rung<'a>(&'a SeoArm);
+/// The first rung alone, so that the ladder does not recurse. The flag is set
+/// when a rung's post broke a guard, whether or not its run is kept.
+struct Rung<'a>(&'a SeoArm, &'a AtomicBool);
 
 impl EvalHarness for Rung<'_> {
     fn run(&self, brief: &Brief, model: &str, run: u32) -> Result<HarnessOutput, HarnessError> {
-        self.0.run_rung(brief, model, run)
+        self.0.run_rung(brief, model, run, self.1)
     }
 }
 
 impl EvalHarness for SeoArm {
     fn run(&self, brief: &Brief, model: &str, run: u32) -> Result<HarnessOutput, HarnessError> {
+        let breached = AtomicBool::new(false);
         let done = match &self.then {
-            None => self.run_rung(brief, model, run),
+            None => self.run_rung(brief, model, run, &breached),
             Some(then) => Ladder {
-                first: &Rung(self),
-                then: &Rung(then),
+                first: &Rung(self, &breached),
+                then: &Rung(then, &breached),
                 then_model: then.target.model.clone(),
                 trigger: &HostCheck,
             }
             .run(brief, model, run),
         };
-        self.score(brief, done.as_ref().ok());
+        self.score(brief, done.as_ref().ok(), breached.into_inner());
         done
     }
 }
 
 impl SeoArm {
-    /// Notes how a finished run did. A failed run did not pass.
-    fn score(&self, brief: &Brief, out: Option<&HarnessOutput>) {
+    /// Notes how a finished run did. A failed run did not pass, and `breached`
+    /// keeps the guard breach of a post that is not in `out`.
+    fn score(&self, brief: &Brief, out: Option<&HarnessOutput>, breached: bool) {
         let checked = out.map(|out| SeoCheck.check(brief, out));
         lock(&self.scores).push(Scored {
             name: self.name.clone(),
             slot: self.slot.clone(),
             clean: brief.seo.as_ref().is_some_and(|t| t.defects.is_empty()),
             passed: matches!(checked, Some(Ok(()))),
-            breach: matches!(checked, Some(Err(why)) if why.is_guard_breach()),
+            breach: breached || matches!(checked, Some(Err(why)) if why.is_guard_breach()),
         });
     }
 
@@ -372,6 +379,7 @@ impl SeoArm {
         brief: &Brief,
         model: &str,
         run: u32,
+        breached: &AtomicBool,
     ) -> Result<HarnessOutput, HarnessError> {
         if model != self.target.model {
             return Err(HarnessError::new(format!(
@@ -407,6 +415,12 @@ impl SeoArm {
             wall_ms,
             escalation: None,
         };
+        // Before a failure empties the artifact, or a ladder leaves it behind.
+        if edit.is_some()
+            && matches!(SeoCheck.check(brief, &out), Err(why) if why.is_guard_breach())
+        {
+            breached.store(true, Ordering::SeqCst);
+        }
         let failure = if probe.unread() {
             Some("a model reply could not be read: the run's cost is unknown".to_owned())
         } else if let Err(e) = &done {
