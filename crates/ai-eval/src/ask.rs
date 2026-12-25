@@ -202,6 +202,12 @@ impl<A: WrapCaller, B: WrapCaller> WrapCaller for Both<A, B> {
     fn wrap<C: ModelCaller>(self, caller: C) -> Self::Caller<C> {
         self.1.wrap(self.0.wrap(caller))
     }
+
+    /// Only when both allow it: a wrap that counts calls would miss the ones
+    /// sent again.
+    fn retries(&self) -> bool {
+        self.0.retries() && self.1.retries()
+    }
 }
 
 /// A model with the evaluation's own wrap next to the provider.
@@ -673,6 +679,28 @@ pub fn table(artifacts: &Path, briefs: &[Brief], prices: &PriceTable) -> Result<
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    /// A wrap that only says whether calls may be sent again.
+    struct Retries(bool);
+
+    impl WrapCaller for Retries {
+        type Caller<C: ModelCaller> = C;
+
+        fn wrap<C: ModelCaller>(self, caller: C) -> C {
+            caller
+        }
+
+        fn retries(&self) -> bool {
+            self.0
+        }
+    }
+
+    #[test]
+    fn two_wraps_send_a_call_again_only_when_both_allow_it() {
+        for (a, b) in [(true, true), (true, false), (false, true), (false, false)] {
+            assert_eq!(Both(Retries(a), Retries(b)).retries(), a && b, "{a} {b}");
+        }
+    }
 
     #[test]
     fn only_public_pages_are_found_and_current_ones_come_first() {
