@@ -217,6 +217,33 @@ impl ContentProposalsRepo {
         .map_err(|err| AppError::db(format!("proposal list failed: {err}")))
     }
 
+    /// The pending proposal that already holds this change to a post, made
+    /// by the same task from the same base.
+    ///
+    /// # Errors
+    /// Returns [`AppError::Db`] on database failure.
+    pub async fn pending_for_post(
+        &self,
+        post: i64,
+        task_kind: &str,
+        base: &str,
+        proposal: &Value,
+    ) -> Result<Option<i64>, AppError> {
+        sqlx::query_scalar(
+            "SELECT id FROM content_proposals
+             WHERE status = 'pending' AND target_kind = 'post' AND target_id = $1
+               AND task_kind = $2 AND proposal_base = $3 AND proposal = $4
+             ORDER BY id DESC LIMIT 1",
+        )
+        .bind(post)
+        .bind(task_kind)
+        .bind(base)
+        .bind(proposal)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|err| AppError::db(format!("proposal lookup failed: {err}")))
+    }
+
     /// Rejects a pending proposal, keeping it and the reason.
     ///
     /// # Errors
