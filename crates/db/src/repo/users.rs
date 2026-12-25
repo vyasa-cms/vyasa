@@ -159,6 +159,23 @@ impl UsersRepo {
             .map_err(|err| AppError::db(format!("user count failed: {err}")))
     }
 
+    /// Addresses of the administrators who can be told about something:
+    /// active, and with a confirmed address. Oldest account first.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::Db`] on database failure.
+    pub async fn admin_emails(&self) -> Result<Vec<String>, AppError> {
+        sqlx::query_scalar(
+            "SELECT email::text FROM users
+             WHERE role = 'admin' AND email_verified_at IS NOT NULL AND suspended_at IS NULL
+             ORDER BY created_at, id",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|err| AppError::db(format!("admin address lookup failed: {err}")))
+    }
+
     /// Counts the accounts whose address is not confirmed yet (made by
     /// registration and not yet confirmed).
     ///

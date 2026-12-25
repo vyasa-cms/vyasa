@@ -1,0 +1,8 @@
+{{ site }}: the agent newsroom stopped working on a post
+The agents stopped working on a post for {{ site }}. Nothing was published.
+
+Topic: {{ topic }}
+Reason: {{ reason }}
+Model cost counted for it: ${{ cost }}
+
+{{ next }}
