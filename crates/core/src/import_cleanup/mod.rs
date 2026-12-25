@@ -7,7 +7,7 @@ mod repair;
 mod report;
 mod texts;
 
-pub use report::Addresses;
+pub use report::{links, Addresses};
 use serde::{Deserialize, Serialize};
 pub use texts::{set_alt, ungrounded, unnamed_images, UnnamedImage};
 

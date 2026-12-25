@@ -312,3 +312,28 @@ fn an_alt_is_written_only_from_facts_and_is_not_a_copy_of_them() {
     assert_eq!(blocks[1].attrs["alt"], "A parked red bicycle");
     assert_eq!(blocks[0].attrs["alt"], "");
 }
+
+#[test]
+fn the_links_of_a_post_are_the_ones_a_repair_would_move() {
+    let button = Block::new(
+        BlockKind::Button,
+        json!({"text": "Go", "href": "https://old.example/?p=2"}),
+    );
+    let code = Block::new(
+        BlockKind::Code,
+        json!({"text": "<a href=\"https://old.example/code\">"}),
+    );
+    let blocks = [
+        p("<a href=\"https://old.example/a?x=1&amp;y=2\">a</a> and <a href=\"/b\">b</a>"),
+        button,
+        code,
+    ];
+    assert_eq!(
+        links(&blocks),
+        [
+            "https://old.example/a?x=1&y=2",
+            "/b",
+            "https://old.example/?p=2"
+        ]
+    );
+}

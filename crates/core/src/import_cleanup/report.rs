@@ -29,69 +29,86 @@ impl Addresses {
                 .is_some_and(|rest| rest.is_empty() || rest.starts_with(['/', '?', '#']))
     }
 
-    /// The new path for `address`, noting it in `missing` when it has none.
-    fn moved<'a>(&'a self, address: &str, missing: &mut Vec<String>) -> Option<&'a str> {
-        let found = self.map.get(address).map(String::as_str);
-        if found.is_none() && self.on_old_site(address) {
-            missing.push(address.to_string());
-        }
-        found
-    }
-
-    fn rewrite_links(&self, html: &str, missing: &mut Vec<String>) -> String {
-        const HREF: &str = "href=\"";
-        let mut out = String::new();
-        let mut rest = html;
-        while let Some(at) = rest.find(HREF) {
-            out.push_str(&rest[..at + HREF.len()]);
-            rest = &rest[at + HREF.len()..];
-            let Some(end) = rest.find('"') else { break };
-            match self.moved(&decode(&rest[..end]), missing) {
-                Some(new) => out.push_str(&new.replace('&', "&amp;").replace('"', "&quot;")),
-                None => out.push_str(&rest[..end]),
-            }
-            rest = &rest[end..];
-        }
-        out.push_str(rest);
-        out
-    }
-
-    fn rewrite_value(&self, key: &str, value: &mut Value, missing: &mut Vec<String>) {
-        match value {
-            Value::String(text) if key == "href" => {
-                if let Some(new) = self.moved(text, missing) {
-                    *text = new.to_string();
-                }
-            }
-            Value::String(text) if text.contains("href=\"") => {
-                *text = self.rewrite_links(text, missing);
-            }
-            Value::Array(items) => {
-                for item in items {
-                    self.rewrite_value(key, item, missing);
-                }
-            }
-            Value::Object(fields) => {
-                for (key, item) in fields {
-                    self.rewrite_value(key, item, missing);
-                }
-            }
-            _ => {}
-        }
-    }
-
     /// Point the block and its children at the new paths. Returns the old
     /// site's addresses that have no entry.
     pub(super) fn rewrite(&self, block: &mut Block) -> Vec<String> {
         let mut missing = Vec::new();
-        // Code is shown as written.
-        if block.kind != BlockKind::Code {
-            self.rewrite_value("", &mut block.attrs, &mut missing);
-            for child in &mut block.children {
-                missing.extend(self.rewrite(child));
+        visit_block(block, &mut |address| {
+            let found = self.map.get(address).cloned();
+            if found.is_none() && self.on_old_site(address) {
+                missing.push(address.to_string());
+            }
+            found
+        });
+        missing
+    }
+}
+
+/// The addresses the blocks link to, in post order.
+#[must_use]
+pub fn links(blocks: &[Block]) -> Vec<String> {
+    let mut found = Vec::new();
+    for block in blocks {
+        visit_block(&mut block.clone(), &mut |address| {
+            found.push(address.to_string());
+            None
+        });
+    }
+    found
+}
+
+/// Called with each linked address; what it returns takes the address's place.
+type Visit<'a> = dyn FnMut(&str) -> Option<String> + 'a;
+
+fn visit_html(html: &str, visit: &mut Visit<'_>) -> String {
+    const HREF: &str = "href=\"";
+    let mut out = String::new();
+    let mut rest = html;
+    while let Some(at) = rest.find(HREF) {
+        out.push_str(&rest[..at + HREF.len()]);
+        rest = &rest[at + HREF.len()..];
+        let Some(end) = rest.find('"') else { break };
+        match visit(&decode(&rest[..end])) {
+            Some(new) => out.push_str(&new.replace('&', "&amp;").replace('"', "&quot;")),
+            None => out.push_str(&rest[..end]),
+        }
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn visit_value(key: &str, value: &mut Value, visit: &mut Visit<'_>) {
+    match value {
+        Value::String(text) if key == "href" => {
+            if let Some(new) = visit(text) {
+                *text = new;
             }
         }
-        missing
+        Value::String(text) if text.contains("href=\"") => {
+            *text = visit_html(text, visit);
+        }
+        Value::Array(items) => {
+            for item in items {
+                visit_value(key, item, visit);
+            }
+        }
+        Value::Object(fields) => {
+            for (key, item) in fields {
+                visit_value(key, item, visit);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn visit_block(block: &mut Block, visit: &mut Visit<'_>) {
+    // Code is shown as written.
+    if block.kind != BlockKind::Code {
+        visit_value("", &mut block.attrs, visit);
+        for child in &mut block.children {
+            visit_block(child, visit);
+        }
     }
 }
 
