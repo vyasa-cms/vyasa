@@ -15,7 +15,9 @@ pub const UNDO_DAYS: i64 = 90;
 /// # Errors
 /// Returns [`AppError::Db`] on database failure.
 pub async fn clear_expired_before(pool: &sqlx::PgPool) -> Result<u64, AppError> {
-    let cutoff = Utc::now() - chrono::Duration::days(UNDO_DAYS);
+    // A day past the undo window: an app server with a slower clock must not
+    // find a swept row still undoable, as a null `before` means a creation.
+    let cutoff = Utc::now() - chrono::Duration::days(UNDO_DAYS + 1);
     let done = sqlx::query(
         "UPDATE agent_actions SET before = NULL WHERE before IS NOT NULL AND created_at < $1",
     )
@@ -349,13 +351,16 @@ async fn post_revision(conn: &mut PgConnection, id: i64, by: i64) -> Result<(), 
     Ok(())
 }
 
-/// The sorted term ids of a post, with the post locked.
+/// The sorted term ids of a post, with the post locked. `also` are terms
+/// the caller is about to write: they are locked with the current ones, in
+/// id order, as a merge locks its two.
 ///
 /// # Errors
 /// Returns [`AppError::Db`] on database failure.
 pub async fn post_terms_snapshot(
     conn: &mut PgConnection,
     post_id: i64,
+    also: &[i64],
 ) -> Result<Option<Value>, AppError> {
     // Lock first, read second: one statement would read the terms as they
     // were before a writer that the lock then waits for.
@@ -371,10 +376,12 @@ pub async fn post_terms_snapshot(
     }
     // A term being merged or deleted is waited for.
     sqlx::query(
-        "SELECT id FROM terms WHERE id IN \
-         (SELECT term_id FROM term_relationships WHERE post_id = $1) FOR SHARE",
+        "SELECT id FROM terms WHERE id = ANY($2) OR id IN \
+         (SELECT term_id FROM term_relationships WHERE post_id = $1) \
+         ORDER BY id FOR SHARE",
     )
     .bind(post_id)
+    .bind(also)
     .execute(&mut *conn)
     .await
     .map_err(|e| db_err(&e))?;

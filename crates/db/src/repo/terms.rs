@@ -217,7 +217,7 @@ impl TermsRepo {
         }
         if let Some(parent_id) = parent {
             if let Some(pid) = parent_id {
-                sqlx::query("SELECT id FROM terms WHERE id = ANY($1) FOR UPDATE")
+                sqlx::query("SELECT id FROM terms WHERE id = ANY($1) ORDER BY id FOR UPDATE")
                     .bind([id, pid].as_slice())
                     .execute(&mut *tx)
                     .await
@@ -275,7 +275,7 @@ impl TermsRepo {
             .await
             .map_err(|err| AppError::db(format!("tx begin failed: {err}")))?;
         // Held to the end, so a reader of a post's terms waits for this.
-        sqlx::query("SELECT id FROM terms WHERE id = ANY($1) FOR UPDATE")
+        sqlx::query("SELECT id FROM terms WHERE id = ANY($1) ORDER BY id FOR UPDATE")
             .bind([id, reassign_to.unwrap_or(id)].as_slice())
             .execute(&mut *tx)
             .await

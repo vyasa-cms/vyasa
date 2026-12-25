@@ -97,8 +97,9 @@ pub const STORAGE_OPTION_KEYS: &[&str] = &[
 /// Options that decide where the site's mail goes and which address its
 /// links carry. Whoever writes one can take the site over (a
 /// password-reset link sent through their relay, or to their address), so
-/// the API asks for more than `manage_options` to write them. Where
-/// upgrades and packages come from is compiled into the binary.
+/// the API asks for more than `manage_options` to write them. So do the
+/// settings that govern agent accounts. Where upgrades and packages come
+/// from is compiled into the binary.
 pub const FULL_ADMINISTRATOR_OPTION_KEYS: &[&str] = &[
     // The absolute address in password-reset and invitation links.
     "site_url",
@@ -112,6 +113,10 @@ pub const FULL_ADMINISTRATOR_OPTION_KEYS: &[&str] = &[
     // Whether strangers may make accounts, and what those accounts may do.
     "registration_enabled",
     "registration_default_role",
+    // The switch that stops every agent account, and their spending cap:
+    // the accounts themselves take `manage_users`.
+    "agents_global_paused",
+    "agents_daily_cost_cap_usd",
 ];
 
 /// Boolean AI feature switches (the screening mode is a string).
@@ -482,7 +487,7 @@ fn agent_option(key: &str, value: &serde_json::Value) -> Result<(), AppError> {
             if !value.is_null() && !value.as_f64().is_some_and(|n| n >= 0.0) =>
         {
             Err(AppError::validation(
-                "agents_daily_cost_cap_usd must be a non-negative number, or null for none",
+                "agents_daily_cost_cap_usd must be a non-negative number; with null, agents may spend nothing",
             ))
         }
         "agents_global_paused" if !value.is_boolean() => Err(AppError::validation(

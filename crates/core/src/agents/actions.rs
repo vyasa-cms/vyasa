@@ -32,6 +32,16 @@ pub trait Undoable {
         id: i64,
     ) -> impl Future<Output = Result<Option<Value>, AppError>> + Send;
 
+    /// [`Undoable::snapshot`] ahead of restoring `before`, taking any lock
+    /// the restore needs together with the snapshot's own.
+    fn snapshot_to_restore(
+        tx: &mut Tx,
+        id: i64,
+        _before: Option<&Value>,
+    ) -> impl Future<Output = Result<Option<Value>, AppError>> + Send {
+        Self::snapshot(tx, id)
+    }
+
     /// Puts `before` back on behalf of the person `by`; `before` is `None`
     /// when the action created the item. `false`: the item is in use and
     /// stays.
@@ -76,7 +86,19 @@ impl Undoable for PostTerms {
     const KIND: &'static str = "post_terms";
 
     async fn snapshot(tx: &mut Tx, id: i64) -> Result<Option<Value>, AppError> {
-        store::post_terms_snapshot(tx, id).await
+        store::post_terms_snapshot(tx, id, &[]).await
+    }
+
+    async fn snapshot_to_restore(
+        tx: &mut Tx,
+        id: i64,
+        before: Option<&Value>,
+    ) -> Result<Option<Value>, AppError> {
+        // A list that does not parse is refused by the restore.
+        let ids: Vec<i64> = before
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        store::post_terms_snapshot(tx, id, &ids).await
     }
 
     async fn restore(
@@ -317,7 +339,7 @@ async fn restore<K: Undoable>(
     row: &AgentActionRow,
     by: i64,
 ) -> Result<Option<UndoRefusal>, AppError> {
-    let Some(now) = K::snapshot(tx, row.item_id).await? else {
+    let Some(now) = K::snapshot_to_restore(tx, row.item_id, row.before.as_ref()).await? else {
         return Ok(Some(UndoRefusal::Gone));
     };
     if hash(&now) != row.after_hash {

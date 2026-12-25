@@ -193,7 +193,7 @@ async fn undo_refuses_what_it_would_overwrite_or_cannot_reach() {
     );
 
     let old = site.retitle("c").await.expect("third");
-    site.run("UPDATE agent_actions SET created_at = now() - interval '91 days'")
+    site.run("UPDATE agent_actions SET created_at = now() - interval '92 days'")
         .await;
     assert_eq!(
         refused(&site.undo(old.id).await),
