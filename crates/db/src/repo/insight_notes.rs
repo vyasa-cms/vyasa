@@ -67,18 +67,39 @@ impl InsightNotesRepo {
         }
     }
 
-    /// Ends a running note with what was found, and drops the notes older
+    /// The titles of the posts and pages with these ids.
+    ///
+    /// # Errors
+    /// Returns [`AppError::Db`] on database failure.
+    pub async fn titles(&self, ids: &[i64]) -> Result<Vec<(i64, String)>, AppError> {
+        sqlx::query_as("SELECT id, title FROM posts WHERE id = ANY($1)")
+            .bind(ids)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| AppError::db(format!("insight titles: {e}")))
+    }
+
+    /// Ends a running note with what was found, its words and why a part is
+    /// missing, and drops the notes older
     /// than the last 26. `false` when the run had already ended.
     ///
     /// # Errors
     /// Returns [`AppError::Db`] on database failure.
-    pub async fn finish(&self, id: i64, findings: &Value) -> Result<bool, AppError> {
+    pub async fn finish(
+        &self,
+        id: i64,
+        findings: &Value,
+        text: Option<&str>,
+        not_done: Option<&str>,
+    ) -> Result<bool, AppError> {
         let done = sqlx::query(
-            "UPDATE insight_notes SET status = 'done', findings = $2
+            "UPDATE insight_notes SET status = 'done', findings = $2, text = $3, not_done = $4
              WHERE id = $1 AND status = 'running'",
         )
         .bind(id)
         .bind(findings)
+        .bind(text)
+        .bind(not_done)
         .execute(&self.pool)
         .await
         .map_err(|e| AppError::db(format!("insight note finish: {e}")))?;

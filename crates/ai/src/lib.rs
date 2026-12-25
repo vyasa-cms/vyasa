@@ -14,6 +14,7 @@ pub mod catalog;
 pub mod circuit;
 pub mod failover;
 pub mod harness;
+pub mod insights;
 pub mod ladder;
 pub mod openai;
 pub mod page_designer;

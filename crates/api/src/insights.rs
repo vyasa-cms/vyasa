@@ -2,14 +2,17 @@
 //! itself and the hourly look that asks for one. A run writes its note and
 //! nothing else.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use chrono::{Days, NaiveDate};
 use serde_json::json;
+use vyasa_ai::insights::{NoteRequest, MAX_TOKENS};
 use vyasa_common::AppError;
-use vyasa_core::insights::{judge, long_enough, History, Series, DAYS};
+use vyasa_core::ai_models::ModelKind;
+use vyasa_core::insights::{judge, long_enough, History, Report, Series, DAYS};
 use vyasa_db::repo::insight_notes::{InsightNoteRow, InsightNotesRepo};
 
+use crate::ai_registry;
 use crate::state::AppState;
 
 /// The job that writes a note.
@@ -77,12 +80,34 @@ async fn write(state: &AppState, note: &InsightNoteRow) -> Result<(), AppError> 
     if !switched_on(state).await? {
         return Err(AppError::validation("the note was turned off"));
     }
-    let history = history(state, note.week_end + Days::new(1)).await?;
+    let (history, ids) = history(state, note.week_end + Days::new(1)).await?;
     let report =
         judge(&history).ok_or_else(|| AppError::validation("the view history is too short"))?;
-    let report =
-        serde_json::to_value(report).map_err(|e| AppError::internal(e, "insight report"))?;
-    if !notes(state).finish(note.id, &report).await? {
+    let findings =
+        serde_json::to_value(&report).map_err(|e| AppError::internal(e, "insight report"))?;
+    // With nothing found there is nothing to put into words, or to pay for.
+    let (text, not_done) = if report.findings.is_empty() {
+        (None, None)
+    } else {
+        match words(state, report, &ids).await {
+            Ok(Some(text)) => (Some(text), None),
+            Ok(None) => (
+                None,
+                Some("no text was written: the model gave no note that could be kept"),
+            ),
+            Err(error) => {
+                tracing::warn!(note_id = note.id, "no words for the traffic note: {error}");
+                (
+                    None,
+                    Some("no text was written: the AI model or the month's AI budget is not available"),
+                )
+            }
+        }
+    };
+    if !notes(state)
+        .finish(note.id, &findings, text.as_deref(), not_done)
+        .await?
+    {
         tracing::warn!(
             note_id = note.id,
             "the traffic note had already ended; findings dropped"
@@ -91,7 +116,54 @@ async fn write(state: &AppState, note: &InsightNoteRow) -> Result<(), AppError> 
     Ok(())
 }
 
-async fn history(state: &AppState, today: NaiveDate) -> Result<History, AppError> {
+/// Asks the model to put the findings into words.
+async fn words(
+    state: &AppState,
+    report: Report,
+    ids: &BTreeMap<String, i64>,
+) -> Result<Option<String>, AppError> {
+    let named: Vec<(&str, i64)> = report
+        .findings
+        .iter()
+        .filter_map(|f| ids.get(&f.subject).map(|id| (f.subject.as_str(), *id)))
+        .collect();
+    let by_id: HashMap<i64, String> = notes(state)
+        .titles(&named.iter().map(|(_, id)| *id).collect::<Vec<_>>())
+        .await?
+        .into_iter()
+        .collect();
+    let titles = named
+        .iter()
+        .filter_map(|(path, id)| Some(((*path).to_owned(), by_id.get(id)?.clone())))
+        .collect();
+    let request = NoteRequest {
+        site_name: state.options_service.site_identity().await?.title,
+        report,
+        titles,
+    };
+    let provider = ai_registry::chain(state, ModelKind::Text).await?;
+    let sink = ai_registry::sink(state).await;
+    let (harness, mut sarathi) = crate::theme_assistant::pick_harness(state, ModelKind::Text).await;
+    if let Some(sarathi) = &mut sarathi {
+        sarathi.max_tokens = sarathi.max_tokens.min(MAX_TOKENS);
+    }
+    let model = provider.primary_model().to_owned();
+    vyasa_ai::insights::run(
+        harness,
+        &provider,
+        sarathi.as_ref(),
+        &sink,
+        &model,
+        &request,
+    )
+    .await
+}
+
+/// What the rules read, and the id of the entry at each path.
+async fn history(
+    state: &AppState,
+    today: NaiveDate,
+) -> Result<(History, BTreeMap<String, i64>), AppError> {
     let oldest = state.audience.view_window().await?.oldest;
     let days = i32::try_from(DAYS).unwrap_or(i32::MAX);
     let paths = state.audience.daily_path_views(today, days).await?;
@@ -100,20 +172,21 @@ async fn history(state: &AppState, today: NaiveDate) -> Result<History, AppError
         .daily_referrer_views(today, days, REFERRER_FLOOR)
         .await?;
     let pattern = crate::permalinks::pattern(state).await;
-    let entries = vyasa_db::repo::PostsRepo::new(state.pool.clone())
+    let ids: BTreeMap<String, i64> = vyasa_db::repo::PostsRepo::new(state.pool.clone())
         .open_posts_and_pages()
         .await?
         .iter()
-        .map(|row| pattern.path_for_candidate(row))
+        .map(|row| (pattern.path_for_candidate(row), row.id))
         .collect();
-    Ok(History {
+    let history = History {
         today,
         oldest,
-        entries,
+        entries: ids.keys().cloned().collect(),
         redirects: notes(state).redirects().await?,
         paths: series(today, paths),
         referrers: series(today, referrers),
-    })
+    };
+    Ok((history, ids))
 }
 
 /// One number a day for each name, a day without a view being 0.

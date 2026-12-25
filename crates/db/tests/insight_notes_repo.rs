@@ -21,14 +21,17 @@ async fn one_note_a_week_and_one_run_at_a_time() {
     assert!(repo.start(week(1)).await.unwrap().is_none());
     assert!(repo.start(week(2)).await.unwrap().is_none());
 
-    assert!(repo.finish(first.id, &json!({"n": 1})).await.unwrap());
+    assert!(repo
+        .finish(first.id, &json!({"n": 1}), Some("words"), None)
+        .await
+        .unwrap());
     // Run again for the same week: the same note, written anew.
     let again = repo.start(week(1)).await.unwrap().expect("starts again");
     assert_eq!(again.id, first.id);
     assert!(again.findings.is_none());
     assert!(repo.fail(again.id, "it broke").await.unwrap());
     // What has ended cannot end a second time.
-    assert!(!repo.finish(again.id, &json!({})).await.unwrap());
+    assert!(!repo.finish(again.id, &json!({}), None, None).await.unwrap());
 
     let stored = repo.get(first.id).await.unwrap().expect("kept");
     assert_eq!(
@@ -45,7 +48,7 @@ async fn only_the_last_26_notes_are_kept() {
     let repo = InsightNotesRepo::new(db.pool().clone());
     for n in 0..28 {
         let note = repo.start(week(n)).await.unwrap().expect("starts");
-        assert!(repo.finish(note.id, &json!({})).await.unwrap());
+        assert!(repo.finish(note.id, &json!({}), None, None).await.unwrap());
     }
     let kept = repo.list().await.unwrap();
     assert_eq!(kept.len(), 26);
