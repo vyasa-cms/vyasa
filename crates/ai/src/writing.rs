@@ -320,6 +320,21 @@ impl<'a> WritingToolbox<'a> {
             return Err(format!("the edit loses {lost}; keep it"));
         }
         let allowed = known_addresses(request);
+        // An address written out in text is no link, but a reader can follow it.
+        let mut written = BTreeSet::new();
+        for block in &new {
+            let value = serde_json::to_value(block).map_err(|e| e.to_string())?;
+            kept::each_string(&value, &mut |text| addresses_in(text, &mut written));
+        }
+        // Bare paths are left to the inventory: every closing tag looks like one.
+        if let Some(address) = written
+            .iter()
+            .find(|a| (!a.starts_with('/') || a.starts_with("//")) && !allowed.contains(*a))
+        {
+            return Err(format!(
+                "the edit adds the address {address}, which neither the post nor the request has"
+            ));
+        }
         if let Some(item) = after
             .keys()
             .find(|item| item.address().is_some_and(|a| !allowed.contains(a)))
@@ -337,6 +352,13 @@ impl<'a> WritingToolbox<'a> {
         let Span { start, len } = request.span;
         let mut blocks = request.blocks.clone();
         blocks.splice(start..start + len, new);
+        // The span passed alone; the post it makes must pass too.
+        BlockDocument {
+            schema_version: SCHEMA_VERSION,
+            blocks: blocks.clone(),
+        }
+        .validate()
+        .map_err(|e| e.to_string())?;
         self.outcome = WritingOutcome::Changed {
             blocks,
             summary: summary.to_owned(),
@@ -365,23 +387,43 @@ fn known_addresses(request: &WritingRequest) -> BTreeSet<String> {
         .keys()
         .filter_map(|k| k.address().map(str::to_owned))
         .collect();
-    let mut words = |text: &str| {
-        for word in text.split(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"')) {
-            let word = word
-                .trim_start_matches(['(', '['])
-                .trim_end_matches(['.', ',', ';', ':', '!', '?', ')', ']', '\'']);
-            if word.starts_with('/') || word.contains("://") || word.starts_with("mailto:") {
-                out.insert(word.to_owned());
-            }
-        }
-    };
-    words(&request.request);
+    addresses_in(&request.request, &mut out);
     for block in &request.blocks {
         if let Ok(value) = serde_json::to_value(block) {
-            kept::each_string(&value, &mut words);
+            kept::each_string(&value, &mut |text| addresses_in(text, &mut out));
         }
     }
     out
+}
+
+/// The paths and web addresses written in `text`, linked or not.
+fn addresses_in(text: &str, out: &mut BTreeSet<String>) {
+    let text = text
+        .replace("&lt;", " ")
+        .replace("&gt;", " ")
+        .replace("&quot;", " ")
+        .replace("&nbsp;", " ")
+        .replace("&amp;", "&");
+    let ends = |c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '<' | '>' | '"' | '\'' | '“' | '”' | '‘' | '’' | '«' | '»'
+            )
+    };
+    for word in text.split(ends) {
+        let word = word
+            .trim_start_matches(['(', '['])
+            .trim_end_matches(['.', ',', ';', ':', '!', '?', ')', ']']);
+        let lower = word.to_ascii_lowercase();
+        if word.starts_with('/')
+            || lower.contains("://")
+            || lower.starts_with("mailto:")
+            || (lower.len() > 4 && lower.starts_with("www."))
+        {
+            out.insert(word.to_owned());
+        }
+    }
 }
 
 impl Toolbox for WritingToolbox<'_> {

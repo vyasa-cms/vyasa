@@ -312,7 +312,7 @@ pub async fn accept(
         let before = state.posts.get(post_id).await?;
         if row.task_kind == TaskKind::Seo.as_str() {
             if let Some(content) = row.proposal.get("content") {
-                crate::seo_assistant::check_links(&state, &before, content).await?;
+                crate::seo_assistant::check_links(&state, &row, &before, content).await?;
             }
         }
         // The row this write committed, not a later read: another save may

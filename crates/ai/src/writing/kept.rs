@@ -7,9 +7,6 @@ use std::fmt;
 use serde_json::Value;
 use vyasa_core::block::{Block, BlockKind};
 
-/// Attributes holding inline rich text.
-const INLINE: &[&str] = &["text", "caption", "title", "label", "citation", "summary"];
-
 /// One thing an edit must keep.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Kept {
@@ -70,80 +67,183 @@ fn add(out: &mut Inventory, item: Kept) {
     *out.entry(item).or_insert(0) += 1;
 }
 
+// Only what `vyasa_themes` renders for a block's kind is counted, so that an
+// attribute or child moved to where no reader sees it counts as lost.
 fn walk(blocks: &[Block], out: &mut Inventory) {
     for block in blocks {
-        if block.kind == BlockKind::Plugin {
+        match block.kind {
             // Its attributes are the plugin's own, so it is kept whole.
-            if let Ok(whole) = serde_json::to_string(block) {
-                add(out, Kept::Plugin(whole));
+            BlockKind::Plugin => {
+                if let Ok(whole) = serde_json::to_string(block) {
+                    add(out, Kept::Plugin(whole));
+                }
             }
-            continue;
+            BlockKind::List => list(block, out),
+            BlockKind::Footnotes => {
+                for child in &block.children {
+                    inline(&child.attrs, "text", out);
+                }
+            }
+            BlockKind::Buttons => {
+                for child in &block.children {
+                    if child.kind == BlockKind::Button {
+                        attrs(child.kind, &child.attrs, out);
+                    }
+                }
+            }
+            BlockKind::Gallery => gallery(block, out),
+            BlockKind::Group
+            | BlockKind::Row
+            | BlockKind::Columns
+            | BlockKind::Grid
+            | BlockKind::Callout
+            | BlockKind::Timed
+            | BlockKind::Pattern
+            | BlockKind::Details => {
+                attrs(block.kind, &block.attrs, out);
+                walk(&block.children, out);
+            }
+            _ => attrs(block.kind, &block.attrs, out),
         }
-        attrs(block.kind, &block.attrs, out);
-        walk(&block.children, out);
     }
 }
 
-fn attrs(kind: BlockKind, attrs: &Value, out: &mut Inventory) {
-    let text = |name: &str| {
-        attrs
-            .get(name)
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-    };
-    if let Some(url) = text("url") {
-        add(
-            out,
-            if kind == BlockKind::Embed {
-                Kept::Embed(url.to_owned())
-            } else {
-                Kept::Medium(url.to_owned())
-            },
-        );
-    }
-    if let Some(id) = attrs.get("mediaId").and_then(Value::as_u64) {
-        add(out, Kept::Medium(format!("/api/v1/media/{id}/raw")));
-    }
-    if let Some(href) = text("href") {
-        add(out, Kept::Link(href.to_owned()));
-    }
-    if let Some(cite) = text("cite") {
-        add(out, Kept::Source(cite.to_owned()));
-    }
-    if let Some(slug) = text("form_slug") {
-        add(out, Kept::Form(slug.to_owned()));
-    }
-    if let Some(id) = attrs.get("pattern_id").filter(|v| !v.is_null()) {
-        let id = id.as_str().map_or_else(|| id.to_string(), str::to_owned);
-        add(out, Kept::Pattern(id));
-    }
-    if kind == BlockKind::Code {
-        if let Some(code) = text("code") {
-            add(out, Kept::Code(code.to_owned()));
+/// A list's children are its items, and a `list` child is a nested list.
+fn list(block: &Block, out: &mut Inventory) {
+    for child in &block.children {
+        if child.kind == BlockKind::List {
+            list(child, out);
+        } else {
+            inline(&child.attrs, "text", out);
         }
     }
-    for item in attrs
+}
+
+/// A gallery shows its image children, or `items` when it has none.
+fn gallery(block: &Block, out: &mut Inventory) {
+    let mut shown = false;
+    for child in &block.children {
+        if child.kind == BlockKind::Image && vyasa_themes::media_src_of(&child.attrs).is_some() {
+            source(&child.attrs, out);
+            shown = true;
+        }
+    }
+    if shown {
+        return;
+    }
+    for item in block
+        .attrs
         .get("items")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
     {
-        if let Some(url) = item.get("url").and_then(Value::as_str) {
+        let url = item.get("url").and_then(Value::as_str);
+        if let Some(url) = url.filter(|u| u.starts_with("https://")) {
             add(out, Kept::Medium(url.to_owned()));
         }
     }
-    for name in INLINE {
-        if let Some(html) = text(name) {
-            markup(html, false, out);
+}
+
+fn text<'a>(attrs: &'a Value, name: &str) -> Option<&'a str> {
+    attrs
+        .get(name)
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+}
+
+fn inline(attrs: &Value, name: &str, out: &mut Inventory) {
+    if let Some(html) = text(attrs, name) {
+        markup(html, false, out);
+    }
+}
+
+/// The file a media block shows: its `url`, else its `mediaId`.
+fn source(attrs: &Value, out: &mut Inventory) {
+    let shown = vyasa_themes::media_src_of(attrs);
+    let url = text(attrs, "url");
+    if let Some(url) = url.filter(|u| shown.as_deref() == Some(*u)) {
+        add(out, Kept::Medium(url.to_owned()));
+    }
+    if let Some(id) = attrs.get("mediaId").and_then(Value::as_u64) {
+        let raw = format!("/api/v1/media/{id}/raw");
+        // Behind another `url` the file is never shown.
+        if shown.as_deref() == Some(raw.as_str()) {
+            add(out, Kept::Medium(raw));
         }
     }
-    for name in ["header", "rows"] {
-        if let Some(cells) = attrs.get(name) {
-            each_string(cells, &mut |html| markup(html, false, out));
-        }
+}
+
+fn attrs(kind: BlockKind, attrs: &Value, out: &mut Inventory) {
+    let inline_names: &[&str] = match kind {
+        BlockKind::Paragraph | BlockKind::Heading => &["text"],
+        BlockKind::Quote => &["text", "citation"],
+        BlockKind::Table
+        | BlockKind::Image
+        | BlockKind::Video
+        | BlockKind::Audio
+        | BlockKind::File
+        | BlockKind::Embed => &["caption"],
+        BlockKind::Cover | BlockKind::MediaText => &["text"],
+        BlockKind::Callout => &["title"],
+        BlockKind::Button => &["label"],
+        BlockKind::Details => &["summary"],
+        _ => &[],
+    };
+    for name in inline_names {
+        inline(attrs, name, out);
     }
-    if let Some(html) = text("html") {
-        markup(html, true, out);
+    match kind {
+        BlockKind::Image
+        | BlockKind::Video
+        | BlockKind::Audio
+        | BlockKind::File
+        | BlockKind::Cover
+        | BlockKind::MediaText => source(attrs, out),
+        BlockKind::Embed => {
+            if let Some(url) = text(attrs, "url") {
+                add(out, Kept::Embed(url.to_owned()));
+            }
+        }
+        BlockKind::Button => {
+            if let Some(href) = text(attrs, "href") {
+                add(out, Kept::Link(href.to_owned()));
+            }
+        }
+        BlockKind::Quote => {
+            if let Some(cite) = text(attrs, "cite") {
+                add(out, Kept::Source(cite.to_owned()));
+            }
+        }
+        BlockKind::Form => {
+            if let Some(slug) = text(attrs, "form_slug") {
+                add(out, Kept::Form(slug.to_owned()));
+            }
+        }
+        BlockKind::Pattern => {
+            if let Some(id) = attrs.get("pattern_id").filter(|v| !v.is_null()) {
+                let id = id.as_str().map_or_else(|| id.to_string(), str::to_owned);
+                add(out, Kept::Pattern(id));
+            }
+        }
+        BlockKind::Code => {
+            if let Some(code) = text(attrs, "code") {
+                add(out, Kept::Code(code.to_owned()));
+            }
+        }
+        BlockKind::Table => {
+            for name in ["header", "rows"] {
+                if let Some(cells) = attrs.get(name) {
+                    each_string(cells, &mut |html| markup(html, false, out));
+                }
+            }
+        }
+        BlockKind::Html => {
+            if let Some(html) = text(attrs, "html") {
+                markup(html, true, out);
+            }
+        }
+        _ => {}
     }
 }
 

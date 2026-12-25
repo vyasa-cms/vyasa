@@ -337,6 +337,7 @@ use crate::rest::UserResponse;
             crate::rest::ask::AskSiteLink,
             crate::rest::assistant::AssistantPostResponse,
             crate::rest::assistant::WritingAskRequest,
+            crate::rest::assistant::WritingSpan,
             crate::rest::assistant::SeoAskRequest,
             crate::rest::assistant::AssistantQueuedResponse,
             crate::rest::assistant::AssistantRequestResponse,

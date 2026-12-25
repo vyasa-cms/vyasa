@@ -29,6 +29,16 @@ pub struct AssistantPostResponse {
     pub read_hash: String,
 }
 
+/// The shape of [`Span`] in the API description.
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "only described, never built")]
+pub struct WritingSpan {
+    /// Index of the first top-level block.
+    start: usize,
+    /// How many blocks.
+    len: usize,
+}
+
 /// A request for an edit.
 #[derive(Debug, Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
@@ -40,7 +50,7 @@ pub struct WritingAskRequest {
     pub text: String,
     /// The top-level blocks it applies to; length 0 for `draft` and
     /// `continue`.
-    #[schema(value_type = Object)]
+    #[schema(value_type = WritingSpan)]
     pub span: Span,
     /// The post's fingerprint when you read it.
     pub read_hash: String,
@@ -88,6 +98,7 @@ async fn askable(state: &AppState, principal: &Principal, id: i64) -> ApiResult<
 #[utoipa::path(
     get,
     path = "/api/v1/posts/{id}/assistant",
+    operation_id = "assistant_post",
     tag = "assistant",
     security(("session_cookie" = []), ("api_key" = [])),
     params(("id" = i64, Path, description = "Post id")),

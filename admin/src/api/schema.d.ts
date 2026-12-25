@@ -2054,7 +2054,7 @@ export interface paths {
             cookie?: never;
         };
         /** The fingerprint a request about this post must carry. */
-        get: operations["post"];
+        get: operations["assistant_post"];
         put?: never;
         post?: never;
         delete?: never;
@@ -7223,9 +7223,16 @@ export interface components {
              * @description The top-level blocks it applies to; length 0 for `draft` and
              *     `continue`.
              */
-            span: Record<string, never>;
+            span: components["schemas"]["WritingSpan"];
             /** @description What you want, in your own words (1 to 2000 characters). */
             text: string;
+        };
+        /** @description The shape of [`Span`] in the API description. */
+        WritingSpan: {
+            /** @description How many blocks. */
+            len: number;
+            /** @description Index of the first top-level block. */
+            start: number;
         };
     };
     responses: never;
@@ -11496,7 +11503,7 @@ export interface operations {
             };
         };
     };
-    post: {
+    assistant_post: {
         parameters: {
             query?: never;
             header?: never;
