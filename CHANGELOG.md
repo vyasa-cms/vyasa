@@ -8,6 +8,7 @@ follows [semantic versioning](https://semver.org) as described in
 ## [Unreleased]
 
 ### Added
+- The writing and search repair assistants have their entries in the admin, shown where `VYASA_CMS_ASSISTANT=true`. In the editor, the "Suggested edits" panel asks for an edit of the selected blocks, or writes or continues at the cursor; "Suggest repairs" sits with the search preview, and the post list asks for repairs of up to 20 posts at once. Each request ends in a proposal to review.
 - Import cleanup (API only, off by default; turn it on with `VYASA_CMS_IMPORT_CLEANUP=true`): `POST /api/v1/posts/{id}/import-cleanup` repairs an imported entry (fake headings, typed lists, loose code, old shortcodes, links to the old site, a missing excerpt and `alt` texts) and puts the result in one proposal to review. The text model says what to repair and Vyasa makes the change; the entry is written only when the proposal is accepted. See [docs/IMPORT.md](docs/IMPORT.md).
 - The WordPress importer keeps the original HTML of each post and page it imports, with what the converter could not place, so an imported entry can be checked against it. Read it with `GET /api/v1/posts/{id}/import-source` and remove it with `DELETE` on the same address when the cleanup is done; whoever may edit the entry may do both.
 - Ask this site (off by default; Settings > Assistants): people who can edit posts can ask `POST /api/v1/ask` a question and get an answer from the site's public pages, with links to them. Answers have a daily cap (`ask_site_day_cap_usd`, $1 unless set) next to the monthly one, and a limit per address; past a cap the reply holds search results. The question goes to the AI provider the site chose and is not stored. See docs/AI-MODELS.md.
@@ -20,6 +21,8 @@ follows [semantic versioning](https://semver.org) as described in
 - Search repair assistant (API only, behind the same `VYASA_CMS_ASSISTANT` flag): ask it to repair a post's search title, search description and internal links. The answer is a proposal to review. It keeps the words of the post as they are (the proposal can change image `alt` texts and heading levels), links only to posts a signed-out reader can open (checked again when you accept), and refuses a title or description that is too long or already used.
 - Answer-engine assistant (behind the same `VYASA_CMS_ASSISTANT` flag; button in the SEO panel, "AI answer engines"): it writes the parts of an entry that answer engines quote and that are missing: a direct answer at the top, questions with answers, and the line for `llms.txt`. Every text names the blocks it comes from, and the panel shows them beside it. The answer is one proposal, accepted or rejected as a whole. When the entry does not answer its own title, you get the reason and no proposal. Entries in languages written without spaces are not supported yet.
 - `ai-eval replay DIR` also replays recorded answer-engine briefs.
+- `ai-eval --task seo` runs the SEO briefs through the code the site runs, and reports guard
+  breaches and the clean briefs apart.
 
 ### Changed
 - A page has at most one `FAQPage` in its structured data. The entry's questions and the questions of the FAQ sections on the page go into it together; before, each FAQ section wrote its own next to the entry's.
