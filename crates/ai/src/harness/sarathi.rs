@@ -153,7 +153,10 @@ impl SarathiModel {
     }
 
     fn chain(&self) -> Result<Chain, AppError> {
-        let client = Client::new(self.target()).map_err(|e| external(&e.to_string()))?;
+        // The settings page accepts an `http` base URL for a gateway on a
+        // private network; `Client::new` would refuse it.
+        let client =
+            Client::new_allowing_http(self.target()).map_err(|e| external(&e.to_string()))?;
         Chain::new(vec![Slot::new(self.provider, client, self.model.clone())])
             .map_err(|e| external(&e.to_string()))
     }
@@ -1113,6 +1116,30 @@ pub(crate) mod tests {
                 wire == Wire::Anthropic,
                 "{wire:?}: {first}"
             );
+        }
+    }
+
+    #[test]
+    fn a_gateway_on_plain_http_is_accepted_as_the_settings_page_accepts_it() {
+        for wire in [Wire::Anthropic, Wire::OpenAi] {
+            for (base_url, accepted) in [
+                ("https://gateway.example/v1", true),
+                ("http://localhost:3900/v1", true),
+                ("http://gateway:3900/v1", true),
+                ("ftp://gateway/v1", false),
+            ] {
+                let model = SarathiModel {
+                    provider: "custom",
+                    wire,
+                    model: "m".into(),
+                    base_url: base_url.into(),
+                    api_key: "k".into(),
+                    max_tokens: 16,
+                    native_tools: true,
+                    prompt_cache: false,
+                };
+                assert_eq!(model.chain().is_ok(), accepted, "{wire:?} {base_url}");
+            }
         }
     }
 

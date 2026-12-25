@@ -703,7 +703,11 @@ pub fn execute(
     }
     writeln!(out, "report: {}", dir.join("report.md").display()).map_err(io)?;
     if options.task == Task::Ask {
-        let ends = ask::table(&options.artifacts.join(&pass_name), &briefs)?;
+        let ends = ask::table(
+            &options.artifacts.join(&pass_name),
+            &briefs,
+            &config.price_table(),
+        )?;
         writeln!(out, "\n{ends}").map_err(io)?;
     }
     Ok(())

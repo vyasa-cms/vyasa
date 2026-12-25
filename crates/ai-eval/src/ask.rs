@@ -20,7 +20,7 @@ use sarathi_core::driver::ModelCaller;
 use sarathi_eval::ask::{site, AskAnswer, Outcome as Kind, Site, SitePage, ASK_ANSWER_VERSION};
 use sarathi_eval::brief::Brief;
 use sarathi_eval::cassette::Cassette;
-use sarathi_eval::metrics::Escalation;
+use sarathi_eval::metrics::{Escalation, PriceTable, RunRecord, TokenUsage};
 use sarathi_eval::runner::{Harness as EvalHarness, HarnessError, HarnessOutput};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -470,6 +470,7 @@ impl EvalHarness for AskArm {
                 "end": end,
                 "error": failure,
                 "calls": reply.calls,
+                "usage": out.usage,
                 "escalation": out.escalation,
                 "answer": answer.ok(),
             }),
@@ -539,17 +540,63 @@ impl AskArm {
 #[derive(Deserialize)]
 struct Saved {
     brief: String,
+    model: String,
+    run: u32,
     end: End,
+    usage: TokenUsage,
+    escalation: Option<Escalation>,
 }
 
-/// How the runs saved under `artifacts` ended, for each arm and apart for the
-/// questions the site answers and those it does not. It says who refused, which
-/// the report does not: the model, or the check of its sources. Runs of an
-/// earlier part of the same pass count too.
+impl Saved {
+    /// What the run cost in micro-dollars, the strong model included. `None`
+    /// for a failed run: part of its cost may be unknown.
+    fn cost(&self, prices: &PriceTable) -> Result<Option<u64>, String> {
+        if self.end == End::Failed {
+            return Ok(None);
+        }
+        let record: RunRecord = serde_json::from_value(json!({
+            "version": 1,
+            "purpose": "measure",
+            "brief": self.brief,
+            "arm": "",
+            "model": self.model,
+            "run": self.run,
+            "accepted": false,
+            "valid_ops": 0,
+            "total_ops": 0,
+            "usage": self.usage,
+            "steps": 0,
+            "wall_ms": 0,
+            "error": null,
+            "escalation": self.escalation,
+        }))
+        .map_err(|e| e.to_string())?;
+        prices
+            .cost_micro(&record)
+            .map(Some)
+            .map_err(|e| e.to_string())
+    }
+}
+
+/// Micro-dollars as dollars, `-` when there is nothing to tell.
+fn dollars(micro: Option<u64>) -> String {
+    micro.map_or_else(
+        || "-".to_owned(),
+        |m| format!("{}.{:06}", m / 1_000_000, m % 1_000_000),
+    )
+}
+
+/// How the runs saved under `artifacts` ended and what they cost, for each arm:
+/// the questions the site answers, those it does not, and all of them. It says
+/// who refused, which the report does not: the model, or the check of its
+/// sources. "Ended with an answer" says nothing about the answer being right;
+/// the report has that. The costs are of the runs that did not fail, because a
+/// failed run's cost may be known only in part. Runs of an earlier part of the
+/// same pass count too. A pass that saved nothing has no rows.
 ///
 /// # Errors
-/// A saved run that cannot be read.
-pub fn table(artifacts: &Path, briefs: &[Brief]) -> Result<String, String> {
+/// A saved run that cannot be read, or a model without a price.
+pub fn table(artifacts: &Path, briefs: &[Brief], prices: &PriceTable) -> Result<String, String> {
     let answerable: BTreeMap<&str, bool> = briefs
         .iter()
         .filter_map(|b| {
@@ -567,11 +614,16 @@ pub fn table(artifacts: &Path, briefs: &[Brief]) -> Result<String, String> {
         Ok(paths)
     };
     let mut text = String::from(
-        "| arm | questions | runs | answered | not found: model | not found: source check | failed |\n\
-         |---|---|---:|---:|---:|---:|---:|\n",
+        "| arm | questions | runs | ended with an answer | not found: model | \
+         not found: source check | failed | mean cost, $ | highest cost, $ |\n\
+         |---|---|---:|---:|---:|---:|---:|---:|---:|\n",
     );
+    // No run was saved: the spend cap can stop a pass before its first one.
+    if !artifacts.exists() {
+        return Ok(text);
+    }
     for arm in listed(artifacts)?.into_iter().filter(|p| p.is_dir()) {
-        let mut ends: [Vec<End>; 2] = [Vec::new(), Vec::new()];
+        let mut runs: Vec<(bool, End, Option<u64>)> = Vec::new();
         for path in listed(&arm)? {
             if path.extension().is_none_or(|e| e != "json") {
                 continue;
@@ -580,21 +632,37 @@ pub fn table(artifacts: &Path, briefs: &[Brief]) -> Result<String, String> {
             let saved = std::fs::read_to_string(&path).map_err(|e| why(&e))?;
             let saved: Saved = serde_json::from_str(&saved).map_err(|e| why(&e))?;
             if let Some(answerable) = answerable.get(saved.brief.as_str()) {
-                ends[usize::from(!answerable)].push(saved.end);
+                let cost = saved.cost(prices).map_err(|e| why(&e))?;
+                runs.push((*answerable, saved.end, cost));
             }
         }
         let name = arm.file_name().unwrap_or_default().to_string_lossy();
-        for (questions, ends) in ["answerable", "unanswerable"].iter().zip(&ends) {
-            let count = |end: End| ends.iter().filter(|e| **e == end).count();
+        for (questions, only) in [
+            ("answerable", Some(true)),
+            ("unanswerable", Some(false)),
+            ("all", None),
+        ] {
+            let runs: Vec<_> = runs
+                .iter()
+                .filter(|(answerable, ..)| only.is_none_or(|o| o == *answerable))
+                .collect();
+            let count = |end: End| runs.iter().filter(|(_, e, _)| *e == end).count();
+            let costs: Vec<u64> = runs.iter().filter_map(|(.., cost)| *cost).collect();
+            let mean = costs
+                .iter()
+                .sum::<u64>()
+                .checked_div(u64::try_from(costs.len()).unwrap_or(u64::MAX));
             // Writing to a string does not fail.
             let _ = writeln!(
                 text,
-                "| {name} | {questions} | {} | {} | {} | {} | {} |",
-                ends.len(),
+                "| {name} | {questions} | {} | {} | {} | {} | {} | {} | {} |",
+                runs.len(),
                 count(End::Answered),
                 count(End::ModelNotFound),
                 count(End::CheckNotFound),
                 count(End::Failed),
+                dollars(mean),
+                dollars(costs.iter().max().copied()),
             );
         }
     }

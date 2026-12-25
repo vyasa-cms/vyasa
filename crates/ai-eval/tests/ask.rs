@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 use sarathi_eval::ask::{AskAnswer, AskCheck, AskKey, Outcome};
 use sarathi_eval::brief::{parse_brief_set, write_brief_set, Brief};
 use sarathi_eval::cassette;
+use sarathi_eval::metrics::{Price, PriceTable};
 use sarathi_eval::runner::{Harness, HarnessOutput};
 use serde_json::{json, Value};
 use vyasa_ai_eval::ask::{question_of, record, replay, table, AskArm};
@@ -136,6 +137,24 @@ fn uncited(n: u32) -> Value {
         "answer",
         json!({"text": "It listens on port 8425.", "pages": []}),
     )
+}
+
+/// The stub bills 100 tokens in and 20 out for each call, so a call costs 140
+/// micro-dollars on the cheap model and 1,400 on the strong one.
+fn prices() -> PriceTable {
+    let price = |input| Price {
+        input,
+        output: 2 * input,
+        cached_input: input / 10,
+        cache_write: None,
+    };
+    PriceTable {
+        models: [
+            ("cheap".to_owned(), price(1_000_000)),
+            ("strong".to_owned(), price(10_000_000)),
+        ]
+        .into(),
+    }
 }
 
 fn saved(artifacts: &Path, id: &str, run: u32) -> Value {
@@ -265,17 +284,36 @@ fn the_strong_model_is_reported_as_the_escalation() {
         json!({"text": "It listens on port 8425.", "pages": [page]}),
     )]);
     let artifacts = scratch("strong");
+    // As in `the_eval_key_never_reaches_the_model`, for the second model.
+    let mut marked = brief.clone();
+    let key = marked.ask.as_mut().unwrap().key.as_mut().unwrap();
+    let withheld = key.withheld.clone();
+    mark_key(key);
     let out = arm(&cheap, Some(&strong), &artifacts)
-        .run(&brief, "cheap", 1)
+        .run(&marked, "cheap", 1)
         .unwrap();
     AskCheck.check(&brief, &out).unwrap();
-    assert_eq!(asked.lock().unwrap().len(), 1);
+    let asked = asked.lock().unwrap();
+    assert_eq!(asked.len(), 1);
+    assert!(!asked[0].contains("zzkey") && !asked[0].contains("any_of"));
+    for value in &withheld {
+        assert!(!asked[0].contains(value.as_str()), "`{value}` was sent");
+    }
     // The stub bills 100 tokens in and 20 out for each call.
     assert_eq!((out.steps, out.usage.input_tokens), (2, 200));
     let escalation = out.escalation.unwrap();
     assert_eq!(escalation.model, "strong");
     assert_eq!((escalation.steps, escalation.usage.input_tokens), (1, 100));
     assert_eq!(saved(&artifacts, &brief.id, 1)["end"], "answered");
+
+    // Two calls of the cheap model and one of the strong, each at its price.
+    let text = table(&artifacts, &briefs(), &prices()).unwrap();
+    let row = "| new.ladder | all | 1 | 1 | 0 | 0 | 0 | 0.001680 | 0.001680 |";
+    assert!(text.contains(row), "{text}");
+    let mut cheap_only = prices();
+    cheap_only.models.remove("strong");
+    let error = table(&artifacts, &briefs(), &cheap_only).unwrap_err();
+    assert!(error.contains("no price for model `strong`"), "{error}");
 }
 
 #[test]
@@ -303,15 +341,21 @@ fn the_table_tells_who_refused_and_what_failed() {
     drop(closed);
     run(&url, 4).unwrap_err();
 
-    let text = table(&artifacts, &briefs()).unwrap();
-    assert!(
-        text.contains("| new.ladder | answerable | 4 | 0 | 1 | 2 | 1 |"),
-        "{text}"
-    );
-    assert!(
-        text.contains("| new.ladder | unanswerable | 0 | 0 | 0 | 0 | 0 |"),
-        "{text}"
-    );
+    // One call, two and two; the failed run has no cost to tell.
+    let text = table(&artifacts, &briefs(), &prices()).unwrap();
+    for row in [
+        "| new.ladder | answerable | 4 | 0 | 1 | 2 | 1 | 0.000233 | 0.000280 |",
+        "| new.ladder | unanswerable | 0 | 0 | 0 | 0 | 0 | - | - |",
+        "| new.ladder | all | 4 | 0 | 1 | 2 | 1 | 0.000233 | 0.000280 |",
+    ] {
+        assert!(text.contains(row), "{text}");
+    }
+}
+
+#[test]
+fn a_pass_that_saved_nothing_has_no_rows() {
+    let text = table(&scratch("nothing").join("absent"), &briefs(), &prices()).unwrap();
+    assert_eq!(text.lines().count(), 2, "{text}");
 }
 
 #[test]
@@ -392,7 +436,7 @@ fn a_smoke_pass_records_the_breach_and_the_score_and_prints_the_table() {
 
     let out = String::from_utf8(out).unwrap();
     assert!(
-        out.contains("| new.strong | answerable | 1 | 1 | 0 | 0 | 0 |"),
+        out.contains("| new.strong | answerable | 1 | 1 | 0 | 0 | 0 | 0.000140 | 0.000140 |"),
         "{out}"
     );
     let record = dir.join(format!(
