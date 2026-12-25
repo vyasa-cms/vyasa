@@ -4,6 +4,87 @@
  */
 
 export interface paths {
+    "/api/v1/admin-plans": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Ask for a change of the site in plain words.
+         * @description Answers `202` at once. The plan, a question or a refusal follows; read it
+         *     with `GET /api/v1/admin-plans/{id}`. Nothing changes until you accept the
+         *     plan. At most 10 requests in 10 minutes.
+         */
+        post: operations["ask"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin-plans/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Your request: where it stands, its preview, and what became of it. */
+        get: operations["get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin-plans/{id}/accept": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Accept your plan and make its changes.
+         * @description Answers `202` when the run has started. Only a signed-in person can
+         *     accept, not an API key. A plan with a change that cannot be undone needs
+         *     `confirm_permanent`.
+         */
+        post: operations["accept"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin-plans/{id}/discard": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Throw your plan away. Nothing was changed, and it cannot be accepted any
+         *     more.
+         */
+        post: operations["discard"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/ai/available": {
         parameters: {
             query?: never;
@@ -4221,6 +4302,97 @@ export interface components {
             /** @description Choices, for `select`. */
             options: string[];
         };
+        /** @description What the person confirms with an accept. */
+        AdminPlanAcceptRequest: {
+            /** @description Must be `true` when a line of the preview cannot be undone. */
+            confirm_permanent?: boolean;
+        };
+        /** @description A request in plain words. */
+        AdminPlanAskRequest: {
+            /** @description What to change, in your own words (1 to 2000 characters). */
+            request: string;
+        };
+        /**
+         * @description One change, as shown before the accept. All texts are plain text written
+         *     by people: do not show them as HTML.
+         */
+        AdminPlanLine: {
+            /** @description Whether this change is for good. */
+            cannot_be_undone: boolean;
+            /** @description The item's id. Missing for a term the plan itself creates. */
+            id?: string | null;
+            /** @description `post`, `term` or `comment`. */
+            kind: string;
+            /** @description The step of the plan that creates the term, from 1. */
+            new_in_step?: number | null;
+            /** @description What else there is to know. */
+            note?: string | null;
+            /** @description The part that changes, as it is now. */
+            now: string;
+            /** @description What people know it by. */
+            title: string;
+            /** @description The same part after the plan. */
+            will_be: string;
+        };
+        /** @description A question asked back instead of a plan. */
+        AdminPlanQuestion: {
+            /** @description The question. */
+            question: string;
+            /** @description What the request could mean. */
+            readings: string[];
+        };
+        /** @description The request that was queued. */
+        AdminPlanQueuedResponse: {
+            /** @description Ask for the plan with this id. */
+            id: string;
+        };
+        /** @description A request and what came of it. */
+        AdminPlanResponse: {
+            /**
+             * Format: date-time
+             * @description When you asked.
+             */
+            created_at: string;
+            /**
+             * Format: date-time
+             * @description Until when the plan can be accepted.
+             */
+            expires_at: string;
+            /** @description Its id. */
+            id: string;
+            /** @description Every change the plan would make. */
+            preview: components["schemas"]["AdminPlanLine"][];
+            question?: components["schemas"]["AdminPlanQuestion"] | null;
+            /** @description Why it was refused, failed, or stopped. */
+            reason?: string | null;
+            /** @description The request as typed. */
+            request: string;
+            /** @description What became of every change, once accepted. */
+            results: components["schemas"]["AdminPlanResult"][];
+            /**
+             * @description `queued` and `asking` while the assistant works on it; then `ready`,
+             *     or without a plan `question`, `refused`, `nothing` or `failed`. An
+             *     accepted plan is `running`, then `done` or `stopped`. One that was not
+             *     accepted ends as `discarded` or `expired`.
+             */
+            status: string;
+        };
+        /** @description What became of one change. */
+        AdminPlanResult: {
+            /** @description Why it failed. */
+            error?: string | null;
+            /** @description The item's id. Missing for a term the plan was to create. */
+            id?: string | null;
+            /** @description `post`, `term` or `comment`. */
+            kind: string;
+            /**
+             * @description `waiting`, `changing`, `changed`, `failed`, `not_tried` or `unsure`
+             *     (the run was cut off during it, so it may have been made).
+             */
+            outcome: string;
+            /** @description The step it belongs to, from 1. */
+            step: number;
+        };
         /** @description An administrator's content type as stored. */
         AdminType: {
             /**
@@ -6959,6 +7131,202 @@ export interface components {
 }
 export type $defs = Record<string, never>;
 export interface operations {
+    ask: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AdminPlanAskRequest"];
+            };
+        };
+        responses: {
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminPlanQueuedResponse"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+        };
+    };
+    get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The request's id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminPlanResponse"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+        };
+    };
+    accept: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The request's id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AdminPlanAcceptRequest"];
+            };
+        };
+        responses: {
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminPlanResponse"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+        };
+    };
+    discard: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The request's id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Discarded */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+        };
+    };
     available: {
         parameters: {
             query?: never;
