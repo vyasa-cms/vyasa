@@ -40,7 +40,7 @@ read-only.
 | WordPress | Vyasa |
 |---|---|
 | Users | Accounts with the Author role, matched by email address. An address that already has a confirmed account here is that account; an unconfirmed account with the same address is not used, and its posts go to the administrator. |
-| Posts and pages (not revisions, attachments, trash or auto-drafts) | Posts and pages. Published ones keep WordPress's publication date (`post_date_gmt`); every other status becomes a draft. Content is converted to blocks; anything the converter cannot place is reported as a warning. A post with no slug gets `wp-<id>`. |
+| Posts and pages (not revisions, attachments, trash or auto-drafts) | Posts and pages. Published ones keep WordPress's publication date (`post_date_gmt`); every other status becomes a draft. Content is converted to blocks (see [How content is converted](#how-content-is-converted)); anything the converter cannot place is reported as a warning. A post with no slug gets `wp-<id>`. |
 | Categories and tags | Categories and tags, attached to the posts that carried them. A category or tag whose slug already exists here is not created again: the posts get the existing one, and the summary counts it as matched by slug (on every run, as such a term carries no pointer to WordPress, so the number is not "new this run"). |
 | Approved comments | Approved comments with their dates and threads (a reply stays under its parent). Pending, spam and trashed comments, pingbacks and trackbacks are left out, and so are comments on a post that is not imported (the summary counts those). |
 | Media (with `--media-url`) | Media items, fetched from `--media-url` joined with each attachment's `_wp_attached_file` path. |
@@ -60,6 +60,49 @@ imported, and so is a redirect from https to http. Four files are fetched at a t
 are held in memory while they wait to be stored. A file over the media upload limit (10 MB) is skipped with a
 warning. A file whose exact bytes are already in the media library (from an earlier run) is not stored again and is
 counted as skipped. Without `--media-url` no media is fetched.
+
+### How content is converted
+
+- Text and inline markup (links, bold, italics and so on) become paragraphs. In classic-editor content, which has
+  no `<!-- wp:` comments, a blank line starts a new paragraph and a single newline becomes a line break.
+- Headings, lists, quotes, code, separators, images, galleries, videos, audio, embeds, buttons and tables become the
+  matching blocks. An image inside a paragraph splits it.
+- A picture that links to another page, and a table with merged cells or with images or lists in its cells, stay as
+  HTML blocks, each with a warning. A link to the picture's own file is left out.
+- A list or quote that the matching block cannot hold in order (for example, text after a nested list) also stays
+  as HTML, with a warning.
+- A gallery's captions are kept on its image blocks, but the gallery block does not show them (a warning says so).
+- Shortcodes stay in the text as written. Scripts and styles are dropped with a warning.
+- Links written inside a video or audio player (a download or a transcript) are kept after it.
+- Pictures, players and embeds need an `http(s)` address or a path from the site root (`//host` becomes
+  `https://host`). Others, such as `data:` or relative ones, are left out with a warning.
+- Elements nested more than 128 deep are read as their text. A post the editor would not save again (for example,
+  text containing `javascript:`) is imported and reported with a warning.
+
+### The original HTML is kept
+
+Each imported post and page keeps the HTML it was converted from, with the converter's warnings for it.
+The two are saved together with the entry: if the source cannot be saved, neither is the entry, and the next run
+tries it again.
+`GET /api/v1/posts/{id}/import-source` reads them and `DELETE /api/v1/posts/{id}/import-source` removes them once the
+entry has been cleaned up; whoever may edit the entry may do both. The HTML is the old site's markup as it was,
+scripts included, so show it as text, never as a page. It is kept until it is removed or the entry is deleted for
+good, and it is in database backups like the rest of the content. A dry run keeps nothing, and posts imported by an
+earlier release have none.
+
+### Cleaning up an imported post
+
+Off by default; turn it on with `VYASA_CMS_IMPORT_CLEANUP=true`. `POST /api/v1/posts/{id}/import-cleanup` asks the
+site's text model what in an imported entry needs repair: a bold line that is really a heading, a typed list, loose
+code and old shortcodes it knows. Vyasa makes those repairs itself, so the model does not rewrite the text. It also
+points links at the old site to the imported entry (only addresses the import recorded; none is guessed, and a
+link to an entry that is not published stays and is reported), writes a
+missing excerpt, and fills empty `alt` texts from the media library, the caption or the file name. An excerpt or
+`alt` with a number, name or address the post does not have is dropped and reported.
+
+The result is one proposal under **Proposals**; the entry changes only when you accept it. The answer also lists
+what is left for you to check. A run sends the entry's blocks, the old HTML (cut at 60,000 characters) and the
+import warnings to the model provider you configured, and is billed by that provider.
 
 ### Dry runs, warnings and re-runs
 

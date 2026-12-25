@@ -14,7 +14,9 @@ use vyasa_core::proposal::{ProposalService, Propose, Target, TaskKind};
 use vyasa_db::content_models::{PostRow, PostStatus, PostType};
 use vyasa_db::repo::content_proposals::post_base;
 use vyasa_db::repo::posts::PostFilter;
-use vyasa_db::repo::{AssistantRequestRow, AssistantRequestsRepo, NewAssistantRequest};
+use vyasa_db::repo::{
+    AssistantRequestRow, AssistantRequestsRepo, ContentProposalRow, NewAssistantRequest,
+};
 
 use crate::ai_registry;
 use crate::policy::PublicTypes;
@@ -407,6 +409,22 @@ fn occurrences(value: &Value, needle: &str) -> usize {
     }
 }
 
+/// The requests whose run made the proposal `id`, made from `base`. A run is
+/// marked as having made it only when it ends: until then it is the one with
+/// no proposal that read `base`.
+fn made_by(requests: Vec<AssistantRequestRow>, id: i64, base: &str) -> Vec<AssistantRequestRow> {
+    let (mut own, rest): (Vec<_>, Vec<_>) = requests
+        .into_iter()
+        .partition(|r| r.proposal_id == Some(id));
+    if own.is_empty() {
+        own = rest
+            .into_iter()
+            .filter(|r| r.proposal_id.is_none() && r.read_hash == base)
+            .collect();
+    }
+    own
+}
+
 /// Refuses to accept a change that adds a link the search assistant made to an
 /// address where a reader can no longer open the post it was made for: that
 /// post may have been unpublished, trashed, given a password or moved since the
@@ -416,17 +434,19 @@ fn occurrences(value: &Value, needle: &str) -> usize {
 /// [`AppError::Conflict`] for such a link.
 pub async fn check_links(
     state: &AppState,
+    proposal: &ContentProposalRow,
     post: &PostRow,
     content: &Value,
 ) -> Result<(), AppError> {
     let requests = AssistantRequestsRepo::new(state.pool.clone())
         .for_post(post.id, TaskKind::Seo.as_str())
         .await?;
-    // Each added address, and whether some run's target still opens there: an
-    // address an old run used may since have passed to another post.
+    // Each added address, and whether the target its run linked still opens
+    // there: the address may since have passed to another post. Other runs'
+    // targets say nothing about this proposal.
     let mut added: HashMap<String, bool> = HashMap::new();
     let mut site = None;
-    for request in requests {
+    for request in made_by(requests, proposal.id, &proposal.proposal_base) {
         let Ok(input) = SeoInput::deserialize(&request.input) else {
             continue;
         };

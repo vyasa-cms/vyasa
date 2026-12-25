@@ -53,7 +53,12 @@ pub(super) fn places(html: &str, words: &str) -> Result<Vec<Range<usize>>, Unlin
         } else if part.iter().any(|s| s.run != part[0].run) {
             why = Unlinkable::Split;
         } else {
-            found.push(part[0].source.start..part[part.len() - 1].source.end);
+            let (from, to) = (part[0].source.start, part[part.len() - 1].source.end);
+            if inside_reference(html, from) || inside_reference(html, to) {
+                why = Unlinkable::Split;
+            } else {
+                found.push(from..to);
+            }
         }
         at = end;
     }
@@ -62,6 +67,20 @@ pub(super) fn places(html: &str, words: &str) -> Result<Vec<Range<usize>>, Unlin
     } else {
         Ok(found)
     }
+}
+
+/// Whether a tag at byte `at` would cut a character reference in two. A browser
+/// reads more of them than [`character`] does (`&copy;`, or `&copy` with no
+/// semicolon), so any run of name characters after a `&` counts as one.
+fn inside_reference(html: &str, at: usize) -> bool {
+    let name = |c: char| c.is_ascii_alphanumeric() || c == '#';
+    // Looks back over the run of name characters only: this is asked for every
+    // match, so reading the whole of what stands before would be quadratic.
+    html[..at].trim_end_matches(name).ends_with('&')
+        && html[at..]
+            .chars()
+            .next()
+            .is_some_and(|c| name(c) || c == ';')
 }
 
 /// The opening tag of a link to `address`, as [`wrap`] writes it.

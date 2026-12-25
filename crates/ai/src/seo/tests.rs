@@ -126,6 +126,21 @@ async fn words_that_cannot_take_a_link_are_refused_and_change_nothing() {
 }
 
 #[tokio::test]
+async fn a_link_never_cuts_a_character_reference() {
+    let request = request(json!([
+        para("Text &copy; here."),
+        para("Text &copy 2026."),
+        para("AT&T and a copy."),
+    ]));
+    let mut toolbox = SeoToolbox::new(&request);
+    for (block, words) in [(0, "copy"), (1, "copy")] {
+        let error = link(&mut toolbox, block, words).await.expect_err(words);
+        assert!(error.contains("splits"), "{words}: {error}");
+    }
+    link(&mut toolbox, 2, "copy").await.expect("plain words");
+}
+
+#[tokio::test]
 async fn a_link_goes_only_to_a_post_on_the_list() {
     let request = request(json!([para("Feed the starter.")]));
     let mut toolbox = SeoToolbox::new(&request);

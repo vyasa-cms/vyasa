@@ -21,6 +21,10 @@ pub(super) struct Placed {
     pub title_size: u32,
     /// The label line, when the layout has a label box and a label.
     pub label: Option<String>,
+    /// The title lost text, or a word of it was broken across lines.
+    pub title_cut: bool,
+    /// The label lost text.
+    pub label_cut: bool,
 }
 
 /// Lays out a cleaned, checked title and label; `None` when a cut is
@@ -31,11 +35,14 @@ pub(super) fn place(
     title: &str,
     label: &str,
 ) -> Option<Placed> {
-    let (title, title_size) = place_title(font, &layout.title, title)?;
+    let (title, title_size, title_cut) = place_title(font, &layout.title, title)?;
+    let mut label_cut = false;
     let label = match layout.label {
         Some(b) if !label.is_empty() => {
             let m = Measure::new(font, b.size);
-            Some(fit_one_line(&m, &tokens(label), b.w)?)
+            let toks = tokens(label);
+            label_cut = !m.fits(&line_text(&toks), b.w);
+            Some(fit_one_line(&m, &toks, b.w)?)
         }
         _ => None,
     };
@@ -43,6 +50,8 @@ pub(super) fn place(
         title,
         title_size,
         label,
+        title_cut,
+        label_cut,
     })
 }
 
@@ -189,7 +198,7 @@ fn tall_enough(lines: usize, size: u32, h: u32) -> bool {
     lines.saturating_mul(6).saturating_mul(u64::from(size)) <= u64::from(h) * 5
 }
 
-fn place_title(font: &FontVec, b: &TitleBox, title: &str) -> Option<(Vec<String>, u32)> {
+fn place_title(font: &FontVec, b: &TitleBox, title: &str) -> Option<(Vec<String>, u32, bool)> {
     let toks = tokens(title);
     let max_lines = usize::try_from(b.max_lines).unwrap_or(usize::MAX);
     let mut size = b.size;
@@ -198,7 +207,7 @@ fn place_title(font: &FontVec, b: &TitleBox, title: &str) -> Option<(Vec<String>
         if toks.iter().all(|t| m.fits(&t.text, b.w)) {
             let starts = wrap(&m, &toks, b.w);
             if starts.len() <= max_lines && tall_enough(starts.len(), size, b.h) {
-                return Some((lines_of(&toks, &starts), size));
+                return Some((lines_of(&toks, &starts), size, false));
             }
         }
         if size <= b.min_size {
@@ -215,17 +224,18 @@ fn place_title(font: &FontVec, b: &TitleBox, title: &str) -> Option<(Vec<String>
         .unwrap_or(usize::MAX)
         .min(max_lines)
         .max(1);
+    let broke_word = !toks.iter().all(|t| m.fits(&t.text, b.w));
     let toks = break_wide(&m, toks, b.w);
     let starts = wrap(&m, &toks, b.w);
     if starts.len() <= allowed {
-        return Some((lines_of(&toks, &starts), size));
+        return Some((lines_of(&toks, &starts), size, broke_word));
     }
     // The kept lines end where the cut line starts; `lines_of` would run
     // the last of them to the end of the title.
     let keep = starts[allowed - 1];
     let mut lines = lines_of(&toks[..keep], &starts[..allowed - 1]);
     lines.push(cut(&m, &toks[keep..], b.w)?);
-    Some((lines, size))
+    Some((lines, size, true))
 }
 
 /// Splits every run wider than `w` at character boundaries.
