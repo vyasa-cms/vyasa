@@ -730,18 +730,32 @@ export function SettingsPage() {
               <section key={section.id} id={`settings-${section.id}`} className="scroll-mt-4">
                 <Panel title={section.title} description={section.description}>
                   <div className="grid gap-x-8 gap-y-4 2xl:grid-cols-2">
-                    {section.keys.filter((k) => k.key !== "social_cards" || socialCards.data?.available === true).map((k) => (
+                    {section.keys.filter((k) => k.key !== "social_cards" || socialCards.data?.available === true).map((k) => {
+                      const effectiveDefaultRole = (values.registration_default_role ?? "") === "" ? "subscriber" : values.registration_default_role;
+                      const defaultRoleMeta = k.key === "registration_default_role"
+                        ? (roles.data ?? []).find((r) => r.slug === effectiveDefaultRole)
+                        : undefined;
+                      const adminFallbackActive = k.key === "registration_default_role"
+                        && values.registration_allow_admin !== "true"
+                        && (defaultRoleMeta?.capabilities.includes("view_admin") ?? false);
+                      return (
                       <div key={k.key} className={cn(k.kind === "css" ? "2xl:col-span-2" : "max-w-[70ch]")}>
                         <Field label={k.label} htmlFor={`opt-${k.key}`} hint={k.hint} error={errors[k.key] ?? null}>
                           <div className={WIDTH[k.kind]}>{control(k)}</div>
                         </Field>
+                        {adminFallbackActive ? (
+                          <p className="mt-1 text-xs text-warning" data-testid="registration-admin-fallback">
+                            {defaultRoleMeta?.name ?? effectiveDefaultRole} can open the admin screens, so with admin access off new accounts will become Subscribers.
+                          </p>
+                        ) : null}
                         {k.key === "social_cards" && (socialCards.data?.unknown_post_types?.length ?? 0) > 0 ? (
                           <p className="mt-1 text-xs text-warning" data-testid="social-cards-unknown-types">
                             The theme's card layout names post types this site doesn't have: {socialCards.data?.unknown_post_types?.join(", ")}. Entries of those types can't get a card until a plugin or a content type adds them.
                           </p>
                         ) : null}
                       </div>
-                    ))}
+                      );
+                    })}
                     {section.id === "updates" ? <SourcesPanel /> : null}
                     {section.id === "advanced" ? (
                       <div className="2xl:col-span-2 border-t pt-4">

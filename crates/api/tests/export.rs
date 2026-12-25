@@ -131,4 +131,58 @@ async fn an_archive_round_trips_and_a_second_import_adds_nothing() {
             .call(),
     ));
     assert!(posts.contains("welcome") && posts.contains("about"));
+
+    // Importing site options succeeds when `registration_default_role` appears
+    // before `registration_allow_admin: true`, and refuses an admin role when
+    // `registration_allow_admin: false` appears after it.
+    let enable_archive = r#"{
+        "version": 1,
+        "exported_at": "2026-12-25T00:00:00Z",
+        "site": {
+            "registration_default_role": "author",
+            "registration_allow_admin": true
+        },
+        "users": [], "terms": [], "posts": [], "comments": [], "media": [], "menus": []
+    }"#;
+    let enable_report: Value = serde_json::from_str(&body(http(
+        ureq::post(format!("{base}/api/v1/import?options=true").as_str())
+            .set("cookie", &session)
+            .set("content-type", "application/json")
+            .send_string(enable_archive),
+    )))
+    .unwrap();
+    assert_eq!(enable_report["options"], 2, "{enable_report}");
+    assert!(
+        enable_report["warnings"].as_array().unwrap().is_empty(),
+        "{enable_report}"
+    );
+
+    let disable_archive = r#"{
+        "version": 1,
+        "exported_at": "2026-12-25T00:00:00Z",
+        "site": {
+            "registration_default_role": "author",
+            "registration_allow_admin": false
+        },
+        "users": [], "terms": [], "posts": [], "comments": [], "media": [], "menus": []
+    }"#;
+    let disable_report: Value = serde_json::from_str(&body(http(
+        ureq::post(format!("{base}/api/v1/import?options=true").as_str())
+            .set("cookie", &session)
+            .set("content-type", "application/json")
+            .send_string(disable_archive),
+    )))
+    .unwrap();
+    assert_eq!(disable_report["options"], 1, "{disable_report}");
+    assert!(
+        disable_report["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w
+                .as_str()
+                .unwrap_or("")
+                .contains("registration_default_role")),
+        "{disable_report}"
+    );
 }

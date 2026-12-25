@@ -130,7 +130,9 @@ pub async fn put_many(
     }
 
     let keys: Vec<String> = body.keys().cloned().collect();
-    for (key, value) in body {
+    let mut entries: Vec<(String, Value)> = body.into_iter().collect();
+    order_option_batch(&mut entries);
+    for (key, value) in entries {
         state.options_service.put(&key, value).await?;
     }
 
@@ -153,4 +155,39 @@ pub async fn put_many(
         );
     }
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Moves `registration_allow_admin` to the front of an option write batch so
+/// dependent `registration_default_role` checks see the new opt-in value
+/// regardless of map iteration order (such as `serde_json`'s `preserve_order`).
+pub(crate) fn order_option_batch<K: AsRef<str>, V>(entries: &mut Vec<(K, V)>) {
+    if let Some(pos) = entries
+        .iter()
+        .position(|(k, _)| k.as_ref() == "registration_allow_admin")
+    {
+        let item = entries.remove(pos);
+        entries.insert(0, item);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::order_option_batch;
+    use serde_json::json;
+
+    #[test]
+    fn registration_allow_admin_is_ordered_first_regardless_of_input_order() {
+        for allow in [true, false] {
+            let mut entries = vec![
+                ("site_title", json!("My Site")),
+                ("registration_default_role", json!("author")),
+                ("registration_allow_admin", json!(allow)),
+            ];
+            order_option_batch(&mut entries);
+            assert_eq!(entries[0].0, "registration_allow_admin");
+            assert_eq!(entries[0].1, json!(allow));
+            assert_eq!(entries[1].0, "site_title");
+            assert_eq!(entries[2].0, "registration_default_role");
+        }
+    }
 }

@@ -8,7 +8,7 @@ follows [semantic versioning](https://semver.org) as described in
 ## [Unreleased]
 
 ### Security
-- Self-registration & roles: removed `view_admin` from the built-in `Subscriber` role (leaving staff roles `Contributor`, `Author`, `Editor`, and `Administrator` unchanged) and added `view_admin` to `FORBIDDEN_DEFAULT_ROLE_CAPS` unless `registration_allow_admin` (`FULL_ADMINISTRATOR_OPTION_KEYS`, default `false`) is enabled. New registrations now stay profile-only by default; sites must opt in explicitly before choosing a registration default role that opens the admin screens.
+- Self-registration & roles: Subscriber no longer has admin access (`view_admin`), while staff roles (`Contributor`, `Author`, `Editor`, `Administrator`) keep theirs. Every existing Subscriber account, including one an administrator created, now sees only its profile. A site whose saved default role can open the admin screens (`Author`, `Contributor`, or a custom role with `view_admin`) now creates Subscribers instead unless `registration_allow_admin` (default `false`) is turned on to keep that default role.
 
 ### Added
 - Content freshness (API only, off by default; turn it on with `VYASA_CMS_FRESHNESS=true`): `POST /api/v1/posts/{id}/freshness` compares a post with the facts sheet (the `facts_sheet` option) and puts the corrections in one proposal to review, each citing its source and the day it was checked. Values no entry covers are listed to check by hand. No model and no network.

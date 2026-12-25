@@ -283,6 +283,22 @@ describe("membership section", () => {
       }),
     );
   });
+
+  it("warns that new accounts will become Subscribers when admin access is turned off while the saved role can open admin", async () => {
+    const user = userEvent.setup();
+    mocked.getOptions.mockResolvedValue({
+      registration_enabled: true,
+      registration_allow_admin: true,
+      registration_default_role: "drafter",
+    } as never);
+    mocked.myCaps.mockResolvedValue([...ALL_CAPS]);
+    mocked.listRoles.mockResolvedValue(ROLES as never);
+    mount();
+    const adminToggle = await screen.findByLabelText("Allow new accounts to open the admin");
+    expect(screen.queryByTestId("registration-admin-fallback")).toBeNull();
+    await user.click(adminToggle);
+    expect(screen.getByTestId("registration-admin-fallback")).toHaveTextContent("Subscribers");
+  });
 });
 
 

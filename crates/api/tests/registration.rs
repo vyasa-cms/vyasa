@@ -1391,19 +1391,63 @@ async fn an_editor_is_never_the_role_a_stranger_gets() {
         );
     }
     // Opt-in in the same PUT batch allows `author`, while `editor` stays refused.
+    // Send raw JSON with `registration_default_role` before
+    // `registration_allow_admin` so ordering works even under `preserve_order`.
     let (batch_code, batch_body) = outcome(http(
         ureq::put(&format!("{base}/api/v1/options"))
             .set("cookie", &cookie)
             .set("X-Forwarded-For", &next_ip())
-            .send_json(json!({
-                "registration_allow_admin": true,
-                "registration_default_role": "author",
-            })),
+            .set("content-type", "application/json")
+            .send_string(
+                r#"{"site_title":"BatchOk","registration_default_role":"author","registration_allow_admin":true}"#,
+            ),
     ));
     assert_eq!(batch_code, 204, "{batch_body}");
     assert_eq!(put("author").0, 204);
     assert_eq!(put("editor").0, 400);
-    // Turning admin access back off keeps new registrations profile-only (`subscriber`).
+    // Turning `registration_allow_admin` false alongside an admin role refuses
+    // the entire batch before any earlier key is written.
+    let (half_code, half_body) = outcome(http(
+        ureq::put(&format!("{base}/api/v1/options"))
+            .set("cookie", &cookie)
+            .set("X-Forwarded-For", &next_ip())
+            .set("content-type", "application/json")
+            .send_string(
+                r#"{"site_title":"MustNotWrite","registration_default_role":"author","registration_allow_admin":false}"#,
+            ),
+    ));
+    assert_eq!(half_code, 400, "{half_body}");
+    let (_, opts_after_refusal) = call(base, &cookie, "GET", "/options");
+    assert_eq!(opts_after_refusal["site_title"], "BatchOk");
+    assert_eq!(opts_after_refusal["registration_allow_admin"], true);
+    assert_eq!(opts_after_refusal["registration_default_role"], "author");
+    // Turning `registration_allow_admin` false with `subscriber` succeeds
+    // regardless of key order.
+    let (off_code, off_body) = outcome(http(
+        ureq::put(&format!("{base}/api/v1/options"))
+            .set("cookie", &cookie)
+            .set("X-Forwarded-For", &next_ip())
+            .set("content-type", "application/json")
+            .send_string(
+                r#"{"registration_default_role":"subscriber","registration_allow_admin":false,"site_title":"BatchOff"}"#,
+            ),
+    ));
+    assert_eq!(off_code, 204, "{off_body}");
+    let (_, opts_after_off) = call(base, &cookie, "GET", "/options");
+    assert_eq!(opts_after_off["site_title"], "BatchOff");
+    assert_eq!(opts_after_off["registration_allow_admin"], false);
+    assert_eq!(opts_after_off["registration_default_role"], "subscriber");
+    // Re-enable then turn back off alone: keeps new registrations profile-only (`subscriber`).
+    assert_eq!(
+        outcome(http(
+            ureq::put(&format!("{base}/api/v1/options/registration_allow_admin"))
+                .set("cookie", &cookie)
+                .set("X-Forwarded-For", &next_ip())
+                .send_json(json!(true)),
+        ))
+        .0,
+        204
+    );
     assert_eq!(
         outcome(http(
             ureq::put(&format!("{base}/api/v1/options/registration_allow_admin"))
@@ -1679,7 +1723,14 @@ async fn site_health_warns_when_registration_cannot_work_as_configured() {
         .await
         .unwrap();
     set_option(pool, "registration_default_role", json!("reader")).await;
-    assert_eq!(registration_check(base, &cookie)["status"], "warn");
+    let reader_check = registration_check(base, &cookie);
+    assert_eq!(reader_check["status"], "warn", "{reader_check}");
+    let reader_detail = reader_check["detail"].as_str().unwrap();
+    assert!(
+        reader_detail.contains("admin access")
+            && reader_detail.contains("registration_allow_admin"),
+        "{reader_detail}"
+    );
     set_option(pool, "registration_allow_admin", json!(true)).await;
     assert_eq!(registration_check(base, &cookie)["status"], "ok");
     sqlx::query(

@@ -856,10 +856,13 @@ pub async fn import(
     let comments_repo = vyasa_db::repo::CommentsRepo::new(pool.clone());
 
     if options_too {
-        for (k, v) in &archive.site {
-            if PRIVATE_OPTIONS.contains(&k.as_str()) {
-                continue;
-            }
+        let mut entries: Vec<(&String, &serde_json::Value)> = archive
+            .site
+            .iter()
+            .filter(|(k, _)| !PRIVATE_OPTIONS.contains(&k.as_str()))
+            .collect();
+        crate::rest::options::order_option_batch(&mut entries);
+        for (k, v) in entries {
             match state.options_service.put(k, v.clone()).await {
                 Ok(()) => report.options += 1,
                 Err(e) => report.warnings.push(format!("option {k}: {e}")),
