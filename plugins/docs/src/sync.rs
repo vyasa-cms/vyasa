@@ -1124,10 +1124,13 @@ fn sync<E: Env>(cx: &mut Ctx<E>, hint: Option<&str>) -> Result<(), Stop> {
     cx.report.warnings.extend(p.warnings.clone());
     let sig = plan_signature(&p.entries);
 
-    // 5. Phase B: write what the site lacks (parents first), trash unwanted
-    //    pages, and rewrite remaining changed entries; except when sections are
-    //    configured for the first time, where legacy unversioned pages are
-    //    pruned before any section tree is created.
+    // 5. Phase B: write what the site lacks (parents first), keeping unwanted
+    //    pages up until the new ones are written (except when an unwanted page
+    //    holds an address a new entry needs); then trash unwanted ones; then
+    //    rewrite the remaining changed entries. When sections are configured for
+    //    the first time, or when an unwanted managed key has no recorded path in
+    //    `pathpack/`, prune first so stale configuration entries leave early and
+    //    legacy renames cannot collide with `-2` slugs.
     let mut managed: BTreeMap<String, String> = cx
         .env
         .list_managed()?
@@ -1135,12 +1138,16 @@ fn sync<E: Env>(cx: &mut Ctx<E>, hint: Option<&str>) -> Result<(), Stop> {
         .map(|m| (m.key, m.source_hash))
         .collect();
     let wanted: BTreeSet<&str> = p.entries.iter().map(|e| e.planned.key.as_str()).collect();
-    let prune_first = !cx.cfg.sections.is_empty()
-        && !managed.is_empty()
-        && !managed
-            .keys()
-            .any(|k| k.starts_with("@section/") || k.starts_with("s:"));
     let mut path_cache = PackedMap::load(cx.env, PATH_PACK_PREFIX, PATH_MAX_ENTRY)?;
+    let has_untracked_unwanted = managed
+        .keys()
+        .any(|k| !wanted.contains(k.as_str()) && !path_cache.map.contains_key(k.as_str()));
+    let prune_first = has_untracked_unwanted
+        || (!cx.cfg.sections.is_empty()
+            && !managed.is_empty()
+            && !managed
+                .keys()
+                .any(|k| k.starts_with("@section/") || k.starts_with("s:")));
     let today = civil_date(cx.env.now_ms());
     let mut problems = Problems::load(cx.env)?;
     let mut refused = Refused::load(cx.env)?;
@@ -1301,25 +1308,6 @@ fn sync<E: Env>(cx: &mut Ctx<E>, hint: Option<&str>) -> Result<(), Stop> {
     Ok(())
 }
 
-fn approx_site_path(key: &str) -> Option<String> {
-    if let Some(slug) = key.strip_prefix("@section/") {
-        return Some(format!("/{BASE}/{}", slug.replace('.', "-")));
-    }
-    if let Some(dir) = key.strip_prefix("@dir/main/") {
-        return Some(format!("/{BASE}/{dir}"));
-    }
-    let rel = key.strip_prefix("main:")?;
-    let stem = rel
-        .strip_suffix(".mdx")
-        .or_else(|| rel.strip_suffix(".md"))
-        .unwrap_or(rel);
-    let trimmed = stem
-        .strip_suffix("/index")
-        .or_else(|| stem.strip_suffix("/README"))
-        .unwrap_or(stem);
-    Some(format!("/{BASE}/{trimmed}"))
-}
-
 fn trash_address_blockers<E: Env>(
     cx: &mut Ctx<'_, E>,
     entries: &[PlannedEntry],
@@ -1339,12 +1327,10 @@ fn trash_address_blockers<E: Env>(
         .keys()
         .filter(|k| !wanted.contains(k.as_str()))
         .filter(|k| {
-            let known = path_cache
+            path_cache
                 .map
                 .get(*k)
-                .cloned()
-                .or_else(|| approx_site_path(k));
-            known.as_deref().is_some_and(|p| needed.contains(p))
+                .is_some_and(|p| needed.contains(p.as_str()))
         })
         .cloned()
         .collect();
@@ -1367,6 +1353,9 @@ fn prune_unwanted<E: Env>(
     managed: &mut BTreeMap<String, String>,
     path_cache: &mut PackedMap,
 ) -> Result<(), Stop> {
+    // Managed rows stay listed after they are trashed, so a cursor (the last
+    // key handled) lets a budget-limited run carry on where the last stopped,
+    // and the plan signature says the whole set was already done.
     if cx.env.kv_get("sync/pruned")?.as_deref() == Some(sig) {
         return Ok(());
     }
@@ -1377,6 +1366,13 @@ fn prune_unwanted<E: Env>(
         .filter(|k| k.as_str() > cursor.as_str() && !wanted.contains(k.as_str()))
         .cloned()
         .collect();
+    // The cursor is saved when the run stops here (for its write count, its
+    // clock or a refusal) and every PRUNE_CURSOR_EVERY deletes. A folder
+    // change makes every page of the old folder unwanted, and each trash is
+    // a database write: on a busy site 500 of them outlasted the host's
+    // one-minute deadline. That run was interrupted with nothing saved, so
+    // every later run started over, and three traps in ten minutes turned
+    // the plugin off.
     let pruned = (|| -> Result<(), Stop> {
         for key in keys {
             if cx.report.writes() >= cx.budget.max_writes || cx.out_of_time() {
@@ -1395,6 +1391,8 @@ fn prune_unwanted<E: Env>(
     })();
     if let Err(stop) = pruned {
         if let Some(last) = &last {
+            // Best effort: a refused save only repeats some deletes, which
+            // are no-ops for a page already in the trash.
             let _ = cx.env.kv_set("sync/prune-cursor", last);
         }
         return Err(stop);
@@ -5707,5 +5705,83 @@ mod tests {
         let fk = f.borrow();
         assert!(!fk.entries.contains_key("main:old.md"));
         assert_eq!(fk.entries["main:observability.md"].0.slug, "observability");
+        let del_pos = fk
+            .ops
+            .iter()
+            .position(|(op, k)| op == "delete" && k == "main:old.md")
+            .expect("delete recorded");
+        let put_pos = fk
+            .ops
+            .iter()
+            .position(|(op, k)| op == "put" && k == "main:observability.md")
+            .expect("put recorded");
+        assert!(del_pos < put_pos, "blocker must be trashed before create");
+    }
+
+    #[test]
+    fn empty_pathpack_prunes_first_for_main_version_and_section_renames() {
+        const SEC_SHA1: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        const SEC_SHA2: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let mut main_files = Files::new();
+        main_files.insert("docs/01-intro.md".into(), "# Intro\n".into());
+        main_files.insert("v1/01-intro.md".into(), "# V1 Intro\n".into());
+        let mut sec_files = Files::new();
+        sec_files.insert("sec/01-intro.md".into(), "# Sec Intro\n".into());
+
+        let sec_repo = Repo {
+            owner: "other".into(),
+            name: "sec".into(),
+        };
+        let sec_key = "other/sec@main".to_owned();
+        let mut c = cfg();
+        c.versions = vec![("v1".into(), vec!["v1".into()])];
+        c.sections = vec![crate::settings::SectionDef {
+            slug: "sec".into(),
+            title: "Sec".into(),
+            folder: vec!["sec".into()],
+            git_ref: None,
+            repo: Some(sec_repo),
+        }];
+
+        let f = fake_with(main_files);
+        {
+            let mut fk = f.borrow_mut();
+            fk.unique_slugs = true;
+            fk.other_refs.insert(sec_key.clone(), SEC_SHA1.into());
+            fk.other_commits.insert(SEC_SHA1.into(), sec_files);
+        }
+        let b = budget(&f);
+        assert!(run(&mut Wrap(&f), &c, None, b).unwrap().finished);
+
+        // Simulate upgrading from an older version before pathpack existed, while
+        // renaming numbered files in main, v:, and s:.
+        {
+            let mut fk = f.borrow_mut();
+            fk.kv
+                .borrow_mut()
+                .retain(|k, _| !k.starts_with(PATH_PACK_PREFIX));
+
+            let mut next_main = Files::new();
+            next_main.insert("docs/02-intro.md".into(), "# Intro\n".into());
+            next_main.insert("v1/02-intro.md".into(), "# V1 Intro\n".into());
+            fk.commits.insert(SHA2.into(), next_main);
+            fk.head = SHA2.into();
+
+            let mut next_sec = Files::new();
+            next_sec.insert("sec/02-intro.md".into(), "# Sec Intro\n".into());
+            fk.other_refs.insert(sec_key, SEC_SHA2.into());
+            fk.other_commits.insert(SEC_SHA2.into(), next_sec);
+            fk.ops.clear();
+        }
+
+        let b = budget(&f);
+        assert!(run(&mut Wrap(&f), &c, None, b).unwrap().finished);
+        let fk = f.borrow();
+        assert_eq!(fk.entries["main:02-intro.md"].0.slug, "intro");
+        assert_eq!(fk.entries["v:v1:02-intro.md"].0.slug, "intro");
+        assert_eq!(fk.entries["s:sec:02-intro.md"].0.slug, "intro");
+        assert!(!fk.entries.contains_key("main:01-intro.md"));
+        assert!(!fk.entries.contains_key("v:v1:01-intro.md"));
+        assert!(!fk.entries.contains_key("s:sec:01-intro.md"));
     }
 }
