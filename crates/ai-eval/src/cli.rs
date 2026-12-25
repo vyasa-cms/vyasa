@@ -693,31 +693,10 @@ fn check_set(task: Task, briefs: &[Brief]) -> Result<(), String> {
     Ok(())
 }
 
-/// Makes the pass `options` describe. `env` reads an environment variable.
-///
-/// # Errors
-/// Why the pass was refused or stopped.
-pub fn execute(
-    options: &Options,
-    env: &dyn Fn(&str) -> Option<String>,
-    out: &mut dyn Write,
-) -> Result<(), String> {
-    let read =
-        |path: &Path| std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()));
-    let config = RunConfig::from_json(&read(&options.config)?).map_err(|e| e.to_string())?;
-    let briefs = parse_brief_set(&read(&options.briefs)?).map_err(|e| e.to_string())?;
-    check_set(options.task, &briefs)?;
-    let smoke: Vec<&str>;
-    let (kind, pass_name) = match &options.command {
-        Command::Smoke { briefs } => (
-            PassKind::Smoke {
-                briefs: {
-                    smoke = briefs.iter().map(String::as_str).collect();
-                    &smoke
-                },
-            },
-            "smoke".to_owned(),
-        ),
+/// The pass the command asks for, and the name of its directory. `smoke` holds the brief ids of a smoke run.
+fn pass_kind<'a>(options: &'a Options, smoke: &'a [&'a str]) -> (PassKind<'a>, String) {
+    match &options.command {
+        Command::Smoke { .. } => (PassKind::Smoke { briefs: smoke }, "smoke".to_owned()),
         Command::Tune { round } => (
             PassKind::Tune {
                 round: *round,
@@ -741,7 +720,28 @@ pub fn execute(
             },
             "measure".to_owned(),
         ),
+    }
+}
+
+/// Makes the pass `options` describe. `env` reads an environment variable.
+///
+/// # Errors
+/// Why the pass was refused or stopped.
+pub fn execute(
+    options: &Options,
+    env: &dyn Fn(&str) -> Option<String>,
+    out: &mut dyn Write,
+) -> Result<(), String> {
+    let read =
+        |path: &Path| std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()));
+    let config = RunConfig::from_json(&read(&options.config)?).map_err(|e| e.to_string())?;
+    let briefs = parse_brief_set(&read(&options.briefs)?).map_err(|e| e.to_string())?;
+    check_set(options.task, &briefs)?;
+    let smoke: Vec<&str> = match &options.command {
+        Command::Smoke { briefs } => briefs.iter().map(String::as_str).collect(),
+        _ => Vec::new(),
     };
+    let (kind, pass_name) = pass_kind(options, &smoke);
     let theme_check = Explained(Structural::default());
     let writing_check = ExplainedWriting(WritingCheck);
     let ask_check = ExplainedAsk(AskCheck);
