@@ -398,12 +398,7 @@ fn known_addresses(request: &WritingRequest) -> BTreeSet<String> {
 
 /// The paths and web addresses written in `text`, linked or not.
 fn addresses_in(text: &str, out: &mut BTreeSet<String>) {
-    let text = text
-        .replace("&lt;", " ")
-        .replace("&gt;", " ")
-        .replace("&quot;", " ")
-        .replace("&nbsp;", " ")
-        .replace("&amp;", "&");
+    let text = spelled_out(text);
     let ends = |c: char| {
         c.is_whitespace()
             || matches!(
@@ -424,6 +419,50 @@ fn addresses_in(text: &str, out: &mut BTreeSet<String>) {
             out.insert(word.to_owned());
         }
     }
+}
+
+/// `text` with the character references that can spell or end an address
+/// decoded once, so that `https&#58;//` reads as a visitor reads it.
+fn spelled_out(text: &str) -> String {
+    let mut parts = text.split('&');
+    let mut out = parts.next().unwrap_or_default().to_owned();
+    for part in parts {
+        if let Some((c, rest)) = reference(part) {
+            out.push(c);
+            out.push_str(rest);
+        } else {
+            out.push('&');
+            out.push_str(part);
+        }
+    }
+    out
+}
+
+/// The character `part` (what follows a `&`) starts with, and the text after it.
+fn reference(part: &str) -> Option<(char, &str)> {
+    if let Some(number) = part.strip_prefix('#') {
+        let (radix, digits) = number
+            .strip_prefix(['x', 'X'])
+            .map_or((10, number), |hex| (16, hex));
+        let end = digits
+            .find(|c: char| !c.is_digit(radix))
+            .unwrap_or(digits.len());
+        let (code, rest) = digits.split_at(end);
+        let c = char::from_u32(u32::from_str_radix(code, radix).ok()?)?;
+        return Some((c, rest.strip_prefix(';').unwrap_or(rest)));
+    }
+    [
+        ("lt;", ' '),
+        ("gt;", ' '),
+        ("quot;", ' '),
+        ("nbsp;", ' '),
+        ("amp;", '&'),
+        ("colon;", ':'),
+        ("sol;", '/'),
+        ("period;", '.'),
+    ]
+    .iter()
+    .find_map(|(name, c)| part.strip_prefix(name).map(|rest| (*c, rest)))
 }
 
 impl Toolbox for WritingToolbox<'_> {

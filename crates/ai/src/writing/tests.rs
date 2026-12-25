@@ -175,6 +175,24 @@ async fn what_is_kept_must_stay_where_a_reader_sees_it() {
 }
 
 #[tokio::test]
+async fn a_timed_item_of_a_list_is_read_like_any_other() {
+    let list = |text: &str| {
+        json!({"kind": "list", "children": [{
+            "kind": "timed",
+            "attrs": {"from": "2026-01-01T00:00:00Z"},
+            "children": [para(text)],
+        }]})
+    };
+    let request = request(json!([list("<a href=\"/a\">x</a>")]), 0, 1);
+    let mut toolbox = WritingToolbox::new(&request);
+    let gone = replace(&mut toolbox, json!([list("x")])).await;
+    assert!(gone.expect_err("lost").contains("loses"));
+    let both = "<a href=\"/a\">x</a> <a href=\"/new\">y</a>";
+    let added = replace(&mut toolbox, json!([list(both)])).await;
+    assert!(added.expect_err("added").contains("adds"));
+}
+
+#[tokio::test]
 async fn an_address_written_as_text_is_refused_too() {
     let request = request(json!([para("Read https://known.example/a.")]), 0, 1);
     let mut toolbox = WritingToolbox::new(&request);
@@ -183,6 +201,8 @@ async fn an_address_written_as_text_is_refused_too() {
         "Mail mailto:a@elsewhere.example now.",
         "See (www.elsewhere.example).",
         "See //elsewhere.example/x.",
+        "Go to https&#58;//elsewhere.example/x today.",
+        "Go to https&#x3A;&sol;&sol;elsewhere.example/x today.",
     ] {
         let refused = replace(&mut toolbox, json!([para(bad)])).await;
         assert!(

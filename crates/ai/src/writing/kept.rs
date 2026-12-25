@@ -80,12 +80,12 @@ fn walk(blocks: &[Block], out: &mut Inventory) {
             }
             BlockKind::List => list(block, out),
             BlockKind::Footnotes => {
-                for child in &block.children {
+                for child in items(&block.children) {
                     inline(&child.attrs, "text", out);
                 }
             }
             BlockKind::Buttons => {
-                for child in &block.children {
+                for child in items(&block.children) {
                     if child.kind == BlockKind::Button {
                         attrs(child.kind, &child.attrs, out);
                     }
@@ -108,9 +108,23 @@ fn walk(blocks: &[Block], out: &mut Inventory) {
     }
 }
 
+/// The items of a list, footnotes or group of buttons: a timed block among
+/// them stands for its own children, as the renderer has it.
+fn items(children: &[Block]) -> Vec<&Block> {
+    let mut out = Vec::with_capacity(children.len());
+    for child in children {
+        if child.kind == BlockKind::Timed {
+            out.extend(items(&child.children));
+        } else {
+            out.push(child);
+        }
+    }
+    out
+}
+
 /// A list's children are its items, and a `list` child is a nested list.
 fn list(block: &Block, out: &mut Inventory) {
-    for child in &block.children {
+    for child in items(&block.children) {
         if child.kind == BlockKind::List {
             list(child, out);
         } else {
