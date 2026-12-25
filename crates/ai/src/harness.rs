@@ -76,8 +76,8 @@ impl Harness {
 /// Runs one agent on `harness`: the one entry point a surface calls.
 ///
 /// `provider` is Vyasa's failover chain, for Vyasa's loop; `sarathi` is the
-/// chain's primary model, for Sarathi (callers resolve it only when the
-/// harness is Sarathi). Sarathi without a model runs on Vyasa's loop.
+/// first model of that chain whose breaker is not open, for Sarathi
+/// (callers resolve it only when the harness is Sarathi). Sarathi without a model runs on Vyasa's loop.
 ///
 /// # Errors
 /// What the harness returns: [`AppError`] when the provider chain or the

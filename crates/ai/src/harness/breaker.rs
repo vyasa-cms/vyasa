@@ -93,7 +93,68 @@ impl<C: ModelCaller> ModelCaller for Recorded<C> {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
+    use sarathi_protocol::ResponseView;
+
     use super::*;
+
+    /// A caller whose answer is the prepared status: a failure, or success.
+    struct Canned;
+
+    impl ModelCaller for Canned {
+        type Prepared = Option<u16>;
+
+        fn protocol(&self) -> &str {
+            "canned"
+        }
+
+        fn params(&self) -> RawJson {
+            RawJson::string("")
+        }
+
+        fn render_tools(&self, _: &[ToolDef]) -> Result<Option<RawJson>, CallFailure> {
+            Ok(None)
+        }
+
+        fn result_block(&self, _: &CallId, content: &RawJson, _: bool) -> RawJson {
+            content.clone()
+        }
+
+        fn prepare(&self, _: &RequestParts<'_>) -> Result<(Vec<u8>, Option<u16>), CallFailure> {
+            Ok((Vec::new(), None))
+        }
+
+        fn send(&self, status: Option<u16>) -> BoxFuture<'_, Result<Received, CallFailure>> {
+            Box::pin(async move {
+                match status {
+                    Some(status) => Err(failure(ErrorKind::Upstream, Some(status))),
+                    None => self.read(&RawJson::string(""), 0..0),
+                }
+            })
+        }
+
+        fn read(&self, body: &RawJson, content: Range<u32>) -> Result<Received, CallFailure> {
+            Ok(Received::new(
+                body.clone(),
+                content,
+                ResponseView::default(),
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn sends_open_and_close_the_breaker() {
+        let breaker = CircuitBreaker::new(3, Duration::from_secs(60));
+        let caller = Recorded::new(Canned, Some(breaker.clone()));
+        for _ in 0..3 {
+            assert!(breaker.allows());
+            assert!(caller.send(Some(500)).await.is_err());
+        }
+        assert!(!breaker.allows());
+        assert!(caller.send(None).await.is_ok());
+        assert!(breaker.allows());
+    }
 
     fn failure(kind: ErrorKind, status: Option<u16>) -> CallFailure {
         let mut failure = CallFailure::new(kind, "x");
