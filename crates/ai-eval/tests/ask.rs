@@ -127,6 +127,7 @@ fn arm(url: &str, strong: Option<&str>, artifacts: &Path) -> AskArm {
         strong: strong.map(|url| target("strong", url)),
         slot: "ladder".into(),
         artifacts: artifacts.to_path_buf(),
+        unsaved: Default::default(),
     }
 }
 
@@ -364,6 +365,9 @@ fn a_run_whose_cost_is_unknown_fails() {
     let artifacts = scratch("unknown-cost");
     let mut unbilled = message(0, &call(1, "not_found", json!({})));
     unbilled.as_object_mut().unwrap().remove("usage");
+    // Prompt tokens alone: the meter does not count such a call as billed.
+    let mut half = message(0, &call(1, "not_found", json!({})));
+    half["usage"]["output_tokens"] = json!(0);
     for (n, body, why) in [
         (
             1,
@@ -371,6 +375,7 @@ fn a_run_whose_cost_is_unknown_fails() {
             "could not be read",
         ),
         (2, unbilled.to_string(), "carried no usage"),
+        (3, half.to_string(), "carried no usage"),
     ] {
         // A second bad reply, should the first be asked for again.
         let (url, _) = stub_bodies(vec![body.clone(), body]);
@@ -380,6 +385,18 @@ fn a_run_whose_cost_is_unknown_fails() {
         assert!(error.message.contains(why), "{}", error.message);
         assert_eq!(saved(&artifacts, &brief.id, n)["end"], "failed");
     }
+}
+
+#[test]
+fn a_run_that_cannot_be_saved_is_kept_and_counted() {
+    let brief = brief("tune-one-01");
+    // A file where the directory should be: every write under it fails.
+    let artifacts = scratch("unsaved").join("file");
+    std::fs::write(&artifacts, "").unwrap();
+    let (url, _) = stub(vec![call(1, "not_found", json!({}))]);
+    let arm = arm(&url, None, &artifacts);
+    arm.run(&brief, "cheap", 1).unwrap();
+    assert_eq!(arm.unsaved.load(std::sync::atomic::Ordering::Relaxed), 1);
 }
 
 #[test]

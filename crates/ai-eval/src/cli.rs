@@ -3,6 +3,8 @@
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 
 use sarathi_eval::ask::{AskCheck, AskScore};
 use sarathi_eval::brief::{parse_brief_set, Brief};
@@ -499,6 +501,7 @@ fn build_arms(
     summary: &Summary,
     pass: &str,
     env: &dyn Fn(&str) -> Option<String>,
+    unsaved: &Arc<AtomicUsize>,
 ) -> Result<Vec<BuiltArm>, String> {
     let target_of = |name: &str| target_of(options, config, env, name);
     let mut arms = Vec::new();
@@ -574,6 +577,7 @@ fn build_arms(
                         strong: strong.as_ref().map(|(_, t)| t.clone()),
                         slot: slot.slot.clone(),
                         artifacts: artifacts.clone(),
+                        unsaved: Arc::clone(unsaved),
                     })
                 }
             };
@@ -585,6 +589,26 @@ fn build_arms(
         }
     }
     Ok(arms)
+}
+
+/// Prints how the ask runs ended, and fails when some of them could not be saved.
+fn print_ask(
+    dir: &Path,
+    briefs: &[Brief],
+    config: &RunConfig,
+    unsaved: &AtomicUsize,
+    out: &mut dyn Write,
+) -> Result<(), String> {
+    let ends = ask::table(dir, briefs, &config.price_table())?;
+    writeln!(out, "\n{ends}").map_err(|e| e.to_string())?;
+    let unsaved = unsaved.load(Ordering::Relaxed);
+    if unsaved > 0 {
+        return Err(format!(
+            "{unsaved} runs could not be saved under {}; the table above does not count them",
+            dir.display()
+        ));
+    }
+    Ok(())
 }
 
 /// Refuses a set that holds a brief `task` cannot run.
@@ -685,7 +709,8 @@ pub fn execute(
         .map_err(io)?;
         return Ok(());
     }
-    let arms = build_arms(options, &config, pass.summary(), &pass_name, env)?;
+    let unsaved = Arc::default();
+    let arms = build_arms(options, &config, pass.summary(), &pass_name, env, &unsaved)?;
     let unbuilt = Unbuilt;
     let dir = pass.summary().dir.join(&options.date);
     let (run, _report) = pass
@@ -703,12 +728,13 @@ pub fn execute(
     }
     writeln!(out, "report: {}", dir.join("report.md").display()).map_err(io)?;
     if options.task == Task::Ask {
-        let ends = ask::table(
+        print_ask(
             &options.artifacts.join(&pass_name),
             &briefs,
-            &config.price_table(),
+            &config,
+            &unsaved,
+            out,
         )?;
-        writeln!(out, "\n{ends}").map_err(io)?;
     }
     Ok(())
 }

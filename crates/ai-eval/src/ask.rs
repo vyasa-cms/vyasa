@@ -13,6 +13,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -34,7 +35,7 @@ use vyasa_common::AppError;
 
 use crate::harness::{sarathi_model, Target};
 use crate::probe::{Probe, ProbeWrap};
-use crate::tasks::{lock, messages_model, Record, Replay, Slot, REPLAY_BASE};
+use crate::tasks::{lock, messages_model, replayable, Record, Replay, Slot, REPLAY_BASE};
 use crate::usage::RunSink;
 
 /// How many of the pages a search finds may be of an older documentation
@@ -360,6 +361,7 @@ pub async fn record(
     model: &SarathiModel,
     recorded_on: &str,
 ) -> Result<(AskAnswer, Cassette), String> {
+    replayable(model)?;
     let out: Slot<Cassette> = Arc::default();
     let wrap = Record {
         model: model.model.clone(),
@@ -406,6 +408,8 @@ pub struct AskArm {
     pub slot: String,
     /// Where each run's output is saved for a person to read.
     pub artifacts: PathBuf,
+    /// Counts the runs whose document could not be written.
+    pub unsaved: Arc<AtomicUsize>,
 }
 
 fn millis(time: Duration) -> u64 {
@@ -456,7 +460,7 @@ impl EvalHarness for AskArm {
             Some("a model reply could not be read: the run's cost is unknown".to_owned())
         } else if let Err(why) = &answer {
             Some(why.clone())
-        } else if probe.unbilled() {
+        } else if probe.unbilled() || reply.calls != reply.billed {
             Some("a model reply carried no usage: the run's cost is unknown".to_owned())
         } else {
             None
@@ -529,8 +533,8 @@ impl AskArm {
         Ok(runtime.block_on(ask(&question.text, &pages, Some(models), rungs)))
     }
 
-    /// Writes what the run produced. A write that fails is reported and does
-    /// not lose a run that was paid for.
+    /// Writes what the run produced. A write that fails is reported and counted
+    /// in `unsaved`, and does not lose a run that was paid for.
     fn save(&self, brief: &Brief, run: u32, document: &serde_json::Value) {
         let dir = self.artifacts.join(format!("{}.{}", self.name, self.slot));
         let path = dir.join(format!("{}-{run}.json", brief.id));
@@ -538,6 +542,7 @@ impl AskArm {
             .and_then(|()| std::fs::write(&path, format!("{document:#}\n")));
         if let Err(e) = written {
             eprintln!("could not save {}: {e}", path.display());
+            self.unsaved.fetch_add(1, Ordering::Relaxed);
         }
     }
 }
