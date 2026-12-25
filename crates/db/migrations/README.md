@@ -19,10 +19,16 @@ touch crates/db/src/migrate.rs   # or: cargo clean -p vyasa-db
 
 ## The gap at 0014
 
-There is no `0014_*.sql`. The number was consumed during development and the
-file never landed; the sequence runs 0013 → 0015.
+There is no `0014_*.sql` (nor later gaps such as `0058` and `0064`). Those
+numbers were consumed during development and never landed; the earliest gap runs
+0013 → 0015.
 
-**Do not fill it in.** `sqlx` records applied migrations by version number and
-rejects a migration whose version is lower than one already applied, so adding
-a `0014` now would fail on every database that is already past `0015` —
-including production. The gap is cosmetic; the next migration is `0021`.
+**Do not fill a gap in.** `sqlx` (`0.9.1`) records applied migrations by version
+number and checks that every already-applied version is still present; it does
+not reject an unapplied migration whose version is lower than one already
+applied. Instead, `sqlx` applies that lower-numbered migration afterwards on an
+already-migrated database (after `0015`..`0065`), whereas a fresh database runs
+it in version order (between `0013` and `0015`). Filling a gap would therefore
+run its SQL out of order on existing databases — including production. Leave
+gaps alone and take the number after the highest existing migration (`0065` →
+`0066`).
