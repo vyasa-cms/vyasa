@@ -8,6 +8,7 @@ plugin's own route, public, decided by the plugin.
 
 | Method | Path | Access |
 |---|---|---|
+| GET | /admin-plans | edit_posts or publish_posts or manage_categories or moderate_comments |
 | POST | /admin-plans | edit_posts or publish_posts or manage_categories or moderate_comments |
 | GET | /admin-plans/{id} | edit_posts or publish_posts or manage_categories or moderate_comments |
 | POST | /admin-plans/{id}/accept | edit_posts or publish_posts or manage_categories or moderate_comments |

@@ -31,6 +31,8 @@ const requirements: Record<string, Requirement> = {
   comments: ["moderate_comments"], forms: ["edit_others"],
   // GET /proposals takes edit_posts and lists only what the caller may write.
   proposals: ["edit_posts"],
+  // Every /admin-plans route takes any one of the rights a plan can use.
+  "admin-plans": { anyOf: ["edit_posts", "publish_posts", "manage_categories", "moderate_comments"] },
   // GET /analytics/summary, /audience/submissions and /audience/subscribers all take edit_others;
   // deleting a submission or subscriber needs manage_options.
   audience: ["edit_others"],
@@ -44,9 +46,12 @@ const requirements: Record<string, Requirement> = {
   privacy: ["manage_users", "manage_options"], settings: ["manage_options"],
 };
 
-/** The first path segment under the admin (`/admin/posts/3` → `posts`). */
+/**
+ * The first path segment under the admin (`/admin/posts/3` → `posts`). Only
+ * a whole `/admin` segment is dropped: `/admin-plans` is a page of its own.
+ */
 function segmentOf(path: string): string {
-  return path.replace(/^\/admin\/?/, "").replace(/^\//, "").split("/")[0] ?? "";
+  return path.replace(/^\/admin(?=\/|$)/, "").replace(/^\//, "").split("/")[0] ?? "";
 }
 
 /**

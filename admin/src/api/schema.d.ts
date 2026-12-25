@@ -11,7 +11,11 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        get?: never;
+        /**
+         * Your newest request, to go on with it after leaving the page.
+         * @description `404` when the site has the assistant switched off.
+         */
+        get: operations["latest"];
         put?: never;
         /**
          * Ask for a change of the site in plain words.
@@ -4278,6 +4282,10 @@ export interface components {
             /** @description What to change, in your own words (1 to 2000 characters). */
             request: string;
         };
+        /** @description Your newest request. */
+        AdminPlanLatestResponse: {
+            latest?: components["schemas"]["AdminPlanResponse"] | null;
+        };
         /**
          * @description One change, as shown before the accept. All texts are plain text written
          *     by people: do not show them as HTML.
@@ -4333,7 +4341,10 @@ export interface components {
             reason?: string | null;
             /** @description The request as typed. */
             request: string;
-            /** @description What became of every change, once accepted. */
+            /**
+             * @description Every change by step, `waiting` until accepted, then what became of it.
+             *     An item changed in several steps is here once for each.
+             */
             results: components["schemas"]["AdminPlanResult"][];
             /**
              * @description `queued` and `asking` while the assistant works on it; then `ready`,
@@ -4351,6 +4362,11 @@ export interface components {
             id?: string | null;
             /** @description `post`, `term` or `comment`. */
             kind: string;
+            /**
+             * @description The step of the plan that creates the term, from 1. With `kind` and
+             *     `id` it names the line of the preview this belongs to.
+             */
+            new_in_step?: number | null;
             /**
              * @description `waiting`, `changing`, `changed`, `failed`, `not_tried` or `unsure`
              *     (the run was cut off during it, so it may have been made).
@@ -7026,6 +7042,41 @@ export interface components {
 }
 export type $defs = Record<string, never>;
 export interface operations {
+    latest: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminPlanLatestResponse"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+        };
+    };
     ask: {
         parameters: {
             query?: never;
