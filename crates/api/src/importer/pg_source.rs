@@ -12,6 +12,7 @@ use std::collections::HashMap;
 
 use vyasa_common::AppError;
 
+use super::addresses::{wp_addresses, Entry};
 use super::wp::{WpComment, WpPost, WpSource, WpTerm, WpUser};
 
 /// A read-only pool over the WP schema.
@@ -161,6 +162,16 @@ const ATTACHMENTS_SQL: &str = "SELECT p.ID::bigint AS id, pm.meta_value AS path
          WHERE p.post_type = 'attachment' AND p.post_status <> 'trash'
          ORDER BY p.ID";
 
+const OPTIONS_SQL: &str = "SELECT option_name, option_value
+         FROM wp_options WHERE option_name IN ('home', 'permalink_structure')";
+
+const ENTRIES_SQL: &str = "SELECT ID::bigint AS id, post_type, post_status AS status, \
+                COALESCE(post_name, '') AS slug, \
+                COALESCE(post_parent, 0)::bigint AS parent, \
+                post_date::timestamp AS local_date
+         FROM wp_posts
+         WHERE post_type NOT IN ('revision', 'attachment', 'nav_menu_item')";
+
 impl WpSource for PgWpSource {
     async fn users(&self) -> Result<Vec<WpUser>, AppError> {
         let rows = self.rows::<WpUserRow>(USERS_SQL).await?;
@@ -244,5 +255,28 @@ impl WpSource for PgWpSource {
                 Some((r.id, name, path))
             })
             .collect())
+    }
+
+    async fn addresses(&self) -> Result<Vec<(i64, Vec<String>)>, AppError> {
+        // A copy of the content tables alone has no settings to work from.
+        let present: bool = sqlx::query_scalar("SELECT to_regclass('wp_options') IS NOT NULL")
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|e| AppError::db(format!("wp source query failed: {e}")))?;
+        if !present {
+            return Ok(Vec::new());
+        }
+        let options: HashMap<String, String> = sqlx::query_as(OPTIONS_SQL)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| AppError::db(format!("wp source query failed: {e}")))?
+            .into_iter()
+            .collect();
+        let option = |name: &str| options.get(name).map_or("", String::as_str);
+        Ok(wp_addresses(
+            option("home"),
+            option("permalink_structure"),
+            &self.rows::<Entry>(ENTRIES_SQL).await?,
+        ))
     }
 }
