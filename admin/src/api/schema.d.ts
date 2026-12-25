@@ -2210,6 +2210,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/posts/{id}/import-cleanup": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Proposes repairs to an imported post. */
+        post: operations["run_import_cleanup"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/posts/{id}/import-source": {
         parameters: {
             query?: never;
@@ -5142,6 +5159,25 @@ export interface components {
             flip_v?: boolean;
             /** Format: int32 */
             rotate?: number;
+        };
+        /** @description Something left for a person to look at. */
+        ImportCleanupLeft: {
+            /** @description Position of the block in the proposed post. */
+            block: number;
+            /** @description What was left and why. */
+            reason: string;
+        };
+        /** @description What a run did. */
+        ImportCleanupResponse: {
+            /** @description What a person still has to look at. */
+            left: components["schemas"]["ImportCleanupLeft"][];
+            /** @description What could not be written, and why. */
+            notes: string[];
+            /**
+             * Format: int64
+             * @description The proposal to review, when there is anything to change.
+             */
+            proposal_id?: number | null;
         };
         /** @description What an import did. */
         ImportReport: {
@@ -11509,6 +11545,60 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["FreshnessResponse"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+        };
+    };
+    run_import_cleanup: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Post id */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ImportCleanupResponse"];
                 };
             };
             400: {

@@ -17,6 +17,7 @@ pub mod embed_preview;
 pub mod export;
 pub mod forms;
 pub mod freshness;
+pub mod import_cleanup;
 pub mod import_source;
 pub mod language;
 pub mod link_suggest;
@@ -204,6 +205,9 @@ fn post_routes() -> Guarded {
         })
         .at("/posts/{id}/freshness", |r| {
             r.post(Cap(EditPosts), freshness::run)
+        })
+        .at("/posts/{id}/import-cleanup", |r| {
+            r.post(Cap(EditPosts), import_cleanup::run)
         })
         .at("/posts/{id}/language", |r| {
             r.get(Authenticated, language::get)

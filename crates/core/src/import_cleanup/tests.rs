@@ -337,3 +337,35 @@ fn the_links_of_a_post_are_the_ones_a_repair_would_move() {
         ]
     );
 }
+
+#[test]
+fn the_text_of_a_post_is_what_a_reader_sees() {
+    let list = Block::new(
+        BlockKind::List,
+        json!({"ordered": false, "items": ["<em>Tea</em>", "Cake"]}),
+    );
+    let text = post_text(
+        "Summer",
+        &[
+            p("We <a href=\"https://old.example/?p=1977\">open</a>."),
+            list,
+            image(json!({"url": "/media/2041.jpg", "caption": "The gate", "mediaId": "31"})),
+        ],
+    );
+    for seen in ["Summer", "We open.", "Tea", "Cake", "The gate"] {
+        assert!(text.contains(seen), "{seen}: {text}");
+    }
+    for hidden in ["<em>", "1977", "2041", "31", "false"] {
+        assert!(!text.contains(hidden), "{hidden}: {text}");
+    }
+}
+
+#[test]
+fn the_librarys_alt_is_copied_as_it_is() {
+    let mut blocks = [image(
+        json!({"url": "/IMG_1.jpg", "mediaId": "3", "alt": ""}),
+    )];
+    // The library's words are the site owner's: a camera name does not stop them.
+    set_library_alt(&mut blocks, 0, " The 2019 fair ");
+    assert_eq!(blocks[0].attrs["alt"], "The 2019 fair");
+}

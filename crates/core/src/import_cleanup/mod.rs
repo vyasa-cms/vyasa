@@ -9,7 +9,7 @@ mod texts;
 
 pub use report::{links, Addresses};
 use serde::{Deserialize, Serialize};
-pub use texts::{set_alt, ungrounded, unnamed_images, UnnamedImage};
+pub use texts::{post_text, set_alt, set_library_alt, ungrounded, unnamed_images, UnnamedImage};
 
 use crate::block::{Block, BlockKind};
 

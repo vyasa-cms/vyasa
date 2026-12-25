@@ -1,5 +1,8 @@
 //! The words the model writes: an excerpt and `alt` texts. Code checks them.
 
+use serde_json::Value;
+
+use super::html;
 use crate::block::{Block, BlockKind};
 
 /// The longest `alt`, in characters.
@@ -186,4 +189,48 @@ pub fn set_alt(
         }
     }
     Ok(())
+}
+
+/// Attributes that hold an address or an id, not words.
+const NOT_WORDS: [&str; 4] = ["url", "href", "src", "mediaId"];
+
+fn push_words(value: &Value, out: &mut String) {
+    match value {
+        Value::String(text) => {
+            out.push_str(&html::plain(text));
+            out.push('\n');
+        }
+        Value::Array(items) => items.iter().for_each(|item| push_words(item, out)),
+        Value::Object(fields) => fields
+            .iter()
+            .filter(|(key, _)| !NOT_WORDS.contains(&key.as_str()))
+            .for_each(|(_, item)| push_words(item, out)),
+        _ => {}
+    }
+}
+
+fn push_blocks(blocks: &[Block], out: &mut String) {
+    for block in blocks {
+        push_words(&block.attrs, out);
+        push_blocks(&block.children, out);
+    }
+}
+
+/// The words of a post, for checking what the model writes about it.
+#[must_use]
+pub fn post_text(title: &str, blocks: &[Block]) -> String {
+    let mut out = format!("{title}\n");
+    push_blocks(blocks, &mut out);
+    out
+}
+
+/// Copy the media library's `alt` to the `number`th image of
+/// [`unnamed_images`].
+pub fn set_library_alt(blocks: &mut [Block], number: usize, alt: &str) {
+    let mut number = number;
+    if let Some(block) = nth_unnamed(blocks, &mut number) {
+        if let Some(attrs) = block.attrs.as_object_mut() {
+            attrs.insert("alt".into(), alt.trim().into());
+        }
+    }
 }
