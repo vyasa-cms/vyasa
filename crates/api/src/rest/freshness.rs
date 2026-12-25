@@ -6,12 +6,14 @@
 
 use axum::extract::{Path, State};
 use axum::Json;
+use chrono::NaiveDate;
 use serde::Serialize;
 
 use vyasa_common::AppError;
 use vyasa_core::block::BlockDocument;
 use vyasa_core::freshness::{self, Edit, Fact, SHEET_OPTION};
-use vyasa_core::proposal::{ProposalService, Propose, Target, TaskKind};
+use vyasa_core::proposal::{check_shape, ProposalService, Propose, Target, TaskKind};
+use vyasa_db::content_models::{PostRow, PostStatus};
 use vyasa_db::repo::content_proposals::post_base;
 use vyasa_db::repo::OptionsRepo;
 
@@ -19,6 +21,9 @@ use crate::error::{ApiError, ApiErrorBody, ApiResult};
 use crate::middleware::Principal;
 use crate::policy;
 use crate::state::AppState;
+
+/// The most changes one run proposes; the rest are listed to check.
+const MAX_EDITS: usize = 500;
 
 /// The longest summary a proposal keeps.
 const MAX_SUMMARY: usize = 2000;
@@ -91,6 +96,83 @@ fn summary(edits: &[FreshnessEdit]) -> String {
         .collect()
 }
 
+/// A post's content with the corrections written into it.
+struct Checked {
+    facts: usize,
+    content: BlockDocument,
+    edits: Vec<FreshnessEdit>,
+    check: Vec<FreshnessCheck>,
+}
+
+fn check_content(mut content: BlockDocument, facts: &[Fact], today: NaiveDate) -> Checked {
+    let mut report = freshness::find(&content.blocks, facts, today);
+    let over = report.edits.split_off(report.edits.len().min(MAX_EDITS));
+    let mut skipped = freshness::apply(&mut content.blocks, &report.edits);
+    let edits = report
+        .edits
+        .iter()
+        .filter(|edit| !skipped.contains(edit))
+        .map(|edit| cited(edit, facts))
+        .collect();
+    skipped.extend(&over);
+    let check = report
+        .check
+        .into_iter()
+        .map(|c| (c.block, c.words))
+        .chain(skipped.iter().map(|e| (e.block.clone(), e.find.clone())))
+        .map(|(block, words)| FreshnessCheck { block, words })
+        .collect();
+    Checked {
+        facts: facts.len(),
+        content,
+        edits,
+        check,
+    }
+}
+
+/// Files the proposal, or returns the waiting one that already says the same.
+async fn file(
+    state: &AppState,
+    principal: &Principal,
+    post: &PostRow,
+    checked: &Checked,
+) -> ApiResult<i64> {
+    let proposals = ProposalService::new(
+        state.pool.clone(),
+        state.posts.clone(),
+        state.terms.clone(),
+        state.options_service.clone(),
+    );
+    let target = Target::Post(post.id);
+    let change = serde_json::json!({ "content": checked.content });
+    let base = post_base(post);
+    let waiting = proposals
+        .repo()
+        .pending_for_post(
+            post.id,
+            TaskKind::Audit.as_str(),
+            &base,
+            &check_shape(&target, &change)?,
+        )
+        .await?;
+    if let Some(id) = waiting {
+        return Ok(id);
+    }
+    let row = proposals
+        .propose(
+            Propose {
+                target,
+                task: TaskKind::Audit,
+                summary: summary(&checked.edits),
+                change,
+                base: Some(base),
+            },
+            Some(principal.user().id),
+        )
+        .await?;
+    Ok(row.id)
+}
+
 #[utoipa::path(
     post,
     path = "/api/v1/posts/{id}/freshness",
@@ -101,6 +183,7 @@ fn summary(edits: &[FreshnessEdit]) -> String {
         (status = 200, body = FreshnessResponse),
         (status = 403, body = ApiErrorBody),
         (status = 404, body = ApiErrorBody),
+        (status = 409, body = ApiErrorBody),
         (status = 400, body = ApiErrorBody),
     )
 )]
@@ -115,53 +198,34 @@ pub async fn run(
     }
     let post = policy::post_for_edit(&state, &principal, id).await?;
     crate::rest::posts::refuse_managed(&state, &[id]).await?;
+    if post.status == PostStatus::Trash {
+        return Err(ApiError(AppError::conflict("this post is in the trash")));
+    }
     let stored = OptionsRepo::new(state.pool.clone())
         .stored(SHEET_OPTION)
         .await?;
-    let facts = freshness::check_sheet(&stored.unwrap_or_default())?;
-    let mut content = BlockDocument::from_json(post.content.clone())?;
-    let report = freshness::find(&content.blocks, &facts, chrono::Utc::now().date_naive());
-    let skipped = freshness::apply(&mut content.blocks, &report.edits);
-    let edits: Vec<FreshnessEdit> = report
-        .edits
-        .iter()
-        .filter(|edit| !skipped.contains(edit))
-        .map(|edit| cited(edit, &facts))
-        .collect();
-    let check = report
-        .check
-        .into_iter()
-        .map(|c| (c.block, c.words))
-        .chain(skipped.iter().map(|e| (e.block.clone(), e.find.clone())))
-        .map(|(block, words)| FreshnessCheck { block, words })
-        .collect();
-    let proposal_id = if edits.is_empty() {
+    let facts = freshness::check_sheet(&stored.unwrap_or_default()).map_err(|err| {
+        AppError::validation(format!(
+            "the `{SHEET_OPTION}` option needs saving again: {err}"
+        ))
+    })?;
+    let content = BlockDocument::from_json(post.content.clone()).map_err(|err| {
+        AppError::validation(format!("save this post again before checking it: {err}"))
+    })?;
+    // A long page takes a while to read; keep that off the request workers.
+    let today = chrono::Utc::now().date_naive();
+    let checked = tokio::task::spawn_blocking(move || check_content(content, &facts, today))
+        .await
+        .map_err(|err| AppError::internal(err, "checking the post failed"))?;
+    let proposal_id = if checked.edits.is_empty() {
         None
     } else {
-        let proposals = ProposalService::new(
-            state.pool.clone(),
-            state.posts.clone(),
-            state.terms.clone(),
-            state.options_service.clone(),
-        );
-        let row = proposals
-            .propose(
-                Propose {
-                    target: Target::Post(id),
-                    task: TaskKind::Audit,
-                    summary: summary(&edits),
-                    change: serde_json::json!({ "content": content }),
-                    base: Some(post_base(&post)),
-                },
-                Some(principal.user().id),
-            )
-            .await?;
-        Some(row.id)
+        Some(file(&state, &principal, &post, &checked).await?)
     };
     Ok(Json(FreshnessResponse {
-        facts: facts.len(),
+        facts: checked.facts,
         proposal_id,
-        edits,
-        check,
+        edits: checked.edits,
+        check: checked.check,
     }))
 }

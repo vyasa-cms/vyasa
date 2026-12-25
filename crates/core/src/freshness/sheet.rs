@@ -46,6 +46,13 @@ pub fn check_sheet(value: &Value) -> Result<Vec<Fact>, AppError> {
                 fact.id
             )));
         }
+        // The value is written into a block's text, which holds inline HTML.
+        if fact.current.contains(['<', '>']) {
+            return Err(AppError::validation(format!(
+                "facts sheet entry {:?}: the current value cannot hold `<` or `>`",
+                fact.id
+            )));
+        }
         if !ids.insert(fact.id.as_str()) {
             return Err(AppError::validation(format!(
                 "facts sheet id {:?} is used twice",

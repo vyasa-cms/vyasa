@@ -423,3 +423,69 @@ fn a_sheet_is_refused_for_a_repeated_id_a_blank_value_or_a_rename_without_a_form
     assert!(sheet(json!([entry("a", "rename")])).is_err());
     assert!(sheet(json!({"not": "a list"})).is_err());
 }
+
+#[test]
+fn an_edit_keeps_the_markup_and_reaches_a_nested_block() {
+    let facts = [rename("cli", "lumctl", "lumen")];
+    let mut item = Block::new(BlockKind::Group, json!({}));
+    item.children = vec![para(
+        "<a href=\"/docs\">Run <strong>lumctl</strong></a> now.",
+    )];
+    let mut blocks = vec![item];
+    let report = run(&blocks, &facts);
+    assert!(
+        super::apply(&mut blocks, &report.edits).is_empty(),
+        "{report:?}"
+    );
+    assert_eq!(
+        blocks[0].children[0].attrs["text"],
+        "<a href=\"/docs\">Run <strong>lumen</strong></a> now."
+    );
+}
+
+#[test]
+fn two_values_in_one_block_are_both_written_and_a_repeated_one_is_not() {
+    let facts = [
+        rename("cli", "lumctl", "lum"),
+        rename("web", "Lumen Cloud", "Lumen Web"),
+    ];
+    let mut blocks = vec![para("Run lumctl, then open Lumen Cloud.")];
+    let report = run(&blocks, &facts);
+    assert!(super::apply(&mut blocks, &report.edits).is_empty());
+    assert_eq!(blocks[0].attrs["text"], "Run lum, then open Lumen Web.");
+
+    let edit = super::Edit {
+        block: vec![0],
+        find: "lumen".to_owned(),
+        replace: "other".to_owned(),
+        fact: "cli".to_owned(),
+    };
+    let mut twice = vec![para("lumen and lumen")];
+    assert_eq!(
+        super::apply(&mut twice, std::slice::from_ref(&edit)).len(),
+        1
+    );
+    assert_eq!(twice[0].attrs["text"], "lumen and lumen");
+}
+
+#[test]
+fn a_sheet_is_refused_for_markup_a_long_value_or_too_many_entries() {
+    let entry = |id: String, current: String| {
+        json!({"id": id, "kind": "version", "subject": "Lumen app", "current": current,
+               "source": "https://example.org", "checked": "2026-12-01"})
+    };
+    let one = |current: String| super::check_sheet(&json!([entry("a".to_owned(), current)]));
+    assert!(one("<b>2.6".to_owned()).is_err());
+    assert!(one("2 > 1".to_owned()).is_err());
+    assert!(one("R&D 2".to_owned()).is_ok());
+    assert!(one("x".repeat(500)).is_ok());
+    assert!(one("x".repeat(501)).is_err());
+    let many = |count: usize| {
+        let entries: Vec<_> = (0..count)
+            .map(|i| entry(i.to_string(), "1".to_owned()))
+            .collect();
+        super::check_sheet(&json!(entries))
+    };
+    assert!(many(500).is_ok());
+    assert!(many(501).is_err());
+}
