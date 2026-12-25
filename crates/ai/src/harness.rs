@@ -118,6 +118,12 @@ const READ_ONLY_TOOLS: &[&str] = &[
     "read_page",
     "answer",
     "not_found",
+    "find_posts",
+    "find_terms",
+    "find_comments",
+    "propose",
+    "ask",
+    "refuse",
 ];
 
 /// Tools that edit the sandbox draft, by name, across Vyasa's surfaces.

@@ -376,6 +376,17 @@ const SECTIONS: Section[] = [
     step: "assistants",
     keys: [
       { key: "ai_month_cap_usd", label: "Monthly cap", hint: "Every assistant refuses past it. Empty removes the cap.", placeholder: "20", kind: "money", unit: "USD" },
+      {
+        key: "ask_site",
+        label: "Ask this site",
+        hint: "Text model. Answers a question from the site's public pages and links to the pages it used. The question goes to the provider of the model. A model without a price on the AI models page is not used, because its cost could not be held to the cap.",
+        kind: "select",
+        options: [
+          { value: "off", label: "Off" },
+          { value: "editors", label: "People who can edit posts" },
+        ],
+      },
+      { key: "ask_site_day_cap_usd", label: "Ask this site: daily cap", hint: "Past it, questions get search results without an answer until the next day (UTC). The monthly cap counts too. Empty means 1.", placeholder: "1", kind: "money", unit: "USD" },
       { key: "ai_alt_text", label: "Write alt text for uploaded images", hint: "Vision model, on upload and on demand in the media library.", kind: "toggle" },
       {
         key: "ai_comment_screening",
@@ -578,9 +589,9 @@ export function SettingsPage() {
   errors["posts_per_page"] = intIn("posts_per_page", 1, 100, true);
   errors["edge_cache_seconds"] = intIn("edge_cache_seconds", 0, 86_400, true);
   errors["media_storage_cap_mb"] = intIn("media_storage_cap_mb", 1, 10_000_000, true);
-  {
-    const v = (values["ai_month_cap_usd"] ?? "").trim();
-    errors["ai_month_cap_usd"] = v !== "" && !(Number(v) >= 0) ? "A non-negative amount." : null;
+  for (const key of ["ai_month_cap_usd", "ask_site_day_cap_usd"]) {
+    const v = (values[key] ?? "").trim();
+    errors[key] = v !== "" && !(Number(v) >= 0) ? "A non-negative amount." : null;
   }
   {
     const v = (values["site_url"] ?? "").trim();
