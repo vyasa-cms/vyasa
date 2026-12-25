@@ -353,7 +353,7 @@ async fn someone_waits(db: &TestDb) {
     panic!("nothing waited");
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn undo_of_a_reparent_does_not_deadlock_with_a_term_update() {
     let site = Site::new().await;
     site.run(
@@ -391,7 +391,7 @@ async fn undo_of_a_reparent_does_not_deadlock_with_a_term_update() {
     assert_eq!(refused(&answer), None);
 }
 
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test]
 async fn undo_of_post_terms_gives_up_when_a_merge_lands_while_it_waits() {
     let site = Site::new().await;
     site.run(
