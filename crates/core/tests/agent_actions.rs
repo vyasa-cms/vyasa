@@ -8,6 +8,7 @@ use vyasa_core::agents::{
     Action, AgentActions, Comment, Post, PostTerms, Term, Tx, Undo, UndoRefusal, Write,
 };
 use vyasa_db::repo::agent_actions::AgentActionRow;
+use vyasa_db::repo::{TermUpdate, TermsRepo};
 use vyasa_testkit::TestDb;
 
 const AGENT: i64 = 2;
@@ -437,4 +438,122 @@ async fn undo_of_post_terms_gives_up_when_a_merge_lands_while_it_waits() {
     );
     // Nothing moved, so trying again works.
     assert_eq!(refused(&site.undo(tagged.id).await), None);
+}
+
+/// The lock a writer of the term tree takes, held by the caller's transaction.
+const TREE_LOCK: &str = "SELECT pg_advisory_xact_lock(hashtextextended('vyasa.term_hierarchy', 0))";
+
+#[tokio::test]
+async fn undo_of_a_reparent_sees_a_move_made_while_it_waits() {
+    let site = Site::new().await;
+    site.run(
+        "INSERT INTO terms (id, taxonomy, name, slug) VALUES \
+         (10, 'category', 'A', 'a'), (11, 'category', 'B', 'b'), \
+         (12, 'category', 'C', 'c'), (13, 'category', 'D', 'd')",
+    )
+    .await;
+    site.run(
+        "UPDATE terms SET parent_id = CASE id WHEN 10 THEN 11 WHEN 11 THEN 12 ELSE 10 END \
+         WHERE id IN (10, 11, 13)",
+    )
+    .await;
+    let moved = site
+        .actions
+        .apply::<Term, _>(
+            call("move"),
+            Some(10),
+            sql(10, "UPDATE terms SET parent_id = NULL WHERE id = 10"),
+        )
+        .await
+        .expect("move");
+
+    // C goes under D, touching neither term the undo locks.
+    let mut update = site.db.pool().begin().await.expect("tx");
+    for statement in [TREE_LOCK, "UPDATE terms SET parent_id = 13 WHERE id = 12"] {
+        sqlx::query(statement)
+            .execute(&mut *update)
+            .await
+            .expect("update");
+    }
+    let actions = site.actions.clone();
+    let undo = tokio::spawn(async move { actions.undo(moved.id, PERSON, "").await });
+    someone_waits(&site.db).await;
+    update.commit().await.expect("commit");
+    let answer = undo.await.expect("join");
+    assert!(
+        matches!(answer, Err(AppError::Conflict { .. })),
+        "{answer:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_reparent_and_a_merge_wait_for_the_term_tree() {
+    let site = Site::new().await;
+    site.run(
+        "INSERT INTO terms (id, taxonomy, name, slug) VALUES \
+         (10, 'category', 'A', 'a'), (11, 'category', 'B', 'b'), \
+         (12, 'category', 'C', 'c')",
+    )
+    .await;
+    let mut holder = site.db.pool().begin().await.expect("tx");
+    sqlx::query(TREE_LOCK)
+        .execute(&mut *holder)
+        .await
+        .expect("tree lock");
+
+    let terms = TermsRepo::new(site.db.pool().clone());
+    let update = TermUpdate {
+        name: None,
+        slug: None,
+        meta: None,
+    };
+    let reparent = terms.update_with_parent(10, &update, Some(Some(11)));
+    let merge = terms.merge(12, 11);
+    let release = async {
+        for _ in 0..500 {
+            let waiting: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM pg_stat_activity \
+                 WHERE datname = current_database() AND wait_event = 'advisory'",
+            )
+            .fetch_one(site.db.pool())
+            .await
+            .expect("activity");
+            if waiting == 2 {
+                holder.commit().await.expect("commit");
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("both should wait");
+    };
+    let (reparent, merge, ()) = tokio::join!(reparent, merge, release);
+    reparent.expect("reparent");
+    merge.expect("merge");
+}
+
+#[tokio::test]
+async fn an_agent_tagging_a_post_does_not_wait_for_a_term_delete() {
+    let site = Site::new().await;
+    site.run("INSERT INTO terms (id, taxonomy, name, slug) VALUES (31, 'tag', 'B', 'b')")
+        .await;
+    // A delete holds this while it then waits for the write's key share.
+    let mut delete = site.db.pool().begin().await.expect("tx");
+    sqlx::query("SELECT id FROM terms WHERE id = 31 FOR NO KEY UPDATE")
+        .execute(&mut *delete)
+        .await
+        .expect("term lock");
+    let applied = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        site.actions.apply::<PostTerms, _>(
+            call("tag"),
+            Some(10),
+            sql(
+                10,
+                "INSERT INTO term_relationships (post_id, term_id) VALUES (10, 31)",
+            ),
+        ),
+    )
+    .await;
+    delete.rollback().await.expect("rollback");
+    applied.expect("no wait").expect("tag");
 }

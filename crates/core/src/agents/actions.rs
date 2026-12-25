@@ -32,6 +32,15 @@ pub trait Undoable {
         id: i64,
     ) -> impl Future<Output = Result<Option<Value>, AppError>> + Send;
 
+    /// The fields as a write left them, for the log's hash. Takes no lock the
+    /// write does not need.
+    fn snapshot_written(
+        tx: &mut Tx,
+        id: i64,
+    ) -> impl Future<Output = Result<Option<Value>, AppError>> + Send {
+        Self::snapshot(tx, id)
+    }
+
     /// [`Undoable::snapshot`] ahead of restoring `before`, taking any lock
     /// the restore needs together with the snapshot's own.
     fn snapshot_to_restore(
@@ -89,6 +98,11 @@ impl Undoable for PostTerms {
         store::post_terms_snapshot(tx, id, &[]).await
     }
 
+    async fn snapshot_written(tx: &mut Tx, id: i64) -> Result<Option<Value>, AppError> {
+        // Only of an existing post, which the snapshot before the write found.
+        store::post_terms_written(tx, id).await.map(Some)
+    }
+
     async fn snapshot_to_restore(
         tx: &mut Tx,
         id: i64,
@@ -129,9 +143,10 @@ impl Undoable for Term {
         id: i64,
         before: Option<&Value>,
     ) -> Result<Option<Value>, AppError> {
-        // The restore takes a key share on the earlier parent.
+        // The restore checks the tree for a cycle and takes a key share on
+        // the earlier parent.
         if let Some(parent) = before.and_then(|b| b["parent_id"].as_i64()) {
-            store::lock_terms(tx, &[id, parent]).await?;
+            store::lock_terms_to_reparent(tx, &[id, parent]).await?;
         }
         Self::snapshot(tx, id).await
     }
@@ -269,7 +284,7 @@ impl AgentActions {
                 "the write changed another item than the one logged",
             ));
         }
-        let after = K::snapshot(&mut tx, id)
+        let after = K::snapshot_written(&mut tx, id)
             .await?
             .ok_or_else(|| AppError::not_found(K::KIND, id))?;
         let row = store::insert(

@@ -204,6 +204,9 @@ impl TermsRepo {
         // The term and its new parent in one id-ordered statement, before
         // anything else locks either.
         let parent_id = parent.flatten();
+        if parent_id.is_some() {
+            lock_hierarchy(&mut tx).await?;
+        }
         if parent_id.is_some() || guard.is_some() {
             sqlx::query("SELECT id FROM terms WHERE id = ANY($1) ORDER BY id FOR UPDATE")
                 .bind([id, parent_id.unwrap_or(id)].as_slice())
@@ -279,6 +282,10 @@ impl TermsRepo {
             .begin()
             .await
             .map_err(|err| AppError::db(format!("tx begin failed: {err}")))?;
+        // A merge moves children, so its cycle check needs the tree to hold.
+        if reassign_to.is_some() {
+            lock_hierarchy(&mut tx).await?;
+        }
         // Held to the end, so a reader of a post's terms waits for this.
         // The children are written too, so they join the one id-ordered
         // lock. NO KEY lets a writer of those terms still take its key
@@ -306,8 +313,6 @@ impl TermsRepo {
             // Children are handed to the target below. When the target
             // sits under this term, that hands the target's own ancestors
             // to it as children: a cycle. Checked inside the transaction.
-            // Only the two terms and the children are locked, so a reparent
-            // further along the chain can still slip in.
             if target == id || ancestors_of(&mut *tx, target).await?.contains(&id) {
                 return Err(AppError::validation(
                     "cannot move a term's posts and children into itself or one of its descendants",
@@ -542,6 +547,20 @@ impl TermsRepo {
 
 /// How deep a term hierarchy is walked before giving up.
 pub const MAX_TERM_DEPTH: i32 = 100;
+
+/// Makes writers that check for a cycle take turns until they commit: row
+/// locks do not stop two of them closing a loop through different terms.
+/// Taken before any term is locked.
+///
+/// # Errors
+/// Returns [`AppError::Db`] on database failure.
+pub(crate) async fn lock_hierarchy(conn: &mut sqlx::PgConnection) -> Result<(), AppError> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('vyasa.term_hierarchy', 0))")
+        .execute(conn)
+        .await
+        .map_err(|err| AppError::db(format!("term tree lock failed: {err}")))?;
+    Ok(())
+}
 
 async fn ancestors_of<'e, E>(executor: E, id: i64) -> Result<Vec<i64>, AppError>
 where

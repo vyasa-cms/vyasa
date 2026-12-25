@@ -403,6 +403,23 @@ pub async fn post_terms_snapshot(
     Ok(Some(Value::from(current)))
 }
 
+/// The ids of a post's terms, without locks: what a write left. It holds the
+/// terms it added by their foreign key and the earlier ones from the snapshot
+/// before it, and a term lock here would deadlock with a term delete.
+///
+/// # Errors
+/// Returns [`AppError::Db`] on database failure.
+pub async fn post_terms_written(conn: &mut PgConnection, post_id: i64) -> Result<Value, AppError> {
+    let current: Vec<i64> = sqlx::query_scalar(
+        "SELECT term_id FROM term_relationships WHERE post_id = $1 ORDER BY term_id",
+    )
+    .bind(post_id)
+    .fetch_all(conn)
+    .await
+    .map_err(|e| db_err(&e))?;
+    Ok(Value::from(current))
+}
+
 /// Writes a [`post_terms_snapshot`] back.
 ///
 /// # Errors
@@ -428,11 +445,13 @@ pub async fn post_terms_restore(
     crate::repo::terms::replace_post_terms(conn, post_id, &ids).await
 }
 
-/// Locks terms in id order, as a term update locks a term and its new parent.
+/// Locks the term tree and then terms in id order, as a term update locks a
+/// term and its new parent.
 ///
 /// # Errors
 /// Returns [`AppError::Db`] on database failure.
-pub async fn lock_terms(conn: &mut PgConnection, ids: &[i64]) -> Result<(), AppError> {
+pub async fn lock_terms_to_reparent(conn: &mut PgConnection, ids: &[i64]) -> Result<(), AppError> {
+    crate::repo::terms::lock_hierarchy(conn).await?;
     sqlx::query("SELECT id FROM terms WHERE id = ANY($1) ORDER BY id FOR UPDATE")
         .bind(ids)
         .execute(conn)
