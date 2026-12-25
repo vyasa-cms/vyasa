@@ -958,6 +958,12 @@ fn ai_routes() -> Guarded {
         .at("/social-cards", |r| {
             r.get(Cap(ManageOptions), seo::social_card_status)
         })
+        // Two short lines of text: the default body limit is far more.
+        .at_layered(
+            "/social-cards/draft",
+            |r| r.post(Cap(EditPosts), seo::draft_social_card),
+            |methods| methods.layer(axum::extract::DefaultBodyLimit::max(8 * 1024)),
+        )
         .at("/redirects", |r| {
             r.get(Cap(ManageOptions), seo::list_redirects)
                 .post(Cap(ManageOptions), seo::add_redirect)

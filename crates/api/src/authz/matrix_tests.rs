@@ -292,6 +292,7 @@ const BLIND_ROUTES: &[(&str, &str)] = &[
     ("/setup/mail/test", "POST"),
     ("/setup/site", "POST"),
     ("/setup/verify-url", "GET"),
+    ("/social-cards/draft", "POST"),
     ("/terms", "POST"),
     ("/terms/merge", "POST"),
     ("/terms/{id}", "GET"),
