@@ -1,11 +1,13 @@
 //! REST routes.
 
+pub mod admin_plan;
 pub mod ai;
 pub mod ai_assist;
 pub mod ai_features;
 pub mod ai_models;
 pub mod analytics;
 pub mod api_keys;
+pub mod ask;
 pub mod assistant;
 pub mod audience;
 pub mod auth;
@@ -259,6 +261,23 @@ fn plugin_routes() -> Guarded {
         .at("/plugins/settings/{id}/{key}", |r| {
             r.get(access, plugins::setting_get)
                 .put(access, plugins::setting_put)
+        })
+}
+
+/// Changing the site by asking. Each handler shows a plan to its owner only.
+fn admin_plan_routes() -> Guarded {
+    use crate::policy::PLANNERS;
+    use Access::AnyOf;
+    Guarded::new()
+        .at("/admin-plans", |r| r.post(AnyOf(PLANNERS), admin_plan::ask))
+        .at("/admin-plans/{id}", |r| {
+            r.get(AnyOf(PLANNERS), admin_plan::get)
+        })
+        .at("/admin-plans/{id}/accept", |r| {
+            r.post(AnyOf(PLANNERS), admin_plan::accept)
+        })
+        .at("/admin-plans/{id}/discard", |r| {
+            r.post(AnyOf(PLANNERS), admin_plan::discard)
         })
 }
 
@@ -651,6 +670,11 @@ fn site_routes() -> Guarded {
         })
         .at("/audit-log", |r| r.get(Cap(ManageOptions), audit_log))
         .at("/search", |r| r.get(Public, search::search))
+        .at_layered(
+            "/ask",
+            |r| r.post(Public, ask::ask),
+            |methods| methods.layer(axum::extract::DefaultBodyLimit::max(8 * 1024)),
+        )
         .at("/search/reindex", |r| {
             r.post(Cap(ManageOptions), search::reindex)
         })
@@ -728,6 +752,7 @@ fn guarded() -> Guarded {
         .merge(post_routes())
         .merge(taxonomy_routes())
         .merge(ai_routes())
+        .merge(admin_plan_routes())
         .merge(site_routes())
         .merge(ops_routes())
         .merge(plugin_routes())

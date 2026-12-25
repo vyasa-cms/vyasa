@@ -1,13 +1,6 @@
 //! The site's public pages, as "Ask this site" searches and reads them:
 //! [`vyasa_ai::ask::Pages`] over [`crate::public_search`], which decides on
 //! every call what anyone can open.
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the public route that answers questions is its first caller"
-    )
-)]
 
 use vyasa_ai::ask::{Hits, Page, Pages, Source};
 use vyasa_common::AppError;
