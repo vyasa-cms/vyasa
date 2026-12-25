@@ -8,6 +8,7 @@ import { notify } from "@/components/ui/toast";
 import { cn } from "@/lib/utils";
 import type { Block } from "./blocks";
 import type { ChromeValue } from "./PostChromeSidebar";
+import { AnswerEnginePanel } from "./AnswerEnginePanel";
 import { MediaPicker } from "./MediaPicker";
 import { mediaUrl } from "./blocks";
 import {
@@ -39,6 +40,7 @@ export function SeoPanel({
   postId,
   isLive,
   path,
+  unsaved = false,
 }: {
   chrome: ChromeValue;
   onChange: (patch: Partial<ChromeValue>) => void;
@@ -47,6 +49,8 @@ export function SeoPanel({
   postId?: string;
   isLive: boolean;
   path: string;
+  /** The entry has edits the server does not know yet. */
+  unsaved?: boolean;
 }) {
   const description = chrome.seo_description.trim() !== "" ? chrome.seo_description : chrome.excerpt;
   const searchTitle = chrome.seo_title.trim() !== "" ? chrome.seo_title : title;
@@ -212,11 +216,18 @@ export function SeoPanel({
         <SocialCard title={chrome.og_title || searchTitle} description={chrome.og_description || description} image={chrome.og_image || chrome.featured_media_url} />
       </Card>
 
+      <Card title="AI answer engines">
+        <Field label="Text for llms.txt" htmlFor="llms-text" hint="One plain line that says what the entry answers. Defaults to the excerpt.">
+          <textarea id="llms-text" rows={3} value={chrome.llms_text} onChange={(e) => onChange({ llms_text: e.target.value })} className="w-full rounded-md border border-input bg-background p-2 text-sm" />
+        </Field>
+        {postId ? <AnswerEnginePanel key={postId} postId={postId} blocks={blocks} unsaved={unsaved} /> : null}
+      </Card>
+
       <Card title="Structured data">
         <Field label="Type" htmlFor="schema-type" hint="Article is always emitted; this adds a richer type built from the blocks.">
           <select id="schema-type" value={chrome.schema_type} onChange={(e) => onChange({ schema_type: e.target.value })} className="h-9 w-full rounded-md border border-input bg-background px-3 text-sm">
             <option value="">Article only</option>
-            <option value="faq">FAQ (from Details blocks)</option>
+            <option value="faq">FAQ (from every Details block)</option>
             <option value="howto">How-to (from the first numbered list)</option>
             <option value="product">Product (price below)</option>
           </select>

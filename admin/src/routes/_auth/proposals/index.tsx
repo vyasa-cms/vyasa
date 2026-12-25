@@ -41,6 +41,7 @@ const TABS: { value: Status; label: string }[] = [
 const TASKS: Record<string, string> = {
   writing: "Writing",
   seo: "SEO",
+  aeo: "Answer engines",
   audit: "Audit",
   docs_sync: "Docs sync",
   analytics: "Analytics",

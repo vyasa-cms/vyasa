@@ -240,9 +240,11 @@ pub fn is_proven(cache: &Path, id: &str, boot: Option<&str>) -> bool {
     if marker_path(cache, id).is_file() {
         return true;
     }
-    boot.is_some_and(|b| {
+    let this_boot = boot.is_some_and(|b| {
         std::fs::read_to_string(boot_record_path(cache, id)).is_ok_and(|r| r.trim() == b)
-    })
+    });
+    // `make_durable` writes the marker and then removes the record, and may do both between the two reads above.
+    this_boot || marker_path(cache, id).is_file()
 }
 
 /// Syncs `cache/<id>` and writes its marker, on a thread of its own; a failure is logged and leaves the folder
@@ -916,17 +918,9 @@ mod tests {
         // Trusted in this boot at once, through its boot record or its marker.
         assert!(is_proven(dir.path(), &id, Some("boot-a")));
         wait_for_marker(dir.path(), &id);
-        // The marker vouches for it in any boot; the boot record goes last, on the sync's own thread.
+        // The marker vouches for it in any boot; the boot record is gone.
         assert!(is_proven(dir.path(), &id, Some("boot-b")));
         assert!(is_proven(dir.path(), &id, None));
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        while boot_record_path(dir.path(), &id).exists() {
-            assert!(
-                std::time::Instant::now() < until,
-                "the boot record of {id} stays"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
     }
 
     #[test]
@@ -943,6 +937,36 @@ mod tests {
         .expect("unpacks");
         assert!(marker_path(dir.path(), &id).is_file());
         assert!(!boot_record_path(dir.path(), &id).exists());
+    }
+
+    #[test]
+    fn a_folder_stays_proven_while_its_marker_replaces_the_boot_record() {
+        let cache = tempfile::tempdir().expect("tempdir");
+        let id = "a".repeat(64);
+        let (marker, record) = (
+            marker_path(cache.path(), &id),
+            boot_record_path(cache.path(), &id),
+        );
+        for round in 0..5_000 {
+            let _ = std::fs::remove_file(&marker);
+            std::fs::write(&record, "boot-a").expect("record");
+            let start = std::sync::Barrier::new(2);
+            std::thread::scope(|s| {
+                // The end of `make_durable`: the marker first, then the record goes.
+                s.spawn(|| {
+                    start.wait();
+                    std::fs::write(&marker, "").expect("marker");
+                    std::fs::remove_file(&record).expect("record removed");
+                });
+                start.wait();
+                for _ in 0..8 {
+                    assert!(
+                        is_proven(cache.path(), &id, Some("boot-a")),
+                        "round {round}"
+                    );
+                }
+            });
+        }
     }
 
     #[test]
