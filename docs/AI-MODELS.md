@@ -33,7 +33,7 @@ the page reports this and asks for the key again.
 
 | Kind | Used by |
 |---|---|
-| `text` | Writing assistant (`/ai/assist/*`), excerpt/SEO suggestions and autofill, theme builder, `/ai/generate`, plugins (`ai-complete`), [Ask this site](#ask-this-site) |
+| `text` | Writing assistant (`/ai/assist/*`), excerpt/SEO suggestions and autofill, theme builder, `/ai/generate`, plugins (`ai-complete`), [Ask this site](#ask-this-site), the weekly traffic note |
 | `vision` | Alt text for uploaded images |
 | `image` | Image generation from the editor |
 | `embedding` | Semantic search, the `related-posts` block |
@@ -126,6 +126,7 @@ switches. Storage is migration 0023.
 | Read aloud | `ai_read_aloud` | publish; **Generate audio** in the sidebar | an MP3 media item + `post_audio`, rendered by the `read-aloud` block |
 | Ask this site | `ask_site` = `editors` | `POST /ask` | an answer with links to the pages it used; neither the question nor the answer is stored |
 | Theme studio assistant | Text (Vision for images) | Appearance → studio → Assistant | Edits a theme draft through validated operations; never writes CSS |
+| Weekly traffic note | `analytics_insights` = `true`, with `VYASA_CMS_ASSISTANT` on | weekly; `POST /insights` | a note of at most 300 words beside the findings (`GET /insights`); without a usable model or budget the findings are kept and the note says no text was written |
 
 ### Ask this site
 
