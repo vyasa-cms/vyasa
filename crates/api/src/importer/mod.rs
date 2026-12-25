@@ -567,6 +567,13 @@ mod wp_import_tests {
         let mut source = fixture();
         source.posts[1].content_html = "<p>Body</p><script>old()</script>".into();
 
+        run(&source, &pool, &opts(true)).await.expect("dry run");
+        let kept: i64 = sqlx::query_scalar("SELECT count(*) FROM imported_sources")
+            .fetch_one(&pool)
+            .await
+            .expect("count");
+        assert_eq!(kept, 0, "a dry run keeps nothing");
+
         run(&source, &pool, &opts(false)).await.expect("import");
 
         let (html, warnings): (String, serde_json::Value) = sqlx::query_as(

@@ -1,3 +1,4 @@
+-- Numbered past 0070, which another open branch holds.
 -- The HTML an imported entry was converted from, and what the converter
 -- could not place, kept until the editor has finished cleaning the entry up.
 CREATE TABLE imported_sources (

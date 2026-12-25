@@ -2193,6 +2193,53 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/posts/{id}/freshness": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Compares a post with the facts sheet and proposes the corrections. */
+        post: operations["run"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/posts/{id}/import-source": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * `GET /api/v1/posts/{id}/import-source` — what an imported entry was
+         *     converted from.
+         * @description # Errors
+         *
+         *     401/403; 404 when there is no such entry or nothing is kept for it.
+         */
+        get: operations["get"];
+        put?: never;
+        post?: never;
+        /**
+         * `DELETE /api/v1/posts/{id}/import-source` — the cleanup is finished:
+         *     forget what the entry was converted from. The entry is not changed.
+         * @description # Errors
+         *
+         *     401/403; 404 when there is no such entry or nothing is kept for it.
+         */
+        delete: operations["delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/posts/{id}/language": {
         parameters: {
             query?: never;
@@ -5045,6 +5092,42 @@ export interface components {
             /** Format: int64 */
             unread: number;
         };
+        /** @description A value no entry covers. */
+        FreshnessCheck: {
+            /** @description Path of child indexes to the block. */
+            block: number[];
+            /** @description The value as it is written. */
+            words: string;
+        };
+        /** @description An outdated value and the entry that shows it. */
+        FreshnessEdit: {
+            /** @description Path of child indexes to the block. */
+            block: number[];
+            /** @description The day it was checked, `YYYY-MM-DD`. */
+            checked: string;
+            /** @description `id` of the entry. */
+            fact: string;
+            /** @description The words as they are. */
+            find: string;
+            /** @description The words proposed. */
+            replace: string;
+            /** @description What the entry was checked against. */
+            source: string;
+        };
+        /** @description What a run found. */
+        FreshnessResponse: {
+            /** @description Values to check by hand. */
+            check: components["schemas"]["FreshnessCheck"][];
+            /** @description The changes it holds. */
+            edits: components["schemas"]["FreshnessEdit"][];
+            /** @description Entries in the facts sheet. With none, values can only be listed. */
+            facts: number;
+            /**
+             * Format: int64
+             * @description The proposal to review, when anything is outdated.
+             */
+            proposal_id?: number | null;
+        };
         /** @description Image request. */
         ImageBody: {
             /** @description What to draw. */
@@ -5082,6 +5165,21 @@ export interface components {
             sha256: string;
             /** @description The release asset URL of the bundle's `.tar.zst`, below a `VYASA_DOCS_RELEASE_PREFIXES` prefix. */
             url: string;
+        };
+        /** @description The source of an imported entry. */
+        ImportSourceResponse: {
+            /**
+             * @description The HTML the entry was converted from. It is the old site's markup
+             *     as it was, scripts included: show it as text, never as a page.
+             */
+            html: string;
+            /**
+             * Format: date-time
+             * @description When the entry was imported.
+             */
+            imported_at: string;
+            /** @description What the converter could not place. */
+            warnings: string[];
         };
         /** @description The bundle as recorded. */
         ImportedBundle: {
@@ -11389,6 +11487,158 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
+                };
+            };
+        };
+    };
+    run: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Post id */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FreshnessResponse"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+        };
+    };
+    get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Post id */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The kept source */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ImportSourceResponse"];
+                };
+            };
+            /** @description Not authenticated */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+        };
+    };
+    delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Post id */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Removed */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Not authenticated */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
                 };
             };
         };

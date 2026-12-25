@@ -157,6 +157,7 @@ plugin's own route, public, decided by the plugin.
 | POST | /posts/{id}/detach | edit_posts |
 | POST | /posts/{id}/duplicate | edit_posts |
 | POST | /posts/{id}/embed | edit_posts |
+| POST | /posts/{id}/freshness | edit_posts |
 | DELETE | /posts/{id}/import-source | edit_posts |
 | GET | /posts/{id}/import-source | edit_posts |
 | GET | /posts/{id}/language | authenticated |

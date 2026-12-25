@@ -14,6 +14,7 @@ async fn seed(pool: &PgPool) {
     for (id, name, role) in [
         (82_101, "isadmin", Role::Admin),
         (82_102, "isauthor", Role::Author),
+        (82_103, "iseditor", Role::Editor),
     ] {
         UsersRepo::new(pool.clone())
             .insert(&NewUser {
@@ -54,6 +55,7 @@ async fn the_kept_source_is_read_and_removed_by_whoever_may_edit_the_entry() {
     let base = server.base();
     let admin = login(base, "isadmin");
     let author = login(base, "isauthor");
+    let editor = login(base, "iseditor");
 
     let created: Value = ureq::post(&format!("{base}/api/v1/posts"))
         .set("cookie", &admin)
@@ -78,7 +80,16 @@ async fn the_kept_source_is_read_and_removed_by_whoever_may_edit_the_entry() {
 
     assert_eq!(status(get(&author)), 403, "someone else's entry");
     assert_eq!(status(delete(&author)), 403);
-    assert_eq!(status(delete(&admin)), 204);
+    assert_eq!(status(get(&editor)), 200, "an editor edits anyone's entry");
+    assert_eq!(status(delete(&editor)), 204);
     assert_eq!(status(delete(&admin)), 404);
     assert_eq!(status(get(&admin)), 404);
+
+    // Deleting the entry for good takes its source with it.
+    let sources = ImportedSourcesRepo::new(db.pool().clone());
+    sources.insert(id, "<p>old</p>", &[]).await.expect("keep");
+    let entry = format!("{base}/api/v1/posts/{id}?force=true");
+    let deleted = ureq::delete(&entry).set("cookie", &admin).call();
+    assert!(status(deleted) < 300);
+    assert!(sources.get(id).await.expect("get").is_none());
 }
