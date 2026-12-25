@@ -144,6 +144,9 @@ plugin's own route, public, decided by the plugin.
 | DELETE | /posts/{id} | edit_posts |
 | GET | /posts/{id} | authenticated |
 | PUT | /posts/{id} | edit_posts |
+| GET | /posts/{id}/assistant | edit_posts |
+| GET | /posts/{id}/assistant/requests/{request_id} | edit_posts |
+| POST | /posts/{id}/assistant/writing | edit_posts |
 | GET | /posts/{id}/audio | view_admin |
 | POST | /posts/{id}/autofill | edit_posts |
 | PUT | /posts/{id}/autosave | edit_posts |
@@ -154,6 +157,7 @@ plugin's own route, public, decided by the plugin.
 | POST | /posts/{id}/detach | edit_posts |
 | POST | /posts/{id}/duplicate | edit_posts |
 | POST | /posts/{id}/embed | edit_posts |
+| POST | /posts/{id}/freshness | edit_posts |
 | GET | /posts/{id}/language | authenticated |
 | PUT | /posts/{id}/language | edit_posts |
 | GET | /posts/{id}/link-check | edit_posts |
@@ -176,6 +180,11 @@ plugin's own route, public, decided by the plugin.
 | POST | /privacy/erase | manage_users |
 | GET | /privacy/export | manage_users |
 | POST | /privacy/policy-page | manage_options |
+| GET | /proposals | edit_posts |
+| POST | /proposals | edit_posts |
+| GET | /proposals/{id} | edit_posts |
+| POST | /proposals/{id}/accept | edit_posts |
+| POST | /proposals/{id}/reject | edit_posts |
 | GET | /redirects | manage_options |
 | POST | /redirects | manage_options |
 | DELETE | /redirects/{*from} | manage_options |
@@ -203,6 +212,7 @@ plugin's own route, public, decided by the plugin.
 | GET | /site-health | manage_options |
 | POST | /site-health/cleanup | manage_options |
 | GET | /social-cards | manage_options |
+| POST | /social-cards/draft | edit_posts |
 | GET | /terms | authenticated |
 | POST | /terms | manage_categories |
 | POST | /terms/merge | manage_categories |

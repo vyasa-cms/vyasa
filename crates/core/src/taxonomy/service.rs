@@ -2,6 +2,7 @@
 
 use vyasa_common::{slugify, AppError};
 use vyasa_db::content_models::{Taxonomy, TermRow};
+use vyasa_db::repo::ProposalGuard;
 use vyasa_db::repo::{TermWithCount, TermsRepo};
 
 /// Term management.
@@ -121,6 +122,41 @@ impl TermService {
         parent_id: Option<Option<i64>>,
         meta: Option<serde_json::Value>,
     ) -> Result<TermRow, AppError> {
+        self.update_guarded(id, name, slug, parent_id, meta, None)
+            .await
+    }
+
+    /// [`TermService::update`] that accepts a proposal with the write.
+    ///
+    /// # Errors
+    ///
+    /// As [`TermService::update`], and [`AppError::Conflict`] when the term
+    /// moved since the proposal's base or it was already decided.
+    pub async fn update_for_proposal(
+        &self,
+        id: i64,
+        name: Option<&str>,
+        slug: Option<&str>,
+        meta: Option<serde_json::Value>,
+        guard: &ProposalGuard,
+    ) -> Result<TermRow, AppError> {
+        self.update_guarded(id, name, slug, None, meta, Some(guard))
+            .await
+    }
+
+    #[expect(
+        clippy::option_option,
+        reason = "the public `update` takes the same: keep, clear or set the parent"
+    )]
+    async fn update_guarded(
+        &self,
+        id: i64,
+        name: Option<&str>,
+        slug: Option<&str>,
+        parent_id: Option<Option<i64>>,
+        meta: Option<serde_json::Value>,
+        guard: Option<&ProposalGuard>,
+    ) -> Result<TermRow, AppError> {
         let current = self.terms.get(id).await?;
         let name = match name {
             Some(n) => {
@@ -157,7 +193,7 @@ impl TermService {
             }
         }
         self.terms
-            .update_with_parent(
+            .update_guarded(
                 id,
                 &vyasa_db::repo::TermUpdate {
                     name: name.as_deref(),
@@ -165,6 +201,7 @@ impl TermService {
                     meta: meta.as_ref(),
                 },
                 parent_id,
+                guard,
             )
             .await
     }
@@ -249,6 +286,29 @@ impl TermService {
         deduped.sort_unstable();
         deduped.dedup();
         self.terms.set_post_terms(post_id, &deduped).await
+    }
+
+    /// Files a post under `add` and takes it out of `remove`, leaving its
+    /// other terms alone.
+    ///
+    /// # Errors
+    ///
+    /// [`AppError::NotFound`] when the post or a term to add is gone, or a
+    /// database error.
+    pub async fn change_post_terms(
+        &self,
+        post_id: i64,
+        add: &[i64],
+        remove: &[i64],
+    ) -> Result<(), AppError> {
+        self.posts.get(post_id).await?;
+        let mut add = add.to_vec();
+        add.sort_unstable();
+        add.dedup();
+        for term_id in &add {
+            self.terms.get(*term_id).await?;
+        }
+        self.terms.change_post_terms(post_id, &add, remove).await
     }
 
     /// Lists term ids for a post.

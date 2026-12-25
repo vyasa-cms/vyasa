@@ -6,6 +6,7 @@ pub mod ai_features;
 pub mod ai_models;
 pub mod analytics;
 pub mod api_keys;
+pub mod assistant;
 pub mod audience;
 pub mod auth;
 pub mod comments;
@@ -15,6 +16,7 @@ pub mod docs_bundles;
 pub mod embed_preview;
 pub mod export;
 pub mod forms;
+pub mod freshness;
 pub mod language;
 pub mod link_suggest;
 pub mod locks;
@@ -27,6 +29,7 @@ pub mod plugins;
 pub mod post_tree;
 pub mod posts;
 pub mod privacy;
+pub mod proposals;
 pub mod registration;
 pub mod registry;
 pub mod roles;
@@ -184,6 +187,18 @@ fn post_routes() -> Guarded {
         })
         .at("/posts/{id}/compose", |r| {
             r.post(Cap(EditPosts), posts::compose)
+        })
+        .at("/posts/{id}/assistant", |r| {
+            r.get(Cap(EditPosts), assistant::post)
+        })
+        .at("/posts/{id}/assistant/writing", |r| {
+            r.post(Cap(EditPosts), assistant::writing)
+        })
+        .at("/posts/{id}/assistant/requests/{request_id}", |r| {
+            r.get(Cap(EditPosts), assistant::request)
+        })
+        .at("/posts/{id}/freshness", |r| {
+            r.post(Cap(EditPosts), freshness::run)
         })
         .at("/posts/{id}/language", |r| {
             r.get(Authenticated, language::get)
@@ -721,6 +736,25 @@ fn guarded() -> Guarded {
         .merge(media_routes())
         .merge(content_type_routes())
         .merge(docs_routes())
+        .merge(proposal_routes())
+}
+
+/// The review queue. The handlers also require the rights of a direct
+/// write of each proposal's target.
+fn proposal_routes() -> Guarded {
+    let access = Access::Cap(Capability::EditPosts);
+    Guarded::new()
+        .at("/proposals", |r| {
+            r.get(access, proposals::list)
+                .post(access, proposals::create)
+        })
+        .at("/proposals/{id}", |r| r.get(access, proposals::get))
+        .at("/proposals/{id}/accept", |r| {
+            r.post(access, proposals::accept)
+        })
+        .at("/proposals/{id}/reject", |r| {
+            r.post(access, proposals::reject)
+        })
 }
 
 /// Versioned docs bundles: the import, preview token, check, activation and
@@ -924,6 +958,12 @@ fn ai_routes() -> Guarded {
         .at("/social-cards", |r| {
             r.get(Cap(ManageOptions), seo::social_card_status)
         })
+        // Two short lines of text: the default body limit is far more.
+        .at_layered(
+            "/social-cards/draft",
+            |r| r.post(Cap(EditPosts), seo::draft_social_card),
+            |methods| methods.layer(axum::extract::DefaultBodyLimit::max(8 * 1024)),
+        )
         .at("/redirects", |r| {
             r.get(Cap(ManageOptions), seo::list_redirects)
                 .post(Cap(ManageOptions), seo::add_redirect)

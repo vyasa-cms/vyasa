@@ -60,7 +60,7 @@ So storage, post writes and comment reads were added to
 | `get-post-meta` / `set-post-meta` | `(u64, string) -> result<option<string>, string>` / `(u64, string, string) -> result<_, string>` | `db:read:posts` / `db:write:meta` | Stored at `meta.plugin.<plugin>.<key>` on the post, so it travels with the content. Namespaced, so two plugins using `rating` never collide. Keys ≤ 64 B, values ≤ 16 KiB. |
 | `fetch-with` | `(fetch-request) -> result<fetch-response, string>` | `net:fetch:<host>` | A GET with request headers; the status is data (`304`, `404` and `403` come back as values, not errors). Only `authorization`, `accept`, `if-none-match` and `x-github-api-version` are sent; only `etag`, `content-type`, `retry-after`, `x-ratelimit-remaining` and `x-ratelimit-reset` come back. HTTPS only, redirects refused, same quotas as `fetch`. |
 | `put-entry` | `(entry-input) -> result<put-result, string>` | `entries:sync` (+ `db:publish:posts` to publish) | Creates or updates the entry with this `key`, owned by the plugin and read-only in the editor. Idempotent on `source-hash`; a child needs its parent written first (`parent-key`); `post-type` must be a custom type a plugin registered. See "Content sync". |
-| `list-managed` | `(string) -> result<list<managed-entry>, string>` | `entries:sync` | The entries of a post type this plugin manages (not those an author detached), with the hash it last wrote. |
+| `list-managed` | `(string) -> result<list<managed-entry>, string>` | `entries:sync` | The entries of a post type this plugin manages (not those an author detached or the plugin deleted), with the exact hash it last wrote. |
 | `delete-entry` | `(string) -> result<_, string>` | `entries:sync` | Moves a managed entry to the trash. A key never written, or one an author detached, is left alone. |
 | `now-ms` | `() -> u64` | none | Milliseconds since the Unix epoch. |
 | `call-budget-ms` | `() -> u32` | none | Wall-clock milliseconds left in the current call, so bounded work can stop before the host stops it. |
@@ -367,6 +367,15 @@ the editor as read-only with an "Edit source" link until an author presses
 **Detach**; after that the plugin never writes it again (`detached`) and
 `delete-entry` leaves it alone. Trashing a synced entry stays possible; the
 source brings it back when it changes. Entries survive their plugin.
+
+An entry that the plugin itself trashed with `delete-entry` comes back when
+the plugin puts the same key again, even with the same `source-hash` (since
+0.4.10). If somebody changes the entry's status in Admin after the delete,
+the normal rule above applies again. Calls for the same plugin and key run
+one after the other, except for one step: terms that do not exist yet are
+created before a call waits its turn. When two calls name the same new term
+at the same time, one of them can fail without writing its entry; call it
+again, and it finds the term.
 
 ### Child slots
 

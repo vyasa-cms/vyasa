@@ -916,10 +916,17 @@ mod tests {
         // Trusted in this boot at once, through its boot record or its marker.
         assert!(is_proven(dir.path(), &id, Some("boot-a")));
         wait_for_marker(dir.path(), &id);
-        // The marker vouches for it in any boot; the boot record is gone.
+        // The marker vouches for it in any boot; the boot record goes last, on the sync's own thread.
         assert!(is_proven(dir.path(), &id, Some("boot-b")));
         assert!(is_proven(dir.path(), &id, None));
-        assert!(!boot_record_path(dir.path(), &id).exists());
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while boot_record_path(dir.path(), &id).exists() {
+            assert!(
+                std::time::Instant::now() < until,
+                "the boot record of {id} stays"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
     }
 
     #[test]
