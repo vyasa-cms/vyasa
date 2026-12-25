@@ -386,3 +386,40 @@ fn a_table_edit_that_is_listed_keeps_its_place() {
     assert!(report.edits.is_empty());
     assert_eq!(listed(&report), ["€3", "€6", "€3"]);
 }
+
+#[test]
+fn a_reports_edits_are_written_into_text_and_table_cells() {
+    let facts = [fact("app", FactKind::Version, "Lumen app", "2.6")];
+    let table = Block::new(
+        BlockKind::Table,
+        json!({"header": ["Lumen app"], "rows": [["v2.3"]]}),
+    );
+    let mut blocks = vec![para("Install Lumen app v2.4 first."), table];
+    let report = run(&blocks, &facts);
+    assert_eq!(report.edits.len(), 2, "{report:?}");
+    assert!(super::apply(&mut blocks, &report.edits).is_empty());
+    assert_eq!(blocks[0].attrs["text"], "Install Lumen app v2.6 first.");
+    assert_eq!(blocks[1].attrs["rows"][0][0], "v2.6");
+    // The words are gone now, so a second writing changes nothing.
+    assert_eq!(super::apply(&mut blocks, &report.edits).len(), 2);
+}
+
+#[test]
+fn a_sheet_is_refused_for_a_repeated_id_a_blank_value_or_a_rename_without_a_former_name() {
+    let entry = |id: &str, kind: &str| {
+        json!({"id": id, "kind": kind, "subject": "Lumen app", "current": "2.6",
+               "source": "https://example.org", "checked": "2026-12-01"})
+    };
+    let sheet = |value| super::check_sheet(&value);
+    assert!(sheet(serde_json::Value::Null).expect("no sheet").is_empty());
+    assert_eq!(
+        sheet(json!([entry("a", "version")]))
+            .expect("a sheet")
+            .len(),
+        1
+    );
+    assert!(sheet(json!([entry("a", "version"), entry("a", "price")])).is_err());
+    assert!(sheet(json!([entry(" ", "version")])).is_err());
+    assert!(sheet(json!([entry("a", "rename")])).is_err());
+    assert!(sheet(json!({"not": "a list"})).is_err());
+}
