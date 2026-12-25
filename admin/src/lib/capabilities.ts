@@ -129,8 +129,9 @@ export const CAPABILITIES: Record<string, CapabilityInfo> = {
       "browsing the media library to insert something (not uploading)",
       "drafting a social card for a post before saving it",
       "asking the assistant to make changes they could make themselves, if the site has it switched on",
+      "seeing what AI agents did to their posts, and undoing it",
     ],
-    areas: ["admin-plans", "ai", "content-types", "embeds", "media", "patterns", "post-types", "posts", "proposals", "social-cards"],
+    areas: ["admin-plans", "agent-actions", "ai", "content-types", "embeds", "media", "patterns", "post-types", "posts", "proposals", "social-cards"],
   },
   publish_posts: {
     label: "Publish their own work",
