@@ -16,7 +16,7 @@ follows [semantic versioning](https://semver.org) as described in
 
 ### Changed
 - Search: the words of HTML blocks are now searchable (an entry is indexed again when it is next saved).
-- `quick-xml` 0.43, which reads uploaded SVG files. It refuses a few malformed files that were accepted before, such as one that declares the same namespace prefix twice on an element.
+- `quick-xml` 0.43, which reads uploaded SVG files.
 
 ### Fixed
 - WordPress and HTML import: content the converter used to lose or change is kept (headings and rules inside lists and tables, stray text in nested lists, links on pictures that point to another host, a player's fallback links); what no block can hold stays as an HTML block. A picture in kept HTML whose address the site cannot show loses that address, and the import warns about it.
