@@ -20,7 +20,7 @@ use sarathi_core::driver::ModelCaller;
 use sarathi_eval::ask::{site, AskAnswer, Outcome as Kind, Site, SitePage, ASK_ANSWER_VERSION};
 use sarathi_eval::brief::Brief;
 use sarathi_eval::cassette::Cassette;
-use sarathi_eval::metrics::{Escalation, PriceTable, RunRecord, TokenUsage};
+use sarathi_eval::metrics::{Escalation, PriceTable, RunRecord, TokenUsage, RUN_RECORD_VERSION};
 use sarathi_eval::runner::{Harness as EvalHarness, HarnessError, HarnessOutput};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -414,13 +414,27 @@ impl EvalHarness for AskArm {
                 self.target.model
             )));
         }
-        let question = question_of(brief).map_err(HarnessError::new)?;
+        // A run that ends before the model is asked is saved as failed too, so
+        // the table counts the same failures as the report.
+        let unasked = |why: String| {
+            self.save(
+                brief,
+                run,
+                &json!({
+                    "brief": brief.id,
+                    "model": model,
+                    "run": run,
+                    "end": End::Failed,
+                    "error": why,
+                }),
+            );
+            HarnessError::new(why)
+        };
+        let question = question_of(brief).map_err(unasked)?;
         let rungs = Rungs::default();
         let probe = Probe::new(false);
         let started = Instant::now();
-        let reply = self
-            .drive(&question, &rungs, &probe)
-            .map_err(HarnessError::new)?;
+        let reply = self.drive(&question, &rungs, &probe).map_err(unasked)?;
         let ended = Instant::now();
         let strong_at = rungs.strong_started.get().copied();
         let answer = answer_of(&reply);
@@ -543,19 +557,21 @@ struct Saved {
     model: String,
     run: u32,
     end: End,
-    usage: TokenUsage,
+    /// Absent when the model was never asked.
+    usage: Option<TokenUsage>,
     escalation: Option<Escalation>,
 }
 
 impl Saved {
     /// What the run cost in micro-dollars, the strong model included. `None`
-    /// for a failed run: part of its cost may be unknown.
+    /// for a failed run, because part of its cost may be unknown, and for a
+    /// file that does not say what was used.
     fn cost(&self, prices: &PriceTable) -> Result<Option<u64>, String> {
-        if self.end == End::Failed {
+        let Some(usage) = self.usage.as_ref().filter(|_| self.end != End::Failed) else {
             return Ok(None);
-        }
+        };
         let record: RunRecord = serde_json::from_value(json!({
-            "version": 1,
+            "version": RUN_RECORD_VERSION,
             "purpose": "measure",
             "brief": self.brief,
             "arm": "",
@@ -564,7 +580,7 @@ impl Saved {
             "accepted": false,
             "valid_ops": 0,
             "total_ops": 0,
-            "usage": self.usage,
+            "usage": usage,
             "steps": 0,
             "wall_ms": 0,
             "error": null,
@@ -648,10 +664,9 @@ pub fn table(artifacts: &Path, briefs: &[Brief], prices: &PriceTable) -> Result<
                 .collect();
             let count = |end: End| runs.iter().filter(|(_, e, _)| *e == end).count();
             let costs: Vec<u64> = runs.iter().filter_map(|(.., cost)| *cost).collect();
-            let mean = costs
-                .iter()
-                .sum::<u64>()
-                .checked_div(u64::try_from(costs.len()).unwrap_or(u64::MAX));
+            // Rounded to the nearest micro-dollar.
+            let n = u64::try_from(costs.len()).unwrap_or(u64::MAX);
+            let mean = (costs.iter().sum::<u64>() + n / 2).checked_div(n);
             // Writing to a string does not fail.
             let _ = writeln!(
                 text,
