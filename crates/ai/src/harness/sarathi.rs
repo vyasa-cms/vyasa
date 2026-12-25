@@ -50,7 +50,7 @@ use crate::usage::AiUsageSink;
 const DEFAULT_MAX_TOKENS: u32 = 4096;
 
 /// The provider name an error carries when the run fails.
-const ERROR_SOURCE: &str = "sarathi";
+pub const ERROR_SOURCE: &str = "sarathi";
 
 /// The wire format Sarathi speaks to a model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1209,5 +1209,58 @@ pub(crate) mod tests {
         assert_eq!(input_of(r#""not json""#), json!("not json"));
         assert_eq!(input_of(r#"{"a":1}"#), json!({"a": 1}));
         assert_eq!(input_of("{bad"), json!("{bad"));
+    }
+
+    #[tokio::test]
+    async fn an_administration_run_ends_at_the_first_answer() {
+        use crate::admin::tests::FakeHost;
+        use crate::admin::{until_ended, AdminOutcome, AdminToolbox};
+
+        for wire in [Wire::Anthropic, Wire::OpenAi] {
+            let reply = match wire {
+                Wire::Anthropic => anthropic,
+                Wire::OpenAi => openai,
+            };
+            let trash = json!({"steps": [{"action": "trash", "posts": [7]}]});
+            let model = Scripted::new(
+                wire,
+                &[
+                    reply(None, &[("a", "find_posts", json!({}))]),
+                    // Two answers in one reply: the second must not run.
+                    reply(
+                        None,
+                        &[
+                            ("b", "refuse", json!({"reason": "No such page."})),
+                            ("c", "propose", trash),
+                        ],
+                    ),
+                    reply(Some("One more turn."), &[]),
+                ],
+            );
+            let sink = Recorder::default();
+            let host = FakeHost::with_posts(&[(7, "One")]);
+            let mut toolbox = AdminToolbox::new(&host);
+            let end = toolbox.end.clone();
+            let spec = spec(8, Vec::new());
+            let run = run_with(
+                &model,
+                ModelProfile::native(),
+                "anthropic",
+                &sink,
+                &spec,
+                &mut toolbox,
+                false,
+            );
+            let out = until_ended(&end, run).await.unwrap();
+            assert_eq!(
+                out,
+                AdminOutcome::Refused {
+                    reason: "No such page.".into()
+                }
+            );
+            assert!(host.checked.lock().unwrap().is_empty());
+            assert_eq!(model.bodies.lock().unwrap().len(), 2, "no further turn");
+            assert_eq!(sink.rows.lock().unwrap().len(), 2, "both turns are counted");
+        }
     }
 }
