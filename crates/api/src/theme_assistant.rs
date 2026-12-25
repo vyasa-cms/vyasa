@@ -115,7 +115,7 @@ pub async fn run(
 
 /// The harness is the operator's choice, read per request so Vyasa's loop
 /// and Sarathi can run side by side without a restart. Sarathi calls the
-/// chain's primary model itself; that model is resolved only when Sarathi
+/// chain's first available model itself; that model is resolved only when Sarathi
 /// is asked for, so Vyasa's loop never reads the registry twice.
 pub(crate) async fn pick_harness(
     state: &AppState,
@@ -319,7 +319,7 @@ async fn run_ladder(
 ) -> Result<(vyasa_ai::agent::AgentOutcome, StudioBox), AppError> {
     if let Some((cheap, row)) = ai_registry::cheap_rung(rung.state, kind).await {
         let cheap_sarathi = (rung.harness == vyasa_ai::harness::Harness::Sarathi)
-            .then(|| vyasa_ai::harness::SarathiModel::from_resolved(&row));
+            .then(|| ai_registry::sarathi_on(rung.state, &row));
         let (outcome, toolbox) = Box::pin(rung.run(&cheap, cheap_sarathi.as_ref())).await;
         let edited = !toolbox.changes.is_empty() || !toolbox.changed_menus.is_empty();
         if !vyasa_ai::ladder::escalates(

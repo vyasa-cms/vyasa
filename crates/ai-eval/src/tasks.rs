@@ -290,6 +290,7 @@ pub fn messages_model(model: &str, base_url: &str, api_key: &str) -> SarathiMode
         max_tokens: 4096,
         native_tools: true,
         prompt_cache: false,
+        breaker: None,
     }
 }
 
