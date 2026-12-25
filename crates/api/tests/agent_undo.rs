@@ -135,10 +135,11 @@ async fn a_person_reads_and_undoes_what_an_agent_did() {
     assert_eq!(list[2]["undoable"], true);
     assert!(list[2].get("before").is_none());
 
-    // Someone who may not manage terms is not shown the term.
+    // A contributor is not shown the term, or what was done to others' posts.
     let (status, list) = call(&base, Some(&contributor), "GET", "/agent-actions");
     assert_eq!(status, 200, "{list}");
-    assert_eq!(list.as_array().unwrap().len(), 2, "{list}");
+    assert_eq!(list.as_array().unwrap().len(), 1, "{list}");
+    assert_eq!(list[0]["id"], trashed.id.to_string());
 
     let undo = |id: i64| format!("/agent-actions/{id}/undo");
     // Another's entry, then a term: neither is theirs to change.

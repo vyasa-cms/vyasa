@@ -365,11 +365,12 @@ impl AgentActions {
     pub async fn list(
         &self,
         kinds: &[&str],
+        author: Option<i64>,
         page: u32,
         per_page: u32,
     ) -> Result<Vec<AgentActionListRow>, AppError> {
         let offset = i64::from(page.max(1) - 1) * i64::from(per_page);
-        store::list(&self.pool, kinds, i64::from(per_page), offset).await
+        store::list(&self.pool, kinds, author, i64::from(per_page), offset).await
     }
 
     async fn begin(&self) -> Result<Tx, AppError> {

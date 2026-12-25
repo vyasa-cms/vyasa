@@ -96,21 +96,26 @@ pub async fn get(pool: &sqlx::PgPool, id: i64) -> Result<Option<AgentActionListR
         .map_err(|e| db_err(&e))
 }
 
-/// The actions on items of `kinds`, newest first.
+/// The actions on items of `kinds`, newest first. With `author`, actions on
+/// posts and their terms are only those on that user's posts.
 ///
 /// # Errors
 /// Returns [`AppError::Db`] on database failure.
 pub async fn list(
     pool: &sqlx::PgPool,
     kinds: &[&str],
+    author: Option<i64>,
     limit: i64,
     offset: i64,
 ) -> Result<Vec<AgentActionListRow>, AppError> {
     sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "{LISTED} WHERE a.item_kind = ANY($1) \
-         ORDER BY a.created_at DESC, a.id DESC LIMIT $2 OFFSET $3"
+         AND ($2::bigint IS NULL OR a.item_kind NOT IN ('post', 'post_terms') \
+         OR EXISTS (SELECT 1 FROM posts p WHERE p.id = a.item_id AND p.author_id = $2)) \
+         ORDER BY a.created_at DESC, a.id DESC LIMIT $3 OFFSET $4"
     )))
     .bind(kinds)
+    .bind(author)
     .bind(limit)
     .bind(offset)
     .fetch_all(pool)

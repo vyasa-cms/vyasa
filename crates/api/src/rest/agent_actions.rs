@@ -83,11 +83,12 @@ fn actions(state: &AppState) -> AgentActions {
 }
 
 /// `GET /api/v1/agent-actions` — what agents did to the kinds of item the
-/// caller may change, newest first.
+/// caller may change, newest first. Without `edit_others`, actions on posts are
+/// only those on the caller's own.
 ///
 /// # Errors
 ///
-/// 401 or 403 without `view_admin`.
+/// 401 or 403 without `edit_posts`.
 #[utoipa::path(
     get, path = "/api/v1/agent-actions",
     tag = "agents",
@@ -95,7 +96,7 @@ fn actions(state: &AppState) -> AgentActions {
     params(LogQuery),
     responses(
         (status = 200, description = "The actions", body = [AgentActionResponse]),
-        (status = 403, description = "Missing view_admin", body = ApiErrorBody),
+        (status = 403, description = "Missing edit_posts", body = ApiErrorBody),
     )
 )]
 pub async fn list(
@@ -108,8 +109,12 @@ pub async fn list(
         .filter(|kind| capability(kind).is_some_and(|cap| principal.ensure(cap).is_ok()))
         .collect();
     let per_page = query.per_page.unwrap_or(20).clamp(1, 100);
+    let author = principal
+        .ensure(Capability::EditOthers)
+        .is_err()
+        .then(|| principal.user().id);
     let rows = actions(&state)
-        .list(&kinds, query.page.unwrap_or(1), per_page)
+        .list(&kinds, author, query.page.unwrap_or(1), per_page)
         .await?;
     Ok(Json(rows.into_iter().map(Into::into).collect()))
 }
