@@ -1581,3 +1581,131 @@ async fn restoring_trashed_entry_allows_self_reference_but_rejects_other_trashed
             .unwrap();
     assert_eq!(stored_related, a_id);
 }
+
+#[tokio::test]
+async fn plugin_parent_rename_and_concurrent_move_keep_lock_order_and_emit_prior_paths() {
+    use vyasa_core::events::{self, Event};
+    use vyasa_core::post::{hierarchy, PostService};
+    use vyasa_db::content_models::PostType;
+    use vyasa_db::repo::PostsRepo;
+
+    let e = setup().await;
+    let c = ctx(&e, e.plugin);
+    let posts = PostService::new(PostsRepo::new(e.pool.clone()));
+    let ty = PostType::parse("managed-doc").unwrap();
+
+    let mut parent_in = entry("sec.md", None, "Section", "p-h1");
+    parent_in.slug = "old-sec".into();
+    let parent = hostdata::put_entry(&c, parent_in).await.unwrap();
+    let parent_id = i64::try_from(parent.id).unwrap();
+
+    let mut target_in = entry("other.md", None, "Other", "o-h1");
+    target_in.slug = "other".into();
+    let target = hostdata::put_entry(&c, target_in).await.unwrap();
+    let target_id = i64::try_from(target.id).unwrap();
+
+    let mut kid_ids = Vec::new();
+    for i in 1..=3 {
+        let mut kid_in = entry(
+            &format!("sec/k{i}.md"),
+            Some("sec.md"),
+            &format!("Kid {i}"),
+            "k-h1",
+        );
+        kid_in.slug = format!("k{i}");
+        kid_in.position = i * 10;
+        let kid = hostdata::put_entry(&c, kid_in).await.unwrap();
+        kid_ids.push(i64::try_from(kid.id).unwrap());
+    }
+
+    let watched: std::collections::HashSet<i64> = std::iter::once(parent_id)
+        .chain(kid_ids.iter().copied())
+        .collect();
+    let mut rx = events::subscribe();
+
+    // Renaming the parent through `put_entry` emits 1 `listing_changed: true` on
+    // the parent and `listing_changed: false` + prior paths on the 3 children.
+    let mut rename_in = entry("sec.md", None, "Section", "p-h2");
+    rename_in.slug = "new-sec".into();
+    hostdata::put_entry(&c, rename_in).await.unwrap();
+
+    let mut rename_events = Vec::new();
+    while let Ok(ev) = rx.try_recv() {
+        if let Event::Updated(u) = ev {
+            if watched.contains(&u.post_id) {
+                rename_events.push(u);
+            }
+        }
+    }
+    assert_eq!(rename_events.len(), 4, "{rename_events:?}");
+    let parent_ev = rename_events
+        .iter()
+        .find(|u| u.post_id == parent_id)
+        .expect("parent updated event");
+    assert!(parent_ev.listing_changed);
+    assert!(parent_ev.was_public);
+    assert_eq!(parent_ev.prior_public_path.as_deref(), Some("old-sec"));
+    for (idx, kid_id) in kid_ids.iter().enumerate() {
+        let ev = rename_events
+            .iter()
+            .find(|u| u.post_id == *kid_id)
+            .expect("kid updated event");
+        assert!(
+            !ev.listing_changed,
+            "descendant must have listing_changed=false"
+        );
+        assert!(ev.was_public);
+        assert_eq!(
+            ev.prior_public_path.as_deref(),
+            Some(format!("old-sec/k{}", idx + 1).as_str())
+        );
+    }
+
+    // Concurrent plugin parent rename (`put_entry`) and Admin tree move (`move_entries`)
+    // take `lock_tree_in` before row locks and complete without deadlocking.
+    for round in 0..4 {
+        let slug = format!("race-sec-{round}");
+        let mut p_in = entry("sec.md", None, "Section", &format!("race-h-{round}"));
+        p_in.slug = slug;
+        let bg_pool = e.pool.clone();
+        let bg_broker = Broker::new(
+            vyasa_db::repo::PluginsRepo::new(bg_pool.clone()),
+            bg_pool.clone(),
+        );
+        let plugin_id = e.plugin;
+        let put_fut = tokio::spawn(async move {
+            let bg_ctx = Ctx {
+                broker: &bg_broker,
+                pool: &bg_pool,
+                plugin_id,
+                task: true,
+            };
+            hostdata::put_entry(&bg_ctx, p_in).await
+        });
+        let moves = [hierarchy::Move {
+            id: target_id,
+            parent_id: None,
+            position: (round + 1) * 20,
+        }];
+        let move_fut = posts.move_entries(ty, &moves);
+        let (put_res, move_res) = tokio::join!(put_fut, move_fut);
+        put_res.unwrap().unwrap();
+        move_res.unwrap();
+    }
+
+    // `delete_entry` on a published entry emits `Trashed` with `was_public: true`
+    // and its committed `prior_public_path`.
+    while rx.try_recv().is_ok() {}
+    hostdata::delete_entry(&c, "other.md".into()).await.unwrap();
+    let mut trashed = None;
+    while let Ok(ev) = rx.try_recv() {
+        if let Event::Trashed(t) = ev {
+            if t.post_id == target_id {
+                trashed = Some(t);
+            }
+        }
+    }
+    let trashed = trashed.expect("trashed event");
+    assert!(trashed.was_public);
+    assert_eq!(trashed.prior_public_path.as_deref(), Some("other"));
+}

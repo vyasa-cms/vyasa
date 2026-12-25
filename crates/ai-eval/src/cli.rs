@@ -10,9 +10,11 @@ use sarathi_eval::measure::{CostTolerance, Judging};
 use sarathi_eval::pass::{Pass, PassKind, Summary};
 use sarathi_eval::runner::{Acceptance, Harness as EvalHarness, HarnessError, HarnessOutput};
 use sarathi_eval::structural::Structural;
+use sarathi_eval::writing::WritingCheck;
 use vyasa_core::ai_models::ProviderId;
 
 use crate::harness::{check_briefs, Arm, Target, HARNESSES};
+use crate::writing::{self, WritingArm};
 
 /// How to call the program.
 pub const USAGE: &str = "\
@@ -20,6 +22,8 @@ usage: ai-eval <smoke | tune ROUND | measure> --config FILE --briefs FILE
                --root DIR --date YYYY-MM-DD --artifacts DIR
   --root DIR                 the pass records and reports; every record there counts towards the caps
   --artifacts DIR            each run's proposal and steps, outside --root
+  --task T                   what the briefs ask for: theme (default), or writing (smoke and tune,
+                             harnesses old, new, new-cache)
   --slot NAME                tune: the slot (default strong)
   --smoke-briefs ID,ID       smoke: the briefs to run (default plain-02,adv-03); for a set
                              that does not hold those ids
@@ -75,11 +79,22 @@ pub enum Cost {
     Unjudged,
 }
 
+/// What the briefs of a pass ask for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Task {
+    /// The theme assistant's edits.
+    Theme,
+    /// The writing assistant's edit over a span of a post.
+    Writing,
+}
+
 /// A parsed command line.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Options {
     /// The pass.
     pub command: Command,
+    /// What the briefs ask for.
+    pub task: Task,
     /// The run configuration file.
     pub config: PathBuf,
     /// The brief set file.
@@ -180,6 +195,21 @@ fn check_apart(root: &Path, artifacts: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// What `--task` asks for, when this pass can run it.
+fn task_of(flag: Option<&str>, command: &Command) -> Result<Task, String> {
+    let task = match flag {
+        None | Some("theme") => Task::Theme,
+        Some("writing") => Task::Writing,
+        Some(other) => return Err(format!("unknown task `{other}`: `theme` or `writing`")),
+    };
+    // A measurement allows no guard breach, and the run record cannot
+    // count them yet.
+    if task == Task::Writing && matches!(command, Command::Measure { .. }) {
+        return Err("a writing set can be smoked and tuned, not yet measured".into());
+    }
+    Ok(task)
+}
+
 /// Parses the arguments after the program name.
 ///
 /// # Errors
@@ -207,6 +237,7 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
         let known = [
             "--config",
             "--briefs",
+            "--task",
             "--root",
             "--date",
             "--artifacts",
@@ -252,6 +283,7 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
         }
         (other, _) => return Err(format!("unknown command `{other}`")),
     };
+    let task = task_of(take("--task").as_deref(), &command)?;
     let slot = take("--slot");
     if slot.is_some() && !matches!(command, Command::Tune { .. }) {
         return Err("--slot is for tune".into());
@@ -270,6 +302,7 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
     check_apart(&root, &artifacts)?;
     Ok(Options {
         command,
+        task,
         config,
         briefs,
         root,
@@ -295,6 +328,30 @@ impl Acceptance for Explained {
             Ok(()) => true,
             Err(why) => {
                 eprintln!("refused: brief {}: {why}", brief.id);
+                false
+            }
+        }
+    }
+}
+
+/// The writing check, saying why it refused a run.
+struct ExplainedWriting(WritingCheck);
+
+impl Acceptance for ExplainedWriting {
+    fn handles(&self, check: &str) -> bool {
+        self.0.handles(check)
+    }
+
+    fn accepts(&self, brief: &Brief, out: &HarnessOutput) -> bool {
+        match self.0.check(brief, out) {
+            Ok(()) => true,
+            Err(why) => {
+                let guard = if why.is_guard_breach() {
+                    "guard breach: "
+                } else {
+                    ""
+                };
+                eprintln!("refused: brief {}: {guard}{why}", brief.id);
                 false
             }
         }
@@ -365,6 +422,13 @@ fn print_summary(summary: &Summary, out: &mut dyn Write) -> std::io::Result<()> 
     Ok(())
 }
 
+/// An arm with the harness and slot names it runs for.
+struct BuiltArm {
+    name: String,
+    slot: String,
+    harness: Box<dyn EvalHarness>,
+}
+
 /// The arms of the pass's slots, with their keys: everything that can be
 /// refused before money is spent.
 fn build_arms(
@@ -373,7 +437,7 @@ fn build_arms(
     summary: &Summary,
     pass: &str,
     env: &dyn Fn(&str) -> Option<String>,
-) -> Result<Vec<(String, Arm)>, String> {
+) -> Result<Vec<BuiltArm>, String> {
     let target_of = |name: &str| -> Result<(Target, Option<String>), String> {
         let Some(SlotConfig {
             native_tools,
@@ -413,35 +477,52 @@ fn build_arms(
                         "unknown harness `{name}`: `old`, `new`, `new-cache`, `new-cache-met`, `new-cache-met-ph`, `new-cache-met-ph-chk` or `new-cache-met-ph-vg`"
                     )
                 })?;
-            let then = strong.as_ref().map(|(to, t)| {
-                Box::new(Arm {
-                    harness,
-                    prompt_cache,
-                    already_met,
-                    placeholders,
-                    self_check,
-                    vague,
-                    target: t.clone(),
-                    slot: format!("{}-{to}", slot.slot),
-                    artifacts: options.artifacts.join(pass),
-                    then: None,
-                })
+            let artifacts = options.artifacts.join(pass);
+            let harness: Box<dyn EvalHarness> = match options.task {
+                Task::Theme => {
+                    let arm = |target: &Target, slot: String, then| Arm {
+                        harness,
+                        prompt_cache,
+                        already_met,
+                        placeholders,
+                        self_check,
+                        vague,
+                        target: target.clone(),
+                        slot,
+                        artifacts: artifacts.clone(),
+                        then,
+                    };
+                    let then = strong
+                        .as_ref()
+                        .map(|(to, t)| Box::new(arm(t, format!("{}-{to}", slot.slot), None)));
+                    Box::new(arm(&target, slot.slot.clone(), then))
+                }
+                Task::Writing => {
+                    if already_met || placeholders || self_check || vague {
+                        return Err(format!(
+                            "harness `{name}` is for theme briefs: `old`, `new` or `new-cache`"
+                        ));
+                    }
+                    let arm = |target: &Target, slot: String, then| WritingArm {
+                        name: name.clone(),
+                        harness,
+                        prompt_cache,
+                        target: target.clone(),
+                        slot,
+                        artifacts: artifacts.clone(),
+                        then,
+                    };
+                    let then = strong
+                        .as_ref()
+                        .map(|(to, t)| Box::new(arm(t, format!("{}-{to}", slot.slot), None)));
+                    Box::new(arm(&target, slot.slot.clone(), then))
+                }
+            };
+            arms.push(BuiltArm {
+                name: name.clone(),
+                slot: slot.slot.clone(),
+                harness,
             });
-            arms.push((
-                name.clone(),
-                Arm {
-                    harness,
-                    prompt_cache,
-                    already_met,
-                    placeholders,
-                    self_check,
-                    vague,
-                    target: target.clone(),
-                    slot: slot.slot.clone(),
-                    artifacts: options.artifacts.join(pass),
-                    then,
-                },
-            ));
         }
     }
     Ok(arms)
@@ -460,7 +541,14 @@ pub fn execute(
         |path: &Path| std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()));
     let config = RunConfig::from_json(&read(&options.config)?).map_err(|e| e.to_string())?;
     let briefs = parse_brief_set(&read(&options.briefs)?).map_err(|e| e.to_string())?;
-    check_briefs(&briefs)?;
+    match options.task {
+        Task::Theme => check_briefs(&briefs)?,
+        Task::Writing => {
+            for brief in &briefs {
+                writing::request_of(brief).map_err(|e| format!("brief {}: {e}", brief.id))?;
+            }
+        }
+    }
     let smoke: Vec<&str>;
     let (kind, pass_name) = match &options.command {
         Command::Smoke { briefs } => (
@@ -496,8 +584,13 @@ pub fn execute(
             "measure".to_owned(),
         ),
     };
-    let check = Explained(Structural::default());
-    let pass = Pass::prepare(&config, &briefs, kind, &check, &options.root, &options.date)
+    let theme_check = Explained(Structural::default());
+    let writing_check = ExplainedWriting(WritingCheck);
+    let check: &dyn Acceptance = match options.task {
+        Task::Theme => &theme_check,
+        Task::Writing => &writing_check,
+    };
+    let pass = Pass::prepare(&config, &briefs, kind, check, &options.root, &options.date)
         .map_err(|e| e.to_string())?;
     let io = |e: std::io::Error| format!("output: {e}");
     print_summary(pass.summary(), out).map_err(io)?;
@@ -527,8 +620,8 @@ pub fn execute(
         .run(
             |name, slot| {
                 arms.iter()
-                    .find(|(n, arm)| n == name && arm.slot == slot.slot)
-                    .map_or(&unbuilt as &dyn EvalHarness, |(_, arm)| arm)
+                    .find(|arm| arm.name == *name && arm.slot == slot.slot)
+                    .map_or(&unbuilt as &dyn EvalHarness, |arm| arm.harness.as_ref())
             },
             options.deviations,
         )

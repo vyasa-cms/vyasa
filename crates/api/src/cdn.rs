@@ -24,16 +24,16 @@ const MAX_URLS: usize = 30;
 
 /// Tells an edge cache to drop pages.
 pub trait Purger: Send + Sync {
-    /// Drops specific absolute URLs.
+    /// Drops specific absolute URLs; returns whether every request succeeded.
     fn purge<'a>(
         &'a self,
         urls: Vec<String>,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>>;
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>>;
 
-    /// Drops everything the edge holds for this site.
+    /// Drops everything the edge holds for this site; returns whether the request succeeded.
     fn purge_all<'a>(
         &'a self,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>>;
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>>;
 }
 
 /// The purger for a site with no CDN configured.
@@ -46,14 +46,14 @@ impl Purger for NoCdn {
     fn purge<'a>(
         &'a self,
         _urls: Vec<String>,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
-        Box::pin(async {})
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
+        Box::pin(async { true })
     }
 
     fn purge_all<'a>(
         &'a self,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
-        Box::pin(async {})
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
+        Box::pin(async { true })
     }
 }
 
@@ -82,7 +82,7 @@ impl Cloudflare {
         })
     }
 
-    async fn post(&self, body: serde_json::Value) {
+    async fn post(&self, body: serde_json::Value) -> bool {
         let url = format!(
             "https://api.cloudflare.com/client/v4/zones/{}/purge_cache",
             self.zone_id
@@ -97,14 +97,19 @@ impl Cloudflare {
         match sent {
             Ok(response) if response.status().is_success() => {
                 tracing::debug!("edge cache purged");
+                true
             }
             // Logged, never retried and never surfaced: the origin has
             // already served the new content, and a failed purge means the
             // edge is briefly stale, not that the write failed.
             Ok(response) => {
                 tracing::warn!("edge purge refused: HTTP {}", response.status().as_u16());
+                false
             }
-            Err(e) => tracing::warn!("edge purge failed: {e}"),
+            Err(e) => {
+                tracing::warn!("edge purge failed: {e}");
+                false
+            }
         }
     }
 }
@@ -113,23 +118,27 @@ impl Purger for Cloudflare {
     fn purge<'a>(
         &'a self,
         urls: Vec<String>,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
         Box::pin(async move {
             if urls.is_empty() {
-                return;
+                return true;
             }
+            // Keep going so every chunk is attempted; report failure if any
+            // chunk fails so deferred card tracking is kept for retry.
+            let mut ok = true;
             for chunk in urls.chunks(MAX_URLS) {
-                self.post(serde_json::json!({ "files": chunk })).await;
+                ok &= self.post(serde_json::json!({ "files": chunk })).await;
             }
+            ok
         })
     }
 
     fn purge_all<'a>(
         &'a self,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
         Box::pin(async move {
             self.post(serde_json::json!({ "purge_everything": true }))
-                .await;
+                .await
         })
     }
 }
@@ -203,8 +212,10 @@ mod tests {
     #[test]
     fn a_no_op_purger_accepts_every_call() {
         let purger = super::NoCdn;
-        futures::executor::block_on(purger.purge(vec![String::from("https://x.test/")]));
-        futures::executor::block_on(purger.purge(Vec::new()));
-        futures::executor::block_on(purger.purge_all());
+        assert!(futures::executor::block_on(
+            purger.purge(vec![String::from("https://x.test/")])
+        ));
+        assert!(futures::executor::block_on(purger.purge(Vec::new())));
+        assert!(futures::executor::block_on(purger.purge_all()));
     }
 }

@@ -6,6 +6,9 @@ Generated from the route table by `cargo test -p vyasa-api route_access_table_is
 The `ANY /plugin/…` row is the one route registered outside `authz::Guarded`: a
 plugin's own route, public, decided by the plugin.
 
+`POST /ask` is public in the table and stricter in its handler: it answers 404
+unless the setting `ask_site` is on and the caller has `edit_posts`.
+
 | Method | Path | Access |
 |---|---|---|
 | POST | /ai/assist/{kind} | edit_posts |
@@ -145,6 +148,9 @@ plugin's own route, public, decided by the plugin.
 | DELETE | /posts/{id} | edit_posts |
 | GET | /posts/{id} | authenticated |
 | PUT | /posts/{id} | edit_posts |
+| GET | /posts/{id}/assistant | edit_posts |
+| GET | /posts/{id}/assistant/requests/{request_id} | edit_posts |
+| POST | /posts/{id}/assistant/writing | edit_posts |
 | GET | /posts/{id}/audio | view_admin |
 | POST | /posts/{id}/autofill | edit_posts |
 | PUT | /posts/{id}/autosave | edit_posts |

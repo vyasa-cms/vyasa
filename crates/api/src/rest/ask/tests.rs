@@ -114,7 +114,7 @@ fn a_call_without_usage_counts_at_the_most_it_can_have_cost() {
     let row = run.unreported();
     assert_eq!(row.model, "main");
     assert_eq!(row.prompt, UNREPORTED_PROMPT);
-    let most = f64::from(run.first.max_tokens) * 15.0 / 1_000_000.0 + 0.09;
+    let most = f64::from(run.first.max_tokens) * 15.0 / 1_000_000.0 + 0.15;
     assert!(close(row.cost, most), "{} is not {most}", row.cost);
 }
 
@@ -131,10 +131,11 @@ fn a_run_that_panicked_keeps_its_rows_and_adds_an_estimate() {
         usage.log_billed("anthropic", "main", PURPOSE, billed, false);
         usage
     };
+    // Four calls and one of the strong model: one is known, four are not.
     let rows = run.rows::<()>(usage(), None);
-    assert_eq!(rows.len(), 2);
+    assert_eq!(rows.len(), 5);
     assert_eq!((rows[0].prompt, rows[0].completion), (1_000, 100));
-    assert_eq!(rows[1], run.unreported());
+    assert!(rows[1..].iter().all(|row| *row == run.unreported()));
 
     let reply = Reply {
         outcome: Outcome::<()>::Unavailable(Unavailable::Provider),

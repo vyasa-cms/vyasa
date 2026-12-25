@@ -146,8 +146,9 @@ a visitor who is not signed in can open, whoever asks.
   reply holds search results and a line that answers are paused. The day's
   cost is read before an answer starts, so answers already being written can
   pass the cap: at most four on one server. When a provider does not report
-  what a call used, an upper estimate is counted, so an outage at the
-  provider can pause answers until the next UTC day.
+  what a call used, 50,000 input tokens and the model's longest output are
+  counted for it, so an outage at the provider, or a gateway that leaves
+  `usage` out of its answers, can pause answers until the next UTC day.
 - **Limits.** Each address may ask 5 questions a minute and 30 a day. Four
   answers are written at once on one server; the next question gets search
   results at once. These counts are kept per server and start again when it

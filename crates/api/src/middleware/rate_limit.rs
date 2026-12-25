@@ -627,6 +627,7 @@ mod tests {
             debug: true,
             package_trusted_keys: Vec::new(),
             docs_release_prefixes: Vec::new(),
+            cms_assistant: false,
             plugin_quotas: Vec::new(),
             marketplace: vyasa_common::config::SourceConfig::default(),
             updates: vyasa_common::config::SourceConfig::default(),
