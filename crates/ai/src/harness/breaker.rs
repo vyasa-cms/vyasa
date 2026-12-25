@@ -105,7 +105,7 @@ mod tests {
     impl ModelCaller for Canned {
         type Prepared = Option<u16>;
 
-        fn protocol(&self) -> &str {
+        fn protocol(&self) -> &'static str {
             "canned"
         }
 
