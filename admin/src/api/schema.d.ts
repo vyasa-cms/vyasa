@@ -2364,6 +2364,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/posts/{id}/freshness": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Compares a post with the facts sheet and proposes the corrections. */
+        post: operations["run"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/posts/{id}/language": {
         parameters: {
             query?: never;
@@ -5342,6 +5359,42 @@ export interface components {
         FormWithCount: components["schemas"]["FormRow"] & {
             /** Format: int64 */
             unread: number;
+        };
+        /** @description A value no entry covers. */
+        FreshnessCheck: {
+            /** @description Path of child indexes to the block. */
+            block: number[];
+            /** @description The value as it is written. */
+            words: string;
+        };
+        /** @description An outdated value and the entry that shows it. */
+        FreshnessEdit: {
+            /** @description Path of child indexes to the block. */
+            block: number[];
+            /** @description The day it was checked, `YYYY-MM-DD`. */
+            checked: string;
+            /** @description `id` of the entry. */
+            fact: string;
+            /** @description The words as they are. */
+            find: string;
+            /** @description The words proposed. */
+            replace: string;
+            /** @description What the entry was checked against. */
+            source: string;
+        };
+        /** @description What a run found. */
+        FreshnessResponse: {
+            /** @description Values to check by hand. */
+            check: components["schemas"]["FreshnessCheck"][];
+            /** @description The changes it holds. */
+            edits: components["schemas"]["FreshnessEdit"][];
+            /** @description Entries in the facts sheet. With none, values can only be listed. */
+            facts: number;
+            /**
+             * Format: int64
+             * @description The proposal to review, when anything is outdated.
+             */
+            proposal_id?: number | null;
         };
         /** @description Image request. */
         ImageBody: {
@@ -12027,6 +12080,60 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
+                };
+            };
+        };
+    };
+    run: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Post id */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FreshnessResponse"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
                 };
             };
         };

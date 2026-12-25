@@ -406,58 +406,120 @@ async fn flip(state: &AppState, token: &str, status: &str, done: &str) -> Respon
     }
 }
 
-/// A page with one button. The link in the mail only opens this page; the
-/// change happens on the POST, so a mail scanner that fetches every link
-/// can neither confirm nor delete anyone's entry.
-fn action_page(site: &str, heading: &str, button: &str, action: &str, token: &str) -> Response {
-    let esc = |t: &str| {
-        t.replace('&', "&amp;")
-            .replace('<', "&lt;")
-            .replace('>', "&gt;")
-            .replace('"', "&quot;")
+/// The entry behind a mailed link, as HTML for its page: when and where it
+/// was sent and what it says. Empty for a token that can confirm nothing
+/// (unknown, used, expired) and when the lookup fails; the page then shows
+/// only its button.
+async fn entry_details(state: &AppState, token: &str) -> String {
+    if token.is_empty() || token.len() > 100 {
+        return String::new();
+    }
+    let row = match state
+        .audience
+        .held_submission(token, crate::forms::PENDING_DAYS)
+        .await
+    {
+        Ok(Some(row)) => row,
+        Ok(None) => return String::new(),
+        Err(err) => {
+            tracing::warn!("held form entry not read: {err}");
+            return String::new();
+        }
     };
-    Html(format!(
+    let mut lines = vec![
+        ("Sent".to_owned(), crate::forms::entry_time(row.created_at)),
+        ("Page".to_owned(), row.path),
+    ];
+    let fields: Vec<crate::forms::Field> = crate::forms::by_slug(state, &row.form)
+        .await
+        .and_then(|form| serde_json::from_value(form.fields).ok())
+        .unwrap_or_default();
+    for f in fields {
+        let given = row.data.get(&f.key).and_then(|v| v.as_str());
+        let answer = match (f.kind.as_str(), given.unwrap_or_default()) {
+            ("checkbox" | "consent", "") => "no",
+            ("checkbox" | "consent", _) => "yes",
+            (_, text) => text,
+        };
+        lines.push((f.label, answer.to_owned()));
+    }
+    let mut html = String::from("<dl>");
+    for (label, answer) in lines.iter().filter(|(_, answer)| !answer.is_empty()) {
+        html.push_str("<dt>");
+        html.push_str(&esc(label));
+        html.push_str("</dt><dd>");
+        html.push_str(&esc(answer));
+        html.push_str("</dd>");
+    }
+    html.push_str("</dl>");
+    html
+}
+
+fn esc(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+/// A page with the entry and one button. The link in the mail only opens
+/// this page; the change happens on the POST, so a mail scanner that fetches
+/// every link can neither confirm nor delete anyone's entry. Never cached:
+/// it shows what a person wrote.
+async fn action_page(
+    state: &AppState,
+    heading: &str,
+    button: &str,
+    action: &str,
+    token: &str,
+) -> Response {
+    let site = site_name(state).await;
+    let details = entry_details(state, token).await;
+    let page = format!(
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
          <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
          <meta name=\"robots\" content=\"noindex\"><title>{}</title>\
          <style>body{{font-family:system-ui,sans-serif;display:grid;place-items:center;\
          min-height:100vh;margin:0;background:#fafaf9;color:#1c1917}}\
          main{{max-width:26rem;padding:2rem;text-align:center}}\
+         dl{{text-align:left;overflow-wrap:anywhere}}dt{{font-weight:600}}\
+         dd{{margin:0 0 .6rem;white-space:pre-wrap}}\
          button{{font:inherit;padding:.6rem 1.2rem;cursor:pointer}}</style></head><body><main>\
-         <h1 style=\"font-size:1.2rem\">{}</h1>\
-         <form method=\"post\" action=\"{}\"><input type=\"hidden\" name=\"token\" value=\"{}\">\
+         <h1 style=\"font-size:1.2rem\">{}</h1>{details}\
+         <form method=\"post\" action=\"{action}\">\
+         <input type=\"hidden\" name=\"token\" value=\"{}\">\
          <button type=\"submit\">{}</button></form></main></body></html>",
-        esc(site),
+        esc(&site),
         esc(heading),
-        action,
         esc(token),
         esc(button)
-    ))
-    .into_response()
+    );
+    ([(header::CACHE_CONTROL, "no-store")], Html(page)).into_response()
 }
 
-/// `GET /form/confirm?token=` — shows the confirm button; changes nothing.
+/// `GET /form/confirm?token=` — shows the entry and the confirm button;
+/// changes nothing.
 pub async fn form_confirm_page(
     State(state): State<AppState>,
     axum::extract::Query(q): axum::extract::Query<TokenQuery>,
 ) -> Response {
-    let site = site_name(&state).await;
-    action_page(&site, "Confirm your entry", "Confirm", "confirm", &q.token)
+    action_page(&state, "Confirm your entry", "Confirm", "confirm", &q.token).await
 }
 
-/// `GET /form/delete?token=` — shows the delete button; changes nothing.
+/// `GET /form/delete?token=` — shows the entry and the delete button;
+/// changes nothing.
 pub async fn form_delete_page(
     State(state): State<AppState>,
     axum::extract::Query(q): axum::extract::Query<TokenQuery>,
 ) -> Response {
-    let site = site_name(&state).await;
     action_page(
-        &site,
+        &state,
         "Delete your entry?",
         "Delete my entry",
         "delete",
         &q.token,
     )
+    .await
 }
 
 /// `POST /form/confirm` — the click that makes a held entry count.
