@@ -1129,8 +1129,10 @@ fn sync<E: Env>(cx: &mut Ctx<E>, hint: Option<&str>) -> Result<(), Stop> {
     //    holds an address a new entry needs); then trash unwanted ones; then
     //    rewrite the remaining changed entries. When sections are configured for
     //    the first time, or when an unwanted managed key has no recorded path in
-    //    `pathpack/`, prune first so stale configuration entries leave early and
-    //    legacy renames cannot collide with `-2` slugs.
+    //    `pathpack/`, trash what no current page or section owns first, so
+    //    pages from an earlier configuration (before the sections were set)
+    //    leave the site and its sitemap now — not when a long import finally
+    //    ends — and legacy renames cannot collide with `-2` slugs.
     let mut managed: BTreeMap<String, String> = cx
         .env
         .list_managed()?
@@ -1374,10 +1376,10 @@ fn prune_unwanted<E: Env>(
     managed: &mut BTreeMap<String, String>,
     path_cache: &mut PackedMap,
 ) -> Result<(), Stop> {
-    // Managed rows stay listed after they are trashed, so a cursor (the last
-    // key handled, tagged with its plan signature) lets a budget-limited run
-    // carry on where the last stopped, and the plan signature says the whole
-    // set was already done.
+    // The host leaves trashed rows out of `list_managed`, and a cursor (the
+    // last key handled, tagged with its plan signature) lets a budget-limited
+    // run carry on where the last stopped while the plan signature says the
+    // whole set was already done.
     if cx.env.kv_get("sync/pruned")?.as_deref() == Some(sig) {
         return Ok(());
     }
@@ -1410,7 +1412,8 @@ fn prune_unwanted<E: Env>(
             managed.remove(&key);
             last = Some(key.clone());
             if cx.report.deleted.is_multiple_of(PRUNE_CURSOR_EVERY) {
-                cx.env.kv_set("sync/prune-cursor", &format!("{sig}\n{key}"))?;
+                cx.env
+                    .kv_set("sync/prune-cursor", &format!("{sig}\n{key}"))?;
             }
         }
         Ok(())
