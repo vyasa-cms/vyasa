@@ -2308,6 +2308,53 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/posts/{id}/import-cleanup": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Proposes repairs to an imported post. */
+        post: operations["run_import_cleanup"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/posts/{id}/import-source": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * `GET /api/v1/posts/{id}/import-source` — what an imported entry was
+         *     converted from.
+         * @description # Errors
+         *
+         *     401/403; 404 when there is no such entry or nothing is kept for it.
+         */
+        get: operations["get_import_source"];
+        put?: never;
+        post?: never;
+        /**
+         * `DELETE /api/v1/posts/{id}/import-source` — the cleanup is finished:
+         *     forget what the entry was converted from. The entry is not changed.
+         * @description # Errors
+         *
+         *     401/403; 404 when there is no such entry or nothing is kept for it.
+         */
+        delete: operations["delete_import_source"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/posts/{id}/language": {
         parameters: {
             query?: never;
@@ -5337,6 +5384,25 @@ export interface components {
             /** Format: int32 */
             rotate?: number;
         };
+        /** @description Something left for a person to look at. */
+        ImportCleanupLeft: {
+            /** @description Position of the block in the proposed post. */
+            block: number;
+            /** @description What was left and why. */
+            reason: string;
+        };
+        /** @description What a run did. */
+        ImportCleanupResponse: {
+            /** @description What a person still has to look at. */
+            left: components["schemas"]["ImportCleanupLeft"][];
+            /** @description What could not be written, and why. */
+            notes: string[];
+            /**
+             * Format: int64
+             * @description The proposal to review, when there is anything to change.
+             */
+            proposal_id?: number | null;
+        };
         /** @description What an import did. */
         ImportReport: {
             comments: number;
@@ -5359,6 +5425,21 @@ export interface components {
             sha256: string;
             /** @description The release asset URL of the bundle's `.tar.zst`, below a `VYASA_DOCS_RELEASE_PREFIXES` prefix. */
             url: string;
+        };
+        /** @description The source of an imported entry. */
+        ImportSourceResponse: {
+            /**
+             * @description The HTML the entry was converted from. It is the old site's markup
+             *     as it was, scripts included: show it as text, never as a page.
+             */
+            html: string;
+            /**
+             * Format: date-time
+             * @description When the entry was imported.
+             */
+            imported_at: string;
+            /** @description What the converter could not place. */
+            warnings: string[];
         };
         /** @description The bundle as recorded. */
         ImportedBundle: {
@@ -11969,6 +12050,158 @@ export interface operations {
                 };
             };
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+        };
+    };
+    run_import_cleanup: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Post id */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ImportCleanupResponse"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+        };
+    };
+    get_import_source: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Post id */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The kept source */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ImportSourceResponse"];
+                };
+            };
+            /** @description Not authenticated */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+        };
+    };
+    delete_import_source: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Post id */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Removed */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Not authenticated */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Not found */
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };
