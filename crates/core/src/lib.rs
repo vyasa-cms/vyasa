@@ -14,6 +14,7 @@ pub mod docs_bundles;
 pub mod events;
 pub mod freshness;
 pub mod health;
+pub mod import_cleanup;
 pub mod media;
 pub mod menu;
 pub mod notify;

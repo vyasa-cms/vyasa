@@ -23,7 +23,7 @@ pub const PAGE_SIZE: i64 = 10;
 /// A loaded theme bundle ready to render.
 pub struct ThemeBundle {
     engine: Engine,
-    layout: Layout,
+    pub(crate) layout: Layout,
     tokens: TokenSet,
     version: String,
     /// The theme's own CSS and JS, as `<link>`/`<script>` tags.
@@ -154,7 +154,7 @@ impl BundleCache {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn get(&self, version: &str) -> Option<std::sync::Arc<ThemeBundle>> {
+    pub(crate) fn get(&self, version: &str) -> Option<std::sync::Arc<ThemeBundle>> {
         self.lock()
             .bundle
             .as_ref()
@@ -1004,40 +1004,53 @@ pub async fn home(
     } else {
         keys::home(&bundle.version)
     };
-    respond_cached(state_ref, &headers, Some(key), async move {
-        let per_page = u32::try_from(site.per_page).unwrap_or(10);
-        let filter = PostFilter {
-            status: Some(PostStatus::Published),
-            search: search_term.clone(),
-            // One extra row answers "is there a next page?" without a
-            // second COUNT query — and without offering an "Older" link
-            // that leads to an empty listing.
-            limit: per_page + 1,
-            offset: (page_no - 1).saturating_mul(per_page),
-            sticky_first: true,
-            readable_types: crate::policy::readable_custom_types(state_ref, None).await,
-            ..PostFilter::default()
-        };
-        let mut rows = state_ref.posts.list(&filter).await.map_err(internal)?;
-        let has_more = rows.len() > per_page as usize;
-        rows.truncate(per_page as usize);
-        let query = search_term
-            .as_deref()
-            .map_or_else(String::new, |t| format!("&s={}", urlencode(t)));
-        let page_ctx = PageContext {
-            title: "Home".into(),
-            posts: cards(state_ref, &site, &rows).await,
-            pagination_page: page_no,
-            pagination_next: has_more.then(|| format!("/?page={}{query}", page_no + 1)),
-            pagination_prev: (page_no > 1).then(|| format!("/?page={}{query}", page_no - 1)),
-            head: page_meta::Head::page("/", &site.title, &site.tagline)
-                .filtered(state_ref)
-                .await
-                .render(&site),
-            ..PageContext::default()
-        };
-        do_render(state_ref, &bundle, TemplateType::Index, &page_ctx, None).await
-    })
+    // Paginated/search/filter index variants (`/?page=N`, `/?s=...`, `/?s=`) are not
+    // purged individually at the edge on post events (base purges target `/`),
+    // so omit `s-maxage` while keeping `/` itself edge-cached.
+    let edge_seconds =
+        (q.page.is_some() || q.search.is_some() || q.post_type.is_some() || q.term.is_some())
+            .then_some(0);
+    // Boxed: the render future is too large to hold inline.
+    Box::pin(respond_cached_with_edge(
+        state_ref,
+        &headers,
+        Some(key),
+        edge_seconds,
+        async move {
+            let per_page = u32::try_from(site.per_page).unwrap_or(10);
+            let filter = PostFilter {
+                status: Some(PostStatus::Published),
+                search: search_term.clone(),
+                // One extra row answers "is there a next page?" without a
+                // second COUNT query — and without offering an "Older" link
+                // that leads to an empty listing.
+                limit: per_page + 1,
+                offset: (page_no - 1).saturating_mul(per_page),
+                sticky_first: true,
+                readable_types: crate::policy::readable_custom_types(state_ref, None).await,
+                ..PostFilter::default()
+            };
+            let mut rows = state_ref.posts.list(&filter).await.map_err(internal)?;
+            let has_more = rows.len() > per_page as usize;
+            rows.truncate(per_page as usize);
+            let query = search_term
+                .as_deref()
+                .map_or_else(String::new, |t| format!("&s={}", urlencode(t)));
+            let page_ctx = PageContext {
+                title: "Home".into(),
+                posts: cards(state_ref, &site, &rows).await,
+                pagination_page: page_no,
+                pagination_next: has_more.then(|| format!("/?page={}{query}", page_no + 1)),
+                pagination_prev: (page_no > 1).then(|| format!("/?page={}{query}", page_no - 1)),
+                head: page_meta::Head::page("/", &site.title, &site.tagline)
+                    .filtered(state_ref)
+                    .await
+                    .render(&site),
+                ..PageContext::default()
+            };
+            do_render(state_ref, &bundle, TemplateType::Index, &page_ctx, None).await
+        },
+    ))
     .await
 }
 
@@ -1417,10 +1430,7 @@ pub(super) async fn render_single(
         page_ctx
             .head
             .push_str(&hreflang_links(state_ref, &site, post.id).await);
-        let template = match post.post_type {
-            PostType::Page => TemplateType::Page,
-            _ => TemplateType::Single,
-        };
+        let template = template_for_post_type(post.post_type);
         // The entry's own blocks drive the `toc` block, which resolved to
         // nothing on every public page before they were passed through.
         render_entry(
@@ -1438,32 +1448,90 @@ pub(super) async fn render_single(
     if protected {
         respond_private(render).await
     } else {
-        Box::pin(respond_cached(state_ref, &headers, key, render)).await
+        // Paginated sub-pages (`?page=N`) are not purged individually at the
+        // edge on post events (targeted purges cover the base page path such
+        // as `/blog`), so omit `s-maxage` while keeping page-1 edge caching.
+        let edge_seconds = params.page.is_some().then_some(0);
+        Box::pin(respond_cached_with_edge(
+            state_ref,
+            &headers,
+            key,
+            edge_seconds,
+            render,
+        ))
+        .await
+    }
+}
+
+/// The template slot an entry renders through.
+pub(crate) fn template_for_post_type(post_type: PostType) -> TemplateType {
+    match post_type {
+        PostType::Page => TemplateType::Page,
+        _ => TemplateType::Single,
     }
 }
 
 /// The entry's own composition, else its type's tree from the theme, else
-/// the one its plugin supplies, else none (the theme's `single` template).
+/// the one its plugin supplies, else empty (meaning `render_page` falls
+/// back to the theme's `page` or `single` template tree).
+pub(crate) async fn effective_sections_for_entry(
+    theme_layout: Option<&vyasa_themes::Layout>,
+    plugin_surface: &crate::plugin_surface::PluginSurface,
+    post_type: PostType,
+    stored_layout: Option<&serde_json::Value>,
+) -> Vec<vyasa_themes::Section> {
+    let own = vyasa_themes::page_sections(stored_layout);
+    if !own.is_empty() {
+        return own;
+    }
+    let PostType::Custom(slug) = post_type else {
+        return Vec::new();
+    };
+    if let Some(tree) = theme_layout.and_then(|l| l.type_sections(slug)) {
+        return tree.to_vec();
+    }
+    plugin_surface.type_layout(slug).await.unwrap_or_default()
+}
+
+/// Every section the renderer resolves for an entry: both the active theme's
+/// `page`/`single` template tree (always resolved into `regions` by
+/// [`vyasa_themes::render_page`]) and the entry's own or type-level body tree
+/// ([`effective_sections_for_entry`]).
+pub(crate) async fn resolved_sections_for_entry(
+    theme_layout: Option<&vyasa_themes::Layout>,
+    plugin_surface: &crate::plugin_surface::PluginSurface,
+    post_type: PostType,
+    stored_layout: Option<&serde_json::Value>,
+) -> Vec<vyasa_themes::Section> {
+    let entry_sections =
+        effective_sections_for_entry(theme_layout, plugin_surface, post_type, stored_layout).await;
+    match theme_layout {
+        Some(layout) => vyasa_themes::resolved_sections_iter(
+            layout,
+            template_for_post_type(post_type),
+            &entry_sections,
+        )
+        .cloned()
+        .collect(),
+        None => entry_sections,
+    }
+}
+
+/// The entry's own composition, else its type's tree from the theme, else
+/// the one its plugin supplies, else none (the theme's `page` / `single`
+/// template).
 async fn sections_for_entry(
     state: &AppState,
     bundle: &ThemeBundle,
     post: &PostRow,
 ) -> Vec<vyasa_themes::Section> {
-    let own = vyasa_themes::page_sections(post.layout.as_ref());
-    if !own.is_empty() {
-        return own;
-    }
-    let PostType::Custom(slug) = post.post_type else {
-        return Vec::new();
-    };
-    if let Some(tree) = bundle.layout.type_sections(slug) {
-        return tree.to_vec();
-    }
-    state
-        .plugin_surface
-        .type_layout(slug)
-        .await
-        .unwrap_or_default()
+    effective_sections_for_entry(
+        Some(&bundle.layout),
+        &state.plugin_surface,
+        post.post_type,
+        post.layout.as_ref(),
+    )
+    .await
 }
 
 /// `hreflang` alternates for an entry that belongs to a translation
@@ -2578,10 +2646,7 @@ pub async fn preview(
     };
     // The template the entry will actually publish through, not always
     // `single`: a page previewed as a post got a byline and a date.
-    let template = match post.post_type {
-        PostType::Page => TemplateType::Page,
-        _ => TemplateType::Single,
-    };
+    let template = template_for_post_type(post.post_type);
     match do_render(&state, &bundle, template, &page_ctx, Some(post.id)).await {
         // Token-gated and unpublished: nothing between here and the
         // author may keep a copy.
@@ -2860,10 +2925,7 @@ pub async fn render_entry_candidate(
         sections,
         ..PageContext::default()
     };
-    let template = match post.post_type {
-        PostType::Page => TemplateType::Page,
-        _ => TemplateType::Single,
-    };
+    let template = template_for_post_type(post.post_type);
     render_raw(
         state,
         &bundle,
@@ -2970,10 +3032,7 @@ async fn preview_single(
         entry_slug: Some(post.slug.clone()),
         ..PageContext::default()
     };
-    let template = match post.post_type {
-        PostType::Page => TemplateType::Page,
-        _ => TemplateType::Single,
-    };
+    let template = template_for_post_type(post.post_type);
     render_raw(
         state,
         bundle,
@@ -3643,6 +3702,8 @@ mod card_image_tests {
             docs_bundles: None,
             docs_release_prefixes: Vec::new(),
             cms_assistant: false,
+            cms_freshness: false,
+            cms_import_cleanup: false,
             demo: vyasa_common::config::DemoConfig::default(),
         };
         (super::AppState::new(cfg, db.pool().clone()), dir)
