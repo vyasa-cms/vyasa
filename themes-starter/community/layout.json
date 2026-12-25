@@ -1,0 +1,303 @@
+{
+  "index": [
+    {
+      "id": "header",
+      "kind": "header"
+    },
+    {
+      "id": "nav",
+      "kind": "menu",
+      "settings": {
+        "slug": "main"
+      }
+    },
+    {
+      "id": "today",
+      "kind": "band",
+      "children": [
+        {
+          "id": "intro",
+          "kind": "hero",
+          "settings": {
+            "headline": "Today in AI",
+            "subhead": "A short daily brief for people who build with AI, each item with its source."
+          }
+        },
+        {
+          "id": "signup",
+          "kind": "signup-form",
+          "settings": {
+            "mode": "newsletter",
+            "subhead": "Get new posts by email",
+            "button_label": "Subscribe"
+          }
+        }
+      ]
+    },
+    {
+      "id": "brief",
+      "kind": "collection",
+      "settings": {
+        "bind": {
+          "source": "post",
+          "term": "brief",
+          "sort": "newest",
+          "limit": 5
+        },
+        "heading": "The daily brief",
+        "columns": 1,
+        "show_image": false,
+        "show_excerpt": true
+      }
+    },
+    {
+      "id": "lower",
+      "kind": "columns",
+      "settings": {
+        "count": 2,
+        "count_tablet": 1,
+        "ratio": "wide-start",
+        "gap": 10
+      },
+      "children": [
+        {
+          "id": "articles",
+          "kind": "collection",
+          "settings": {
+            "bind": {
+              "source": "post",
+              "term": "article",
+              "sort": "newest",
+              "limit": 8
+            },
+            "heading": "From our writers",
+            "columns": 1,
+            "show_image": false,
+            "show_excerpt": true
+          }
+        },
+        {
+          "id": "aside",
+          "kind": "group",
+          "children": [
+            {
+              "id": "rules",
+              "kind": "feature-grid",
+              "settings": {
+                "heading": "How we keep it good",
+                "columns": 1,
+                "items": [
+                  {
+                    "title": "Link the source",
+                    "body": "Not someone's summary of it."
+                  },
+                  {
+                    "title": "Say so when it is your own work",
+                    "body": "Readers judge it better when they know."
+                  },
+                  {
+                    "title": "Disagree with the claim",
+                    "body": "Never with the person."
+                  },
+                  {
+                    "title": "Label what AI wrote",
+                    "body": "Anything written by AI carries a label."
+                  }
+                ]
+              }
+            },
+            {
+              "id": "meet",
+              "kind": "cta-band",
+              "settings": {
+                "headline": "Events",
+                "subhead": "Meetups and talks.",
+                "label": "See all events",
+                "url": "/events"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "id": "footer-links",
+      "kind": "menu",
+      "settings": {
+        "slug": "footer"
+      }
+    },
+    {
+      "id": "footer",
+      "kind": "footer"
+    }
+  ],
+  "single": [
+    {
+      "id": "header",
+      "kind": "header"
+    },
+    {
+      "id": "nav",
+      "kind": "menu",
+      "settings": {
+        "slug": "main"
+      }
+    },
+    {
+      "id": "body",
+      "kind": "post-content"
+    },
+    {
+      "id": "footer-links",
+      "kind": "menu",
+      "settings": {
+        "slug": "footer"
+      }
+    },
+    {
+      "id": "footer",
+      "kind": "footer"
+    }
+  ],
+  "page": [
+    {
+      "id": "header",
+      "kind": "header"
+    },
+    {
+      "id": "nav",
+      "kind": "menu",
+      "settings": {
+        "slug": "main"
+      }
+    },
+    {
+      "id": "body",
+      "kind": "post-content"
+    },
+    {
+      "id": "footer-links",
+      "kind": "menu",
+      "settings": {
+        "slug": "footer"
+      }
+    },
+    {
+      "id": "footer",
+      "kind": "footer"
+    }
+  ],
+  "archive": [
+    {
+      "id": "header",
+      "kind": "header"
+    },
+    {
+      "id": "nav",
+      "kind": "menu",
+      "settings": {
+        "slug": "main"
+      }
+    },
+    {
+      "id": "posts",
+      "kind": "latest-posts",
+      "settings": {
+        "count": 12,
+        "paginate": true
+      }
+    },
+    {
+      "id": "footer-links",
+      "kind": "menu",
+      "settings": {
+        "slug": "footer"
+      }
+    },
+    {
+      "id": "footer",
+      "kind": "footer"
+    }
+  ],
+  "search": [
+    {
+      "id": "header",
+      "kind": "header"
+    },
+    {
+      "id": "nav",
+      "kind": "menu",
+      "settings": {
+        "slug": "main"
+      }
+    },
+    {
+      "id": "find",
+      "kind": "search-box",
+      "settings": {
+        "placeholder": "Search the site"
+      }
+    },
+    {
+      "id": "posts",
+      "kind": "latest-posts",
+      "settings": {
+        "count": 12,
+        "paginate": true
+      }
+    },
+    {
+      "id": "footer-links",
+      "kind": "menu",
+      "settings": {
+        "slug": "footer"
+      }
+    },
+    {
+      "id": "footer",
+      "kind": "footer"
+    }
+  ],
+  "not-found": [
+    {
+      "id": "header",
+      "kind": "header"
+    },
+    {
+      "id": "nav",
+      "kind": "menu",
+      "settings": {
+        "slug": "main"
+      }
+    },
+    {
+      "id": "missing",
+      "kind": "hero",
+      "settings": {
+        "headline": "Page not found",
+        "subhead": "Try a search, or go back to the front page.",
+        "primary_label": "Front page",
+        "primary_url": "/"
+      }
+    },
+    {
+      "id": "find",
+      "kind": "search-box",
+      "settings": {
+        "placeholder": "Search the site"
+      }
+    },
+    {
+      "id": "footer-links",
+      "kind": "menu",
+      "settings": {
+        "slug": "footer"
+      }
+    },
+    {
+      "id": "footer",
+      "kind": "footer"
+    }
+  ]
+}

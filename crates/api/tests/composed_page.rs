@@ -395,6 +395,126 @@ async fn a_paginated_post_list_on_a_page_reaches_older_posts() {
 }
 
 #[tokio::test]
+async fn a_paginated_listing_withholds_edge_cache_on_subpages() {
+    let db = TestDb::new().await;
+    seed(db.pool()).await;
+    vyasa_db::repo::OptionsRepo::new(db.pool().clone())
+        .set("edge_cache_seconds", &json!(300))
+        .await
+        .expect("set edge_cache_seconds");
+    let server = TestServer::start(common::BIN, &db);
+    let base = server.base();
+    let cookie = login(base);
+    for title in ["First entry", "Second entry", "Third entry"] {
+        let r = http(
+            ureq::post(format!("{base}/api/v1/posts").as_str())
+                .set("Cookie", &cookie)
+                .send_json(json!({
+                    "status": "published",
+                    "title": title,
+                    "content": {"schema_version": 1, "blocks": []},
+                })),
+        );
+        assert_eq!(r.status(), 201, "create {title}");
+    }
+    create_page(
+        base,
+        &cookie,
+        &json!([{ "id": "list", "kind": "latest-posts", "settings": { "count": 2, "paginate": true } }]),
+    );
+
+    let first = http(ureq::get(format!("{base}/launch").as_str()).call());
+    assert_eq!(first.status(), 200);
+    let first_cc = first.header("cache-control").unwrap_or_default().to_owned();
+    assert!(
+        first_cc.contains("s-maxage=300"),
+        "page 1 keeps edge TTL: {first_cc}"
+    );
+
+    let second = http(ureq::get(format!("{base}/launch?page=2").as_str()).call());
+    assert_eq!(second.status(), 200);
+    let second_cc = second
+        .header("cache-control")
+        .unwrap_or_default()
+        .to_owned();
+    assert_eq!(second_cc, "public, max-age=0, must-revalidate");
+    assert!(
+        !second_cc.contains("s-maxage"),
+        "sub-pages must not carry s-maxage: {second_cc}"
+    );
+
+    // Home index follows the same rule: `/` keeps edge TTL, while `/?page=2`
+    // and `/?s=...` omit `s-maxage` because base purges only target `/`.
+    let home_one = http(ureq::get(format!("{base}/").as_str()).call());
+    assert_eq!(home_one.status(), 200);
+    let home_one_cc = home_one
+        .header("cache-control")
+        .unwrap_or_default()
+        .to_owned();
+    assert!(
+        home_one_cc.contains("s-maxage=300"),
+        "home page 1 keeps edge TTL: {home_one_cc}"
+    );
+    let home_two = http(ureq::get(format!("{base}/?page=2").as_str()).call());
+    assert_eq!(home_two.status(), 200);
+    let home_two_cc = home_two
+        .header("cache-control")
+        .unwrap_or_default()
+        .to_owned();
+    assert_eq!(home_two_cc, "public, max-age=0, must-revalidate");
+    assert!(
+        !home_two_cc.contains("s-maxage"),
+        "home paginated variants must not carry s-maxage: {home_two_cc}"
+    );
+}
+
+#[tokio::test]
+async fn home_paginated_index_omits_s_maxage_while_page_one_keeps_it() {
+    let db = TestDb::new().await;
+    seed(db.pool()).await;
+    vyasa_db::repo::OptionsRepo::new(db.pool().clone())
+        .set("edge_cache_seconds", &json!(300))
+        .await
+        .expect("set edge_cache_seconds");
+    let server = TestServer::start(common::BIN, &db);
+    let base = server.base();
+    let cookie = login(base);
+    for title in ["First entry", "Second entry", "Third entry"] {
+        let r = http(
+            ureq::post(format!("{base}/api/v1/posts").as_str())
+                .set("Cookie", &cookie)
+                .send_json(json!({
+                    "status": "published",
+                    "title": title,
+                    "content": {"schema_version": 1, "blocks": []},
+                })),
+        );
+        assert_eq!(r.status(), 201, "create {title}");
+    }
+
+    let home_one = http(ureq::get(format!("{base}/").as_str()).call());
+    assert_eq!(home_one.status(), 200);
+    let home_one_cc = home_one
+        .header("cache-control")
+        .unwrap_or_default()
+        .to_owned();
+    assert!(
+        home_one_cc.contains("s-maxage=300"),
+        "home page 1 keeps edge TTL: {home_one_cc}"
+    );
+
+    for path in ["/?page=2", "/?page=1", "/?s=First", "/?s="] {
+        let resp = http(ureq::get(format!("{base}{path}").as_str()).call());
+        assert_eq!(resp.status(), 200, "GET {path}");
+        let cc = resp.header("cache-control").unwrap_or_default().to_owned();
+        assert_eq!(
+            cc, "public, max-age=0, must-revalidate",
+            "index variant {path} must not carry s-maxage: {cc}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn the_shared_stylesheet_is_linked_and_cached_by_its_hash() {
     let db = TestDb::new().await;
     seed(db.pool()).await;
