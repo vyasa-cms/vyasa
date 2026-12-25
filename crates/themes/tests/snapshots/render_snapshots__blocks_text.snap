@@ -3,7 +3,7 @@ source: crates/themes/tests/render_snapshots.rs
 expression: "render_blocks(&doc).expect(\"renders\")"
 ---
 <p class="vy-p">Hello <em>world</em> &amp; friends</p>
-<h3 class="vy-h" id="a-heading"><span class="vy-h-anchor" id="vy-h-1" aria-hidden="true"></span>A heading</h3>
+<h3 class="vy-h" id="vy-h-1">A heading</h3>
 <ol class="vy-list"><li>one<ul class="vy-list"><li>one point one</li>
 </ul></li>
 <li>two</li>

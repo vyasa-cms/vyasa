@@ -5,7 +5,7 @@
 //! [`super`]. Container kinds recurse into their children.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
 use vyasa_core::block::{Block, BlockKind};
@@ -62,13 +62,36 @@ fn walk_headings(blocks: &[Block], out: &mut Vec<super::super::dynblocks::querie
 /// never a way to smuggle HTML past the editor's own rules.
 pub const RESOLVED_ATTR: &str = "__vyasa_resolved_html";
 
+/// Options controlling document-level block rendering.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RenderOptions {
+    /// Emit GitHub-style heading slug `id`s (`<hN id="slug">` wrapping
+    /// `<span class="vy-h-anchor" id="vy-h-N" aria-hidden="true"></span>`)
+    /// instead of `vy-h-N` only. Enabled on docs pages; ordinary posts and
+    /// pages keep `vy-h-N` only so slugs cannot clash with comments or
+    /// section anchors.
+    pub heading_slug_ids: bool,
+}
+
 /// Renders a full block document.
 ///
 /// # Errors
 /// Returns [`RenderError`] when a block is structurally invalid for its
 /// kind (e.g. a list without children).
 pub fn render_blocks(blocks: &[Block]) -> Result<String, RenderError> {
-    render_blocks_in_ctx(blocks, None)
+    render_blocks_in_ctx(blocks, None, RenderOptions::default())
+}
+
+/// Renders a full block document with explicit [`RenderOptions`].
+///
+/// # Errors
+/// Returns [`RenderError`] when a block is structurally invalid for its
+/// kind (e.g. a list without children).
+pub fn render_blocks_with_options(
+    blocks: &[Block],
+    options: RenderOptions,
+) -> Result<String, RenderError> {
+    render_blocks_in_ctx(blocks, None, options)
 }
 
 /// Renders a full block document using precomputed `srcset` attributes keyed
@@ -86,7 +109,21 @@ pub fn render_blocks_with_media<S: std::hash::BuildHasher>(
     blocks: &[Block],
     media: &HashMap<u64, String, S>,
 ) -> Result<String, RenderError> {
-    render_blocks_in_ctx(blocks, Some(media))
+    render_blocks_in_ctx(blocks, Some(media), RenderOptions::default())
+}
+
+/// Renders a full block document with precomputed `srcset` attributes and
+/// explicit [`RenderOptions`].
+///
+/// # Errors
+/// Returns [`RenderError`] when a block is structurally invalid for its
+/// kind (e.g. a list without children).
+pub fn render_blocks_with_media_options<S: std::hash::BuildHasher>(
+    blocks: &[Block],
+    media: &HashMap<u64, String, S>,
+    options: RenderOptions,
+) -> Result<String, RenderError> {
+    render_blocks_in_ctx(blocks, Some(media), options)
 }
 
 pub(crate) trait MediaSrcsetMap {
@@ -102,11 +139,13 @@ impl<S: std::hash::BuildHasher> MediaSrcsetMap for HashMap<u64, String, S> {
 fn render_blocks_in_ctx(
     blocks: &[Block],
     media: Option<&dyn MediaSrcsetMap>,
+    options: RenderOptions,
 ) -> Result<String, RenderError> {
     // What a block may need from the document around it: the headings,
-    // for a table of contents, the time, for a block with a window, and
-    // the known media `srcset`s when resolved by the caller.
-    let ctx = DocContext::new(toc_from_blocks(blocks), media);
+    // for a table of contents, the time, for a block with a window,
+    // the known media `srcset`s when resolved by the caller, and any
+    // existing author/plugin HTML ids so heading slugs never repeat them.
+    let ctx = DocContext::new(toc_from_blocks(blocks), media, options, blocks);
     render_blocks_in(blocks, &ctx)
 }
 
@@ -119,45 +158,160 @@ struct DocContext<'a> {
     /// process-wide counter that never reset, so every table of contents
     /// pointed at ids from some earlier render.
     headings: std::cell::Cell<usize>,
+    heading_slug_ids: bool,
     slug_counts: std::cell::RefCell<HashMap<String, usize>>,
-    used_ids: std::cell::RefCell<std::collections::HashSet<String>>,
+    used_ids: std::cell::RefCell<HashSet<String>>,
     media: Option<&'a dyn MediaSrcsetMap>,
 }
 
-fn is_vy_heading_id(id: &str) -> bool {
-    id.strip_prefix("vy-h-")
-        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+/// Theme-reserved id prefix (`vy-h-N`, `vy-c-*`, `vy-f-*`, etc.).
+fn is_reserved_theme_id(id: &str) -> bool {
+    id.starts_with("vy-")
 }
 
 /// GitHub-style heading anchor slug: strip inline HTML tags and decode entities,
-/// trim outer whitespace, lowercase, keep letters/digits/`-`/`_`, turn spaces
-/// into `-`, drop punctuation, and trim outer `-`.
+/// trim outer whitespace, lowercase, keep letters, combining marks (`\p{M}`),
+/// digits, `-`, and `_`, turn spaces into `-`, and drop punctuation (without
+/// trimming leading or trailing hyphens).
 fn heading_slug(raw: &str) -> String {
     let text = super::strip_inline_html(raw);
     let mut out = String::with_capacity(text.len());
     for ch in text.trim().chars() {
         for lower in ch.to_lowercase() {
-            if lower.is_alphanumeric() || matches!(lower, '-' | '_') {
+            if lower.is_alphanumeric()
+                || vyasa_core::is_unicode_mark(lower)
+                || matches!(lower, '-' | '_')
+            {
                 out.push(lower);
             } else if lower.is_whitespace() {
                 out.push('-');
             }
         }
     }
-    out.trim_matches('-').to_owned()
+    out
+}
+
+/// Extracts `id` attribute values from HTML fragments so author-written ids
+/// can be reserved before heading slugs are assigned.
+fn collect_html_ids(html: &str, out: &mut HashSet<String>) {
+    let bytes = html.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'<' {
+            i += 1;
+            continue;
+        }
+        if html[i..].starts_with("<!--") {
+            i = html[i + 4..]
+                .find("-->")
+                .map_or(bytes.len(), |end| i + 4 + end + 3);
+            continue;
+        }
+        i += 1;
+        if !bytes.get(i).is_some_and(u8::is_ascii_alphabetic) {
+            continue;
+        }
+        while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' {
+            i += 1;
+        }
+        while i < bytes.len() && bytes[i] != b'>' {
+            while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
+                i += 1;
+            }
+            if i >= bytes.len() || bytes[i] == b'>' {
+                break;
+            }
+            let name_start = i;
+            while i < bytes.len()
+                && !bytes[i].is_ascii_whitespace()
+                && bytes[i] != b'='
+                && bytes[i] != b'>'
+            {
+                i += 1;
+            }
+            let name = &html[name_start..i];
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i >= bytes.len() || bytes[i] != b'=' {
+                continue;
+            }
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            let val = if i < bytes.len() && (bytes[i] == b'"' || bytes[i] == b'\'') {
+                let q = bytes[i];
+                i += 1;
+                let v_start = i;
+                while i < bytes.len() && bytes[i] != q {
+                    i += 1;
+                }
+                let v = &html[v_start..i];
+                if i < bytes.len() {
+                    i += 1;
+                }
+                v
+            } else {
+                let v_start = i;
+                while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'>' {
+                    i += 1;
+                }
+                &html[v_start..i]
+            };
+            if name.eq_ignore_ascii_case("id") {
+                let trimmed = val.trim();
+                if !trimmed.is_empty() {
+                    out.insert(trimmed.to_owned());
+                }
+            }
+        }
+    }
+}
+
+/// Collects ids from author-written HTML blocks and plugin-resolved blocks so
+/// those existing ids win over generated heading slugs when deduplicating.
+fn collect_block_ids(blocks: &[Block], out: &mut HashSet<String>) {
+    for block in blocks {
+        if block.kind == BlockKind::Html {
+            if let Some(html) = block.attrs.get("html").and_then(serde_json::Value::as_str) {
+                collect_html_ids(html, out);
+            }
+        } else if block.kind == BlockKind::Plugin {
+            if let Some(html) = block
+                .attrs
+                .get(RESOLVED_ATTR)
+                .and_then(serde_json::Value::as_str)
+            {
+                let sanitized = super::sanitize_plugin_html(html);
+                collect_html_ids(&sanitized, out);
+            }
+        }
+        collect_block_ids(&block.children, out);
+    }
 }
 
 impl<'a> DocContext<'a> {
     fn new(
         toc: Vec<super::super::dynblocks::queries::TocEntryData>,
         media: Option<&'a dyn MediaSrcsetMap>,
+        options: RenderOptions,
+        blocks: &[Block],
     ) -> Self {
+        let mut used_ids = HashSet::new();
+        if options.heading_slug_ids {
+            // Author-written (and plugin-emitted) HTML ids take precedence over
+            // heading slugs: pre-seeding `used_ids` forces any clashing heading
+            // to take `<slug>-1` (or the next unused suffix).
+            collect_block_ids(blocks, &mut used_ids);
+        }
         Self {
             toc,
             now: chrono::Utc::now(),
             headings: std::cell::Cell::new(0),
+            heading_slug_ids: options.heading_slug_ids,
             slug_counts: std::cell::RefCell::new(HashMap::new()),
-            used_ids: std::cell::RefCell::new(std::collections::HashSet::new()),
+            used_ids: std::cell::RefCell::new(used_ids),
             media,
         }
     }
@@ -166,8 +320,11 @@ impl<'a> DocContext<'a> {
         let n = self.headings.get() + 1;
         self.headings.set(n);
         let vy_id = format!("vy-h-{n}");
+        if !self.heading_slug_ids {
+            return (vy_id, None);
+        }
         let base = heading_slug(raw_text);
-        if base.is_empty() || is_vy_heading_id(&base) {
+        if base.is_empty() || is_reserved_theme_id(&base) {
             return (vy_id, None);
         }
         let mut counts = self.slug_counts.borrow_mut();
@@ -178,7 +335,7 @@ impl<'a> DocContext<'a> {
         } else {
             format!("{base}-{count}")
         };
-        while used.contains(&candidate) || is_vy_heading_id(&candidate) {
+        while used.contains(&candidate) || is_reserved_theme_id(&candidate) {
             *count += 1;
             candidate = format!("{base}-{count}");
         }
@@ -521,7 +678,13 @@ fn inline_text(attrs: &serde_json::Value, field: &str) -> String {
 /// # Errors
 /// See [`render_blocks`].
 pub fn render_block(block: &Block) -> Result<String, RenderError> {
-    let ctx = DocContext::new(toc_from_blocks(std::slice::from_ref(block)), None);
+    let slice = std::slice::from_ref(block);
+    let ctx = DocContext::new(
+        toc_from_blocks(slice),
+        None,
+        RenderOptions::default(),
+        slice,
+    );
     render_block_in(block, &ctx)
 }
 

@@ -7,7 +7,7 @@
 
 use serde_json::Value;
 use vyasa_core::{Block, BlockKind};
-use vyasa_themes::renderer::blocks::{render_blocks, toc_from_blocks};
+use vyasa_themes::renderer::blocks::{render_blocks_with_options, toc_from_blocks, RenderOptions};
 
 /// A page's body HTML and its headings (`level`, `anchor`, `text`), in the renderer's own anchor numbering.
 pub struct Rendered {
@@ -48,7 +48,13 @@ pub fn render(blocks: &[Value]) -> Result<Rendered, String> {
     if let Some(why) = refused(&blocks, "") {
         return Err(why);
     }
-    let html = render_blocks(&blocks).map_err(|e| e.to_string())?;
+    let html = render_blocks_with_options(
+        &blocks,
+        RenderOptions {
+            heading_slug_ids: true,
+        },
+    )
+    .map_err(|e| e.to_string())?;
     let toc = toc_from_blocks(&blocks)
         .into_iter()
         .map(|t| serde_json::json!({ "level": t.level, "anchor": t.anchor, "text": t.text }))
@@ -104,6 +110,7 @@ mod tests {
         let rendered = render(&[
             json!({ "kind": "heading", "attrs": { "level": 2, "text": "Setup" }, "children": [] }),
             json!({ "kind": "heading", "attrs": { "level": 2, "text": "Setup" }, "children": [] }),
+            json!({ "kind": "heading", "attrs": { "level": 2, "text": "Cafe\u{0301}" }, "children": [] }),
             json!({
                 "kind": "paragraph",
                 "attrs": { "text": "<a href=\"#setup\">one</a> <a href=\"#setup-1\">two</a>" },
@@ -116,8 +123,10 @@ mod tests {
         for needle in [
             "id=\"setup\"",
             "id=\"setup-1\"",
+            "id=\"cafe\u{0301}\"",
             "id=\"vy-h-1\"",
             "id=\"vy-h-2\"",
+            "id=\"vy-h-3\"",
             "href=\"#setup\"",
             "href=\"#setup-1\"",
         ] {

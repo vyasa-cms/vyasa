@@ -12,7 +12,8 @@ mod plugin_html;
 
 pub use blocks::{
     blocks_open_now, next_timed_boundary, render_block, render_blocks, render_blocks_with_media,
-    toc_from_blocks, RenderError,
+    render_blocks_with_media_options, render_blocks_with_options, toc_from_blocks, RenderError,
+    RenderOptions,
 };
 pub use plugin_html::{fill_child_slots, sanitize_docs_html, sanitize_plugin_html};
 

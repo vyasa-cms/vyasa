@@ -477,9 +477,15 @@ pub fn to_wxr(archive: &Archive, site_url: &str) -> String {
         .map(|u| (u.id, u.username.as_str()))
         .collect();
     for p in &archive.posts {
+        let options = vyasa_themes::RenderOptions {
+            heading_slug_ids: crate::public::routes::is_docs_post_type(&p.post_type),
+        };
         let html = serde_json::from_value::<vyasa_core::BlockDocument>(p.content.clone())
             .ok()
-            .and_then(|doc| vyasa_themes::renderer::blocks::render_blocks(&doc.blocks).ok())
+            .and_then(|doc| {
+                vyasa_themes::renderer::blocks::render_blocks_with_options(&doc.blocks, options)
+                    .ok()
+            })
             .unwrap_or_default();
         let status = match p.status.as_str() {
             "published" => "publish",
@@ -1219,4 +1225,58 @@ pub async fn import(
         ));
     }
     Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn to_wxr_emits_heading_slugs_only_for_doc_entries() {
+        let heading = serde_json::json!({
+            "schema_version": 1,
+            "blocks": [{"kind": "heading", "attrs": {"level": 2, "text": "Comments"}, "children": []}]
+        });
+        let entry = |id: i64, post_type: &str, slug: &str| ArchivePost {
+            id,
+            post_type: post_type.to_owned(),
+            status: "published".to_owned(),
+            slug: slug.to_owned(),
+            title: slug.to_owned(),
+            content: heading.clone(),
+            layout: None,
+            excerpt: None,
+            author_id: 1,
+            parent_id: None,
+            position: 0,
+            fields: serde_json::Map::new(),
+            meta: serde_json::json!({}),
+            published_at: None,
+            scheduled_for: None,
+            term_ids: vec![],
+        };
+        let archive = Archive {
+            version: ARCHIVE_VERSION,
+            content_types: vec![],
+            content_fields: vec![],
+            exported_at: String::new(),
+            site: serde_json::Map::new(),
+            roles: vec![],
+            users: vec![],
+            terms: vec![],
+            posts: vec![entry(1, "post", "my-post"), entry(2, "doc", "my-doc")],
+            comments: vec![],
+            media: vec![],
+            menus: vec![],
+        };
+        let wxr = to_wxr(&archive, "https://example.test");
+        assert!(
+            wxr.contains("<h2 class=\"vy-h\" id=\"vy-h-1\">Comments</h2>"),
+            "{wxr}"
+        );
+        assert!(
+            wxr.contains("<h2 class=\"vy-h\" id=\"comments\"><span class=\"vy-h-anchor\" id=\"vy-h-1\" aria-hidden=\"true\"></span>Comments</h2>"),
+            "{wxr}"
+        );
+    }
 }

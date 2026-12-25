@@ -724,30 +724,40 @@ fn collect_block_media_ids(blocks: &[vyasa_core::block::Block], ids: &mut Vec<i6
     }
 }
 
+/// Whether entries of post type `post_type` are documentation pages that
+/// receive GitHub-style heading slug ids alongside `vy-h-N` anchors.
+pub(crate) fn is_docs_post_type(post_type: &str) -> bool {
+    post_type == "doc"
+}
+
 async fn render_post_blocks(
     state: &AppState,
+    post_type: PostType,
     blocks: &[vyasa_core::block::Block],
 ) -> Result<String, vyasa_themes::RenderError> {
+    let options = vyasa_themes::RenderOptions {
+        heading_slug_ids: is_docs_post_type(post_type.as_str()),
+    };
     crate::public::cacheable::note_timed_text(blocks);
     let mut ids = Vec::new();
     collect_block_media_ids(blocks, &mut ids);
     ids.sort_unstable();
     ids.dedup();
     if ids.is_empty() {
-        return vyasa_themes::render_blocks(blocks);
+        return vyasa_themes::render_blocks_with_options(blocks, options);
     }
     let Ok(rows) = vyasa_db::repo::MediaRepo::new(state.pool.clone())
         .get_many_live(&ids)
         .await
     else {
-        return vyasa_themes::render_blocks(blocks);
+        return vyasa_themes::render_blocks_with_options(blocks, options);
     };
     let cap = figure_max_width();
     let media: std::collections::HashMap<u64, String> = rows
         .into_iter()
         .filter_map(|m| Some((u64::try_from(m.id).ok()?, media_srcset(&m, cap))))
         .collect();
-    vyasa_themes::render_blocks_with_media(blocks, &media)
+    vyasa_themes::render_blocks_with_media_options(blocks, &media, options)
 }
 
 /// The `entry` object a single template reads: id, title, type and the
@@ -1307,7 +1317,7 @@ pub(super) async fn render_single(
         crate::plugin_blocks::resolve(state_ref, &mut doc.blocks).await;
         crate::patterns::resolve(state_ref, &mut doc.blocks).await;
         crate::forms::resolve(state_ref, &mut doc.blocks).await;
-        let content_html = render_post_blocks(state_ref, &doc.blocks)
+        let content_html = render_post_blocks(state_ref, post.post_type, &doc.blocks)
             .await
             .map_err(internal)?;
         // `content` runs on the entry body before the template wraps it.
@@ -2620,7 +2630,7 @@ pub async fn preview(
     crate::plugin_blocks::resolve(&state, &mut doc.blocks).await;
     crate::patterns::resolve(&state, &mut doc.blocks).await;
     crate::forms::resolve(&state, &mut doc.blocks).await;
-    let content_html = match render_post_blocks(&state, &doc.blocks).await {
+    let content_html = match render_post_blocks(&state, post.post_type, &doc.blocks).await {
         Ok(h) => h,
         Err(e) => return internal(e),
     };
@@ -2905,7 +2915,7 @@ pub async fn render_entry_candidate(
     crate::plugin_blocks::resolve(state, &mut doc.blocks).await;
     crate::patterns::resolve(state, &mut doc.blocks).await;
     crate::forms::resolve(state, &mut doc.blocks).await;
-    let content_html = render_post_blocks(state, &doc.blocks)
+    let content_html = render_post_blocks(state, post.post_type, &doc.blocks)
         .await
         .map_err(|e| e.to_string())?;
     let page = PageContext {
@@ -3006,7 +3016,7 @@ async fn preview_single(
     crate::plugin_blocks::resolve(state, &mut doc.blocks).await;
     crate::patterns::resolve(state, &mut doc.blocks).await;
     crate::forms::resolve(state, &mut doc.blocks).await;
-    let content_html = render_post_blocks(state, &doc.blocks)
+    let content_html = render_post_blocks(state, post.post_type, &doc.blocks)
         .await
         .map_err(|e| e.to_string())?;
     let page = PageContext {
@@ -3732,6 +3742,14 @@ mod card_image_tests {
         assert_eq!(seconds(300, Some(-5)), (None, None));
     }
 
+    #[test]
+    fn docs_post_type_rule_matches_doc_only() {
+        assert!(super::is_docs_post_type("doc"));
+        for other in ["post", "page", "block", "note", "docs", ""] {
+            assert!(!super::is_docs_post_type(other), "{other}");
+        }
+    }
+
     #[tokio::test]
     async fn a_page_with_a_timed_block_is_cached_until_the_block_changes() {
         let db = vyasa_testkit::TestDb::new().await;
@@ -3762,7 +3780,13 @@ mod card_image_tests {
                 Some(300),
                 async {
                     assert_eq!(visit, "rendered", "the page was not kept");
-                    Ok(super::render_post_blocks(&state, &blocks).await.unwrap())
+                    Ok(super::render_post_blocks(
+                        &state,
+                        vyasa_db::content_models::PostType::Post,
+                        &blocks,
+                    )
+                    .await
+                    .unwrap())
                 },
             )
             .await;
@@ -3843,13 +3867,45 @@ mod card_image_tests {
             },
         ];
 
-        let html = super::render_post_blocks(&state, &blocks).await.unwrap();
+        let html =
+            super::render_post_blocks(&state, vyasa_db::content_models::PostType::Post, &blocks)
+                .await
+                .unwrap();
         let expected_srcset = format!(
             "srcset=\"/api/v1/media/{id}/raw?variant=thumb 320w, /api/v1/media/{id}/raw 500w\""
         );
         assert!(html.contains(&expected_srcset), "{html}");
         assert!(!html.contains("variant=large"), "{html}");
         assert!(!html.contains("variant=medium"), "{html}");
+
+        let heading_blocks = vec![vyasa_core::block::Block {
+            kind: vyasa_core::block::BlockKind::Heading,
+            plugin_kind: None,
+            attrs: serde_json::json!({"level": 2, "text": "Comments"}),
+            children: vec![],
+        }];
+        let post_html = super::render_post_blocks(
+            &state,
+            vyasa_db::content_models::PostType::Post,
+            &heading_blocks,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            post_html,
+            "<h2 class=\"vy-h\" id=\"vy-h-1\">Comments</h2>\n"
+        );
+        let doc_html = super::render_post_blocks(
+            &state,
+            vyasa_db::content_models::PostType::Custom("doc"),
+            &heading_blocks,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            doc_html,
+            "<h2 class=\"vy-h\" id=\"comments\"><span class=\"vy-h-anchor\" id=\"vy-h-1\" aria-hidden=\"true\"></span>Comments</h2>\n"
+        );
     }
 }
 

@@ -5,8 +5,9 @@
 
 use vyasa_core::block::{Block, BlockKind};
 use vyasa_themes::{
-    builtin_registry, merge_layouts, render_block, render_blocks, render_page, Engine, Layout,
-    MapSettings, PageContext, Section, SiteMeta, TemplateType, TokenSet,
+    builtin_registry, merge_layouts, render_block, render_blocks, render_blocks_with_options,
+    render_page, Engine, Layout, MapSettings, PageContext, RenderOptions, Section, SiteMeta,
+    TemplateType, TokenSet,
 };
 
 fn block(kind: BlockKind, attrs: serde_json::Value) -> Block {
@@ -1244,7 +1245,54 @@ fn a_finished_page_links_bundled_files_and_custom_css_by_hash() {
 }
 
 #[test]
-fn headings_get_unique_github_slug_ids_while_keeping_vy_h_anchors() {
+fn post_with_comments_heading_and_comments_section_keeps_vy_h_and_no_duplicate_id() {
+    let engine = Engine::builtin().expect("engine");
+    let mut layout = Layout::default();
+    *layout.for_template_mut(TemplateType::Single) =
+        vec![lb("body", "content"), lb("sec-comments", "comments")];
+
+    let doc = vec![block(
+        BlockKind::Heading,
+        serde_json::json!({"level": 2, "text": "Comments"}),
+    )];
+    let content_html = render_blocks(&doc).expect("renders");
+    assert_eq!(
+        content_html,
+        "<h2 class=\"vy-h\" id=\"vy-h-1\">Comments</h2>\n"
+    );
+
+    let html = futures::executor::block_on(render_page(vyasa_themes::RenderRequest {
+        engine: &engine,
+        layout: &layout,
+        registry: &builtin_registry(),
+        tokens: &TokenSet::default(),
+        template: TemplateType::Single,
+        site: &SiteMeta::default(),
+        page: &PageContext {
+            title: "Post".into(),
+            regions_extra: vec![
+                ("body".into(), content_html.clone()),
+                ("content".into(), content_html),
+            ],
+            ..PageContext::default()
+        },
+        queries: fake_queries::FakeQueries::shared(),
+        post_id: Some(1),
+        content_blocks: None,
+        reply_to: None,
+        editor: false,
+    }))
+    .expect("renders");
+    assert_eq!(html.matches("id=\"comments\"").count(), 1, "{html}");
+    assert!(
+        html.contains("<h2 class=\"vy-h\" id=\"vy-h-1\">Comments</h2>"),
+        "{html}"
+    );
+    assert!(!html.contains("vy-h-anchor"), "{html}");
+}
+
+#[test]
+fn docs_headings_get_github_slugs_with_reserved_prefix_unicode_hyphens_and_author_id_dedup() {
     let h = |t: &str| {
         block(
             BlockKind::Heading,
@@ -1252,29 +1300,65 @@ fn headings_get_unique_github_slug_ids_while_keeping_vy_h_anchors() {
         )
     };
     let doc = vec![
-        h("Overview"),
-        h("The <code>remote(&quot;local&quot;)</code> call"),
-        h("Overview"),
-        h("A &amp; B"),
+        h("Comments"),
+        h("!!!"),
+        h("vy-c-name"),
+        h("vy-f-email"),
+        h("Setup 1"),
+        h("Setup"),
+        h("Setup"),
+        h("Cafe\u{0301}"),
+        h("-leading-"),
+        h("---"),
+        h("日本語"),
+        block(
+            BlockKind::Html,
+            serde_json::json!({"html": "<h2 id=\"intro\">Author</h2>"}),
+        ),
+        h("Intro"),
+        plugin_block(
+            "acme/tip",
+            serde_json::json!({
+                vyasa_themes::PLUGIN_BLOCK_RESOLVED_ATTR: "<div id=\"pl-tip\">Author tip</div>",
+            }),
+        ),
+        h("pl tip"),
         block(
             BlockKind::Paragraph,
-            serde_json::json!({"text": "<a href=\"#overview\">first</a> and <a href=\"#overview-1\">second</a>"}),
+            serde_json::json!({"text": "<a href=\"#setup\">first</a> and <a href=\"#setup-2\">third</a>"}),
         ),
     ];
-    let html = render_blocks(&doc).expect("renders");
+    let html = render_blocks_with_options(
+        &doc,
+        RenderOptions {
+            heading_slug_ids: true,
+        },
+    )
+    .expect("renders");
     let clean = vyasa_themes::sanitize_docs_html(&html);
+    assert_eq!(vyasa_themes::sanitize_docs_html(&clean), clean);
     for needle in [
-        "id=\"overview\"",
-        "id=\"the-remotelocal-call\"",
-        "id=\"overview-1\"",
-        "id=\"a--b\"",
-        "id=\"vy-h-1\"",
-        "id=\"vy-h-2\"",
-        "id=\"vy-h-3\"",
-        "id=\"vy-h-4\"",
-        "href=\"#overview\"",
-        "href=\"#overview-1\"",
+        "<h2 class=\"vy-h\" id=\"comments\"><span class=\"vy-h-anchor\" id=\"vy-h-1\" aria-hidden=\"true\"></span>Comments</h2>",
+        "<h2 class=\"vy-h\" id=\"vy-h-2\">!!!</h2>",
+        "<h2 class=\"vy-h\" id=\"vy-h-3\">vy-c-name</h2>",
+        "<h2 class=\"vy-h\" id=\"vy-h-4\">vy-f-email</h2>",
+        "id=\"setup-1\"",
+        "id=\"setup\"",
+        "id=\"setup-2\"",
+        "id=\"cafe\u{0301}\"",
+        "id=\"-leading-\"",
+        "id=\"---\"",
+        "id=\"日本語\"",
+        "id=\"intro-1\"",
+        "id=\"pl-tip\"",
+        "id=\"pl-tip-1\"",
+        "href=\"#setup\"",
+        "href=\"#setup-2\"",
     ] {
         assert!(clean.contains(needle), "missing {needle} in {clean}");
     }
+    assert!(!clean.contains("id=\"vy-c-name\""), "{clean}");
+    assert!(!clean.contains("id=\"vy-f-email\""), "{clean}");
+    assert_eq!(clean.matches("id=\"setup-1\"").count(), 1, "{clean}");
+    assert_eq!(clean.matches("id=\"pl-tip\"").count(), 1, "{clean}");
 }

@@ -151,7 +151,7 @@ fn filter_attribute<'u>(
                 && v.len() <= max_len
                 && v.chars().all(|c| {
                     let alnum = if heading && matches!(ids, Ids::Docs) {
-                        c.is_alphanumeric()
+                        c.is_alphanumeric() || vyasa_core::is_unicode_mark(c)
                     } else {
                         c.is_ascii_alphanumeric()
                     };
@@ -160,7 +160,8 @@ fn filter_attribute<'u>(
             if !ok {
                 None
             } else if v.starts_with("pl-")
-                || (matches!(ids, Ids::Docs) && (is_heading_anchor(v) || heading))
+                || (matches!(ids, Ids::Docs)
+                    && (is_heading_anchor(v) || (heading && !v.starts_with("vy-"))))
             {
                 keep()
             } else {
@@ -397,10 +398,16 @@ mod tests {
     #[test]
     fn docs_html_keeps_heading_slugs_and_vy_h_anchors() {
         let out = sanitize_docs_html(
-            r#"<h2 id="grants-in-a-library-session"><span class="vy-h-anchor" id="vy-h-12" aria-hidden="true"></span>A</h2><div id="x"></div><div id="vy-h-"></div><div id="vy-h-1a"></div><div id="pl-y"></div>"#,
+            "<h2 id=\"grants-in-a-library-session\"><span class=\"vy-h-anchor\" id=\"vy-h-12\" aria-hidden=\"true\"></span>A</h2><h3 id=\"cafe\u{0301}\">B</h3><h3 id=\"-leading-\">C</h3><h2 id=\"vy-c-name\">D</h2><div id=\"x\"></div><div id=\"vy-h-\"></div><div id=\"vy-h-1a\"></div><div id=\"pl-y\"></div>",
         );
         assert!(out.contains("id=\"grants-in-a-library-session\""), "{out}");
-        assert!(out.contains("id=\"vy-h-12\""), "{out}");
+        assert!(
+            out.contains("<span class=\"vy-h-anchor\" id=\"vy-h-12\" aria-hidden=\"true\"></span>"),
+            "{out}"
+        );
+        assert!(out.contains("id=\"cafe\u{0301}\""), "{out}");
+        assert!(out.contains("id=\"-leading-\""), "{out}");
+        assert!(out.contains("id=\"pl-vy-c-name\""), "{out}");
         assert!(out.contains("id=\"pl-x\""), "{out}");
         assert!(out.contains("id=\"pl-vy-h-\""), "{out}");
         assert!(out.contains("id=\"pl-vy-h-1a\""), "{out}");
