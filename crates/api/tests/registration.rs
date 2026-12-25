@@ -1375,18 +1375,45 @@ async fn an_editor_is_never_the_role_a_stranger_gets() {
                 .send_json(json!({ "registration_default_role": role })),
         ))
     };
-    for refused in ["editor", "others", "moderators", "taxonomists"] {
+    for refused in [
+        "editor",
+        "author",
+        "contributor",
+        "others",
+        "moderators",
+        "taxonomists",
+    ] {
         let (code, body) = put(refused);
         assert_eq!(code, 400, "{refused}: {body}");
         assert!(
-            body["message"]
-                .as_str()
-                .unwrap()
-                .contains("moderate comments"),
+            body["message"].as_str().unwrap().contains("view_admin"),
             "{body}"
         );
     }
+    // Opt-in in the same PUT batch allows `author`, while `editor` stays refused.
+    let (batch_code, batch_body) = outcome(http(
+        ureq::put(&format!("{base}/api/v1/options"))
+            .set("cookie", &cookie)
+            .set("X-Forwarded-For", &next_ip())
+            .send_json(json!({
+                "registration_allow_admin": true,
+                "registration_default_role": "author",
+            })),
+    ));
+    assert_eq!(batch_code, 204, "{batch_body}");
     assert_eq!(put("author").0, 204);
+    assert_eq!(put("editor").0, 400);
+    // Turning admin access back off keeps new registrations profile-only (`subscriber`).
+    assert_eq!(
+        outcome(http(
+            ureq::put(&format!("{base}/api/v1/options/registration_allow_admin"))
+                .set("cookie", &cookie)
+                .set("X-Forwarded-For", &next_ip())
+                .send_json(json!(false)),
+        ))
+        .0,
+        204
+    );
 
     // Saved before the rule (or written past it): new accounts are
     // subscribers, and site health says so.
@@ -1398,7 +1425,10 @@ async fn an_editor_is_never_the_role_a_stranger_gets() {
             .await
             .unwrap();
     assert_eq!(role, "subscriber");
-    // Likewise a role over the shared categories.
+    // Likewise a role over the shared categories or a built-in role with
+    // view_admin while opt-in is off; verify a self-registered subscriber has no
+    // view_admin on /auth/me/capabilities and gets 403 on /ai/available, while
+    // existing staff (Contributor) keep view_admin.
     set_option(pool, "registration_default_role", json!("taxonomists")).await;
     assert_eq!(register(base, "sorter@example.com", "S", PASSWORD).0, 202);
     let (role, custom): (String, Option<String>) =
@@ -1407,6 +1437,30 @@ async fn an_editor_is_never_the_role_a_stranger_gets() {
             .await
             .unwrap();
     assert_eq!((role.as_str(), custom), ("subscriber", None));
+    let sub_user = common::seed_user(pool, Role::Subscriber).await;
+    let sub_cookie = common::login_cookie(base, &sub_user.email, &sub_user.password);
+    let (caps_code, caps_body) = outcome(http(
+        ureq::get(&format!("{base}/api/v1/auth/me/capabilities")).set("cookie", &sub_cookie),
+    ));
+    assert_eq!(caps_code, 200, "{caps_body}");
+    assert!(
+        !caps_body
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c == "view_admin"),
+        "subscriber must not hold view_admin: {caps_body}"
+    );
+    let (ai_code, _) = outcome(http(
+        ureq::get(&format!("{base}/api/v1/ai/available")).set("cookie", &sub_cookie),
+    ));
+    assert_eq!(ai_code, 403);
+    let contrib = common::seed_user(pool, Role::Contributor).await;
+    let contrib_cookie = common::login_cookie(base, &contrib.email, &contrib.password);
+    let (staff_ai_code, _) = outcome(http(
+        ureq::get(&format!("{base}/api/v1/ai/available")).set("cookie", &contrib_cookie),
+    ));
+    assert_eq!(staff_ai_code, 200);
     set_option(pool, "registration_default_role", json!("editor")).await;
     let check = registration_check(base, &cookie);
     assert_eq!(check["status"], "warn", "{check}");
@@ -1607,7 +1661,8 @@ async fn site_health_warns_when_registration_cannot_work_as_configured() {
         "{check}"
     );
 
-    // A default role widened past what a stranger may get is not used.
+    // A default role holding view_admin requires registration_allow_admin=true;
+    // when off it warns too.
     RolesRepo::new(pool.clone())
         .insert(&NewRole {
             slug: "reader",
@@ -1618,6 +1673,8 @@ async fn site_health_warns_when_registration_cannot_work_as_configured() {
         .await
         .unwrap();
     set_option(pool, "registration_default_role", json!("reader")).await;
+    assert_eq!(registration_check(base, &cookie)["status"], "warn");
+    set_option(pool, "registration_allow_admin", json!(true)).await;
     assert_eq!(registration_check(base, &cookie)["status"], "ok");
     sqlx::query(
         "UPDATE roles SET capabilities = '{view_admin,manage_users}' WHERE slug = 'reader'",

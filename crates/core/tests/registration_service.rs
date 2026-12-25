@@ -367,6 +367,12 @@ async fn malformed_requests_are_refused_before_anything_is_stored() {
 async fn the_configured_default_role_is_used_built_in_or_custom() {
     let ctx = setup().await;
     open(&ctx).await;
+    // With registration_allow_admin off (default), contributor and any custom
+    // role holding view_admin are refused; opt in first when a role opens the admin.
+    ctx.options
+        .put("registration_allow_admin", json!(true))
+        .await
+        .unwrap();
     ctx.options
         .put("registration_default_role", json!("contributor"))
         .await
@@ -379,6 +385,7 @@ async fn the_configured_default_role_is_used_built_in_or_custom() {
     );
     assert_eq!(user.role, Role::Contributor);
     assert!(user.custom_role.is_none());
+    assert!(can(&user, Capability::ViewAdmin));
 
     role(&ctx, "member", &["view_admin", "upload_media"]).await;
     ctx.options
@@ -394,21 +401,50 @@ async fn the_configured_default_role_is_used_built_in_or_custom() {
     assert_eq!(user.role, Role::Subscriber);
     assert_eq!(user.custom_role.as_deref(), Some("member"));
     assert!(can(&user, Capability::UploadMedia));
+    assert!(can(&user, Capability::ViewAdmin));
     assert!(user.email_verified_at.is_none());
+
+    // Without registration_allow_admin, a custom role without view_admin works,
+    // while subscriber stays profile-only (no view_admin).
+    ctx.options
+        .put("registration_allow_admin", json!(false))
+        .await
+        .unwrap();
+    role(&ctx, "member-plain", &["upload_media"]).await;
+    ctx.options
+        .put("registration_default_role", json!("member-plain"))
+        .await
+        .unwrap();
+    let (plain, _) = created(
+        ctx.reg
+            .register(request("p@example.com", "p", "correct horse"))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(plain.role, Role::Subscriber);
+    assert_eq!(plain.custom_role.as_deref(), Some("member-plain"));
+    assert!(can(&plain, Capability::UploadMedia));
+    assert!(!can(&plain, Capability::ViewAdmin));
     pool_close(ctx).await;
 }
 
 #[tokio::test]
 async fn a_default_role_with_an_administrative_capability_is_refused_at_save() {
     let ctx = setup().await;
-    for key in ["registration_enabled", "registration_default_role"] {
+    for key in [
+        "registration_enabled",
+        "registration_default_role",
+        "registration_allow_admin",
+    ] {
         assert!(FULL_ADMINISTRATOR_OPTION_KEYS.contains(&key), "{key}");
     }
-    // The built-in administrator and editor, and shapes that are not a
-    // role at all.
+    // Without registration_allow_admin, contributor, author, and any custom role
+    // with view_admin are refused alongside admin/editor.
     for bad in [
         json!("admin"),
         json!("editor"),
+        json!("author"),
+        json!("contributor"),
         json!(""),
         json!(7),
         json!(null),
@@ -423,6 +459,21 @@ async fn a_default_role_with_an_administrative_capability_is_refused_at_save() {
             "{bad}: {refused:?}"
         );
     }
+    role(&ctx, "viewer", &["view_admin"]).await;
+    let viewer_refused = ctx
+        .options
+        .put("registration_default_role", json!("viewer"))
+        .await;
+    assert!(
+        matches!(viewer_refused, Err(AppError::Validation { .. })),
+        "viewer without allow_admin: {viewer_refused:?}"
+    );
+    // Turning registration_allow_admin on allows contributor, author, and viewer,
+    // while still refusing admin, editor, and any of the other eight caps.
+    ctx.options
+        .put("registration_allow_admin", json!(true))
+        .await
+        .unwrap();
     // A custom role holding any one of the eight.
     for (slug, cap) in [
         ("users", "manage_users"),
@@ -454,18 +505,29 @@ async fn a_default_role_with_an_administrative_capability_is_refused_at_save() {
         ctx.options.registration_default_role().await.unwrap(),
         "subscriber"
     );
-    // Every other built-in role and a harmless custom role are accepted.
+    // With opt-in enabled, contributor/author/member-with-view_admin are accepted;
+    // disabling opt-in still allows subscriber and roles without view_admin.
     role(&ctx, "member", &["view_admin", "edit_posts"]).await;
-    for ok in ["subscriber", "contributor", "author", "member"] {
+    for ok in ["subscriber", "contributor", "author", "member", "viewer"] {
         ctx.options
             .put("registration_default_role", json!(ok))
             .await
             .unwrap_or_else(|err| panic!("{ok}: {err}"));
         assert_eq!(ctx.options.registration_default_role().await.unwrap(), ok);
     }
-    // The switch is a boolean and nothing else.
-    for bad in [json!("yes"), json!(1), json!(null)] {
-        assert!(ctx.options.put("registration_enabled", bad).await.is_err());
+    ctx.options
+        .put("registration_allow_admin", json!(false))
+        .await
+        .unwrap();
+    ctx.options
+        .put("registration_default_role", json!("subscriber"))
+        .await
+        .unwrap();
+    // Both switches are boolean and nothing else.
+    for key in ["registration_enabled", "registration_allow_admin"] {
+        for bad in [json!("yes"), json!(1), json!(null)] {
+            assert!(ctx.options.put(key, bad).await.is_err());
+        }
     }
     pool_close(ctx).await;
 }
@@ -531,9 +593,16 @@ async fn a_default_role_later_widened_deleted_or_forced_falls_back_to_subscriber
     assert_eq!(user.role, Role::Subscriber);
     assert!(user.custom_role.is_none());
 
-    // Written straight into storage, past the validator (or saved before
-    // editors were ruled out).
-    for forced in [json!("admin"), json!("editor"), json!(42), json!("")] {
+    // Subscriber has no view_admin, and a role holding view_admin without
+    // opt-in falls back to subscriber (still without view_admin).
+    for forced in [
+        json!("admin"),
+        json!("editor"),
+        json!("author"),
+        json!("contributor"),
+        json!(42),
+        json!(""),
+    ] {
         OptionsRepo::new(ctx.pool.clone())
             .set("registration_default_role", &forced)
             .await
@@ -551,7 +620,32 @@ async fn a_default_role_later_widened_deleted_or_forced_falls_back_to_subscriber
         );
         assert_eq!(user.role, Role::Subscriber, "{forced}");
         assert!(user.custom_role.is_none());
+        assert!(!can(&user, Capability::ViewAdmin), "{forced}");
     }
+    // Widened to a custom role holding view_admin when allow_admin=false falls
+    // back to subscriber as well (even if allow_admin was previously on).
+    ctx.options
+        .put("registration_allow_admin", json!(true))
+        .await
+        .unwrap();
+    role(&ctx, "member-admin", &["view_admin"]).await;
+    ctx.options
+        .put("registration_default_role", json!("member-admin"))
+        .await
+        .unwrap();
+    ctx.options
+        .put("registration_allow_admin", json!(false))
+        .await
+        .unwrap();
+    let (user, _) = created(
+        ctx.reg
+            .register(request("no-admin@example.com", "na", "correct horse"))
+            .await
+            .expect("nothing errors"),
+    );
+    assert_eq!(user.role, Role::Subscriber);
+    assert!(user.custom_role.is_none());
+    assert!(!can(&user, Capability::ViewAdmin));
     pool_close(ctx).await;
 }
 

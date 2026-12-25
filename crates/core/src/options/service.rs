@@ -59,10 +59,12 @@ pub const SITE_OPTION_KEYS: &[&str] = &[
     "smtp_username",
     "smtp_password",
     "smtp_from",
-    // Public registration (phase 98): off until an owner turns it on, and
-    // the role a self-made account starts with.
+    // Public registration (phase 98): off until an owner turns it on, the
+    // role a self-made account starts with, and whether that role may open the
+    // admin screens (off by default).
     "registration_enabled",
     "registration_default_role",
+    "registration_allow_admin",
     // The small "Made with Vyasa" line under the footer; on unless set false.
     "footer_credit",
     // Staging sites: serve `Disallow: /` and `X-Robots-Tag: noindex` everywhere.
@@ -109,6 +111,7 @@ pub const FULL_ADMINISTRATOR_OPTION_KEYS: &[&str] = &[
     // Whether strangers may make accounts, and what those accounts may do.
     "registration_enabled",
     "registration_default_role",
+    "registration_allow_admin",
 ];
 
 /// Boolean AI feature switches (the screening mode is a string).
@@ -628,19 +631,49 @@ impl OptionsService {
         key: &str,
         value: &serde_json::Value,
     ) -> Result<(), AppError> {
+        self.validate_with_lookups_for_registration(key, value, None)
+            .await
+    }
+
+    /// Variant of [`Self::validate_with_lookups`] for batch option saves
+    /// that update `registration_allow_admin` and `registration_default_role`
+    /// in the same request.
+    ///
+    /// # Errors
+    /// Same as [`Self::validate_with_lookups`].
+    pub async fn validate_with_lookups_for_registration(
+        &self,
+        key: &str,
+        value: &serde_json::Value,
+        allow_admin_override: Option<bool>,
+    ) -> Result<(), AppError> {
         self.validate(key, value)?;
         if key == "registration_default_role" {
             let name = value.as_str().unwrap_or("");
-            if vyasa_db::models::Role::parse(name).is_err() {
-                match self.repo.custom_role_capabilities(name).await? {
+            let allow_admin = match allow_admin_override {
+                Some(allow) => allow,
+                None => self.registration_allow_admin().await?,
+            };
+            match vyasa_db::models::Role::parse(name) {
+                Ok(role) => {
+                    if !registration::builtin_role_may_be_default_with_admin(role, allow_admin) {
+                        return Err(default_role_refused(name));
+                    }
+                }
+                Err(_) => match self.repo.custom_role_capabilities(name).await? {
                     None => {
                         return Err(AppError::validation(format!("there is no role \"{name}\"")));
                     }
-                    Some(caps) if !registration::capabilities_may_be_default(&caps) => {
+                    Some(caps)
+                        if !registration::capabilities_may_be_default_with_admin(
+                            &caps,
+                            allow_admin,
+                        ) =>
+                    {
                         return Err(default_role_refused(name));
                     }
                     Some(_) => {}
-                }
+                },
             }
         }
         Ok(())
@@ -653,6 +686,19 @@ impl OptionsService {
     pub async fn registration_enabled(&self) -> Result<bool, AppError> {
         Ok(self
             .raw("registration_enabled")
+            .await?
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false))
+    }
+
+    /// Whether the default role for self-registered accounts may hold
+    /// `view_admin` to open the admin screens (default: no).
+    ///
+    /// # Errors
+    /// Propagates repository errors.
+    pub async fn registration_allow_admin(&self) -> Result<bool, AppError> {
+        Ok(self
+            .raw("registration_allow_admin")
             .await?
             .and_then(|v| v.as_bool())
             .unwrap_or(false))
@@ -925,11 +971,9 @@ impl Default for SiteIdentity {
 /// passes here on its shape alone; whether it exists and what it holds
 /// is [`OptionsService::validate_with_lookups`].
 fn registration_option(key: &str, value: &serde_json::Value) -> Result<(), AppError> {
-    if key == "registration_enabled" {
+    if key == "registration_enabled" || key == "registration_allow_admin" {
         if !value.is_boolean() {
-            return Err(AppError::validation(
-                "registration_enabled must be true or false",
-            ));
+            return Err(AppError::validation(format!("{key} must be true or false")));
         }
         return Ok(());
     }
@@ -940,7 +984,7 @@ fn registration_option(key: &str, value: &serde_json::Value) -> Result<(), AppEr
         ));
     }
     match vyasa_db::models::Role::parse(name) {
-        Ok(role) if !registration::builtin_role_may_be_default(role) => {
+        Ok(role) if !registration::builtin_role_may_be_default_with_admin(role, true) => {
             Err(default_role_refused(name))
         }
         _ => Ok(()),
@@ -950,7 +994,8 @@ fn registration_option(key: &str, value: &serde_json::Value) -> Result<(), AppEr
 fn default_role_refused(name: &str) -> AppError {
     AppError::validation(format!(
         "\"{name}\" cannot be the role new registrations get: it can manage users, \
-         options, plugins, themes or categories, edit others' content or moderate comments"
+         options, plugins, themes or categories, edit others' content, moderate comments \
+         or open the admin screens (view_admin)"
     ))
 }
 

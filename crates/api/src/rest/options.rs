@@ -105,11 +105,21 @@ pub async fn put_many(
 ) -> ApiResult<StatusCode> {
     crate::policy::demo_options(&state, body.keys().map(String::as_str))?;
     crate::policy::option_write(&principal, body.keys().map(String::as_str))?;
-    // Validate the whole batch before touching storage.
+    // Validate the whole batch before touching storage. If
+    // `registration_allow_admin` is part of the same request, validate it
+    // first so `registration_default_role` sees the new opt-in setting.
+    if let Some(val) = body.get("registration_allow_admin") {
+        state
+            .options_service
+            .validate("registration_allow_admin", val)?;
+    }
+    let allow_admin_override = body
+        .get("registration_allow_admin")
+        .and_then(Value::as_bool);
     for (key, value) in &body {
         state
             .options_service
-            .validate_with_lookups(key, value)
+            .validate_with_lookups_for_registration(key, value, allow_admin_override)
             .await?;
     }
 
