@@ -676,9 +676,10 @@ fn demo_refusal(what: &str) -> AppError {
 
 /// Routes a demo refuses outright, by method and matched path: running
 /// code (plugins, theme packages), reaching other servers (updates, the
-/// marketplace, AI providers, mail), storing credentials (API keys,
-/// two-factor), re-running setup, importing a site, and actions that would
-/// lock the next visitor out of the shared account.
+/// marketplace, AI providers, endpoints that start model runs, mail),
+/// storing credentials (API keys, two-factor), re-running setup, importing
+/// a site, and actions that would lock the next visitor out of the shared
+/// account.
 pub const DEMO_REFUSED_ROUTES: &[(&str, &str, &str)] = &[
     ("POST", "/api/v1/admin-plans", "Changing the site by asking"),
     (
@@ -687,6 +688,18 @@ pub const DEMO_REFUSED_ROUTES: &[(&str, &str, &str)] = &[
         "Changing the site by asking",
     ),
     ("POST", "/api/v1/ask", "Asking the site"),
+    (
+        "POST",
+        "/api/v1/posts/{id}/import-cleanup",
+        "Cleaning up an imported post",
+    ),
+    ("POST", "/api/v1/ai/generate", "Generating text with AI"),
+    ("POST", "/api/v1/ai/assist/{kind}", "Using the AI assistant"),
+    (
+        "POST",
+        "/api/v1/posts/{id}/assistant/writing",
+        "Using the AI assistant",
+    ),
     ("POST", "/api/v1/updates/apply", "Updating the site"),
     ("PUT", "/api/v1/media/storage", "Changing media storage"),
     (

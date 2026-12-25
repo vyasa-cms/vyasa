@@ -71,6 +71,10 @@ async fn a_demo_refuses_what_would_harm_the_site_or_the_next_visitor() {
         // Full-administrator actions.
         ("POST", "/updates/apply".into(), Some(json!({}))),
         ("POST", "/ask".into(), Some(json!({"question": "When?"}))),
+        ("POST", "/posts/1/import-cleanup".into(), Some(json!({}))),
+        ("POST", "/ai/generate".into(), Some(json!({}))),
+        ("POST", "/ai/assist/rewrite".into(), Some(json!({}))),
+        ("POST", "/posts/1/assistant/writing".into(), Some(json!({}))),
         ("PUT", "/media/storage".into(), Some(json!({}))),
         ("POST", "/media/storage/test".into(), Some(json!({}))),
         ("POST", "/media/storage/migrate".into(), Some(json!({}))),
@@ -344,6 +348,7 @@ async fn without_demo_mode_the_same_requests_are_not_refused_as_demo() {
     for (method, path) in routes {
         let path = path
             .replace("{provider}", "openai")
+            .replace("{kind}", "rewrite")
             .replace("{delivery_id}", "1")
             .replace("{id}", "1");
         let relative = path.strip_prefix("/api/v1").expect("an /api/v1 path");

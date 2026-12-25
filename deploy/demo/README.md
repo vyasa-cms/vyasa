@@ -14,12 +14,12 @@ It runs from the published image with its own Postgres, capped at about
 - Visitors are administrators and can write, edit, upload (2 MiB per file),
   build content types, menus and themes.
 - Refused with "… is disabled in the demo": installing or uploading plugins
-  and theme packages, marketplace installs, updates, AI provider keys, the
-  mail relay, webhooks, link checks, the site-address check, imports and
-  exports, API keys, two-factor sign-in, the security-sensitive options,
-  re-running setup, granting account management (directly or through a
-  custom role), and anything that would lock the next visitor out of the
-  shared account.
+  and theme packages, marketplace installs, updates, AI provider keys, AI
+  writing tools and "Ask this site", the mail relay, webhooks, link checks,
+  the site-address check, imports and exports, API keys, two-factor sign-in,
+  the security-sensitive options, re-running setup, granting account
+  management (directly or through a custom role), and anything that would
+  lock the next visitor out of the shared account.
 - Background work that reaches other servers on its own — webhook delivery,
   the hourly link-check sweep, IndexNow pings — does not start.
 - `X-Robots-Tag: noindex, nofollow` on every response and a `robots.txt`
