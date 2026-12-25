@@ -167,6 +167,17 @@ tools: inspect/edit/menus/edit_menu/look/content) and the page composer
 (`page-designer`, tools: inspect/edit/look). Both show their steps in
 the UI — the work, not just the answer.
 
+Both follow the `ai_harness` option, read per request: `vyasa` (the
+default) is the loop above, `sarathi` runs the same toolbox on Sarathi
+(`vyasa_ai::harness::run` is the one entry point). The response and the
+steps a surface shows are the same from either.
+
+On `sarathi`, two things differ from Vyasa's own loop. An Anthropic-wire model is
+asked to cache the conversation prefix, which for the composer includes the page's
+unsaved content and the author's instructions. And the calls do not go through the
+circuit breaker described above: an open breaker does not stop them, and their
+failures do not open it.
+
 **Menus (phase 58).** Navigation is part of the studio agent's design
 surface: `menus` lists every menu with its links, `edit_menu` stages a
 whole-menu rewrite (validated by the same `vyasa_core::menu` rules the

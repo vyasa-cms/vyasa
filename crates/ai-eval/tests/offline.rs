@@ -208,6 +208,8 @@ fn usage() -> Value {
 
 fn brief(id: &str, context: &str, fault: Option<&str>) -> Brief {
     Brief {
+        writing: None,
+        seo: None,
         id: id.into(),
         split: Split::Measurement,
         site_context: context.into(),

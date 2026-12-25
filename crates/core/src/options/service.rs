@@ -74,6 +74,8 @@ pub const SITE_OPTION_KEYS: &[&str] = &[
     // A generated Open Graph card per entry, when the active theme declares
     // a card layout; off by default.
     "social_cards",
+    // What content freshness compares posts with (see `freshness`).
+    crate::freshness::SHEET_OPTION,
 ];
 
 /// Option rows the media-storage settings own (`/api/v1/media/storage`).
@@ -200,22 +202,50 @@ impl PermalinkPattern {
     /// Canonical path; pages and plugin types keep their own namespaces.
     #[must_use]
     pub fn path_for(&self, post: &vyasa_db::content_models::PostRow) -> String {
+        self.path_for_parts(
+            post.post_type,
+            &post.slug,
+            post.path.as_deref(),
+            post.published_at,
+            post.created_at,
+        )
+    }
+
+    /// Canonical public path for a lightweight listing-discovery candidate row.
+    #[must_use]
+    pub fn path_for_candidate(
+        &self,
+        candidate: &vyasa_db::content_models::ListingCandidateRow,
+    ) -> String {
+        self.path_for_parts(
+            candidate.post_type,
+            &candidate.slug,
+            candidate.path.as_deref(),
+            candidate.published_at,
+            candidate.created_at,
+        )
+    }
+
+    fn path_for_parts(
+        &self,
+        post_type: vyasa_db::content_models::PostType,
+        slug: &str,
+        path: Option<&str>,
+        published_at: Option<chrono::DateTime<chrono::Utc>>,
+        created_at: chrono::DateTime<chrono::Utc>,
+    ) -> String {
         use chrono::Datelike as _;
         use vyasa_db::content_models::PostType;
-        match post.post_type {
-            PostType::Page => format!("/{}", post.slug),
+        match post_type {
+            PostType::Page => format!("/{slug}"),
             // A custom type lives under its base; a hierarchical entry's
             // address is its path, the slugs from the root.
-            PostType::Custom(_) => format!(
-                "/{}/{}",
-                post.post_type.base(),
-                post.path.as_deref().unwrap_or(&post.slug)
-            ),
+            PostType::Custom(_) => format!("/{}/{}", post_type.base(), path.unwrap_or(slug)),
             _ => {
-                let at = post.published_at.unwrap_or(post.created_at);
+                let at = published_at.unwrap_or(created_at);
                 self.url_for(
-                    post.post_type.as_str(),
-                    &post.slug,
+                    post_type.as_str(),
+                    slug,
                     at.year(),
                     u8::try_from(at.month()).unwrap_or(1),
                 )
@@ -517,6 +547,9 @@ impl OptionsService {
         }
         match key {
             "brand_kit" => return validate_brand_kit(value),
+            crate::freshness::SHEET_OPTION => {
+                return crate::freshness::check_sheet(value).map(drop);
+            }
             "site_title" | "site_tagline" => {
                 let text = value.as_str().unwrap_or("");
                 if text.chars().count() > 200 {
@@ -762,6 +795,24 @@ impl OptionsService {
             return Ok(());
         }
         self.repo.set(key, &value).await?;
+        events::emit_option_changed(key);
+        Ok(())
+    }
+
+    /// Validates `value` and writes it together with accepting the
+    /// proposal of `guard`. Only for keys [`Self::put`] stores as given.
+    ///
+    /// # Errors
+    /// As [`Self::put`], and [`AppError::Conflict`] when the option moved
+    /// since the proposal's base or it was already decided.
+    pub async fn put_for_proposal(
+        &self,
+        key: &str,
+        value: serde_json::Value,
+        guard: &vyasa_db::repo::ProposalGuard,
+    ) -> Result<(), AppError> {
+        self.validate_with_lookups(key, &value).await?;
+        self.repo.set_for_proposal(key, &value, guard).await?;
         events::emit_option_changed(key);
         Ok(())
     }

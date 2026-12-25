@@ -327,6 +327,7 @@ impl Default for DbConfig {
 ///
 /// `Debug` output is safe to log: every secret field redacts itself.
 #[derive(Clone, Debug, Deserialize)]
+#[allow(clippy::struct_excessive_bools)] // each flag is one independent switch of the site
 pub struct VyasaConfig {
     /// PostgreSQL connection string (required).
     pub database_url: Secret,
@@ -420,6 +421,16 @@ pub struct VyasaConfig {
     /// `https://github.com/<org>/<repo>/releases/download/`). Empty, the
     /// default: every import is refused.
     pub docs_release_prefixes: Vec<String>,
+    /// The content assistant (`VYASA_CMS_ASSISTANT=true`): asking a model
+    /// to change a post, as a proposal a person reviews. Off by default:
+    /// its routes answer `404`.
+    #[serde(default)]
+    pub cms_assistant: bool,
+    /// Content freshness (`VYASA_CMS_FRESHNESS=true`): comparing a post
+    /// with the facts sheet, with corrections as a proposal. Off by
+    /// default: its route answers `404`.
+    #[serde(default)]
+    pub cms_freshness: bool,
 }
 
 /// Default [`VyasaConfig::social_card_cache_bytes`]: 32 MiB.
@@ -520,6 +531,8 @@ struct RawConfig {
     docs_bundles: Option<bool>,
     docs_cache_dir: Option<PathBuf>,
     docs_release_prefixes: Option<Vec<String>>,
+    cms_assistant: Option<bool>,
+    cms_freshness: Option<bool>,
 }
 
 impl TryFrom<RawConfig> for VyasaConfig {
@@ -620,6 +633,8 @@ impl TryFrom<RawConfig> for VyasaConfig {
                     .unwrap_or_else(|| PathBuf::from("docs-cache"))
             }),
             docs_release_prefixes,
+            cms_assistant: raw.cms_assistant.unwrap_or(false),
+            cms_freshness: raw.cms_freshness.unwrap_or(false),
         })
     }
 }
@@ -775,6 +790,14 @@ mod tests {
         .expect("write config");
         let _env = env_lock();
         VyasaConfig::load_from_file(&path)
+    }
+
+    #[test]
+    fn the_content_assistant_is_off_by_default() {
+        let cfg = config_from("", "assistant-off").expect("load");
+        assert!(!cfg.cms_assistant);
+        let cfg = config_from("cms_assistant = true\n", "assistant-on").expect("load");
+        assert!(cfg.cms_assistant);
     }
 
     #[test]

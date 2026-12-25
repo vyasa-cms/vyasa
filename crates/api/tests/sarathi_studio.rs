@@ -8,21 +8,18 @@
 //! server, the reply and proposal land on the draft, and every model call
 //! is a usage row. A finish before a fresh `look` is sent back; switching
 //! the option back to `vyasa` runs Vyasa's own loop, without a `plan` tool.
+//! The page composer follows the same option.
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::too_many_lines)]
 
 mod common;
 
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use common::stub::{answer, load, stub, vyasa_step, MODEL};
 use serde_json::{json, Value};
 use sqlx::PgPool;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
 use vyasa_db::{models::Role, repo::NewUser, repo::UsersRepo};
 use vyasa_testkit::{TestDb, TestServer};
-
-type Script = Arc<Mutex<std::vec::IntoIter<String>>>;
 
 fn http(r: Result<ureq::Response, ureq::Error>) -> ureq::Response {
     match r {
@@ -84,92 +81,6 @@ fn send(method: &str, base: &str, cookie: &str, path: &str, body: Value) -> ureq
     )
 }
 
-/// A Messages API stub: each call gets the next answer of the current
-/// script; every request body is kept, in order. `count_tokens` answers
-/// without using up the script.
-async fn stub() -> (String, Script, Arc<Mutex<Vec<Value>>>) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    let script: Script = Arc::new(Mutex::new(Vec::new().into_iter()));
-    let bodies = Arc::new(Mutex::new(Vec::new()));
-    let (answers, seen) = (script.clone(), bodies.clone());
-    tokio::spawn(async move {
-        while let Ok((mut sock, _)) = listener.accept().await {
-            let (answers, seen) = (answers.clone(), seen.clone());
-            tokio::spawn(async move {
-                let mut buf = Vec::new();
-                let mut tmp = [0u8; 16_384];
-                let (path, body) = loop {
-                    let k = sock.read(&mut tmp).await.unwrap();
-                    if k == 0 {
-                        return;
-                    }
-                    buf.extend_from_slice(&tmp[..k]);
-                    let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
-                        continue;
-                    };
-                    let head = String::from_utf8_lossy(&buf[..end]).to_ascii_lowercase();
-                    let len: usize = head
-                        .lines()
-                        .find_map(|l| l.strip_prefix("content-length: "))
-                        .map_or(0, |v| v.trim().parse().unwrap());
-                    if buf.len() >= end + 4 + len {
-                        let path = head.split(' ').nth(1).unwrap().to_owned();
-                        let body = buf[end + 4..end + 4 + len].to_vec();
-                        break (path, body);
-                    }
-                };
-                let (status, answer) = if path.ends_with("/count_tokens") {
-                    ("200 OK", r#"{"input_tokens":100}"#.to_owned())
-                } else {
-                    seen.lock()
-                        .unwrap()
-                        .push(serde_json::from_slice(&body).unwrap_or(Value::Null));
-                    match answers.lock().unwrap().next() {
-                        Some(a) => ("200 OK", a),
-                        // Over-calling shows up as a failed run, not a hang.
-                        None => (
-                            "400 Bad Request",
-                            r#"{"type":"error","error":{"type":"invalid_request_error","message":"unscripted call"}}"#
-                                .to_owned(),
-                        ),
-                    }
-                };
-                let resp = format!(
-                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{answer}",
-                    answer.len()
-                );
-                let _ = sock.write_all(resp.as_bytes()).await;
-            });
-        }
-    });
-    (url, script, bodies)
-}
-
-/// A Messages answer: optional text, then tool calls `(id, name, input)`.
-fn answer(text: Option<&str>, calls: &[(&str, &str, Value)]) -> String {
-    let mut content: Vec<Value> = text
-        .map(|t| json!({"type": "text", "text": t}))
-        .into_iter()
-        .collect();
-    for (id, name, input) in calls {
-        content.push(json!({"type": "tool_use", "id": id, "name": name, "input": input}));
-    }
-    let stop = if calls.is_empty() {
-        "end_turn"
-    } else {
-        "tool_use"
-    };
-    json!({
-        "id": "msg_01", "type": "message", "role": "assistant", "model": MODEL,
-        "content": content, "stop_reason": stop,
-        "usage": {"input_tokens": 12, "output_tokens": 5}
-    })
-    .to_string()
-}
-
-const MODEL: &str = "claude-haiku-4-5";
-
 fn plan_call(id: &str) -> (&str, &'static str, Value) {
     (
         id,
@@ -188,22 +99,6 @@ fn edit_call(id: &str) -> (&str, &'static str, Value) {
 
 fn look_call(id: &str) -> (&str, &'static str, Value) {
     (id, "look", json!({"path": "/"}))
-}
-
-/// One step of Vyasa's own loop: its forced `emit_result` with a step.
-fn vyasa_step(tool: &str, input: &Value, reply: &str) -> String {
-    answer(
-        None,
-        &[(
-            "t1",
-            "emit_result",
-            json!({"thought": "step", "tool": tool, "input": input, "reply": reply}),
-        )],
-    )
-}
-
-fn load(script: &Script, answers: Vec<String>) {
-    *script.lock().unwrap() = answers.into_iter();
 }
 
 /// Asks the draft's assistant and waits for the job to settle; returns the
@@ -253,16 +148,21 @@ fn tool_names(body: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Waits for `want` theme-studio usage rows (the sink writes them from a
-/// spawned task); on a timeout, fails with every row there is.
+/// Waits for `want` theme-studio usage rows.
 async fn usage_rows(pool: &PgPool, want: i64) {
+    usage_rows_for(pool, "theme-studio", want).await;
+}
+
+/// Waits for `want` usage rows of `purpose` (the sink writes them from a
+/// spawned task); on a timeout, fails with every row there is.
+async fn usage_rows_for(pool: &PgPool, purpose: &str, want: i64) {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        let n: i64 =
-            sqlx::query_scalar("SELECT count(*) FROM ai_logs WHERE purpose = 'theme-studio'")
-                .fetch_one(pool)
-                .await
-                .unwrap();
+        let n: i64 = sqlx::query_scalar("SELECT count(*) FROM ai_logs WHERE purpose = $1")
+            .bind(purpose)
+            .fetch_one(pool)
+            .await
+            .unwrap();
         if n == want {
             return;
         }
@@ -273,7 +173,7 @@ async fn usage_rows(pool: &PgPool, want: i64) {
             .fetch_all(pool)
             .await
             .unwrap();
-            panic!("{n} theme-studio usage rows, want {want}; all rows: {rows:?}");
+            panic!("{n} {purpose} usage rows, want {want}; all rows: {rows:?}");
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
@@ -588,4 +488,115 @@ async fn theme_studio_runs_the_cheaper_model_first_and_the_default_when_it_does_
         json!("off"),
     );
     assert_eq!(bad.status(), 400, "{}", bad.into_string().unwrap());
+}
+
+/// `POST /posts/{id}/compose` follows `ai_harness`: Vyasa's loop when the
+/// option is unset, Sarathi (with its gate on `look`) when set, and the
+/// same response shape from both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_page_composer_follows_ai_harness() {
+    let (url, script, bodies) = stub().await;
+    let db = TestDb::new().await;
+    seed(db.pool()).await;
+    let server = TestServer::builder(common::BIN, &db)
+        .env("VYASA_SECRET_KEY", "test-secret-for-sealing-keys")
+        .start();
+    let base = server.base();
+    let admin = login(base, "sarathi-admin@example.com");
+    let saved = send(
+        "PUT",
+        base,
+        &admin,
+        "/api/v1/ai/providers/anthropic",
+        json!({"api_key": "sk-ant-test-0000", "base_url": format!("{url}/v1")}),
+    );
+    assert_eq!(saved.status(), 200);
+    let model = send(
+        "POST",
+        base,
+        &admin,
+        "/api/v1/ai/models",
+        json!({"provider": "anthropic", "kind": "text", "model": MODEL}),
+    );
+    assert!(model.status() < 300);
+    let page = json_body(send(
+        "POST",
+        base,
+        &admin,
+        "/api/v1/posts",
+        json!({
+            "type": "page",
+            "title": "Launch",
+            "content": {
+                "schema_version": 1,
+                "blocks": [{"kind": "paragraph", "attrs": {"text": "Written by hand."}}]
+            },
+        }),
+    ))["id"]
+        .as_i64()
+        .unwrap();
+    let sections = json!([
+        {"id": "lead", "kind": "hero", "settings": {"headline": "Ship today"}},
+        {"id": "words", "kind": "content"}
+    ]);
+    let edit = json!({"sections": sections});
+    let compose = |text: &str| {
+        let r = send(
+            "POST",
+            base,
+            &admin,
+            &format!("/api/v1/posts/{page}/compose"),
+            json!({"message": text}),
+        );
+        assert_eq!(r.status(), 200);
+        json_body(r)
+    };
+    let check = |out: &Value, reply: &str| {
+        assert_eq!(out["reply"], reply, "{out}");
+        assert_eq!(out["sections"][0]["id"], "lead", "{out}");
+        assert_eq!(out["sections"][1]["id"], "words", "{out}");
+        assert!(out["warnings"].is_array(), "{out}");
+        assert!(!out["steps"].as_array().unwrap().is_empty(), "{out}");
+    };
+
+    // 1. The option unset: Vyasa's loop.
+    load(
+        &script,
+        vec![
+            vyasa_step("edit", &edit, ""),
+            vyasa_step("done", &json!({}), "Hero first."),
+        ],
+    );
+    check(&compose("lead with a hero"), "Hero first.");
+    let calls: Vec<Value> = bodies.lock().unwrap().drain(..).collect();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(tool_names(&calls[0]), ["emit_result"]);
+    usage_rows_for(db.pool(), "page-designer", 2).await;
+
+    // 2. `sarathi`: native tools, and a finish before a `look` is sent back.
+    let harness = send(
+        "PUT",
+        base,
+        &admin,
+        "/api/v1/options/ai_harness",
+        json!("sarathi"),
+    );
+    assert!(harness.status() < 300);
+    load(
+        &script,
+        vec![
+            answer(None, &[plan_call("p1"), ("e1", "edit", edit.clone())]),
+            answer(Some("Done."), &[]),
+            answer(None, &[("l1", "look", json!({}))]),
+            answer(Some("Hero first."), &[]),
+        ],
+    );
+    check(&compose("lead with a hero"), "Hero first.");
+    let calls: Vec<Value> = bodies.lock().unwrap().drain(..).collect();
+    assert_eq!(calls.len(), 4, "plan+edit, refused finish, look, finish");
+    let tools = tool_names(&calls[0]);
+    for t in ["plan", "inspect", "edit", "look"] {
+        assert!(tools.iter().any(|n| n == t), "{t} offered: {tools:?}");
+    }
+    usage_rows_for(db.pool(), "page-designer", 6).await;
 }

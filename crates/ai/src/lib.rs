@@ -6,6 +6,7 @@
 
 pub mod agent;
 pub mod anthropic;
+pub mod ask;
 pub mod assist;
 pub mod budget;
 pub mod catalog;
@@ -20,6 +21,7 @@ pub mod runner;
 pub mod site_check;
 pub mod theme_studio;
 pub mod usage;
+pub mod writing;
 
 pub use anthropic::AnthropicProvider;
 pub use budget::{budget_error, evaluate as evaluate_budget, BudgetCaps, BudgetDecision};

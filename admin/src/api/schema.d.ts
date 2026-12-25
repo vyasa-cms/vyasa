@@ -1948,6 +1948,57 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/posts/{id}/assistant": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The fingerprint a request about this post must carry. */
+        get: operations["post"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/posts/{id}/assistant/requests/{request_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Where a request stands. */
+        get: operations["request"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/posts/{id}/assistant/writing": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Asks for an edit of part of a post. */
+        post: operations["writing"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/posts/{id}/audio": {
         parameters: {
             query?: never;
@@ -2136,6 +2187,23 @@ export interface paths {
         put?: never;
         /** `POST /api/v1/posts/{id}/embed` — (re)compute the post's embedding now. */
         post: operations["embed"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/posts/{id}/freshness": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Compares a post with the facts sheet and proposes the corrections. */
+        post: operations["run"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2552,6 +2620,96 @@ export interface paths {
          *     editor to finish. Answers the existing page if one is there.
          */
         post: operations["policy_page"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/proposals": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * `GET /api/v1/proposals` — the review queue, newest first.
+         * @description # Errors
+         *     400 for an unknown status.
+         */
+        get: operations["proposal_list"];
+        put?: never;
+        /**
+         * `POST /api/v1/proposals` — propose a change. Writes no content.
+         * @description # Errors
+         *     403/404 for the target; 400 for a change it cannot take.
+         */
+        post: operations["proposal_create"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/proposals/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * `GET /api/v1/proposals/{id}` — a proposal beside its target.
+         * @description # Errors
+         *     403/404.
+         */
+        get: operations["proposal_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/proposals/{id}/accept": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * `POST /api/v1/proposals/{id}/accept` — write the change as the caller.
+         * @description # Errors
+         *     403/404; 409 when the target moved or the proposal was already decided;
+         *     400 when the target can no longer take the change.
+         */
+        post: operations["proposal_accept"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/proposals/{id}/reject": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * `POST /api/v1/proposals/{id}/reject` — keep it, with the reason.
+         * @description # Errors
+         *     403/404; 409 when already decided; 400 without a reason.
+         */
+        post: operations["proposal_reject"];
         delete?: never;
         options?: never;
         head?: never;
@@ -3013,6 +3171,28 @@ export interface paths {
         get: operations["social_card_status"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/social-cards/draft": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * `POST /api/v1/social-cards/draft` — a PNG of the active theme's card
+         *     with the given text, to look at or save. Nothing is stored against an
+         *     entry or published. Text the card would cut is refused. It does not
+         *     need the `social_cards` option, which only governs pages' own cards.
+         */
+        post: operations["draft_social_card"];
         delete?: never;
         options?: never;
         head?: never;
@@ -4125,6 +4305,36 @@ export interface components {
             /** @description Tarball holding the binary and the matching admin bundle. */
             url: string;
         };
+        /** @description What to ask about a post first. */
+        AssistantPostResponse: {
+            /** @description Fingerprint of the post as it is now; send it back with a request. */
+            read_hash: string;
+        };
+        /** @description The request that was queued. */
+        AssistantQueuedResponse: {
+            /**
+             * Format: int64
+             * @description Ask for its status with this id.
+             */
+            id: number;
+        };
+        /** @description Where a request stands. */
+        AssistantRequestResponse: {
+            /**
+             * Format: int64
+             * @description Request id.
+             */
+            id: number;
+            /** @description Why nothing was proposed, or why the run failed. */
+            note?: string | null;
+            /**
+             * Format: int64
+             * @description The proposal to review, when the run changed something.
+             */
+            proposal_id?: number | null;
+            /** @description `queued`, `running`, `done` or `failed`. */
+            status: string;
+        };
         /** @description Step 6. */
         AssistantsInput: {
             alt_text?: boolean;
@@ -4600,6 +4810,29 @@ export interface components {
             /** @description Content type (`post`, `page`, `block`). Defaults to `post`. */
             type?: string | null;
         };
+        /** @description Body of `POST /api/v1/proposals`. */
+        CreateProposalRequest: {
+            /**
+             * @description The `current_base` the change was worked out from; the target as it
+             *     is now when absent.
+             */
+            base?: string | null;
+            /** @description The change. */
+            change: unknown;
+            /** @description What it changes, in words. */
+            summary: string;
+            /**
+             * Format: int64
+             * @description Post or term id.
+             */
+            target_id?: number | null;
+            /** @description Option key. */
+            target_key?: string | null;
+            /** @description `post`, `term` or `option`. */
+            target_kind: string;
+            /** @description `writing`, `seo`, `audit`, `docs_sync` or `analytics`. */
+            task_kind: string;
+        };
         /** @description A new custom role. */
         CreateRoleRequest: {
             /** @description Capability names; each must be one the caller holds. May be empty. */
@@ -4828,6 +5061,42 @@ export interface components {
         FormWithCount: components["schemas"]["FormRow"] & {
             /** Format: int64 */
             unread: number;
+        };
+        /** @description A value no entry covers. */
+        FreshnessCheck: {
+            /** @description Path of child indexes to the block. */
+            block: number[];
+            /** @description The value as it is written. */
+            words: string;
+        };
+        /** @description An outdated value and the entry that shows it. */
+        FreshnessEdit: {
+            /** @description Path of child indexes to the block. */
+            block: number[];
+            /** @description The day it was checked, `YYYY-MM-DD`. */
+            checked: string;
+            /** @description `id` of the entry. */
+            fact: string;
+            /** @description The words as they are. */
+            find: string;
+            /** @description The words proposed. */
+            replace: string;
+            /** @description What the entry was checked against. */
+            source: string;
+        };
+        /** @description What a run found. */
+        FreshnessResponse: {
+            /** @description Values to check by hand. */
+            check: components["schemas"]["FreshnessCheck"][];
+            /** @description The changes it holds. */
+            edits: components["schemas"]["FreshnessEdit"][];
+            /** @description Entries in the facts sheet. With none, values can only be listed. */
+            facts: number;
+            /**
+             * Format: int64
+             * @description The proposal to review, when anything is outdated.
+             */
+            proposal_id?: number | null;
         };
         /** @description Image request. */
         ImageBody: {
@@ -5651,6 +5920,67 @@ export interface components {
             /** @description Version being installed. */
             target: string;
         };
+        /** @description A proposal beside what its target holds now. */
+        ProposalDetail: {
+            /** @description The target's values now; null when the target is gone. */
+            current: unknown;
+            /**
+             * @description The target changed since the proposal was made: it cannot be
+             *     accepted.
+             */
+            moved: boolean;
+            /** @description The proposal. */
+            proposal: components["schemas"]["ProposalResponse"];
+        };
+        /** @description A page of the queue. */
+        ProposalList: {
+            /**
+             * Format: int64
+             * @description Pass as `before` for the next page; null at the end.
+             */
+            next?: number | null;
+            /** @description The proposals the caller may decide. */
+            proposals: components["schemas"]["ProposalResponse"][];
+        };
+        /** @description One proposal. */
+        ProposalResponse: {
+            /** @description The target's fingerprint the change was made from. */
+            base: string;
+            /** @description The change. */
+            change: unknown;
+            /**
+             * Format: date-time
+             * @description When it was made.
+             */
+            created_at: string;
+            /**
+             * Format: date-time
+             * @description When it was accepted or rejected.
+             */
+            decided_at?: string | null;
+            /**
+             * Format: int64
+             * @description Proposal id.
+             */
+            id: number;
+            /** @description Why it was rejected. */
+            reject_reason?: string | null;
+            /** @description `pending`, `accepted` or `rejected`. */
+            status: string;
+            /** @description What it changes, in words. */
+            summary: string;
+            /**
+             * Format: int64
+             * @description Post or term id.
+             */
+            target_id?: number | null;
+            /** @description Option key. */
+            target_key?: string | null;
+            /** @description `post`, `term` or `option`. */
+            target_kind: string;
+            /** @description `writing`, `seo`, `audit`, `docs_sync` or `analytics`. */
+            task_kind: string;
+        };
         /** @description Provider settings body. */
         ProviderBody: {
             /** @description New API key; omit to keep the stored one, send "" to clear it. */
@@ -5728,6 +6058,11 @@ export interface components {
             enabled: boolean;
             /** @description The shortest password accepted. */
             password_min_length: number;
+        };
+        /** @description Body of `POST /api/v1/proposals/{id}/reject`. */
+        RejectProposalRequest: {
+            /** @description Why. */
+            reason: string;
         };
         /** @description One release. */
         Release: {
@@ -5910,6 +6245,13 @@ export interface components {
             site_url_local: boolean;
             /** @description The address answers and it is this server. */
             site_url_verified: boolean;
+        };
+        /** @description The text of a card to draw. */
+        SocialCardDraft: {
+            /** @description The label line; the theme places it. Empty for none. */
+            subtitle?: string;
+            /** @description The large text. */
+            title: string;
         };
         /** @description Whether the active theme can draw social cards, for the settings page. */
         SocialCardStatus: {
@@ -6541,6 +6883,20 @@ export interface components {
             ui_bundle?: string | null;
             /** @description Crate version of the running binary. */
             version: string;
+        };
+        /** @description A request for an edit. */
+        WritingAskRequest: {
+            /** @description `draft`, `rewrite`, `shorten`, `expand`, `continue` or `fix`. */
+            kind: string;
+            /** @description The post's fingerprint when you read it. */
+            read_hash: string;
+            /**
+             * @description The top-level blocks it applies to; length 0 for `draft` and
+             *     `continue`.
+             */
+            span: Record<string, never>;
+            /** @description What you want, in your own words (1 to 2000 characters). */
+            text: string;
         };
     };
     responses: never;
@@ -10557,6 +10913,150 @@ export interface operations {
             };
         };
     };
+    post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Post id */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AssistantPostResponse"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+        };
+    };
+    request: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Post id */
+                id: number;
+                /** @description Request id */
+                request_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AssistantRequestResponse"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+        };
+    };
+    writing: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Post id */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["WritingAskRequest"];
+            };
+        };
+        responses: {
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AssistantQueuedResponse"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+        };
+    };
     audio: {
         parameters: {
             query?: never;
@@ -10942,6 +11442,60 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
+                };
+            };
+        };
+    };
+    run: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Post id */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FreshnessResponse"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
                 };
             };
         };
@@ -11906,6 +12460,254 @@ export interface operations {
             };
         };
     };
+    proposal_list: {
+        parameters: {
+            query?: {
+                /** @description pending, accepted or rejected */
+                status?: string;
+                /** @description Only proposals older than this id */
+                before?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description A page of proposals */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProposalList"];
+                };
+            };
+            /** @description Unknown status */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+        };
+    };
+    proposal_create: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateProposalRequest"];
+            };
+        };
+        responses: {
+            /** @description The pending proposal */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProposalResponse"];
+                };
+            };
+            /** @description Invalid change */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Target not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+        };
+    };
+    proposal_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Proposal id */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The proposal */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProposalDetail"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+        };
+    };
+    proposal_accept: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Proposal id */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The accepted proposal */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProposalDetail"];
+                };
+            };
+            /** @description The target no longer takes this change */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Moved base or already decided */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+        };
+    };
+    proposal_reject: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Proposal id */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RejectProposalRequest"];
+            };
+        };
+        responses: {
+            /** @description The rejected proposal */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProposalResponse"];
+                };
+            };
+            /** @description No reason given */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Already decided */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+        };
+    };
     list_redirects: {
         parameters: {
             query?: {
@@ -12717,6 +13519,84 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["SocialCardStatus"];
+                };
+            };
+        };
+    };
+    draft_social_card: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SocialCardDraft"];
+            };
+        };
+        responses: {
+            /** @description The card */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "image/png": components["schemas"]["RawBytes"];
+                };
+            };
+            /** @description The text does not fit, or the theme has no usable card layout */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Needs edit_posts, or the request is from another origin (that answer is plain text) */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description The body is over 8 KiB */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain": string;
+                };
+            };
+            /** @description Another draft card is being drawn: try again */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description The card could not be drawn */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
                 };
             };
         };

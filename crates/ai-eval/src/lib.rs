@@ -1,3 +1,5 @@
+//! Also replays the five assistant task kinds offline ([`tasks`]).
+//!
 //! Compares Vyasa's two agent harnesses on a fixed set of Theme Studio
 //! briefs, through `sarathi-eval`'s passes: spend caps, saved records and
 //! reports.
@@ -28,4 +30,6 @@ pub mod cli;
 pub mod harness;
 pub mod probe;
 pub mod site;
+pub mod tasks;
 pub mod usage;
+pub mod writing;

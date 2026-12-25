@@ -1440,7 +1440,9 @@ async fn an_editor_is_never_the_role_a_stranger_gets() {
     let sub_user = common::seed_user(pool, Role::Subscriber).await;
     let sub_cookie = common::login_cookie(base, &sub_user.email, &sub_user.password);
     let (caps_code, caps_body) = outcome(http(
-        ureq::get(&format!("{base}/api/v1/auth/me/capabilities")).set("cookie", &sub_cookie),
+        ureq::get(&format!("{base}/api/v1/auth/me/capabilities"))
+            .set("cookie", &sub_cookie)
+            .call(),
     ));
     assert_eq!(caps_code, 200, "{caps_body}");
     assert!(
@@ -1452,13 +1454,17 @@ async fn an_editor_is_never_the_role_a_stranger_gets() {
         "subscriber must not hold view_admin: {caps_body}"
     );
     let (ai_code, _) = outcome(http(
-        ureq::get(&format!("{base}/api/v1/ai/available")).set("cookie", &sub_cookie),
+        ureq::get(&format!("{base}/api/v1/ai/available"))
+            .set("cookie", &sub_cookie)
+            .call(),
     ));
     assert_eq!(ai_code, 403);
     let contrib = common::seed_user(pool, Role::Contributor).await;
     let contrib_cookie = common::login_cookie(base, &contrib.email, &contrib.password);
     let (staff_ai_code, _) = outcome(http(
-        ureq::get(&format!("{base}/api/v1/ai/available")).set("cookie", &contrib_cookie),
+        ureq::get(&format!("{base}/api/v1/ai/available"))
+            .set("cookie", &contrib_cookie)
+            .call(),
     ));
     assert_eq!(staff_ai_code, 200);
     set_option(pool, "registration_default_role", json!("editor")).await;

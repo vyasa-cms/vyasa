@@ -1,8 +1,9 @@
 # Feature matrix (as-built)
 
 What is in the tree, verified against it on 2026-08-28 rather than against
-the plan. "Partial" means a real limitation is documented in the relevant
-phase doc, not that the feature is unfinished in a vague way.
+the plan; the rows marked 0.4.10 were added on 2026-12-24. "Partial" means a
+real limitation is documented in the relevant phase doc or in the row, not
+that the feature is unfinished in a vague way.
 
 ## Content
 
@@ -18,6 +19,9 @@ phase doc, not that the feature is unfinished in a vague way.
 | Typed layouts | done | A section tree per post type in `layout.json` (`types`), plugin default trees, a `composed.html` fallback |
 | Search scopes | done | `type` and `term` on REST, GraphQL and `/search`, applied inside the query |
 | Managed entries | done | `put-entry` for plugins that sync an outside source: idempotent, read-only in the editor until detached |
+| Proposals (0.4.10) | partial | A suggested change to an entry, term or option that a person accepts or rejects (with a reason) on the admin page **Proposals** or over `/api/v1/proposals`; needs the same rights as the direct write; accepting is refused when the target changed since. The writing assistant and the content freshness route create them; anything else does over the API |
+| Content freshness (0.4.10) | partial | With `VYASA_CMS_FRESHNESS` on, `POST /api/v1/posts/{id}/freshness` checks a post against the facts in the `facts_sheet` option and turns outdated values into a proposal; no admin screen yet |
+| Watched feeds (0.4.10) | partial | RSS/Atom/JSON feeds, arXiv queries and GitHub releases, stored as suggestions; no supported way to add a source yet — `docs/OPERATIONS.md` |
 | Comments | done | Threading and moderation |
 | Media | done | Local storage, derivatives, blurhash |
 | WordPress import | done | Users, posts, terms, comments |
