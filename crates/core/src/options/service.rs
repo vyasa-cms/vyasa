@@ -72,6 +72,8 @@ pub const SITE_OPTION_KEYS: &[&str] = &[
     // A generated Open Graph card per entry, when the active theme declares
     // a card layout; off by default.
     "social_cards",
+    // What content freshness compares posts with (see `freshness`).
+    crate::freshness::SHEET_OPTION,
 ];
 
 /// Option rows the media-storage settings own (`/api/v1/media/storage`).
@@ -542,6 +544,9 @@ impl OptionsService {
         }
         match key {
             "brand_kit" => return validate_brand_kit(value),
+            crate::freshness::SHEET_OPTION => {
+                return crate::freshness::check_sheet(value).map(drop);
+            }
             "site_title" | "site_tagline" => {
                 let text = value.as_str().unwrap_or("");
                 if text.chars().count() > 200 {

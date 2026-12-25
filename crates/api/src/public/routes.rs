@@ -3701,6 +3701,7 @@ mod card_image_tests {
             docs_bundles: None,
             docs_release_prefixes: Vec::new(),
             cms_assistant: false,
+            cms_freshness: false,
             demo: vyasa_common::config::DemoConfig::default(),
         };
         (super::AppState::new(cfg, db.pool().clone()), dir)

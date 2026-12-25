@@ -91,6 +91,7 @@ fn dummy_config(dir: &Path) -> VyasaConfig {
         docs_bundles: None,
         docs_release_prefixes: Vec::new(),
         cms_assistant: false,
+        cms_freshness: false,
         demo: vyasa_common::config::DemoConfig::default(),
     }
 }
