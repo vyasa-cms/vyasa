@@ -61,7 +61,7 @@ pub async fn csrf_check(req: Request<axum::body::Body>, next: Next) -> Response 
 /// any page on a sibling or a look-alike domain could post to the admin
 /// with the victim's cookie. An `Origin` is `scheme://authority`; the
 /// authority must be the whole host, compared case-insensitively.
-fn same_origin(origin: &str, host: &str) -> bool {
+pub(crate) fn same_origin(origin: &str, host: &str) -> bool {
     let authority = origin
         .split_once("://")
         .map_or(origin, |(_, rest)| rest)

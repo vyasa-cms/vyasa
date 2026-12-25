@@ -1,6 +1,7 @@
 //! Repositories: data access with sqlx. Domain rules live in
 //! `vyasa-core`; these types only move rows.
 
+pub mod admin_find;
 pub mod admin_plans;
 pub mod agent_actions;
 pub mod agents;
@@ -15,6 +16,7 @@ pub mod content_fields;
 pub mod content_proposals;
 pub mod content_types;
 pub mod docs_bundles;
+pub mod imported_sources;
 pub mod managed;
 pub mod media;
 pub mod menus;
@@ -33,7 +35,10 @@ pub mod translations;
 pub mod users;
 pub mod webhooks;
 
-pub use admin_plans::{AdminPlanRow, AdminPlansRepo, NewAdminPlan};
+pub use admin_find::{
+    AdminFindRepo, CommentFilter, CommentHit, EntryFilter, EntryHit, Eye, Hits, TermHit,
+};
+pub use admin_plans::{AdminPlanEnd, AdminPlanRow, AdminPlansRepo, NewAdminPlan};
 pub use agents::{
     AgentDetails, AgentLedger, AgentLogRow, AgentProfileRow, AgentStateRow, AgentsRepo, NewAgent,
     NewHold,
@@ -57,6 +62,7 @@ pub use docs_bundles::{
     Activation, ActivationGate, ChannelSettings, DocsBundleRow, DocsBundlesRepo, DocsChannelRow,
     ImportLock, NewDocsBundle,
 };
+pub use imported_sources::{ImportedSourceRow, ImportedSourcesRepo};
 pub use managed::{ManagedInfoRow, ManagedKeyLock, ManagedPostSnapshot, ManagedRepo, ManagedRow};
 pub use media::{MediaFilter, MediaRepo, MediaStats, NewMedia};
 pub use menus::{MenuItemPatch, MenuItemRow, MenuRow, MenusRepo, NewMenuItem};

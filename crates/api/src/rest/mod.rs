@@ -1,5 +1,6 @@
 //! REST routes.
 
+pub mod admin_plan;
 pub mod agent_actions;
 pub mod agents;
 pub mod ai;
@@ -8,6 +9,7 @@ pub mod ai_features;
 pub mod ai_models;
 pub mod analytics;
 pub mod api_keys;
+pub mod ask;
 pub mod assistant;
 pub mod audience;
 pub mod auth;
@@ -19,6 +21,8 @@ pub mod embed_preview;
 pub mod export;
 pub mod forms;
 pub mod freshness;
+pub mod import_cleanup;
+pub mod import_source;
 pub mod language;
 pub mod link_suggest;
 pub mod locks;
@@ -184,6 +188,10 @@ fn post_routes() -> Guarded {
         .at("/posts/{id}/revisions/{rid}/restore", |r| {
             r.post(Cap(EditPosts), posts::restore_revision)
         })
+        .at("/posts/{id}/import-source", |r| {
+            r.get(Cap(EditPosts), import_source::get)
+                .delete(Cap(EditPosts), import_source::delete)
+        })
         .at("/posts/{id}/autosave", |r| {
             r.put(Cap(EditPosts), posts::autosave)
         })
@@ -201,6 +209,9 @@ fn post_routes() -> Guarded {
         })
         .at("/posts/{id}/freshness", |r| {
             r.post(Cap(EditPosts), freshness::run)
+        })
+        .at("/posts/{id}/import-cleanup", |r| {
+            r.post(Cap(EditPosts), import_cleanup::run)
         })
         .at("/posts/{id}/language", |r| {
             r.get(Authenticated, language::get)
@@ -261,6 +272,23 @@ fn plugin_routes() -> Guarded {
         .at("/plugins/settings/{id}/{key}", |r| {
             r.get(access, plugins::setting_get)
                 .put(access, plugins::setting_put)
+        })
+}
+
+/// Changing the site by asking. Each handler shows a plan to its owner only.
+fn admin_plan_routes() -> Guarded {
+    use crate::policy::PLANNERS;
+    use Access::AnyOf;
+    Guarded::new()
+        .at("/admin-plans", |r| r.post(AnyOf(PLANNERS), admin_plan::ask))
+        .at("/admin-plans/{id}", |r| {
+            r.get(AnyOf(PLANNERS), admin_plan::get)
+        })
+        .at("/admin-plans/{id}/accept", |r| {
+            r.post(AnyOf(PLANNERS), admin_plan::accept)
+        })
+        .at("/admin-plans/{id}/discard", |r| {
+            r.post(AnyOf(PLANNERS), admin_plan::discard)
         })
 }
 
@@ -653,6 +681,11 @@ fn site_routes() -> Guarded {
         })
         .at("/audit-log", |r| r.get(Cap(ManageOptions), audit_log))
         .at("/search", |r| r.get(Public, search::search))
+        .at_layered(
+            "/ask",
+            |r| r.post(Public, ask::ask),
+            |methods| methods.layer(axum::extract::DefaultBodyLimit::max(8 * 1024)),
+        )
         .at("/search/reindex", |r| {
             r.post(Cap(ManageOptions), search::reindex)
         })
@@ -731,6 +764,7 @@ fn guarded() -> Guarded {
         .merge(post_routes())
         .merge(taxonomy_routes())
         .merge(ai_routes())
+        .merge(admin_plan_routes())
         .merge(site_routes())
         .merge(ops_routes())
         .merge(plugin_routes())
