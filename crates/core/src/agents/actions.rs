@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use sqlx::{PgPool, Postgres, Transaction};
 use vyasa_common::AppError;
-use vyasa_db::repo::agent_actions::{self as store, AgentActionRow};
+use vyasa_db::repo::agent_actions::{self as store, AgentActionListRow, AgentActionRow};
 
 /// The transaction a write runs in.
 pub type Tx = Transaction<'static, Postgres>;
@@ -345,6 +345,31 @@ impl AgentActions {
         store::mark_undone(&mut tx, &row, person_id, &name, ip).await?;
         commit(tx).await?;
         Ok(Undo::Done(row))
+    }
+
+    /// One logged action.
+    ///
+    /// # Errors
+    /// [`AppError::NotFound`] for an unknown id, [`AppError::Db`] on database
+    /// failure.
+    pub async fn get(&self, id: i64) -> Result<AgentActionListRow, AppError> {
+        store::get(&self.pool, id)
+            .await?
+            .ok_or_else(|| AppError::not_found("agent action", id))
+    }
+
+    /// Page `page` (from 1) of the actions on items of `kinds`, newest first.
+    ///
+    /// # Errors
+    /// Returns [`AppError::Db`] on database failure.
+    pub async fn list(
+        &self,
+        kinds: &[&str],
+        page: u32,
+        per_page: u32,
+    ) -> Result<Vec<AgentActionListRow>, AppError> {
+        let offset = i64::from(page.max(1) - 1) * i64::from(per_page);
+        store::list(&self.pool, kinds, i64::from(per_page), offset).await
     }
 
     async fn begin(&self) -> Result<Tx, AppError> {

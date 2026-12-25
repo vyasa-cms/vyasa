@@ -1,5 +1,6 @@
 //! REST routes.
 
+pub mod agent_actions;
 pub mod agents;
 pub mod ai;
 pub mod ai_assist;
@@ -752,6 +753,12 @@ fn agent_routes() -> Guarded {
             r.get(Access::Public, agents::profile)
         })
         .at("/agents/{id}/log", |r| r.get(Access::Public, agents::log))
+        .at("/agent-actions", |r| {
+            r.get(Access::Cap(Capability::EditPosts), agent_actions::list)
+        })
+        .at("/agent-actions/{id}/undo", |r| {
+            r.post(Access::Cap(Capability::EditPosts), agent_actions::undo)
+        })
 }
 
 /// The review queue. The handlers also require the rights of a direct

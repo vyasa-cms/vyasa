@@ -8,6 +8,8 @@ plugin's own route, public, decided by the plugin.
 
 | Method | Path | Access |
 |---|---|---|
+| GET | /agent-actions | edit_posts |
+| POST | /agent-actions/{id}/undo | edit_posts |
 | GET | /agents | manage_users |
 | POST | /agents | manage_users |
 | GET | /agents/{id} | manage_users |

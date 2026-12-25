@@ -69,6 +69,55 @@ fn db_err(e: &sqlx::Error) -> AppError {
 const COLUMNS: &str = "id, agent_user_id, run_id, tool, call_key, item_kind, item_id, before, \
                        after_hash, created_at, undone_at, undone_by";
 
+/// A logged write with the agent's name.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct AgentActionListRow {
+    /// The logged write.
+    #[sqlx(flatten)]
+    pub action: AgentActionRow,
+    /// The agent's display name.
+    pub agent_name: String,
+}
+
+const LISTED: &str = "SELECT a.id, a.agent_user_id, a.run_id, a.tool, a.call_key, a.item_kind, \
+                      a.item_id, a.before, a.after_hash, a.created_at, a.undone_at, a.undone_by, \
+                      u.display_name AS agent_name \
+                      FROM agent_actions a JOIN users u ON u.id = a.agent_user_id";
+
+/// One action, without locking it.
+///
+/// # Errors
+/// Returns [`AppError::Db`] on database failure.
+pub async fn get(pool: &sqlx::PgPool, id: i64) -> Result<Option<AgentActionListRow>, AppError> {
+    sqlx::query_as(sqlx::AssertSqlSafe(format!("{LISTED} WHERE a.id = $1")))
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+        .map_err(|e| db_err(&e))
+}
+
+/// The actions on items of `kinds`, newest first.
+///
+/// # Errors
+/// Returns [`AppError::Db`] on database failure.
+pub async fn list(
+    pool: &sqlx::PgPool,
+    kinds: &[&str],
+    limit: i64,
+    offset: i64,
+) -> Result<Vec<AgentActionListRow>, AppError> {
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "{LISTED} WHERE a.item_kind = ANY($1) \
+         ORDER BY a.created_at DESC, a.id DESC LIMIT $2 OFFSET $3"
+    )))
+    .bind(kinds)
+    .bind(limit)
+    .bind(offset)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| db_err(&e))
+}
+
 /// Makes writers of one `(run_id, call_key)` take turns until commit.
 ///
 /// # Errors

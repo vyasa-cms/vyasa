@@ -4,6 +4,53 @@
  */
 
 export interface paths {
+    "/api/v1/agent-actions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * `GET /api/v1/agent-actions` — what agents did to the kinds of item the
+         *     caller may change, newest first.
+         * @description # Errors
+         *
+         *     401 or 403 without `view_admin`.
+         */
+        get: operations["list"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/agent-actions/{id}/undo": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * `POST /api/v1/agent-actions/{id}/undo` — put back what the action
+         *     changed, under the rights the same change needs by hand.
+         * @description # Errors
+         *
+         *     403 without those rights, 404 for an unknown action, 409 when it can no
+         *     longer be undone.
+         */
+        post: operations["undo"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/agents": {
         parameters: {
             query?: never;
@@ -4338,6 +4385,38 @@ export interface components {
              */
             updated_at: string;
         };
+        /** @description One write by an agent, as a person who may act on it sees it. */
+        AgentActionResponse: {
+            /** @description What kind of thing was done. */
+            action: string;
+            /** @description The agent's name. */
+            agent_name: string;
+            /** @description The agent's user id. */
+            agent_user_id: string;
+            /**
+             * Format: date-time
+             * @description When.
+             */
+            at: string;
+            /** @description Action id. */
+            id: string;
+            /** @description The item. */
+            item_id: string;
+            /** @description Which kind of item: `post`, `post_terms`, `term` or `comment`. */
+            item_kind: string;
+            /** @description The tool that wrote. */
+            tool: string;
+            /**
+             * @description Not undone yet and recent enough. The undo still refuses when the item
+             *     has changed since.
+             */
+            undoable: boolean;
+            /**
+             * Format: date-time
+             * @description When it was undone.
+             */
+            undone_at?: string | null;
+        };
         /** @description The editable fields of an agent. */
         AgentFields: {
             /** @description Its bio. */
@@ -7078,6 +7157,90 @@ export interface components {
 }
 export type $defs = Record<string, never>;
 export interface operations {
+    list: {
+        parameters: {
+            query?: {
+                /** @description Page number (1-based). */
+                page?: number | null;
+                /** @description Page size (default 20, max 100). */
+                per_page?: number | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The actions */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AgentActionResponse"][];
+                };
+            };
+            /** @description Missing view_admin */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+        };
+    };
+    undo: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Action id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Undone */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AgentActionResponse"];
+                };
+            };
+            /** @description The caller may not make this change */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description No such action */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description It can no longer be undone */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+        };
+    };
     list: {
         parameters: {
             query?: never;

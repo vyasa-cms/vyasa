@@ -133,6 +133,9 @@ const UNPROVEN: [StatusCode; 4] = [
 /// A declaration stricter than its handler is not visible to the matrix
 /// on any route.
 const BLIND_ROUTES: &[(&str, &str)] = &[
+    // Agent actions: the placeholder id names none, so a 404. `undo` then asks
+    // the rights over that item (`may_undo`), tested in tests/agent_undo.rs.
+    ("/agent-actions/{id}/undo", "POST"),
     // Agents: the placeholder id names none, so each is a 404 (or a 422 for
     // the empty body). `update` and `switch` ask `account_for_management`,
     // `get` nothing past the guard; `create` adds only the role grant over

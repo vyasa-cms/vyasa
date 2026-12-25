@@ -30,6 +30,8 @@ use crate::rest::UserResponse;
         crate::rest::agents::switch,
         crate::rest::agents::profile,
         crate::rest::agents::log,
+        crate::rest::agent_actions::list,
+        crate::rest::agent_actions::undo,
         crate::rest::users::create,
         crate::rest::users::update_me,
         crate::rest::users::set_role,
