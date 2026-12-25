@@ -133,18 +133,18 @@ const UNPROVEN: [StatusCode; 4] = [
 /// A declaration stricter than its handler is not visible to the matrix
 /// on any route.
 const BLIND_ROUTES: &[(&str, &str)] = &[
-    ("/ai/assist/{kind}", "POST"),
-    ("/ai/backfill", "POST"),
-    ("/ai/generate", "POST"),
-    ("/ai/images", "POST"),
-    // The assistant is off in the matrix (404). Once it is on, each handler
-    // shows a plan to its owner alone (404 to everyone else), and asking and
-    // accepting refuse an API key (403).
+    // The site assistant is off in the matrix (404). Read 2026-12-25: `ask`
+    // asks for a session and one of the declared capabilities, `accept` for
+    // a session, and all but `ask` find only the caller's own plans.
     ("/admin-plans", "GET"),
     ("/admin-plans", "POST"),
     ("/admin-plans/{id}", "GET"),
     ("/admin-plans/{id}/accept", "POST"),
     ("/admin-plans/{id}/discard", "POST"),
+    ("/ai/assist/{kind}", "POST"),
+    ("/ai/backfill", "POST"),
+    ("/ai/generate", "POST"),
+    ("/ai/images", "POST"),
     ("/ai/models", "POST"),
     ("/ai/models/order", "PUT"),
     ("/ai/models/{id}", "DELETE"),
@@ -248,6 +248,11 @@ const BLIND_ROUTES: &[(&str, &str)] = &[
     ("/posts/{id}", "DELETE"),
     ("/posts/{id}", "GET"),
     ("/posts/{id}", "PUT"),
+    // The content assistant is off in the matrix (404). Each handler asks
+    // `post_for_edit` once the flag is on, over the route's `edit_posts`.
+    ("/posts/{id}/assistant", "GET"),
+    ("/posts/{id}/assistant/requests/{request_id}", "GET"),
+    ("/posts/{id}/assistant/writing", "POST"),
     ("/posts/{id}/audio", "GET"),
     ("/posts/{id}/autofill", "POST"),
     ("/posts/{id}/autosave", "PUT"),
@@ -293,6 +298,7 @@ const BLIND_ROUTES: &[(&str, &str)] = &[
     ("/setup/mail/test", "POST"),
     ("/setup/site", "POST"),
     ("/setup/verify-url", "GET"),
+    ("/social-cards/draft", "POST"),
     ("/terms", "POST"),
     ("/terms/merge", "POST"),
     ("/terms/{id}", "GET"),

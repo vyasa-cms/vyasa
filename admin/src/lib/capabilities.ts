@@ -31,8 +31,6 @@ const requirements: Record<string, Requirement> = {
   comments: ["moderate_comments"], forms: ["edit_others"],
   // GET /proposals takes edit_posts and lists only what the caller may write.
   proposals: ["edit_posts"],
-  // Every /admin-plans route takes any one of the rights a plan can use.
-  "admin-plans": { anyOf: ["edit_posts", "publish_posts", "manage_categories", "moderate_comments"] },
   // GET /analytics/summary, /audience/submissions and /audience/subscribers all take edit_others;
   // deleting a submission or subscriber needs manage_options.
   audience: ["edit_others"],
@@ -46,12 +44,9 @@ const requirements: Record<string, Requirement> = {
   privacy: ["manage_users", "manage_options"], settings: ["manage_options"],
 };
 
-/**
- * The first path segment under the admin (`/admin/posts/3` → `posts`). Only
- * a whole `/admin` segment is dropped: `/admin-plans` is a page of its own.
- */
+/** The first path segment under the admin (`/admin/posts/3` → `posts`). */
 function segmentOf(path: string): string {
-  return path.replace(/^\/admin(?=\/|$)/, "").replace(/^\//, "").split("/")[0] ?? "";
+  return path.replace(/^\/admin\/?/, "").replace(/^\//, "").split("/")[0] ?? "";
 }
 
 /**
@@ -115,10 +110,11 @@ export interface CapabilityInfo {
  *
  * Descriptions and `also` lists are drawn from `docs/ROUTE-ACCESS.md`: an
  * admin grants a capability based on this text, so it names every area the
- * capability opens, not just the headline one. `delete_posts`
- * gates no route directly (ownership decides it inside the `/posts`
- * handlers already covered by `edit_posts`), so it has no `areas` and no
- * `also`; `publish_posts` opens only the plain-language requests.
+ * capability opens, not just the headline one. `delete_posts` gates no
+ * route directly (ownership decides it inside the `/posts` handlers already
+ * covered by `edit_posts`), so it has no `areas` and no `also`.
+ * `publish_posts` is decided there too; the only route it opens is the
+ * assistant's.
  */
 export const CAPABILITIES: Record<string, CapabilityInfo> = {
   edit_posts: {
@@ -131,16 +127,15 @@ export const CAPABILITIES: Record<string, CapabilityInfo> = {
       "reviewing proposed changes to what they can edit",
       "reordering the entries of a hierarchical content type (the tree)",
       "browsing the media library to insert something (not uploading)",
-      "asking for changes in plain words (what they may do themselves, after a preview)",
+      "drafting a social card for a post before saving it",
+      "asking the assistant to make changes they could make themselves, if the site has it switched on (signed in only, not with an API key)",
     ],
-    areas: ["admin-plans", "ai", "content-types", "embeds", "media", "patterns", "post-types", "posts", "proposals"],
+    areas: ["admin-plans", "ai", "content-types", "embeds", "media", "patterns", "post-types", "posts", "proposals", "social-cards"],
   },
   publish_posts: {
     label: "Publish their own work",
     description: "Make their own posts and pages live, not just draft them.",
-    also: [
-      "asking for changes in plain words (what they may do themselves, after a preview)",
-    ],
+    also: ["asking the assistant to make changes they could make themselves, if the site has it switched on (signed in only, not with an API key)"],
     areas: ["admin-plans"],
   },
   edit_others: {
@@ -162,17 +157,13 @@ export const CAPABILITIES: Record<string, CapabilityInfo> = {
   manage_categories: {
     label: "Organize categories & tags",
     description: "Create, rename and remove categories and tags.",
-    also: [
-      "asking for changes in plain words (what they may do themselves, after a preview)",
-    ],
+    also: ["asking the assistant to make changes they could make themselves, if the site has it switched on (signed in only, not with an API key)"],
     areas: ["admin-plans", "terms"],
   },
   moderate_comments: {
     label: "Moderate comments",
     description: "Approve, mark as spam, or remove comments.",
-    also: [
-      "asking for changes in plain words (what they may do themselves, after a preview)",
-    ],
+    also: ["asking the assistant to make changes they could make themselves, if the site has it switched on (signed in only, not with an API key)"],
     areas: ["admin-plans", "comments"],
   },
   upload_media: {

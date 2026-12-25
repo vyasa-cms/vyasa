@@ -518,10 +518,7 @@ async fn an_api_key_cannot_accept() {
         .fetch_one(site.db.pool())
         .await
         .unwrap();
-    let hash: String = Sha256::digest(KEY.as_bytes())
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect();
+    let hash = hex::encode(Sha256::digest(KEY.as_bytes()));
     ApiKeysRepo::new(site.db.pool().clone())
         .insert(
             97_501,

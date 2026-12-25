@@ -8,6 +8,10 @@ plugin's own route, public, decided by the plugin.
 
 | Method | Path | Access |
 |---|---|---|
+| POST | /admin-plans | edit_posts or publish_posts or manage_categories or moderate_comments |
+| GET | /admin-plans/{id} | edit_posts or publish_posts or manage_categories or moderate_comments |
+| POST | /admin-plans/{id}/accept | edit_posts or publish_posts or manage_categories or moderate_comments |
+| POST | /admin-plans/{id}/discard | edit_posts or publish_posts or manage_categories or moderate_comments |
 | POST | /ai/assist/{kind} | edit_posts |
 | GET | /ai/available | view_admin |
 | POST | /ai/backfill | manage_options |
@@ -144,6 +148,9 @@ plugin's own route, public, decided by the plugin.
 | DELETE | /posts/{id} | edit_posts |
 | GET | /posts/{id} | authenticated |
 | PUT | /posts/{id} | edit_posts |
+| GET | /posts/{id}/assistant | edit_posts |
+| GET | /posts/{id}/assistant/requests/{request_id} | edit_posts |
+| POST | /posts/{id}/assistant/writing | edit_posts |
 | GET | /posts/{id}/audio | view_admin |
 | POST | /posts/{id}/autofill | edit_posts |
 | PUT | /posts/{id}/autosave | edit_posts |
@@ -208,6 +215,7 @@ plugin's own route, public, decided by the plugin.
 | GET | /site-health | manage_options |
 | POST | /site-health/cleanup | manage_options |
 | GET | /social-cards | manage_options |
+| POST | /social-cards/draft | edit_posts |
 | GET | /terms | authenticated |
 | POST | /terms | manage_categories |
 | POST | /terms/merge | manage_categories |

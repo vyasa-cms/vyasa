@@ -51,6 +51,73 @@ fn font(bytes: &[u8]) -> FontVec {
     FontVec::try_from_vec(bytes.to_vec()).unwrap()
 }
 
+// ---- fit -------------------------------------------------------------
+
+#[test]
+fn fit_returns_the_cleaned_pair_when_both_are_drawn_whole() {
+    let theme = theme_with(layout(), CARD_FONT);
+    assert_eq!(
+        theme.fit("  Hash   joins ", "Guides"),
+        Ok(("Hash joins".to_owned(), "Guides".to_owned()))
+    );
+    assert!(theme.fit("Hash joins", "").is_ok());
+}
+
+#[test]
+fn fit_refuses_text_the_card_would_cut() {
+    let theme = theme_with(layout(), CARD_FONT);
+    let long = "streaming ".repeat(19);
+    assert_eq!(theme.fit(&long, ""), Err(Misfit::TitleTooLong));
+    // A single word wider than the box would be broken across lines.
+    assert_eq!(theme.fit(&"W".repeat(40), ""), Err(Misfit::TitleTooLong));
+    assert_eq!(
+        theme.fit("Joins", &"W".repeat(60)),
+        Err(Misfit::LabelTooLong)
+    );
+}
+
+#[test]
+fn fit_refuses_text_over_the_character_limits() {
+    let theme = theme_with(layout(), CARD_FONT);
+    // `clean` would truncate these without a mark.
+    assert_eq!(
+        theme.fit(&"i".repeat(MAX_TITLE_CHARS + 1), ""),
+        Err(Misfit::TitleTooLong)
+    );
+    assert_eq!(
+        theme.fit("Joins", &"i".repeat(MAX_LABEL_CHARS + 1)),
+        Err(Misfit::LabelTooLong)
+    );
+}
+
+#[test]
+fn fit_keeps_a_title_that_ends_in_an_ellipsis_of_its_own() {
+    let theme = theme_with(layout(), CARD_FONT);
+    assert!(theme.fit("To be continued…", "").is_ok());
+}
+
+#[test]
+fn fit_names_the_other_refusals() {
+    let theme = theme_with(layout(), ASCII_FONT);
+    assert_eq!(theme.fit("  ", "x"), Err(Misfit::EmptyTitle));
+    assert_eq!(theme.fit("Привет", ""), Err(Misfit::Unsupported));
+    let mut no_label = layout();
+    no_label.label = None;
+    let theme = theme_with(no_label, ASCII_FONT);
+    assert_eq!(theme.fit("Joins", "Guides"), Err(Misfit::NoLabelBox));
+}
+
+#[test]
+fn fit_says_which_text_is_long_when_the_font_has_no_ellipsis() {
+    let theme = theme_with(layout(), NO_DOTS_FONT);
+    let long = "streaming ".repeat(19);
+    assert_eq!(theme.fit(&long, "ok"), Err(Misfit::TitleTooLong));
+    assert_eq!(
+        theme.fit("Joins", &"W".repeat(60)),
+        Err(Misfit::LabelTooLong)
+    );
+}
+
 // ---- cleaning --------------------------------------------------------
 
 #[test]

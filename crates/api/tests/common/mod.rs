@@ -3,6 +3,8 @@
 
 #![allow(dead_code, clippy::expect_used, clippy::unwrap_used)]
 
+pub mod stub;
+
 use std::sync::atomic::{AtomicI64, Ordering};
 
 use sqlx::PgPool;

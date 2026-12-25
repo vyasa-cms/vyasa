@@ -971,7 +971,13 @@ async fn an_expired_plan_does_not_run() {
     let draft = post(&state, EDITOR, "draft", PostStatus::Draft).await;
     let editor = person(&state, EDITOR).await;
     let plan = ready(&state, &editor, &[publish(&[draft])]).await;
-    assert_eq!(plan.expires_at - plan.created_at, Duration::hours(1));
+    // The hour starts when the plan is ready, not when it was asked for.
+    let now: DateTime<Utc> = sqlx::query_scalar("SELECT now()")
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    assert!(plan.expires_at - plan.created_at >= Duration::hours(1));
+    assert!(plan.expires_at - now <= Duration::hours(1));
     sql(
         &db,
         "UPDATE admin_plans SET expires_at = now() - interval '1 second'".to_owned(),
