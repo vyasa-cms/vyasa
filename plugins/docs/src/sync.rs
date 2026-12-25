@@ -1158,8 +1158,24 @@ fn sync<E: Env>(cx: &mut Ctx<E>, hint: Option<&str>) -> Result<(), Stop> {
     let mut retried = Refused::from_stored(RETRY_SIMPLER_KEY, retry_stored.as_deref());
     let due_stored = cx.env.kv_get(SIMPLER_DUE_KEY)?;
     let mut due = Refused::from_stored(SIMPLER_DUE_KEY, due_stored.as_deref());
+    // Entries the site does not have after this run: their children are
+    // refused too, so they are listed without being read or offered.
     let mut absent: BTreeSet<String> = BTreeSet::new();
     let mut handled: BTreeSet<String> = BTreeSet::new();
+
+    // A run with a new plan must clear any prior plan's prune-complete marker
+    // and cursor before writing, so reverting to an earlier plan after an
+    // incomplete sync still prunes pages the intermediate plan added.
+    if let Some(pruned_sig) = cx.env.kv_get("sync/pruned")? {
+        if pruned_sig != sig {
+            cx.env.kv_delete("sync/pruned")?;
+        }
+    }
+    if let Some(stored_cursor) = cx.env.kv_get("sync/prune-cursor")? {
+        if parse_prune_cursor(&stored_cursor, &sig).is_none() {
+            cx.env.kv_delete("sync/prune-cursor")?;
+        }
+    }
 
     if prune_first {
         let pruned = prune_unwanted(cx, &sig, &wanted, &mut managed, &mut path_cache);
@@ -1346,6 +1362,11 @@ fn trash_address_blockers<E: Env>(
     Ok(())
 }
 
+fn parse_prune_cursor<'a>(stored: &'a str, sig: &str) -> Option<&'a str> {
+    let (stored_sig, key) = stored.split_once('\n')?;
+    (stored_sig == sig).then_some(key)
+}
+
 fn prune_unwanted<E: Env>(
     cx: &mut Ctx<'_, E>,
     sig: &str,
@@ -1354,16 +1375,21 @@ fn prune_unwanted<E: Env>(
     path_cache: &mut PackedMap,
 ) -> Result<(), Stop> {
     // Managed rows stay listed after they are trashed, so a cursor (the last
-    // key handled) lets a budget-limited run carry on where the last stopped,
-    // and the plan signature says the whole set was already done.
+    // key handled, tagged with its plan signature) lets a budget-limited run
+    // carry on where the last stopped, and the plan signature says the whole
+    // set was already done.
     if cx.env.kv_get("sync/pruned")?.as_deref() == Some(sig) {
         return Ok(());
     }
-    let cursor = cx.env.kv_get("sync/prune-cursor")?.unwrap_or_default();
+    let stored_cursor = cx.env.kv_get("sync/prune-cursor")?;
+    let cursor = stored_cursor
+        .as_deref()
+        .and_then(|s| parse_prune_cursor(s, sig))
+        .unwrap_or_default();
     let mut last: Option<String> = None;
     let keys: Vec<String> = managed
         .keys()
-        .filter(|k| k.as_str() > cursor.as_str() && !wanted.contains(k.as_str()))
+        .filter(|k| k.as_str() > cursor && !wanted.contains(k.as_str()))
         .cloned()
         .collect();
     // The cursor is saved when the run stops here (for its write count, its
@@ -1384,7 +1410,7 @@ fn prune_unwanted<E: Env>(
             managed.remove(&key);
             last = Some(key.clone());
             if cx.report.deleted.is_multiple_of(PRUNE_CURSOR_EVERY) {
-                cx.env.kv_set("sync/prune-cursor", &key)?;
+                cx.env.kv_set("sync/prune-cursor", &format!("{sig}\n{key}"))?;
             }
         }
         Ok(())
@@ -1393,7 +1419,9 @@ fn prune_unwanted<E: Env>(
         if let Some(last) = &last {
             // Best effort: a refused save only repeats some deletes, which
             // are no-ops for a page already in the trash.
-            let _ = cx.env.kv_set("sync/prune-cursor", last);
+            let _ = cx
+                .env
+                .kv_set("sync/prune-cursor", &format!("{sig}\n{last}"));
         }
         return Err(stop);
     }
@@ -1431,6 +1459,12 @@ fn entry_hashes(
     combined: &str,
 ) -> (String, String, String, String) {
     let hash_basis = match &pe.source {
+        // A page of an unreleased version is `noindex`; the flag is
+        // in its hash, only where set, so releasing the version
+        // rewrites its pages without it (and every other page keeps
+        // the hash it had). Sections with their own repository also
+        // carry that repository in their hash so switching forks
+        // rewrites their links without touching other pages.
         Source::Page(f) => {
             let mut basis = format!("{FORMAT}:{}:{sig}", f.sha);
             if cfg.unreleased.contains(&pe.version) {
@@ -1443,6 +1477,8 @@ fn entry_hashes(
         }
         Source::Generated => {
             let mut basis = generated_basis(cfg, pe, entries, infos);
+            // Only where it is set, so the hash of every other
+            // generated entry stays as it was and is not rewritten.
             if generated_noindex(cfg, pe) {
                 basis.push_str("|noindex");
             }
@@ -1475,6 +1511,7 @@ fn write_entries<E: Env>(w: WritePass<'_, '_, E>) -> Result<(), Stop> {
                 w.path_cache.insert(key, &pe.planned.site_path);
                 continue;
             }
+            // What the problems list calls it.
             let name = match &pe.source {
                 Source::Page(f) => join_repo_path(&f.tree.folder, &f.path),
                 Source::Generated => key.clone(),
@@ -1483,6 +1520,8 @@ fn write_entries<E: Env>(w: WritePass<'_, '_, E>) -> Result<(), Stop> {
                 Source::Page(_) => "imported as plain text",
                 Source::Generated => "imported as a list of its pages",
             };
+            // On the site in its simpler form at this version: unchanged too,
+            // and listed again if it fell off a full list.
             if !w.only_new
                 && w.managed.get(key) == Some(&fallback_hash)
                 && (!w.retry || w.retried.check(&retry_digest))
@@ -1495,12 +1534,15 @@ fn write_entries<E: Env>(w: WritePass<'_, '_, E>) -> Result<(), Stop> {
                 }
                 continue;
             }
+            // An older version may still be on the site.
             let on_site = w.managed.contains_key(key);
             let left_out = if on_site {
                 "not updated"
             } else {
                 "not imported"
             };
+            // Entries the site does not have after this run: their children are
+            // refused too, so they are listed without being read or offered.
             if let Some(parent) = pe
                 .planned
                 .parent_key
@@ -1517,6 +1559,8 @@ fn write_entries<E: Env>(w: WritePass<'_, '_, E>) -> Result<(), Stop> {
                 }
                 continue;
             }
+            // Refused outright at this version by an earlier run of this
+            // sync: not read or offered again.
             if w.refused.check(&digest) {
                 if !on_site {
                     w.absent.insert(key.clone());
@@ -1533,6 +1577,7 @@ fn write_entries<E: Env>(w: WritePass<'_, '_, E>) -> Result<(), Stop> {
             if w.cx.report.writes() >= w.cx.budget.max_writes || w.cx.out_of_time() {
                 return Err(Stop::Budget);
             }
+            // The entry, and what to write instead when the host refuses it.
             let (entry, fallback) = match &pe.source {
                 Source::Page(f) => {
                     let url = github::raw_url(&f.tree.repo, &f.tree.commit, &name);
@@ -1555,6 +1600,7 @@ fn write_entries<E: Env>(w: WritePass<'_, '_, E>) -> Result<(), Stop> {
                     (entry, Some(fallback))
                 }
                 Source::Generated => {
+                    // A root with its own top-level index page shows that page.
                     let overview = match overview_of(pe, w.p) {
                         Some((o, f)) => {
                             let body = match w.bodies.get(&f.sha) {
@@ -1585,6 +1631,7 @@ fn write_entries<E: Env>(w: WritePass<'_, '_, E>) -> Result<(), Stop> {
                         }
                         None => None,
                     };
+                    // Without the overview it is a list of cards.
                     let fallback = overview
                         .is_some()
                         .then(|| build_generated_entry(w.cx.cfg, pe, w.p, &hash, w.infos, None));
@@ -1594,6 +1641,10 @@ fn write_entries<E: Env>(w: WritePass<'_, '_, E>) -> Result<(), Stop> {
                     )
                 }
             };
+            // A page the host refuses is imported in a simpler form, or left
+            // out, and listed; it never stops the rest of the sync.
+            // A run that was refused the full form at this version and stopped before the simpler one
+            // left it due: straight to the simpler form, or a slow refusal would stop every run here.
             let refusal = if fallback.is_some() && w.due.knows(&digest) {
                 "refused at this version".to_owned()
             } else {
@@ -1623,10 +1674,17 @@ fn write_entries<E: Env>(w: WritePass<'_, '_, E>) -> Result<(), Stop> {
                 }
                 continue;
             };
+            // Written with a marked hash, so later runs know it is the
+            // simpler form and list it again when the list has room. Listed,
+            // and saved, before it is written, so a stop right after it
+            // still names the reason.
             let fallback = Entry {
                 source_hash: fallback_hash.clone(),
                 ..fallback
             };
+            // The refused put took time too: the simpler form starts only with room for it and the list's
+            // save, like any other write. The page is left due, so the next run skips the full put and
+            // writes the simpler form first.
             if w.cx.out_of_time() {
                 w.due.note(&digest);
                 return Err(Stop::Budget);
@@ -1641,6 +1699,7 @@ fn write_entries<E: Env>(w: WritePass<'_, '_, E>) -> Result<(), Stop> {
                     if w.only_new {
                         w.handled.insert(key.clone());
                     }
+                    // Tried again since "Sync now": not again until the next.
                     if w.retry {
                         w.retried.note(&retry_digest);
                     }
@@ -1676,6 +1735,8 @@ fn finish_problems<E: Env>(
     all_seen: bool,
 ) {
     problems.relist(all_seen);
+    // The refused entries are remembered only beside a saved list, so a page
+    // that is not offered again is always named.
     if problems.save(cx.env).is_ok() {
         refused.save(cx.env, all_seen);
         due.save(cx.env, all_seen);
@@ -3752,6 +3813,14 @@ mod tests {
         };
         assert!(run(&mut Wrap(&f), &cfg(), None, b).unwrap().finished);
         assert_eq!(f.borrow().entries.len(), 120);
+        assert_eq!(
+            f.borrow()
+                .kv
+                .borrow()
+                .get("sync/complete")
+                .map(String::as_str),
+            Some("1")
+        );
         {
             let mut fk = f.borrow_mut();
             let mut moved = Files::new();
@@ -3782,6 +3851,15 @@ mod tests {
                 assert!(report.deleted > 0 && report.deleted < 120, "{report:?}");
                 assert!(f.borrow().kv.borrow().contains_key("sync/prune-cursor"));
             }
+            let expected_complete = if report.finished { "1" } else { "0" };
+            assert_eq!(
+                f.borrow()
+                    .kv
+                    .borrow()
+                    .get("sync/complete")
+                    .map(String::as_str),
+                Some(expected_complete)
+            );
             if report.finished {
                 break;
             }
@@ -5551,6 +5629,14 @@ mod tests {
         let f = fake_with(files);
         let b = budget(&f);
         assert!(run(&mut Wrap(&f), &cfg(), None, b).unwrap().finished);
+        assert_eq!(
+            f.borrow()
+                .kv
+                .borrow()
+                .get("sync/complete")
+                .map(String::as_str),
+            Some("1")
+        );
 
         {
             let mut fk = f.borrow_mut();
@@ -5566,6 +5652,14 @@ mod tests {
         }
         let b = budget(&f);
         assert!(run(&mut Wrap(&f), &cfg(), None, b).unwrap().finished);
+        assert_eq!(
+            f.borrow()
+                .kv
+                .borrow()
+                .get("sync/complete")
+                .map(String::as_str),
+            Some("1")
+        );
 
         let mut present: BTreeSet<String> = [
             "main:intro.md",
@@ -5617,6 +5711,14 @@ mod tests {
         let f = fake_with(files);
         let b = budget(&f);
         assert!(run(&mut Wrap(&f), &cfg(), None, b).unwrap().finished);
+        assert_eq!(
+            f.borrow()
+                .kv
+                .borrow()
+                .get("sync/complete")
+                .map(String::as_str),
+            Some("1")
+        );
 
         let mut present: BTreeSet<String> = f.borrow().entries.keys().cloned().collect();
         {
@@ -5640,6 +5742,15 @@ mod tests {
                 max_writes: 1,
             };
             let report = run(&mut Wrap(&f), &cfg(), None, tight).unwrap();
+            let expected_complete = if report.finished { "1" } else { "0" };
+            assert_eq!(
+                f.borrow()
+                    .kv
+                    .borrow()
+                    .get("sync/complete")
+                    .map(String::as_str),
+                Some(expected_complete)
+            );
             let ops = std::mem::take(&mut f.borrow_mut().ops);
             for (op, key) in ops {
                 match op.as_str() {
@@ -5687,6 +5798,14 @@ mod tests {
         let b = budget(&f);
         assert!(run(&mut Wrap(&f), &cfg(), None, b).unwrap().finished);
         assert_eq!(f.borrow().entries["main:old.md"].0.slug, "observability");
+        assert_eq!(
+            f.borrow()
+                .kv
+                .borrow()
+                .get("sync/complete")
+                .map(String::as_str),
+            Some("1")
+        );
 
         {
             let mut fk = f.borrow_mut();
@@ -5703,6 +5822,10 @@ mod tests {
         let b = budget(&f);
         assert!(run(&mut Wrap(&f), &cfg(), None, b).unwrap().finished);
         let fk = f.borrow();
+        assert_eq!(
+            fk.kv.borrow().get("sync/complete").map(String::as_str),
+            Some("1")
+        );
         assert!(!fk.entries.contains_key("main:old.md"));
         assert_eq!(fk.entries["main:observability.md"].0.slug, "observability");
         let del_pos = fk
@@ -5752,6 +5875,14 @@ mod tests {
         }
         let b = budget(&f);
         assert!(run(&mut Wrap(&f), &c, None, b).unwrap().finished);
+        assert_eq!(
+            f.borrow()
+                .kv
+                .borrow()
+                .get("sync/complete")
+                .map(String::as_str),
+            Some("1")
+        );
 
         // Simulate upgrading from an older version before pathpack existed, while
         // renaming numbered files in main, v:, and s:.
@@ -5777,11 +5908,235 @@ mod tests {
         let b = budget(&f);
         assert!(run(&mut Wrap(&f), &c, None, b).unwrap().finished);
         let fk = f.borrow();
+        assert_eq!(
+            fk.kv.borrow().get("sync/complete").map(String::as_str),
+            Some("1")
+        );
         assert_eq!(fk.entries["main:02-intro.md"].0.slug, "intro");
         assert_eq!(fk.entries["v:v1:02-intro.md"].0.slug, "intro");
         assert_eq!(fk.entries["s:sec:02-intro.md"].0.slug, "intro");
         assert!(!fk.entries.contains_key("main:01-intro.md"));
         assert!(!fk.entries.contains_key("v:v1:01-intro.md"));
         assert!(!fk.entries.contains_key("s:sec:01-intro.md"));
+    }
+
+    #[test]
+    fn reverting_after_a_budget_stopped_plan_still_prunes_its_new_pages() {
+        const SHA3: &str = "3333333333333333333333333333333333333333";
+        let mut plan_a = Files::new();
+        plan_a.insert("docs/intro.md".into(), "# Intro\n".into());
+        plan_a.insert("docs/a.md".into(), "# A\n".into());
+        let f = fake_with(plan_a.clone());
+        let b = budget(&f);
+        assert!(run(&mut Wrap(&f), &cfg(), None, b).unwrap().finished);
+        assert_eq!(
+            f.borrow()
+                .kv
+                .borrow()
+                .get("sync/complete")
+                .map(String::as_str),
+            Some("1")
+        );
+        assert!(f.borrow().kv.borrow().contains_key("sync/pruned"));
+
+        // Plan B introduces b1 and b2 while dropping a, then hits max_writes before pruning.
+        {
+            let mut fk = f.borrow_mut();
+            let mut plan_b = Files::new();
+            plan_b.insert("docs/intro.md".into(), "# Intro\n".into());
+            plan_b.insert("docs/b1.md".into(), "# B1\n".into());
+            plan_b.insert("docs/b2.md".into(), "# B2\n".into());
+            fk.commits.insert(SHA2.into(), plan_b);
+            fk.head = SHA2.into();
+        }
+        let tight = Budget {
+            deadline_ms: f.borrow().now + 60_000,
+            max_requests: 200,
+            max_writes: 1,
+        };
+        let mid = run(&mut Wrap(&f), &cfg(), None, tight).unwrap();
+        assert!(!mid.finished);
+        assert!(f.borrow().entries.contains_key("main:b1.md"));
+        assert!(!f.borrow().kv.borrow().contains_key("sync/pruned"));
+        assert_eq!(
+            f.borrow()
+                .kv
+                .borrow()
+                .get("sync/complete")
+                .map(String::as_str),
+            Some("0")
+        );
+
+        // Repository goes back to Plan A: b1 must be pruned even though Plan A finished earlier.
+        {
+            let mut fk = f.borrow_mut();
+            fk.commits.insert(SHA3.into(), plan_a);
+            fk.head = SHA3.into();
+        }
+        let b = budget(&f);
+        assert!(run(&mut Wrap(&f), &cfg(), None, b).unwrap().finished);
+        let fk = f.borrow();
+        assert_eq!(
+            fk.kv.borrow().get("sync/complete").map(String::as_str),
+            Some("1")
+        );
+        assert!(!fk.entries.contains_key("main:b1.md"));
+        assert!(!fk.entries.contains_key("main:b2.md"));
+        assert!(fk.entries.contains_key("main:intro.md"));
+        assert!(fk.entries.contains_key("main:a.md"));
+    }
+
+    #[test]
+    fn a_mid_prune_cursor_from_another_plan_or_0_1_20_is_ignored_by_a_new_plan() {
+        const SHA3: &str = "3333333333333333333333333333333333333333";
+        let mut init = Files::new();
+        init.insert("docs/keep.md".into(), "# Keep\n".into());
+        init.insert("docs/a00.md".into(), "# A00\n".into());
+        for i in 0..8 {
+            init.insert(format!("docs/p{i:02}.md"), format!("# P{i}\n"));
+        }
+        let f = fake_with(init);
+        let b = budget(&f);
+        assert!(run(&mut Wrap(&f), &cfg(), None, b).unwrap().finished);
+
+        // Plan B keeps a00 + keep and starts pruning p00..p07, stopping mid-prune.
+        {
+            let mut fk = f.borrow_mut();
+            let mut plan_b = Files::new();
+            plan_b.insert("docs/keep.md".into(), "# Keep\n".into());
+            plan_b.insert("docs/a00.md".into(), "# A00\n".into());
+            fk.commits.insert(SHA2.into(), plan_b);
+            fk.head = SHA2.into();
+        }
+        let tight = Budget {
+            deadline_ms: f.borrow().now + 60_000,
+            max_requests: 200,
+            max_writes: 4,
+        };
+        let mid = run(&mut Wrap(&f), &cfg(), None, tight).unwrap();
+        assert!(!mid.finished);
+        assert_eq!(
+            f.borrow()
+                .kv
+                .borrow()
+                .get("sync/complete")
+                .map(String::as_str),
+            Some("0")
+        );
+        assert!(f.borrow().kv.borrow().contains_key("sync/prune-cursor"));
+
+        // Plan C wants only keep.md (so a00.md, before B's cursor, must also be pruned).
+        {
+            let mut fk = f.borrow_mut();
+            let mut plan_c = Files::new();
+            plan_c.insert("docs/keep.md".into(), "# Keep\n".into());
+            fk.commits.insert(SHA3.into(), plan_c);
+            fk.head = SHA3.into();
+        }
+        let b = budget(&f);
+        assert!(run(&mut Wrap(&f), &cfg(), None, b).unwrap().finished);
+        {
+            let fk = f.borrow();
+            assert_eq!(fk.entries.len(), 1, "{:?}", fk.entries.keys());
+            assert!(fk.entries.contains_key("main:keep.md"));
+            assert!(!fk.kv.borrow().contains_key("sync/prune-cursor"));
+            assert_eq!(
+                fk.kv.borrow().get("sync/complete").map(String::as_str),
+                Some("1")
+            );
+        }
+
+        // An untagged 0.1.20 cursor without a plan signature must also be ignored.
+        const SHA4: &str = "4444444444444444444444444444444444444444";
+        const SHA5: &str = "5555555555555555555555555555555555555555";
+        {
+            let mut fk = f.borrow_mut();
+            let mut with_extra = Files::new();
+            with_extra.insert("docs/keep.md".into(), "# Keep\n".into());
+            with_extra.insert("docs/early.md".into(), "# Early\n".into());
+            fk.commits.insert(SHA4.into(), with_extra);
+            fk.head = SHA4.into();
+        }
+        let b = budget(&f);
+        assert!(run(&mut Wrap(&f), &cfg(), None, b).unwrap().finished);
+        assert!(f.borrow().entries.contains_key("main:early.md"));
+        {
+            let mut fk = f.borrow_mut();
+            let mut clean = Files::new();
+            clean.insert("docs/keep.md".into(), "# Keep\n".into());
+            fk.commits.insert(SHA5.into(), clean);
+            fk.head = SHA5.into();
+            fk.kv
+                .borrow_mut()
+                .insert("sync/prune-cursor".into(), "main:z_legacy.md".into());
+        }
+        let b = budget(&f);
+        assert!(run(&mut Wrap(&f), &cfg(), None, b).unwrap().finished);
+        let fk = f.borrow();
+        assert_eq!(fk.entries.len(), 1, "{:?}", fk.entries.keys());
+        assert!(fk.entries.contains_key("main:keep.md"));
+        assert!(!fk.kv.borrow().contains_key("sync/prune-cursor"));
+    }
+
+    #[test]
+    fn an_unfinished_prune_of_the_same_plan_resumes_from_its_cursor() {
+        let mut init = Files::new();
+        init.insert("docs/keep.md".into(), "# Keep\n".into());
+        for i in 0..8 {
+            init.insert(format!("docs/p{i:02}.md"), format!("# P{i}\n"));
+        }
+        let f = fake_with(init);
+        let b = budget(&f);
+        assert!(run(&mut Wrap(&f), &cfg(), None, b).unwrap().finished);
+
+        {
+            let mut fk = f.borrow_mut();
+            let mut plan_b = Files::new();
+            plan_b.insert("docs/keep.md".into(), "# Keep\n".into());
+            fk.commits.insert(SHA2.into(), plan_b);
+            fk.head = SHA2.into();
+        }
+        let tight = Budget {
+            deadline_ms: f.borrow().now + 60_000,
+            max_requests: 200,
+            max_writes: 3,
+        };
+        let first = run(&mut Wrap(&f), &cfg(), None, tight).unwrap();
+        assert!(!first.finished);
+        assert_eq!(first.deleted, 3);
+        assert_eq!(
+            f.borrow()
+                .kv
+                .borrow()
+                .get("sync/complete")
+                .map(String::as_str),
+            Some("0")
+        );
+        let stored_cursor = f
+            .borrow()
+            .kv
+            .borrow()
+            .get("sync/prune-cursor")
+            .cloned()
+            .expect("prune cursor recorded");
+        assert!(
+            stored_cursor.ends_with("\nmain:p02.md"),
+            "unexpected cursor: {stored_cursor}"
+        );
+
+        f.borrow_mut().ops.clear();
+        let b = budget(&f);
+        let second = run(&mut Wrap(&f), &cfg(), None, b).unwrap();
+        assert!(second.finished);
+        assert_eq!(second.deleted, 5);
+        let fk = f.borrow();
+        assert_eq!(fk.deletes, 8);
+        assert_eq!(fk.entries.len(), 1);
+        assert!(fk.entries.contains_key("main:keep.md"));
+        assert!(!fk.kv.borrow().contains_key("sync/prune-cursor"));
+        assert_eq!(
+            fk.kv.borrow().get("sync/complete").map(String::as_str),
+            Some("1")
+        );
     }
 }
