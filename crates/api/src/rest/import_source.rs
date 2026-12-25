@@ -34,6 +34,7 @@ pub struct ImportSourceResponse {
 /// 401/403; 404 when there is no such entry or nothing is kept for it.
 #[utoipa::path(
     get, path = "/api/v1/posts/{id}/import-source",
+    operation_id = "get_import_source",
     tag = "posts",
     security(("session_cookie" = []), ("api_key" = [])),
     params(("id" = i64, Path, description = "Post id")),
@@ -69,6 +70,7 @@ pub async fn get(
 /// 401/403; 404 when there is no such entry or nothing is kept for it.
 #[utoipa::path(
     delete, path = "/api/v1/posts/{id}/import-source",
+    operation_id = "delete_import_source",
     tag = "posts",
     security(("session_cookie" = []), ("api_key" = [])),
     params(("id" = i64, Path, description = "Post id")),

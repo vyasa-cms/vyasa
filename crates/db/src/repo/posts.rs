@@ -162,6 +162,33 @@ impl PostsRepo {
         Ok(row)
     }
 
+    /// Inserts an imported entry together with what it was converted from
+    /// (`imported_sources`), in one transaction: a later import skips the
+    /// entry, so it must not exist without its source.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::insert`]; a source the database refuses rolls the entry
+    /// back with it.
+    pub async fn insert_imported(
+        &self,
+        post: &NewPost,
+        html: &str,
+        warnings: &[String],
+    ) -> Result<PostRow, AppError> {
+        let mut tx = self.begin().await?;
+        let row = insert_in(&mut tx, post, &post.slug, post.path_prefix.as_deref(), None).await?;
+        sqlx::query("INSERT INTO imported_sources (post_id, html, warnings) VALUES ($1, $2, $3)")
+            .bind(row.id)
+            .bind(html)
+            .bind(sqlx::types::Json(warnings))
+            .execute(&mut *tx)
+            .await
+            .map_err(|err| AppError::db(format!("keeping the source failed: {err}")))?;
+        commit(tx).await?;
+        Ok(row)
+    }
+
     /// Inserts a post under the first free slug derived from `post.slug`
     /// (the base, suffixed `-2`, `-3`, ... as [`vyasa_common::unique_slug`]
     /// does), plus its term assignments, in one transaction.

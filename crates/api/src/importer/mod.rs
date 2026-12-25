@@ -108,7 +108,6 @@ pub async fn run<S: wp::WpSource>(
     let users_repo = vyasa_db::repo::UsersRepo::new(dest.clone());
     let terms_repo = vyasa_db::repo::TermsRepo::new(dest.clone());
     let comments_repo = vyasa_db::repo::CommentsRepo::new(dest.clone());
-    let sources_repo = vyasa_db::repo::ImportedSourcesRepo::new(dest.clone());
 
     // ---- users ----
     let mut user_map: HashMap<i64, i64> = HashMap::new();
@@ -269,46 +268,40 @@ pub async fn run<S: wp::WpSource>(
             }
         }
         match dest_pool
-            .insert(&vyasa_db::repo::NewPost {
-                id: vyasa_common::next_id_i64(),
-                layout: None,
-                post_type: ptype,
-                status: if published {
-                    vyasa_db::content_models::PostStatus::Published
-                } else {
-                    vyasa_db::content_models::PostStatus::Draft
+            .insert_imported(
+                &vyasa_db::repo::NewPost {
+                    id: vyasa_common::next_id_i64(),
+                    layout: None,
+                    post_type: ptype,
+                    status: if published {
+                        vyasa_db::content_models::PostStatus::Published
+                    } else {
+                        vyasa_db::content_models::PostStatus::Draft
+                    },
+                    slug: wp.slug.clone(),
+                    title: wp.title.clone(),
+                    content: serde_json::to_value(&doc).unwrap_or_default(),
+                    excerpt: Some(wp.excerpt.clone()),
+                    author_id: author,
+                    parent_id: None,
+                    meta,
+                    // WordPress's own publish date; the import time only when
+                    // the copy has none.
+                    published_at: published
+                        .then(|| wp.published_at.unwrap_or_else(chrono::Utc::now)),
+                    scheduled_for: None,
+                    password_hash: None,
+                    position: 0,
+                    path_prefix: None,
                 },
-                slug: wp.slug.clone(),
-                title: wp.title.clone(),
-                content: serde_json::to_value(&doc).unwrap_or_default(),
-                excerpt: Some(wp.excerpt.clone()),
-                author_id: author,
-                parent_id: None,
-                meta,
-                // WordPress's own publish date; the import time only when
-                // the copy has none.
-                published_at: published.then(|| wp.published_at.unwrap_or_else(chrono::Utc::now)),
-                scheduled_for: None,
-                password_hash: None,
-                position: 0,
-                path_prefix: None,
-            })
+                &wp.content_html,
+                &warnings,
+            )
             .await
         {
             Ok(row) => {
                 post_map.insert(wp.id, row.id);
                 report.posts += 1;
-                // A later run skips this post, so a source not kept now is
-                // not kept at all; the report says so.
-                if let Err(e) = sources_repo
-                    .insert(row.id, &wp.content_html, &warnings)
-                    .await
-                {
-                    report.warnings.push(format!(
-                        "post {} ({}): the original HTML was not kept: {e}",
-                        wp.id, wp.slug
-                    ));
-                }
                 let term_ids: Vec<i64> = wp
                     .term_ids
                     .iter()
