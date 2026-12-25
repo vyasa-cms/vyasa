@@ -78,6 +78,11 @@ async fn every_switch_stops_the_agent() {
             StopReason::SiteCap,
         ),
         (
+            "UPDATE options SET value = 'null' WHERE key = 'agents_daily_cost_cap_usd'",
+            "UPDATE options SET value = '10' WHERE key = 'agents_daily_cost_cap_usd'",
+            StopReason::SiteCap,
+        ),
+        (
             "UPDATE agent_accounts SET daily_cap_usd = 0",
             "UPDATE agent_accounts SET daily_cap_usd = 1",
             StopReason::AgentCap,

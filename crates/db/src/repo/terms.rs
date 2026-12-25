@@ -300,9 +300,9 @@ impl TermsRepo {
         if let Some(target) = reassign_to {
             // Children are handed to the target below. When the target
             // sits under this term, that hands the target's own ancestors
-            // to it as children: a cycle. Checked inside the transaction,
-            // with the chain locked, so a concurrent reparent cannot slip
-            // one in between the check and the write.
+            // to it as children: a cycle. Checked inside the transaction.
+            // Only the two terms and the children are locked, so a reparent
+            // further along the chain can still slip in.
             if target == id || ancestors_of(&mut *tx, target).await?.contains(&id) {
                 return Err(AppError::validation(
                     "cannot move a term's posts and children into itself or one of its descendants",
@@ -409,7 +409,7 @@ impl TermsRepo {
             .map_err(|err| AppError::db(format!("remove post terms failed: {err}")))?;
         sqlx::query(
             "INSERT INTO term_relationships (post_id, term_id)
-             SELECT $1, t FROM UNNEST($2::bigint[]) AS t
+             SELECT $1, t FROM UNNEST($2::bigint[]) AS t ORDER BY t
              ON CONFLICT DO NOTHING",
         )
         .bind(post_id)
@@ -589,9 +589,10 @@ pub(crate) async fn replace_post_terms(
         .execute(&mut *conn)
         .await
         .map_err(|err| AppError::db(format!("clear post terms failed: {err}")))?;
+    // In id order, as a term delete locks: the key checks take each term.
     sqlx::query(
         "INSERT INTO term_relationships (post_id, term_id)
-         SELECT $1, t FROM UNNEST($2::bigint[]) AS t
+         SELECT $1, t FROM UNNEST($2::bigint[]) AS t ORDER BY t
          ON CONFLICT DO NOTHING",
     )
     .bind(post_id)
