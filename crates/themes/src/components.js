@@ -91,6 +91,8 @@
       const question = field.value.trim();
       if (busy || !question) return;
       busy = true;
+      // On the form, not the live region: a busy region keeps its note unread.
+      form.setAttribute('aria-busy', 'true');
       region.replaceChildren(line('Looking through this site…', 'vy-ask-note'));
       try {
         const reply = await fetch('/api/v1/ask', {
@@ -121,7 +123,7 @@
         // The site's own search answers instead, as it does without a script.
         region.replaceChildren();
         form.submit();
-      } finally { busy = false; }
+      } finally { busy = false; form.removeAttribute('aria-busy'); }
     });
   });
   // In-view hook for theme CSS: any [data-vy-reveal] element gets `vy-in-view`

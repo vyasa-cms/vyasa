@@ -50,7 +50,7 @@ fn form(settings: &MapSettings) -> String {
          <label class=\"vy-ask-field\"><span>Your question</span>\
          <input type=\"search\" name=\"s\" maxlength=\"500\" required autocomplete=\"off\"{placeholder}>\
          </label><button type=\"submit\" class=\"vy-button\">{}</button></form>\
-         <div class=\"vy-ask-answer\" aria-live=\"polite\"></div></div>",
+         <div class=\"vy-ask-answer\" role=\"group\" aria-label=\"Answer\" aria-live=\"polite\"></div></div>",
         esc(&button)
     )
 }
@@ -93,6 +93,7 @@ mod tests {
         assert!(html.contains("name=\"s\""), "{html}");
         assert!(html.contains("<label"), "{html}");
         assert!(html.contains("aria-live=\"polite\""), "{html}");
+        assert!(html.contains("aria-label=\"Answer\""), "{html}");
         for raw in ["<script>", "<b>", "<i>"] {
             assert!(!html.contains(raw), "{raw} in {html}");
         }

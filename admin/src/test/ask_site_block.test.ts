@@ -11,7 +11,7 @@ const AI_NOTICE = "This answer was written by AI from pages on this site and may
 const BOX = `<div class="vy-ask"><form class="vy-ask-form" action="/search" method="get">
   <label class="vy-ask-field"><span>Your question</span><input type="search" name="s" maxlength="500" required autocomplete="off"></label>
   <button type="submit" class="vy-button">Ask</button></form>
-  <div class="vy-ask-answer" aria-live="polite"></div></div>`;
+  <div class="vy-ask-answer" role="group" aria-label="Answer" aria-live="polite"></div></div>`;
 
 const fetched = vi.fn();
 let native: ReturnType<typeof vi.spyOn>;
@@ -59,6 +59,18 @@ describe("Ask this site box", () => {
     expect(links()).toEqual([["Opening hours", "/hours"]]);
     expect(region()).toHaveAttribute("aria-live", "polite");
     expect(native).not.toHaveBeenCalled();
+  });
+
+  it("marks the form busy while it waits, and names the region the answer comes into", async () => {
+    let arrive: (r: Response) => void = () => undefined;
+    fetched.mockReturnValue(new Promise<Response>((done) => { arrive = done; }));
+    await ask("q");
+    const form = document.querySelector(".vy-ask-form");
+    expect(form).toHaveAttribute("aria-busy", "true");
+    expect(screen.getByRole("group", { name: "Answer" })).toHaveTextContent("Looking through this site…");
+    arrive(reply(200, { outcome: "answered", text: "Yes.", links: [], results: [] }));
+    await screen.findByText("Yes.");
+    await waitFor(() => expect(form).not.toHaveAttribute("aria-busy"));
   });
 
   it("sets the answer and the page titles as text, never as HTML", async () => {
