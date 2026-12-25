@@ -64,9 +64,9 @@ checksum = "57b212daf2e827b1ccdd778b7eb48ba433e58cb0e4f27b43cd6b7a608425a014"
 
 [[package]]
 name = "ammonia"
-version = "4.2.5"
+version = "4.2.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b34ca49e407c06daac53f0c4debe8ff5df9cc2a4e9369d164a5d86ef8c219319"
+checksum = "46e8e86c5554732f3adf61fa85d9e5acd628c3399fce7211147b32a724532156"
 dependencies = [
  "cssparser",
  "html5ever",
@@ -3042,7 +3042,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vyasa-common"
-version = "0.4.9"
+version = "0.4.10"
 dependencies = [
  "config",
  "deunicode",
@@ -3054,7 +3054,7 @@ dependencies = [
 
 [[package]]
 name = "vyasa-core"
-version = "0.4.9"
+version = "0.4.10"
 dependencies = [
  "ab_glyph",
  "argon2",
@@ -3084,6 +3084,7 @@ dependencies = [
  "unicode-general-category",
  "unicode-normalization",
  "unicode-script",
+ "url",
  "vyasa-common",
  "vyasa-db",
  "webp",
@@ -3092,7 +3093,7 @@ dependencies = [
 
 [[package]]
 name = "vyasa-db"
-version = "0.4.9"
+version = "0.4.10"
 dependencies = [
  "chrono",
  "hex",
@@ -3107,7 +3108,7 @@ dependencies = [
 
 [[package]]
 name = "vyasa-docs"
-version = "0.1.19"
+version = "0.1.20"
 dependencies = [
  "hmac 0.12.1",
  "pulldown-cmark",
@@ -3132,7 +3133,7 @@ dependencies = [
 
 [[package]]
 name = "vyasa-themes"
-version = "0.4.9"
+version = "0.4.10"
 dependencies = [
  "ammonia",
  "chrono",

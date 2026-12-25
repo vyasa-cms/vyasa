@@ -371,6 +371,39 @@ async fn someone_who_lost_the_right_to_edit_gets_no_run() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn someone_suspended_gets_no_run() {
+    let site = Site::start(true).await;
+    let post = site.post();
+    let editor = seed_user(site.db.pool(), Role::Editor).await;
+    sqlx::query("UPDATE users SET suspended_at = now() WHERE id = $1")
+        .bind(editor.id)
+        .execute(site.db.pool())
+        .await
+        .unwrap();
+    let request = site.stored(post, Some(editor.id), "queued").await;
+    site.deliver(request).await;
+    assert_eq!(site.status(request).await, "failed");
+    assert_eq!(site.model_calls(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_still_waiting_in_the_queue_is_not_ended_by_a_poll() {
+    let site = Site::start(true).await;
+    let post = site.post();
+    let request = site.stored(post, None, "queued").await;
+    let poll = format!("/api/v1/posts/{post}/assistant/requests/{request}");
+    for (age, status) in [("1 hour", "queued"), ("2 days", "failed")] {
+        sqlx::query("UPDATE assistant_requests SET created_at = now() - $1::interval")
+            .bind(age)
+            .execute(site.db.pool())
+            .await
+            .unwrap();
+        let seen = site.ok("GET", &poll, None);
+        assert_eq!(seen["status"], status, "{age}: {seen}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_span_outside_the_post_is_refused_before_any_model_call() {
     let site = Site::start(true).await;
     let post = site.post();

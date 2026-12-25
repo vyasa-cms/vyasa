@@ -11,7 +11,7 @@ pub mod markdown;
 mod plugin_html;
 
 pub use blocks::{
-    render_block, render_blocks, render_blocks_with_media, timed_boundary_within, timed_is_open,
+    blocks_open_now, next_timed_boundary, render_block, render_blocks, render_blocks_with_media,
     toc_from_blocks, RenderError,
 };
 pub use plugin_html::{fill_child_slots, sanitize_docs_html, sanitize_plugin_html};
@@ -193,7 +193,8 @@ fn decode_inline_entities(text: &str) -> String {
 
 /// The readable prose of a block document, for excerpts and meta
 /// descriptions. Structure and markup are dropped; block text is joined
-/// with spaces in document order.
+/// with spaces in document order. A timed block is read whatever the time:
+/// give public outputs the result of [`blocks_open_now`].
 #[must_use]
 pub fn blocks_to_text(blocks: &[vyasa_core::block::Block]) -> String {
     fn walk(blocks: &[vyasa_core::block::Block], out: &mut String) {
@@ -289,8 +290,15 @@ pub(crate) fn sanitize_raw_html(html: &str) -> String {
             "figure",
             "figcaption",
             "table",
+            "caption",
             "thead",
             "tbody",
+            "tfoot",
+            "sub",
+            "sup",
+            "del",
+            "ins",
+            "mark",
             "tr",
             "th",
             "td",
@@ -298,6 +306,8 @@ pub(crate) fn sanitize_raw_html(html: &str) -> String {
         .tag_attributes(HashMap::from([
             ("a", set(["href", "title"])),
             ("img", set(["src", "alt", "title", "width", "height"])),
+            ("td", set(["colspan", "rowspan"])),
+            ("th", set(["colspan", "rowspan"])),
         ]))
         .url_relative(ammonia::UrlRelative::PassThrough)
         .link_rel(Some("noopener noreferrer"))
@@ -309,7 +319,18 @@ pub(crate) fn sanitize_raw_html(html: &str) -> String {
 mod tests {
     use vyasa_core::block::{Block, BlockKind};
 
-    use super::blocks_to_text;
+    use super::{blocks_to_text, sanitize_raw_html};
+
+    #[test]
+    fn raw_html_keeps_the_shape_of_a_merged_table() {
+        let html = "<table><caption>C</caption><tbody><tr><td colspan=\"2\">A</td>\
+                    <th rowspan=\"2\" onclick=\"x()\">B</th></tr></tbody></table>";
+        assert_eq!(
+            sanitize_raw_html(html),
+            "<table><caption>C</caption><tbody><tr><td colspan=\"2\">A</td>\
+             <th rowspan=\"2\">B</th></tr></tbody></table>"
+        );
+    }
 
     #[test]
     fn blocks_to_text_strips_inline_markup_and_keeps_code_blocks_intact() {

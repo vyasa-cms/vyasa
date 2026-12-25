@@ -34,7 +34,7 @@ use sarathi_core::toolbox::{SharedGate, ToolboxTools, PLAN_TOOL};
 use sarathi_core::{Limits, ModelProfile};
 use sarathi_log::{Body, Log, MemoryStore};
 use sarathi_protocol::{BlockKind, Event, Op, Outcome, RawJson, ResponseView};
-use sarathi_provider::{Chain, Client, Slot, Target};
+use sarathi_provider::{Chain, Client, RetryPolicy, Slot, Target};
 use sarathi_tools::{Hooks, Mode, Policy};
 use serde_json::Value;
 use vyasa_common::AppError;
@@ -50,7 +50,7 @@ use crate::usage::AiUsageSink;
 const DEFAULT_MAX_TOKENS: u32 = 4096;
 
 /// The provider name an error carries when the run fails.
-const ERROR_SOURCE: &str = "sarathi";
+pub const ERROR_SOURCE: &str = "sarathi";
 
 /// The wire format Sarathi speaks to a model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -199,6 +199,12 @@ pub trait WrapCaller {
 
     /// Wraps `caller`.
     fn wrap<C: ModelCaller>(self, caller: C) -> Self::Caller<C>;
+
+    /// Whether a call that failed on the way is sent again, unseen by the
+    /// wrapped caller.
+    fn retries(&self) -> bool {
+        true
+    }
 }
 
 /// The caller as built.
@@ -223,7 +229,10 @@ pub async fn run_wrapped<W: WrapCaller>(
     spec: &AgentSpec<'_>,
     toolbox: &mut dyn Toolbox,
 ) -> Result<AgentOutcome, AppError> {
-    let chain = model.chain()?;
+    let mut chain = model.chain()?;
+    if !wrap.retries() {
+        chain = chain.with_retry(RetryPolicy::none());
+    }
     let profile = model.profile();
     match model.wire {
         Wire::Anthropic => {
@@ -585,7 +594,7 @@ fn driver_error(e: &DriverError) -> AppError {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #![allow(clippy::expect_used, clippy::unwrap_used)]
     use super::*;
     use crate::agent::ToolDef;
@@ -599,27 +608,48 @@ mod tests {
     use std::sync::Mutex;
 
     /// A model that answers from a script, in either wire format.
-    struct Scripted {
+    pub(crate) struct Scripted {
         wire: Wire,
         replies: Mutex<VecDeque<Option<String>>>,
-        bodies: Mutex<Vec<String>>,
+        /// What a failed call says.
+        outage: String,
+        /// Whether a call is sent and never answered.
+        silent: bool,
+        pub(crate) bodies: Mutex<Vec<String>>,
     }
 
     impl Scripted {
-        fn new(wire: Wire, replies: &[String]) -> Self {
+        pub(crate) fn new(wire: Wire, replies: &[String]) -> Self {
             Self {
                 wire,
                 replies: Mutex::new(replies.iter().cloned().map(Some).collect()),
+                outage: "scripted outage".to_owned(),
+                silent: false,
                 bodies: Mutex::new(Vec::new()),
             }
         }
 
         /// A model whose one call fails as an outage.
         fn unreachable(wire: Wire) -> Self {
+            Self::failing(wire, "scripted outage")
+        }
+
+        /// A model whose one call fails, saying `outage`.
+        pub(crate) fn failing(wire: Wire, outage: &str) -> Self {
             Self {
                 wire,
                 replies: Mutex::new(VecDeque::from([None])),
+                outage: outage.to_owned(),
+                silent: false,
                 bodies: Mutex::new(Vec::new()),
+            }
+        }
+
+        /// A model that is sent a call and never answers it.
+        pub(crate) fn silent(wire: Wire) -> Self {
+            Self {
+                silent: true,
+                ..Self::new(wire, &[])
             }
         }
 
@@ -683,10 +713,13 @@ mod tests {
         }
 
         fn send(&self, (): ()) -> BoxFuture<'_, Result<Received, CallFailure>> {
+            if self.silent {
+                return Box::pin(std::future::pending());
+            }
             let reply = self.replies.lock().unwrap().pop_front();
             let out = match reply {
                 Some(Some(b)) => self.answer(&RawJson::from_text(&b).unwrap()),
-                Some(None) => Err(CallFailure::new(ErrorKind::Upstream, "scripted outage")),
+                Some(None) => Err(CallFailure::new(ErrorKind::Upstream, self.outage.as_str())),
                 None => Err(CallFailure::new(ErrorKind::Upstream, "script exhausted")),
             };
             Box::pin(std::future::ready(out))
@@ -700,7 +733,7 @@ mod tests {
     }
 
     /// An answer that calls `calls` (`(id, tool, input)`) after `text`.
-    fn anthropic(text: Option<&str>, calls: &[(&str, &str, Value)]) -> String {
+    pub(crate) fn anthropic(text: Option<&str>, calls: &[(&str, &str, Value)]) -> String {
         let mut blocks = Vec::new();
         if let Some(t) = text {
             blocks.push(json!({"type": "text", "text": t}));
@@ -1176,5 +1209,58 @@ mod tests {
         assert_eq!(input_of(r#""not json""#), json!("not json"));
         assert_eq!(input_of(r#"{"a":1}"#), json!({"a": 1}));
         assert_eq!(input_of("{bad"), json!("{bad"));
+    }
+
+    #[tokio::test]
+    async fn an_administration_run_ends_at_the_first_answer() {
+        use crate::admin::tests::FakeHost;
+        use crate::admin::{until_ended, AdminOutcome, AdminToolbox};
+
+        for wire in [Wire::Anthropic, Wire::OpenAi] {
+            let reply = match wire {
+                Wire::Anthropic => anthropic,
+                Wire::OpenAi => openai,
+            };
+            let trash = json!({"steps": [{"action": "trash", "posts": [7]}]});
+            let model = Scripted::new(
+                wire,
+                &[
+                    reply(None, &[("a", "find_posts", json!({}))]),
+                    // Two answers in one reply: the second must not run.
+                    reply(
+                        None,
+                        &[
+                            ("b", "refuse", json!({"reason": "No such page."})),
+                            ("c", "propose", trash),
+                        ],
+                    ),
+                    reply(Some("One more turn."), &[]),
+                ],
+            );
+            let sink = Recorder::default();
+            let host = FakeHost::with_posts(&[(7, "One")]);
+            let mut toolbox = AdminToolbox::new(&host);
+            let end = toolbox.end.clone();
+            let spec = spec(8, Vec::new());
+            let run = run_with(
+                &model,
+                ModelProfile::native(),
+                "anthropic",
+                &sink,
+                &spec,
+                &mut toolbox,
+                false,
+            );
+            let out = until_ended(&end, run).await.unwrap();
+            assert_eq!(
+                out,
+                AdminOutcome::Refused {
+                    reason: "No such page.".into()
+                }
+            );
+            assert!(host.checked.lock().unwrap().is_empty());
+            assert_eq!(model.bodies.lock().unwrap().len(), 2, "no further turn");
+            assert_eq!(sink.rows.lock().unwrap().len(), 2, "both turns are counted");
+        }
     }
 }

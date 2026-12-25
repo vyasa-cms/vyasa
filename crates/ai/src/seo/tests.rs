@@ -126,6 +126,21 @@ async fn words_that_cannot_take_a_link_are_refused_and_change_nothing() {
 }
 
 #[tokio::test]
+async fn a_link_never_cuts_a_character_reference() {
+    let request = request(json!([
+        para("Text &copy; here."),
+        para("Text &copy 2026."),
+        para("AT&T and a copy."),
+    ]));
+    let mut toolbox = SeoToolbox::new(&request);
+    for (block, words) in [(0, "copy"), (1, "copy")] {
+        let error = link(&mut toolbox, block, words).await.expect_err(words);
+        assert!(error.contains("splits"), "{words}: {error}");
+    }
+    link(&mut toolbox, 2, "copy").await.expect("plain words");
+}
+
+#[tokio::test]
 async fn a_link_goes_only_to_a_post_on_the_list() {
     let request = request(json!([para("Feed the starter.")]));
     let mut toolbox = SeoToolbox::new(&request);
@@ -196,6 +211,28 @@ async fn alt_text_goes_only_on_an_image_and_is_not_its_file_name() {
         changed(toolbox)[0].attrs["alt"],
         "A sliced rye loaf on a board"
     );
+}
+
+#[tokio::test]
+async fn alt_text_the_writer_gave_is_left_alone() {
+    let request = request(json!([
+        {"kind": "image", "attrs": {"url": "/media/a.jpg", "alt": "Grandmother's loaf"}},
+        {"kind": "image", "attrs": {"url": "/media/rye-loaf.jpg", "alt": "rye-loaf.jpg"}},
+    ]));
+    let mut toolbox = SeoToolbox::new(&request);
+    let input = json!({"block": 0, "text": "A loaf of bread"});
+    let error = call(&mut toolbox, "set_alt", input)
+        .await
+        .expect_err("kept");
+    assert!(error.contains("already has alt text"), "{error}");
+    // A file's name is no description, and the run may correct its own text.
+    for text in ["A rye loaf", "A sliced rye loaf"] {
+        let input = json!({"block": 1, "text": text});
+        call(&mut toolbox, "set_alt", input).await.expect(text);
+    }
+    let blocks = changed(toolbox);
+    assert_eq!(blocks[0].attrs["alt"], "Grandmother's loaf");
+    assert_eq!(blocks[1].attrs["alt"], "A sliced rye loaf");
 }
 
 #[tokio::test]

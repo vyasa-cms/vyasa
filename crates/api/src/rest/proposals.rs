@@ -281,7 +281,8 @@ pub async fn create(
 /// `POST /api/v1/proposals/{id}/accept` — write the change as the caller.
 ///
 /// # Errors
-/// 403/404; 409 when the target moved or the proposal was already decided.
+/// 403/404; 409 when the target moved or the proposal was already decided;
+/// 400 when the target can no longer take the change.
 #[utoipa::path(
     post, path = "/api/v1/proposals/{id}/accept", operation_id = "proposal_accept", tag = "proposals",
     security(("session_cookie" = []), ("api_key" = [])),
@@ -291,6 +292,7 @@ pub async fn create(
         (status = 403, description = "Forbidden", body = ApiErrorBody),
         (status = 404, description = "Not found", body = ApiErrorBody),
         (status = 409, description = "Moved base or already decided", body = ApiErrorBody),
+        (status = 400, description = "The target no longer takes this change", body = ApiErrorBody),
     )
 )]
 pub async fn accept(
@@ -301,7 +303,7 @@ pub async fn accept(
     let (row, target) = for_decision(&state, &principal, id).await?;
     let by = principal.user().id;
     let service = service(&state);
-    // A key can become administrator-only after it was proposed.
+    // A demo protects more keys than `propose` refuses.
     if let Target::Option(key) = &target {
         policy::demo_options(&state, [key.as_str()])?;
     }
@@ -310,7 +312,7 @@ pub async fn accept(
         let before = state.posts.get(post_id).await?;
         if row.task_kind == TaskKind::Seo.as_str() {
             if let Some(content) = row.proposal.get("content") {
-                crate::seo_assistant::check_links(&state, &before, content).await?;
+                crate::seo_assistant::check_links(&state, &row, &before, content).await?;
             }
         }
         // The row this write committed, not a later read: another save may

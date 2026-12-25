@@ -106,6 +106,11 @@ fn encode_path(out: &mut String, part: &str) {
     }
 }
 
+/// Whether the author asked that searches leave a page with this metadata out.
+pub(super) fn is_noindex(meta: &serde_json::Value) -> bool {
+    meta["noindex"] == true
+}
+
 /// The chrome of one page.
 #[must_use]
 pub fn chrome(cx: &Context<'_>) -> Chrome {
@@ -122,7 +127,7 @@ pub fn chrome(cx: &Context<'_>) -> Chrome {
     });
     Chrome {
         description: text(&meta["excerpt"]).to_owned(),
-        noindex: meta["noindex"] == true,
+        noindex: is_noindex(meta),
         sidebar: sidebar(cx.sidebar, cx.path, &crumb_paths(meta)),
         switcher: switcher(cx),
         toc: toc(&meta["toc"]),
