@@ -67,6 +67,10 @@ async fn notify(
         .get(post.author_id)
         .await?;
 
+    // An agent has no mailbox.
+    if author.is_agent() {
+        return Ok(());
+    }
     // Do not email someone about their own comment.
     if comment.author_user_id == Some(author.id) {
         return Ok(());

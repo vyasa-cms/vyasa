@@ -3,6 +3,8 @@
 
 pub mod admin_find;
 pub mod admin_plans;
+pub mod agent_actions;
+pub mod agents;
 pub mod ai_data;
 pub mod ai_models;
 pub mod api_keys;
@@ -37,6 +39,10 @@ pub use admin_find::{
     AdminFindRepo, CommentFilter, CommentHit, EntryFilter, EntryHit, Eye, Hits, TermHit,
 };
 pub use admin_plans::{AdminPlanEnd, AdminPlanRow, AdminPlansRepo, NewAdminPlan};
+pub use agents::{
+    AgentDetails, AgentLedger, AgentLogRow, AgentProfileRow, AgentStateRow, AgentsRepo, NewAgent,
+    NewHold,
+};
 pub use ai_data::{AiDataRepo, EmbeddingRow, PostAudioRow};
 pub use ai_logs::AiLogRepo;
 pub use ai_models::{AiModelRow, AiModelUpdate, AiModelsRepo, AiProviderRow, NewAiModel};

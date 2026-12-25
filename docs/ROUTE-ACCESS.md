@@ -15,6 +15,15 @@ unless the setting `ask_site` is on and the caller has `edit_posts`.
 | GET | /admin-plans/{id} | edit_posts or publish_posts or manage_categories or moderate_comments |
 | POST | /admin-plans/{id}/accept | edit_posts or publish_posts or manage_categories or moderate_comments |
 | POST | /admin-plans/{id}/discard | edit_posts or publish_posts or manage_categories or moderate_comments |
+| GET | /agent-actions | edit_posts |
+| POST | /agent-actions/{id}/undo | edit_posts |
+| GET | /agents | manage_users |
+| POST | /agents | manage_users |
+| GET | /agents/{id} | manage_users |
+| PUT | /agents/{id} | manage_users |
+| GET | /agents/{id}/log | public |
+| GET | /agents/{id}/profile | public |
+| PUT | /agents/{id}/switch | manage_users |
 | POST | /ai/assist/{kind} | edit_posts |
 | GET | /ai/available | view_admin |
 | POST | /ai/backfill | manage_options |

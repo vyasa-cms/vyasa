@@ -258,6 +258,26 @@ async fn slugs_do_not_collide_and_comments_exclude_unapproved_ones() {
     let seen = hostdata::list_comments(&mine, first, 50).await.unwrap();
     assert_eq!(seen.len(), 1);
     assert!(seen[0].body_html.contains("visible"));
+
+    // What an agent wrote carries the mark, whatever name it signed with.
+    let agent = vyasa_common::next_id_i64();
+    sqlx::query(
+        "INSERT INTO users (id, email, username, display_name, password_hash, role, account_kind)
+         VALUES ($1, 'bot@example.com', 'bot', 'Bot', 'x', 'author', 'agent')",
+    )
+    .bind(agent)
+    .execute(&env.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE comments SET author_user_id = $1, author_name = 'Bot' WHERE content = 'visible'",
+    )
+    .bind(agent)
+    .execute(&env.pool)
+    .await
+    .unwrap();
+    let seen = hostdata::list_comments(&mine, first, 50).await.unwrap();
+    assert_eq!(seen[0].author_name, "Bot (AI agent)");
     env.pool.close().await;
 }
 

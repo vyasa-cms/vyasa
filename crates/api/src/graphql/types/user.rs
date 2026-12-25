@@ -33,8 +33,13 @@ impl GqlUser {
     async fn username(&self) -> &str {
         &self.0.username
     }
-    async fn display_name(&self) -> &str {
-        &self.0.display_name
+    /// The public name. An agent account's name says it is one.
+    async fn display_name(&self) -> String {
+        if self.0.is_agent() {
+            format!("{} (AI agent)", self.0.display_name)
+        } else {
+            self.0.display_name.clone()
+        }
     }
     /// The built-in role. Under a custom role this is `subscriber`, and
     /// `customRole` says which role the user really holds.

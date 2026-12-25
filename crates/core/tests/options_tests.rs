@@ -3,6 +3,7 @@
 
 #![allow(clippy::pedantic)]
 
+use serde_json::json;
 use vyasa_core::events;
 use vyasa_core::options::{sanitize_custom_css, PermalinkPattern};
 use vyasa_themes::cache::{keys, CacheService};
@@ -152,7 +153,6 @@ fn option_changed_event_purges_render_cache() {
 
 // --- Brand kit ---------------------------------------------------------------
 
-use serde_json::json;
 use vyasa_core::options::{brand_kit_prompt_of, validate_brand_kit, BRAND_KIT_FIELDS};
 
 #[test]
@@ -263,5 +263,21 @@ fn menu_events_purge_every_cached_page() {
         "ttwo:home",
     ] {
         assert!(cache.get(key).is_none(), "stale {key}");
+    }
+}
+
+#[tokio::test]
+async fn the_site_wide_agent_settings_are_checked() {
+    let db = vyasa_testkit::TestDb::new().await;
+    let options = vyasa_core::options::OptionsService::new(vyasa_db::repo::OptionsRepo::new(
+        db.pool().clone(),
+    ));
+    let cap = "agents_daily_cost_cap_usd";
+    let paused = "agents_global_paused";
+    for (key, value) in [(cap, json!(0)), (cap, json!(null)), (paused, json!(true))] {
+        assert!(options.validate(key, &value).is_ok(), "{key} {value}");
+    }
+    for (key, value) in [(cap, json!(-1)), (cap, json!("10")), (paused, json!("yes"))] {
+        assert!(options.validate(key, &value).is_err(), "{key} {value}");
     }
 }

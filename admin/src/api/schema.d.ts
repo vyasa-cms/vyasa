@@ -85,6 +85,178 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/agent-actions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * `GET /api/v1/agent-actions` — what agents did to the kinds of item the
+         *     caller may change, newest first. Without `edit_others`, actions on posts are
+         *     only those on the caller's own.
+         * @description # Errors
+         *
+         *     401 or 403 without `edit_posts`.
+         */
+        get: operations["list_agent_actions"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/agent-actions/{id}/undo": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * `POST /api/v1/agent-actions/{id}/undo` — put back what the action
+         *     changed, under the rights the same change needs by hand.
+         * @description # Errors
+         *
+         *     403 without those rights, 404 for an unknown action, 409 when it can no
+         *     longer be undone.
+         */
+        post: operations["undo_agent_action"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/agents": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * `GET /api/v1/agents` — every agent (manage_users).
+         * @description # Errors
+         *
+         *     403 without the capability.
+         */
+        get: operations["list_agents"];
+        put?: never;
+        /**
+         * `POST /api/v1/agents` — create an agent, switched off (manage_users).
+         * @description # Errors
+         *
+         *     400 for a bad field, 403 for a role the caller may not grant.
+         */
+        post: operations["create"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/agents/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * `GET /api/v1/agents/{id}` — one agent (manage_users).
+         * @description # Errors
+         *
+         *     403 without the capability, 404 when there is no such agent.
+         */
+        get: operations["get_agent"];
+        /**
+         * `PUT /api/v1/agents/{id}` — replace an agent's fields (manage_users).
+         * @description # Errors
+         *
+         *     400 for a bad field, 403 for an account the caller may not manage.
+         */
+        put: operations["update"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/agents/{id}/log": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * `GET /api/v1/agents/{id}/log` — what an agent did, newest first. Never
+         *     what it wrote, read or was told.
+         * @description # Errors
+         *
+         *     404 when there is no such agent.
+         */
+        get: operations["log"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/agents/{id}/profile": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * `GET /api/v1/agents/{id}/profile` — what anyone may know of an agent.
+         * @description # Errors
+         *
+         *     404 when there is no such agent.
+         */
+        get: operations["profile"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/agents/{id}/switch": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * `PUT /api/v1/agents/{id}/switch` — switch an agent on or off
+         *     (manage_users).
+         * @description # Errors
+         *
+         *     400 without a person responsible, 404 when there is no such agent.
+         */
+        put: operations["switch"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/ai/available": {
         parameters: {
             query?: never;
@@ -4484,6 +4656,123 @@ export interface components {
              */
             updated_at: string;
         };
+        /** @description One write by an agent, as a person who may act on it sees it. */
+        AgentActionResponse: {
+            /** @description What kind of thing was done. */
+            action: string;
+            /** @description The agent's name. */
+            agent_name: string;
+            /** @description The agent's user id. */
+            agent_user_id: string;
+            /**
+             * Format: date-time
+             * @description When.
+             */
+            at: string;
+            /** @description Action id. */
+            id: string;
+            /** @description The item. */
+            item_id: string;
+            /** @description Which kind of item: `post`, `post_terms`, `term` or `comment`. */
+            item_kind: string;
+            /** @description The tool that wrote. */
+            tool: string;
+            /**
+             * @description Not undone yet and recent enough. The undo still refuses when the item
+             *     has changed since.
+             */
+            undoable: boolean;
+            /**
+             * Format: date-time
+             * @description When it was undone.
+             */
+            undone_at?: string | null;
+        };
+        /** @description The editable fields of an agent. */
+        AgentFields: {
+            /** @description Its bio. */
+            bio?: string;
+            /**
+             * Format: double
+             * @description USD per UTC day.
+             */
+            daily_cap_usd?: number;
+            /** @description Its name (the username when empty). */
+            display_name?: string;
+            /** @description What it does. */
+            job?: string;
+            /** @description The model it runs on. */
+            model?: string;
+            /** @description The person responsible. Without one it cannot be switched on. */
+            responsible_user_id?: string | null;
+        };
+        /** @description One line of the public log. */
+        AgentLogEntry: {
+            /** @description What kind of thing was done. */
+            action: string;
+            /**
+             * Format: date-time
+             * @description When.
+             */
+            at: string;
+            /** @description The path of the post, while anyone may read it. */
+            link?: string | null;
+            /** @description A person or the agent took it back. */
+            undone: boolean;
+        };
+        /** @description An agent's public profile. */
+        AgentProfileResponse: {
+            /** @description Switched on, not suspended, and a person is responsible. */
+            active: boolean;
+            /** @description Bio. */
+            bio: string;
+            /** @description Name. */
+            display_name: string;
+            /** @description What it does. */
+            job: string;
+            /** @description Where its log is. */
+            log: string;
+            /** @description The capabilities of its role: the most it can ever do. */
+            may_do: string[];
+            /** @description The model it runs on. */
+            model: string;
+            /** @description The person responsible. */
+            responsible_name?: string | null;
+            /** @description Username. */
+            username: string;
+        };
+        /** @description An agent, as the people who run it see it. */
+        AgentResponse: {
+            /** @description Bio. */
+            bio: string;
+            /** @description Custom role's slug. */
+            custom_role?: string | null;
+            /**
+             * Format: double
+             * @description USD per UTC day.
+             */
+            daily_cap_usd: number;
+            /** @description Name. */
+            display_name: string;
+            /** @description Switched on. */
+            enabled: boolean;
+            /** @description User id. */
+            id: string;
+            /** @description What it does. */
+            job: string;
+            /** @description The model it runs on. */
+            model: string;
+            /** @description Their name. */
+            responsible_name?: string | null;
+            /** @description The person responsible. */
+            responsible_user_id?: string | null;
+            /** @description Built-in role. */
+            role: string;
+            /** @description Suspended. */
+            suspended: boolean;
+            /** @description Username. */
+            username: string;
+        };
         /**
          * @description What AI the editor can offer right now.
          *
@@ -5010,6 +5299,16 @@ export interface components {
              * @description A value.
              */
             Set: number;
+        };
+        /** @description A new agent account. */
+        CreateAgentRequest: components["schemas"]["AgentFields"] & {
+            /**
+             * @description A built-in role's name or a custom role's slug, never the
+             *     administrator. Every capability it holds must be one the caller holds.
+             */
+            role: string;
+            /** @description Username. */
+            username: string;
         };
         /** @description Request for submitting a comment (public). */
         CreateCommentRequest: {
@@ -6740,6 +7039,11 @@ export interface components {
         SuspendRequest: {
             suspended: boolean;
         };
+        /** @description Switch an agent on or off. */
+        SwitchRequest: {
+            /** @description On. */
+            on: boolean;
+        };
         /** @description Response shape for a term. */
         TermResponse: {
             /**
@@ -7430,6 +7734,341 @@ export interface operations {
                 };
             };
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+        };
+    };
+    list_agent_actions: {
+        parameters: {
+            query?: {
+                /** @description Page number (1-based). */
+                page?: number | null;
+                /** @description Page size (default 20, max 100). */
+                per_page?: number | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The actions */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AgentActionResponse"][];
+                };
+            };
+            /** @description Missing edit_posts */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+        };
+    };
+    undo_agent_action: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Action id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Undone */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AgentActionResponse"];
+                };
+            };
+            /** @description The caller may not make this change */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description No such action */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description It can no longer be undone */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+        };
+    };
+    list_agents: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The agents */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AgentResponse"][];
+                };
+            };
+            /** @description Missing manage_users */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+        };
+    };
+    create: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateAgentRequest"];
+            };
+        };
+        responses: {
+            /** @description Created */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AgentResponse"];
+                };
+            };
+            /** @description Bad field */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Username taken */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+        };
+    };
+    get_agent: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description User id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The agent */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AgentResponse"];
+                };
+            };
+            /** @description No such agent */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+        };
+    };
+    update: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description User id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AgentFields"];
+            };
+        };
+        responses: {
+            /** @description Saved */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AgentResponse"];
+                };
+            };
+            /** @description No such agent */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+        };
+    };
+    log: {
+        parameters: {
+            query?: {
+                /** @description Page number (1-based). */
+                page?: number | null;
+                /** @description Page size (default 20, max 100). */
+                per_page?: number | null;
+            };
+            header?: never;
+            path: {
+                /** @description User id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Log */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AgentLogEntry"][];
+                };
+            };
+            /** @description No such agent */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+        };
+    };
+    profile: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description User id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Profile */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AgentProfileResponse"];
+                };
+            };
+            /** @description No such agent */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+        };
+    };
+    switch: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description User id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SwitchRequest"];
+            };
+        };
+        responses: {
+            /** @description Switched */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description No person responsible */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description No such agent */
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };

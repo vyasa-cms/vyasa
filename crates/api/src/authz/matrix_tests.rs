@@ -140,6 +140,19 @@ const BLIND_ROUTES: &[(&str, &str)] = &[
     ("/admin-plans/{id}", "GET"),
     ("/admin-plans/{id}/accept", "POST"),
     ("/admin-plans/{id}/discard", "POST"),
+    // Agent actions: the placeholder id names none, so a 404. `undo` then asks
+    // the rights over that item (`may_undo`), tested in tests/agent_undo.rs.
+    ("/agent-actions/{id}/undo", "POST"),
+    // Agents: the placeholder id names none, so each is a 404 (or a 422 for
+    // the empty body). `update` and `switch` ask `account_for_management`,
+    // `get` nothing past the guard; `create` adds only the role grant over
+    // the body. `profile` and `log` are public.
+    ("/agents", "POST"),
+    ("/agents/{id}", "GET"),
+    ("/agents/{id}", "PUT"),
+    ("/agents/{id}/log", "GET"),
+    ("/agents/{id}/profile", "GET"),
+    ("/agents/{id}/switch", "PUT"),
     ("/ai/assist/{kind}", "POST"),
     ("/ai/backfill", "POST"),
     ("/ai/generate", "POST"),

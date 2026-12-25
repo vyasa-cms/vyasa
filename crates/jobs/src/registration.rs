@@ -55,6 +55,11 @@ pub fn spawn(pool: PgPool) -> tokio::task::JoinHandle<()> {
                 Ok(n) => tracing::info!("purged {n} unconfirmed form entr(ies)"),
                 Err(err) => tracing::warn!("unconfirmed form entry purge failed: {err}"),
             }
+            match vyasa_db::repo::agent_actions::clear_expired_before(&pool).await {
+                Ok(0) => {}
+                Ok(n) => tracing::info!("cleared {n} expired agent action snapshot(s)"),
+                Err(err) => tracing::warn!("agent action snapshot clearing failed: {err}"),
+            }
         }
     })
 }
