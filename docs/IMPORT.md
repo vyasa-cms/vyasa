@@ -79,6 +79,17 @@ counted as skipped. Without `--media-url` no media is fetched.
 - Elements nested more than 128 deep are read as their text. A post the editor would not save again (for example,
   text containing `javascript:`) is imported and reported with a warning.
 
+### The original HTML is kept
+
+Each imported post and page keeps the HTML it was converted from, with the converter's warnings for it.
+The two are saved together with the entry: if the source cannot be saved, neither is the entry, and the next run
+tries it again.
+`GET /api/v1/posts/{id}/import-source` reads them and `DELETE /api/v1/posts/{id}/import-source` removes them once the
+entry has been cleaned up; whoever may edit the entry may do both. The HTML is the old site's markup as it was,
+scripts included, so show it as text, never as a page. It is kept until it is removed or the entry is deleted for
+good, and it is in database backups like the rest of the content. A dry run keeps nothing, and posts imported by an
+earlier release have none.
+
 ### Dry runs, warnings and re-runs
 
 `--dry-run` reads the source and prints how many users, posts, terms, comments and media items would be imported,

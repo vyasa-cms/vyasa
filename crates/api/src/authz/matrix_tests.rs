@@ -269,6 +269,8 @@ const BLIND_ROUTES: &[(&str, &str)] = &[
     ("/posts/{id}/embed", "POST"),
     // Content freshness is off in the matrix (404) too.
     ("/posts/{id}/freshness", "POST"),
+    ("/posts/{id}/import-source", "DELETE"),
+    ("/posts/{id}/import-source", "GET"),
     ("/posts/{id}/language", "GET"),
     ("/posts/{id}/language", "PUT"),
     ("/posts/{id}/link-check", "GET"),

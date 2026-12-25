@@ -8,6 +8,7 @@ follows [semantic versioning](https://semver.org) as described in
 ## [Unreleased]
 
 ### Added
+- The WordPress importer keeps the original HTML of each post and page it imports, with what the converter could not place, so an imported entry can be checked against it. Read it with `GET /api/v1/posts/{id}/import-source` and remove it with `DELETE` on the same address when the cleanup is done; whoever may edit the entry may do both.
 - Ask this site (off by default; Settings > Assistants): people who can edit posts can ask `POST /api/v1/ask` a question and get an answer from the site's public pages, with links to them. Answers have a daily cap (`ask_site_day_cap_usd`, $1 unless set) next to the monthly one, and a limit per address; past a cap the reply holds search results. The question goes to the AI provider the site chose and is not stored. See docs/AI-MODELS.md.
 - Content freshness (API only, off by default; turn it on with `VYASA_CMS_FRESHNESS=true`): `POST /api/v1/posts/{id}/freshness` compares a post with the facts sheet (the `facts_sheet` option) and puts the corrections in one proposal to review, each citing its source and the day it was checked. Values no entry covers are listed to check by hand. No model and no network.
 - `POST /api/v1/social-cards/draft` draws the active theme's social card from a title and an optional subtitle and returns the PNG. It refuses text the card would cut, answers 429 while another draft is being drawn, and publishes nothing.

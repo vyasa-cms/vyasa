@@ -228,7 +228,7 @@ pub struct ServedUrl {
 /// permits.
 pub struct SocialCards {
     cache: moka::sync::Cache<String, Bytes>,
-    /// Card path → (entry id, post type), for edge purges.
+    /// Card path → (entry id, post type, generation), for edge purges.
     served: moka::sync::Cache<String, (i64, &'static str, u64)>,
     /// Numbers each recording, so a purge forgets only the one it saw.
     generation: AtomicU64,
