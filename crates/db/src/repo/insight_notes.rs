@@ -46,14 +46,16 @@ impl InsightNotesRepo {
 
     /// Starts the note of the week ending on `week_end`, clearing what an
     /// earlier run of that week stored. `None` while any run is running.
+    /// Every run has an id of its own, so a run that was replaced can no
+    /// longer read or end the note.
     ///
     /// # Errors
     /// Returns [`AppError::Db`] on database failure.
     pub async fn start(&self, week_end: NaiveDate) -> Result<Option<InsightNoteRow>, AppError> {
         let result = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "INSERT INTO insight_notes (id, week_end) VALUES ($1, $2)
-             ON CONFLICT (week_end) DO UPDATE SET created_at = now(), status = 'running',
-                 findings = NULL, text = NULL, not_done = NULL
+             ON CONFLICT (week_end) DO UPDATE SET id = EXCLUDED.id, created_at = now(),
+                 status = 'running', findings = NULL, text = NULL, not_done = NULL
              WHERE insight_notes.status <> 'running'
              RETURNING {COLUMNS}"
         )))
