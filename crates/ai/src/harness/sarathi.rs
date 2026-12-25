@@ -34,7 +34,7 @@ use sarathi_core::toolbox::{SharedGate, ToolboxTools, PLAN_TOOL};
 use sarathi_core::{Limits, ModelProfile};
 use sarathi_log::{Body, Log, MemoryStore};
 use sarathi_protocol::{BlockKind, Event, Op, Outcome, RawJson, ResponseView};
-use sarathi_provider::{Chain, Client, Slot, Target};
+use sarathi_provider::{Chain, Client, RetryPolicy, Slot, Target};
 use sarathi_tools::{Hooks, Mode, Policy};
 use serde_json::Value;
 use vyasa_common::AppError;
@@ -202,6 +202,12 @@ pub trait WrapCaller {
 
     /// Wraps `caller`.
     fn wrap<C: ModelCaller>(self, caller: C) -> Self::Caller<C>;
+
+    /// Whether a call that failed on the way is sent again, unseen by the
+    /// wrapped caller.
+    fn retries(&self) -> bool {
+        true
+    }
 }
 
 /// The caller as built.
@@ -226,7 +232,10 @@ pub async fn run_wrapped<W: WrapCaller>(
     spec: &AgentSpec<'_>,
     toolbox: &mut dyn Toolbox,
 ) -> Result<AgentOutcome, AppError> {
-    let chain = model.chain()?;
+    let mut chain = model.chain()?;
+    if !wrap.retries() {
+        chain = chain.with_retry(RetryPolicy::none());
+    }
     let profile = model.profile();
     match model.wire {
         Wire::Anthropic => {

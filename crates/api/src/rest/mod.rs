@@ -6,6 +6,7 @@ pub mod ai_features;
 pub mod ai_models;
 pub mod analytics;
 pub mod api_keys;
+pub mod ask;
 pub mod assistant;
 pub mod audience;
 pub mod auth;
@@ -16,6 +17,7 @@ pub mod docs_bundles;
 pub mod embed_preview;
 pub mod export;
 pub mod forms;
+pub mod freshness;
 pub mod language;
 pub mod link_suggest;
 pub mod locks;
@@ -195,6 +197,9 @@ fn post_routes() -> Guarded {
         })
         .at("/posts/{id}/assistant/requests/{request_id}", |r| {
             r.get(Cap(EditPosts), assistant::request)
+        })
+        .at("/posts/{id}/freshness", |r| {
+            r.post(Cap(EditPosts), freshness::run)
         })
         .at("/posts/{id}/language", |r| {
             r.get(Authenticated, language::get)
@@ -647,6 +652,11 @@ fn site_routes() -> Guarded {
         })
         .at("/audit-log", |r| r.get(Cap(ManageOptions), audit_log))
         .at("/search", |r| r.get(Public, search::search))
+        .at_layered(
+            "/ask",
+            |r| r.post(Public, ask::ask),
+            |methods| methods.layer(axum::extract::DefaultBodyLimit::max(8 * 1024)),
+        )
         .at("/search/reindex", |r| {
             r.post(Cap(ManageOptions), search::reindex)
         })
@@ -954,6 +964,12 @@ fn ai_routes() -> Guarded {
         .at("/social-cards", |r| {
             r.get(Cap(ManageOptions), seo::social_card_status)
         })
+        // Two short lines of text: the default body limit is far more.
+        .at_layered(
+            "/social-cards/draft",
+            |r| r.post(Cap(EditPosts), seo::draft_social_card),
+            |methods| methods.layer(axum::extract::DefaultBodyLimit::max(8 * 1024)),
+        )
         .at("/redirects", |r| {
             r.get(Cap(ManageOptions), seo::list_redirects)
                 .post(Cap(ManageOptions), seo::add_redirect)

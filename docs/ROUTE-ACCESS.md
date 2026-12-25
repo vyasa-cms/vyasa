@@ -6,6 +6,9 @@ Generated from the route table by `cargo test -p vyasa-api route_access_table_is
 The `ANY /plugin/…` row is the one route registered outside `authz::Guarded`: a
 plugin's own route, public, decided by the plugin.
 
+`POST /ask` is public in the table and stricter in its handler: it answers 404
+unless the setting `ask_site` is on and the caller has `edit_posts`.
+
 | Method | Path | Access |
 |---|---|---|
 | POST | /ai/assist/{kind} | edit_posts |
@@ -29,6 +32,7 @@ plugin's own route, public, decided by the plugin.
 | GET | /api-keys | authenticated |
 | POST | /api-keys | authenticated |
 | DELETE | /api-keys/{id} | authenticated |
+| POST | /ask | public |
 | GET | /audience/submissions | edit_others |
 | DELETE | /audience/submissions/{id} | manage_options |
 | GET | /audience/subscribers | edit_others |
@@ -157,6 +161,7 @@ plugin's own route, public, decided by the plugin.
 | POST | /posts/{id}/detach | edit_posts |
 | POST | /posts/{id}/duplicate | edit_posts |
 | POST | /posts/{id}/embed | edit_posts |
+| POST | /posts/{id}/freshness | edit_posts |
 | GET | /posts/{id}/language | authenticated |
 | PUT | /posts/{id}/language | edit_posts |
 | GET | /posts/{id}/link-check | edit_posts |
@@ -211,6 +216,7 @@ plugin's own route, public, decided by the plugin.
 | GET | /site-health | manage_options |
 | POST | /site-health/cleanup | manage_options |
 | GET | /social-cards | manage_options |
+| POST | /social-cards/draft | edit_posts |
 | GET | /terms | authenticated |
 | POST | /terms | manage_categories |
 | POST | /terms/merge | manage_categories |
