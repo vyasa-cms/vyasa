@@ -52,7 +52,19 @@ pub async fn start(state: &AppState) -> Result<Option<InsightNoteRow>, AppError>
     let Some(note) = notes(state).start(week_end).await? else {
         return Ok(None);
     };
-    crate::ai_jobs::enqueue(state, JOB_KIND, json!({ "note_id": note.id })).await;
+    let payload = json!({ "note_id": note.id });
+    if let Err(error) = vyasa_jobs::queue::enqueue(&state.pool, JOB_KIND, payload, None).await {
+        // The enqueue error is the one to report; a note left running is
+        // ended later as abandoned.
+        if let Err(also) = notes(state)
+            .fail(note.id, "the run could not be queued")
+            .await
+        {
+            tracing::warn!(error = %also, "insight note left running");
+        }
+        return Err(error);
+    }
+    state.publisher_notify.notify_one();
     Ok(Some(note))
 }
 

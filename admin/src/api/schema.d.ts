@@ -1282,7 +1282,7 @@ export interface paths {
          * @description # Errors
          *     401 without a session; 403 below Editor; 404 when not served.
          */
-        get: operations["list"];
+        get: operations["insights_list"];
         put?: never;
         /**
          * `POST /api/v1/insights` — make this week's note now.
@@ -1290,7 +1290,7 @@ export interface paths {
          *     400 while the site has the note turned off or the history is too short;
          *     409 while a run is running.
          */
-        post: operations["make"];
+        post: operations["insights_make"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1309,7 +1309,7 @@ export interface paths {
          * @description # Errors
          *     As the list; 404 for an unknown id.
          */
-        get: operations["read"];
+        get: operations["insights_read"];
         put?: never;
         post?: never;
         delete?: never;
@@ -5547,7 +5547,9 @@ export interface components {
             /** @description Why a part of the note is missing. */
             not_done?: string | null;
             /** @description What the rules found, once the run is done. */
-            report?: Record<string, never> | null;
+            report?: {
+                [key: string]: unknown;
+            } | null;
             /** @description `running`, `done` or `failed`. */
             status: string;
             /** @description The note in words, when one was written. */
@@ -9859,7 +9861,7 @@ export interface operations {
             };
         };
     };
-    list: {
+    insights_list: {
         parameters: {
             query?: never;
             header?: never;
@@ -9897,7 +9899,7 @@ export interface operations {
             };
         };
     };
-    make: {
+    insights_make: {
         parameters: {
             query?: never;
             header?: never;
@@ -9935,13 +9937,13 @@ export interface operations {
             };
         };
     };
-    read: {
+    insights_read: {
         parameters: {
             query?: never;
             header?: never;
             path: {
                 /** @description Note id */
-                id: number;
+                id: string;
             };
             cookie?: never;
         };

@@ -36,6 +36,16 @@ impl Site {
     /// A server with the flag as given and the site's switch off.
     async fn start(assistant: bool) -> Self {
         let db = TestDb::new().await;
+        // Fixtures and runs count days from the database's today.
+        let left: i32 = sqlx::query_scalar(
+            "SELECT extract(epoch FROM (CURRENT_DATE + 1)::timestamptz - now())::int",
+        )
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        if left < 120 {
+            tokio::time::sleep(Duration::from_secs(u64::try_from(left).unwrap() + 1)).await;
+        }
         let user = seed_user(db.pool(), Role::Admin).await;
         let server = server(&db, assistant);
         let admin = login_cookie(server.base(), &user.email, &user.password);
@@ -136,11 +146,11 @@ impl Site {
         self.ok("GET", NOTES, None).as_array().unwrap().clone()
     }
 
-    /// The newest note once it is no longer running.
-    fn finished(&self) -> Value {
+    /// The note whose `key` is `is`, once it is no longer running.
+    fn finished(&self, key: &str, is: &str) -> Value {
         let until = Instant::now() + Duration::from_secs(60);
         loop {
-            if let Some(note) = self.notes().into_iter().next() {
+            if let Some(note) = self.notes().into_iter().find(|note| note[key] == is) {
                 if note["status"] != "running" {
                     return note;
                 }
@@ -152,8 +162,8 @@ impl Site {
 
     /// Asks for a note and waits for it.
     fn run(&self) -> Value {
-        self.ok("POST", NOTES, None);
-        self.finished()
+        let started = self.ok("POST", NOTES, None);
+        self.finished("id", started["id"].as_str().unwrap())
     }
 
     async fn day(&self, ago: i32) -> String {
@@ -328,8 +338,9 @@ async fn two_runs_make_one_note() {
     let first = site.run();
     let second = site.run();
 
-    assert_eq!(second["id"], first["id"]);
-    assert_eq!(site.notes().len(), 1);
+    // The week keeps one note; the new run does not answer to the old id.
+    assert_ne!(second["id"], first["id"]);
+    assert_eq!(site.notes(), [second]);
 
     // While one runs no other starts.
     sqlx::query("UPDATE insight_notes SET status = 'running'")
@@ -357,10 +368,10 @@ async fn the_weekly_look_makes_a_note_and_ends_one_cut_off() {
 
     // The look runs as the server starts.
     site.server = server(&site.db, true);
-    let note = site.finished();
+    let week_end = site.day(1).await;
+    let note = site.finished("week_end", &week_end);
 
     assert_eq!(note["status"], "done", "{note}");
-    assert_eq!(note["week_end"], site.day(1).await);
     let old = site.ok("GET", &format!("{NOTES}/1"), None);
     assert_eq!(old["status"], "failed", "{old}");
 }

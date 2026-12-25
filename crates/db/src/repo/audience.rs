@@ -224,13 +224,14 @@ impl AudienceRepo {
         days: i32,
         floor: i64,
     ) -> Result<Vec<(NaiveDate, String, i64)>, AppError> {
+        // Rows counted before hosts were lowercased are the same host.
         sqlx::query_as(
-            "SELECT day, referrer, sum(views)::BIGINT FROM page_views
-             WHERE day < $1 AND day >= $1 - $2::INT AND referrer IN (
-                 SELECT referrer FROM page_views
+            "SELECT day, lower(referrer), sum(views)::BIGINT FROM page_views
+             WHERE day < $1 AND day >= $1 - $2::INT AND lower(referrer) IN (
+                 SELECT lower(referrer) FROM page_views
                  WHERE day < $1 AND day >= $1 - 7 AND referrer <> ''
-                 GROUP BY referrer HAVING sum(views) >= $3)
-             GROUP BY day, referrer ORDER BY day, referrer",
+                 GROUP BY 1 HAVING sum(views) >= $3)
+             GROUP BY 1, 2 ORDER BY 1, 2",
         )
         .bind(today)
         .bind(days)

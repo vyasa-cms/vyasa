@@ -226,37 +226,51 @@ fn page(address: &str) -> &str {
 
 /// The views of each entry, those of the addresses that lead to it included.
 fn entry_series(history: &History) -> Vec<(String, Vec<u64>)> {
-    let mut by_page: HashMap<&str, Vec<&Series>> = HashMap::new();
+    let mut live = HashMap::new();
+    for (index, path) in history.entries.iter().enumerate() {
+        live.entry(page(path)).or_insert(index);
+    }
+    // By the address as written: public lookup tells `/a` from `/a/`.
+    let moved: HashMap<&str, &str> = history
+        .redirects
+        .iter()
+        .map(|(from, to)| (from.as_str(), to.as_str()))
+        .collect();
+    let mut totals = vec![vec![0_u64; DAYS]; history.entries.len()];
     for series in &history.paths {
-        by_page.entry(page(&series.name)).or_default().push(series);
-    }
-    let mut leads_here: HashMap<&str, Vec<&str>> = HashMap::new();
-    for (from, to) in &history.redirects {
-        leads_here.entry(page(to)).or_default().push(page(from));
-    }
-    let live: HashSet<&str> = history.entries.iter().map(|path| page(path)).collect();
-    // Also keeps an address from being counted for two entries.
-    let mut taken = HashSet::new();
-    let mut entries = Vec::new();
-    for path in &history.entries {
-        let mut views = vec![0_u64; DAYS];
-        let mut open = vec![page(path)];
-        while let Some(address) = open.pop() {
-            if !taken.insert(address) {
-                continue;
-            }
-            for series in by_page.get(address).into_iter().flatten() {
-                for (total, n) in views.iter_mut().zip(&series.views) {
-                    *total = total.saturating_add(*n);
-                }
-            }
-            // An old address that an entry uses again is that entry's.
-            let old = leads_here.get(address).into_iter().flatten();
-            open.extend(old.filter(|from| !live.contains(*from)));
+        let Some(total) = owner(&series.name, &live, &moved).and_then(|i| totals.get_mut(i)) else {
+            continue;
+        };
+        for (total, n) in total.iter_mut().zip(&series.views) {
+            *total = total.saturating_add(*n);
         }
-        entries.push((path.clone(), views));
     }
-    entries
+    history.entries.iter().cloned().zip(totals).collect()
+}
+
+/// The entry an address is, or leads to. An old address that an entry uses
+/// again is that entry's.
+fn owner<'a>(
+    mut address: &'a str,
+    live: &HashMap<&str, usize>,
+    moved: &HashMap<&'a str, &'a str>,
+) -> Option<usize> {
+    let mut seen = HashSet::new();
+    loop {
+        let bare = page(address);
+        if let Some(index) = live.get(bare) {
+            return Some(*index);
+        }
+        if !seen.insert(address) {
+            return None;
+        }
+        // Without a redirect of its own, an address follows its other spelling.
+        address = moved
+            .get(address)
+            .or_else(|| moved.get(bare))
+            .or_else(|| moved.get(format!("{bare}/").as_str()))
+            .copied()?;
+    }
 }
 
 fn sum(views: &[u64], days: Range<usize>) -> u64 {
@@ -292,8 +306,12 @@ fn change(before: u64, now: u64) -> Option<f64> {
     (before > 0).then(|| ((count(now) - count(before)) * 100.0 / count(before)).round())
 }
 
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "a view count is nowhere near 2^53"
+)]
 fn count(n: u64) -> f64 {
-    u32::try_from(n).map_or_else(|_| f64::from(u32::MAX), f64::from)
+    n as f64
 }
 
 fn number(today: NaiveDate, metric: Metric, days: Range<usize>, value: f64) -> Number {

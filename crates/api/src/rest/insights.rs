@@ -24,7 +24,7 @@ pub struct InsightNote {
     /// `running`, `done` or `failed`.
     pub status: String,
     /// What the rules found, once the run is done.
-    #[schema(value_type = Option<Object>)]
+    #[schema(value_type = Option<std::collections::HashMap<String, serde_json::Value>>)]
     pub report: Option<serde_json::Value>,
     /// The note in words, when one was written.
     pub text: Option<String>,
@@ -60,7 +60,7 @@ fn served(state: &AppState) -> Result<(), ApiError> {
 /// # Errors
 /// 401 without a session; 403 below Editor; 404 when not served.
 #[utoipa::path(
-    get, path = "/api/v1/insights", tag = "analytics",
+    get, path = "/api/v1/insights", operation_id = "insights_list", tag = "analytics",
     security(("session_cookie" = [])),
     responses(
         (status = 200, description = "Notes", body = Vec<InsightNote>),
@@ -82,9 +82,9 @@ pub async fn list(
 /// # Errors
 /// As the list; 404 for an unknown id.
 #[utoipa::path(
-    get, path = "/api/v1/insights/{id}", tag = "analytics",
+    get, path = "/api/v1/insights/{id}", operation_id = "insights_read", tag = "analytics",
     security(("session_cookie" = [])),
-    params(("id" = i64, Path, description = "Note id")),
+    params(("id" = String, Path, description = "Note id")),
     responses(
         (status = 200, description = "Note", body = InsightNote),
         (status = 404, description = "No such note", body = ApiErrorBody),
@@ -109,7 +109,7 @@ pub async fn read(
 /// 400 while the site has the note turned off or the history is too short;
 /// 409 while a run is running.
 #[utoipa::path(
-    post, path = "/api/v1/insights", tag = "analytics",
+    post, path = "/api/v1/insights", operation_id = "insights_make", tag = "analytics",
     security(("session_cookie" = [])),
     responses(
         (status = 202, description = "Run queued", body = InsightNote),

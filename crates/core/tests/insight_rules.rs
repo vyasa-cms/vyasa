@@ -135,6 +135,19 @@ fn a_moved_entry_is_judged_on_one_series() {
 }
 
 #[test]
+fn each_spelling_of_an_old_address_follows_its_own_redirect() {
+    let moved = vec![series("/a/", 0, 20), series("/b/", 0, 20)];
+    let mut h = history(moved, vec![]);
+    h.paths.push(series("/old", 20, 0));
+    h.paths.push(series("/old/", 20, 0));
+    h.redirects = vec![
+        ("/old".to_owned(), "/a/".to_owned()),
+        ("/old/".to_owned(), "/b/".to_owned()),
+    ];
+    assert_eq!(kinds(&judge(&h).unwrap()), []);
+}
+
+#[test]
 fn only_an_entry_that_can_be_read_is_a_subject() {
     let mut h = history(vec![series("/search/", 1, 100)], vec![]);
     h.entries.clear();
