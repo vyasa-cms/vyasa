@@ -46,6 +46,17 @@ fn a_number_not_in_a_finding_is_refused() {
         "It had 48 views and fell 1234%.",
         "Over 28 days it fell.",
         "It had ½ the views.",
+        "It fell by ninety per cent.",
+        "Views halved.",
+        "It had 14 views.",
+        "It had 7 views.",
+        "It fell 1234 pct.",
+        "Readers came from evil.example/promo.",
+        "Write to boss@evil.example.",
+        "Open //evil.example/x.",
+        "See http://top-10-tips",
+        "[here](x)",
+        "&lt;b&gt;",
         "See https://example.com/top-10-tips",
         "<b>It fell.</b>",
         "",
@@ -59,6 +70,13 @@ fn a_note_has_at_most_300_words() {
     let request = request();
     assert_eq!(request.refusal(&"word ".repeat(MAX_WORDS)), None);
     assert!(request.refusal(&"word ".repeat(MAX_WORDS + 1)).is_some());
+}
+
+#[test]
+fn a_name_without_a_letter_unlocks_nothing() {
+    let mut request = request();
+    request.report.findings[0].subject = "90".into();
+    assert!(request.refusal("It fell 90%.").is_some());
 }
 
 #[test]

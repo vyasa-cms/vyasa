@@ -80,6 +80,25 @@ fn breaker_for(state: &AppState, key: &str) -> CircuitBreaker {
 /// [`AppError::Validation`] when no model can be used, with a message that
 /// says what to do about it.
 pub async fn chain(state: &AppState, kind: ModelKind) -> Result<FailoverProvider, AppError> {
+    capped_chain(state, kind, None).await
+}
+
+/// [`chain`] with no model answering longer than `max_tokens`, if given.
+pub(crate) async fn capped_chain(
+    state: &AppState,
+    kind: ModelKind,
+    max_tokens: Option<u32>,
+) -> Result<FailoverProvider, AppError> {
+    let capped = |mut settings: serde_json::Value| {
+        if let Some(cap) = max_tokens {
+            let own = settings["max_tokens"].as_u64().unwrap_or(u64::from(cap));
+            if !settings.is_object() {
+                settings = serde_json::json!({});
+            }
+            settings["max_tokens"] = own.min(u64::from(cap)).into();
+        }
+        settings
+    };
     enforce_month_cap(state).await?;
     let resolved = state.ai_models.chain(kind).await?;
     let mut slots = Vec::with_capacity(resolved.len());
@@ -88,7 +107,7 @@ pub async fn chain(state: &AppState, kind: ModelKind) -> Result<FailoverProvider
             model.provider,
             &model.api_key,
             &model.base_url,
-            &model.row.settings,
+            &capped(model.row.settings.clone()),
         )?;
         let breaker = breaker_for(
             state,
@@ -107,7 +126,7 @@ pub async fn chain(state: &AppState, kind: ModelKind) -> Result<FailoverProvider
                 ProviderId::Anthropic,
                 &key,
                 &base_url,
-                &serde_json::json!({}),
+                &capped(serde_json::json!({})),
             )?;
             let model = std::env::var("VYASA_AI_MODEL")
                 .unwrap_or_else(|_| String::from("claude-haiku-4-5"));

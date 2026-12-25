@@ -214,6 +214,12 @@ async fn an_insight_run_changes_nothing() {
 
     assert_eq!(note["status"], "done", "{note}");
     assert_eq!(subjects(&note, "rising"), [path.as_str()], "{note}");
+    // With no model set up the note says that it has no text.
+    assert_eq!(note["text"], Value::Null, "{note}");
+    assert!(
+        note["not_done"].as_str().unwrap().contains("not available"),
+        "{note}"
+    );
     assert_eq!(note["week_end"], site.day(1).await);
     assert_eq!(site.content().await, before);
     let one = site.ok(

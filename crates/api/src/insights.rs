@@ -89,7 +89,10 @@ async fn write(state: &AppState, note: &InsightNoteRow) -> Result<(), AppError> 
     let (text, not_done) = if report.findings.is_empty() {
         (None, None)
     } else {
-        match words(state, report, &ids).await {
+        // The site's own reads fail the note; only the model's side leaves it
+        // without text.
+        let request = request_of(state, report, &ids).await?;
+        match words(state, &request).await {
             Ok(Some(text)) => (Some(text), None),
             Ok(None) => (
                 None,
@@ -116,12 +119,12 @@ async fn write(state: &AppState, note: &InsightNoteRow) -> Result<(), AppError> 
     Ok(())
 }
 
-/// Asks the model to put the findings into words.
-async fn words(
+/// What the model is told.
+async fn request_of(
     state: &AppState,
     report: Report,
     ids: &BTreeMap<String, i64>,
-) -> Result<Option<String>, AppError> {
+) -> Result<NoteRequest, AppError> {
     let named: Vec<(&str, i64)> = report
         .findings
         .iter()
@@ -136,27 +139,23 @@ async fn words(
         .iter()
         .filter_map(|(path, id)| Some(((*path).to_owned(), by_id.get(id)?.clone())))
         .collect();
-    let request = NoteRequest {
+    Ok(NoteRequest {
         site_name: state.options_service.site_identity().await?.title,
         report,
         titles,
-    };
-    let provider = ai_registry::chain(state, ModelKind::Text).await?;
+    })
+}
+
+/// Asks the model to put the findings into words.
+async fn words(state: &AppState, request: &NoteRequest) -> Result<Option<String>, AppError> {
+    let provider = ai_registry::capped_chain(state, ModelKind::Text, Some(MAX_TOKENS)).await?;
     let sink = ai_registry::sink(state).await;
     let (harness, mut sarathi) = crate::theme_assistant::pick_harness(state, ModelKind::Text).await;
     if let Some(sarathi) = &mut sarathi {
         sarathi.max_tokens = sarathi.max_tokens.min(MAX_TOKENS);
     }
     let model = provider.primary_model().to_owned();
-    vyasa_ai::insights::run(
-        harness,
-        &provider,
-        sarathi.as_ref(),
-        &sink,
-        &model,
-        &request,
-    )
-    .await
+    vyasa_ai::insights::run(harness, &provider, sarathi.as_ref(), &sink, &model, request).await
 }
 
 /// What the rules read, and the id of the entry at each path.
