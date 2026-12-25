@@ -352,6 +352,7 @@ pub async fn merge(
         (status = 400, description = "Validation failed", body = ApiErrorBody),
         (status = 403, description = "Forbidden", body = ApiErrorBody),
         (status = 404, description = "Not found", body = ApiErrorBody),
+        (status = 409, description = "The entry is synced by a plugin", body = ApiErrorBody),
     )
 )]
 pub async fn set_post_terms(
@@ -362,6 +363,7 @@ pub async fn set_post_terms(
 ) -> ApiResult<axum::http::StatusCode> {
     // Post authors can set their own terms if they can edit posts; others need EditOthers.
     policy::post_for_edit(&state, &principal, id).await?;
+    super::posts::refuse_managed(&state, &[id]).await?;
     state.terms.set_post_terms(id, &body.term_ids, None).await?;
     Ok(axum::http::StatusCode::NO_CONTENT)
 }

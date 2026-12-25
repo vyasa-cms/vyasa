@@ -7,7 +7,7 @@ mod common;
 
 use serde_json::Value;
 use vyasa_common::AppError;
-use vyasa_core::agents::{Action, AgentActions, Post, Term, Tx, Write};
+use vyasa_core::agents::{Action, AgentActions, Post, PostTerms, Term, Tx, Write};
 use vyasa_db::models::Role;
 use vyasa_testkit::{TestDb, TestServer};
 
@@ -171,4 +171,76 @@ async fn a_person_reads_and_undoes_what_an_agent_did() {
     assert_eq!(status, 409, "{body}");
     let (status, _) = call(&base, Some(&admin), "POST", &undo(999));
     assert_eq!(status, 404);
+}
+
+#[tokio::test]
+async fn a_synced_entry_keeps_its_terms() {
+    let db = TestDb::new().await;
+    let admin = common::seed_user(db.pool(), Role::Admin).await;
+    let server = TestServer::start(common::BIN, &db);
+    let base = server.base().to_owned();
+
+    for statement in [
+        "INSERT INTO users (id, username, email, password_hash, display_name, role, account_kind)
+         VALUES (2, 'scout', 'scout@agents.invalid', 'x', 'Scout', 'editor', 'agent')"
+            .to_owned(),
+        format!(
+            "INSERT INTO agent_accounts (user_id, responsible_user_id, enabled) VALUES (2, {}, true)",
+            admin.id
+        ),
+        "INSERT INTO agent_runs (id, agent_user_id) VALUES (7, 2)".to_owned(),
+        format!(
+            "INSERT INTO posts (id, type, status, slug, title, content, author_id, excerpt)
+             VALUES (10, 'post', 'draft', 'one', 'One', '[]', {}, '')",
+            admin.id
+        ),
+        "INSERT INTO terms (id, taxonomy, slug, name) VALUES (20, 'tag', 'new', 'New')".to_owned(),
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(statement))
+            .execute(db.pool())
+            .await
+            .unwrap();
+    }
+
+    let tagged = AgentActions::new(db.pool().clone())
+        .apply::<PostTerms, _>(
+            action("a"),
+            Some(10),
+            sql(
+                10,
+                "INSERT INTO term_relationships (post_id, term_id) VALUES (10, 20)".into(),
+            ),
+        )
+        .await
+        .unwrap();
+
+    // A plugin takes the entry over after the agent tagged it.
+    for statement in [
+        "INSERT INTO plugins (id, name, version, wasm_sha256) VALUES (30, 'feed', '1.0.0', 'x')",
+        "INSERT INTO managed_entries (post_id, plugin_id, ext_key, source_hash, edit_url)
+         VALUES (10, 30, 'one', 'h', '')",
+    ] {
+        sqlx::query(statement).execute(db.pool()).await.unwrap();
+    }
+
+    let admin = common::login_cookie(&base, &admin.email, &admin.password);
+    let undo = format!("/agent-actions/{}/undo", tagged.id);
+    let (status, body) = call(&base, Some(&admin), "POST", &undo);
+    assert_eq!(status, 409, "{body}");
+
+    // Nor by hand.
+    let response = ureq::post(&format!("{base}/api/v1/posts/10/terms"))
+        .set("cookie", &admin)
+        .send_json(serde_json::json!({ "term_ids": [] }));
+    assert!(
+        matches!(response, Err(ureq::Error::Status(409, _))),
+        "{response:?}"
+    );
+
+    let kept: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM term_relationships WHERE post_id = 10")
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+    assert_eq!(kept, 1);
 }
