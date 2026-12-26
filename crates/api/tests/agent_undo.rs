@@ -227,15 +227,17 @@ async fn a_synced_entry_keeps_its_terms() {
     let undo = format!("/agent-actions/{}/undo", tagged.id);
     let (status, body) = call(&base, Some(&admin), "POST", &undo);
     assert_eq!(status, 409, "{body}");
+    assert!(body.to_string().contains("synced"), "{body}");
 
     // Nor by hand.
     let response = ureq::post(&format!("{base}/api/v1/posts/10/terms"))
         .set("cookie", &admin)
         .send_json(serde_json::json!({ "term_ids": [] }));
-    assert!(
-        matches!(response, Err(ureq::Error::Status(409, _))),
-        "{response:?}"
-    );
+    let Err(ureq::Error::Status(409, refused)) = response else {
+        panic!("{response:?}");
+    };
+    let message = refused.into_string().unwrap();
+    assert!(message.contains("synced"), "{message}");
 
     let kept: i64 =
         sqlx::query_scalar("SELECT count(*) FROM term_relationships WHERE post_id = 10")
@@ -331,6 +333,8 @@ async fn comment_and_term_undo_and_the_refusals_for_changed_and_old_actions() {
     assert!(body.to_string().contains("has changed"), "{body}");
     assert_eq!(status_of().await, "approved");
 
+    // Pending first, so an undo that wrongly ran would show.
+    run("UPDATE comments SET status = 'pending' WHERE id = 40".into()).await;
     let old = actions
         .apply::<Comment, _>(action("d"), Some(40), sql(40, spam.into()))
         .await

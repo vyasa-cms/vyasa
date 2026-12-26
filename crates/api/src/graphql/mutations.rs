@@ -197,6 +197,9 @@ impl MutationRoot {
         if existing.author_id != principal.user().id {
             principal.ensure(Capability::EditOthers).map_err(gql_err)?;
         }
+        crate::rest::posts::refuse_managed(&gql.state, &[id])
+            .await
+            .map_err(gql_err)?;
         let status = match &input.status {
             Some(s) if !s.is_empty() => Some(PostStatus::parse(s).map_err(gql_err)?),
             _ => None,
@@ -297,6 +300,9 @@ impl MutationRoot {
         if existing.author_id != principal.user().id {
             principal.ensure(Capability::EditOthers).map_err(gql_err)?;
         }
+        crate::rest::posts::refuse_managed(&gql.state, &[id])
+            .await
+            .map_err(gql_err)?;
         // Use service update with status Published — transition checks will enforce rules.
         let updated = gql
             .state
