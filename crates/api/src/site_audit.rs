@@ -222,7 +222,13 @@ async fn layout_menus(state: &AppState, active: Option<&ThemeRow>) -> HashSet<St
     if let Some(theme) = active {
         menu_slugs(&theme.layout, &mut shown);
     }
+    let theme =
+        active.and_then(|t| serde_json::from_value::<vyasa_themes::Layout>(t.layout.clone()).ok());
     for name in PostType::custom_types() {
+        // The theme's tree for a type replaces the plugin's, as when rendering.
+        if theme.as_ref().and_then(|l| l.type_sections(name)).is_some() {
+            continue;
+        }
         let layout = state.plugin_surface.type_layout(name).await;
         if let Some(Ok(tree)) = layout.map(serde_json::to_value) {
             menu_slugs(&tree, &mut shown);
