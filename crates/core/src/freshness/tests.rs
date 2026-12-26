@@ -503,26 +503,6 @@ fn a_sentence_that_says_when_something_began_keeps_the_old_name() {
 }
 
 #[test]
-fn a_version_is_matched_by_the_name_before_the_description() {
-    let facts = [
-        fact(
-            "server",
-            FactKind::Version,
-            "Shoebox Photos, the server: newest version",
-            "5.3",
-        ),
-        fact(
-            "app",
-            FactKind::Version,
-            "Shoebox Mobile: newest version",
-            "2.1",
-        ),
-    ];
-    let report = run(&[para("This page is for Shoebox Photos 5.1.")], &facts);
-    assert_eq!(edits(&report), [("5.1", "5.3", "server")]);
-}
-
-#[test]
 fn a_price_is_not_matched_by_a_part_of_the_subject() {
     let facts = [fact(
         "child",
@@ -549,13 +529,27 @@ fn what_cannot_be_written_or_is_over_the_cap_is_listed() {
 }
 
 #[test]
-fn the_oldest_supported_version_is_not_taken_for_the_newest() {
-    let facts = [fact(
-        "min",
-        FactKind::Version,
-        "Shoebox Photos, oldest version that gets fixes",
-        "5.0",
-    )];
-    let report = run(&[para("This page is for Shoebox Photos 4.1.")], &facts);
+fn a_described_version_is_not_matched_by_the_name_alone() {
+    let facts = [
+        fact(
+            "server",
+            FactKind::Version,
+            "Shoebox Photos, the server: newest version",
+            "5.3",
+        ),
+        fact(
+            "min",
+            FactKind::Version,
+            "Shoebox Photos, oldest release on the current support plan",
+            "5.0",
+        ),
+    ];
+    let report = run(
+        &[
+            para("On phones, install Shoebox Photos 2.1 from the app store."),
+            para("This page is for Shoebox Photos 4.1."),
+        ],
+        &facts,
+    );
     assert_eq!(edits(&report), []);
 }

@@ -17,9 +17,6 @@ use serde_json::{json, Value};
 use vyasa_core::block::BlockDocument;
 use vyasa_core::freshness::{self, Fact};
 
-/// The most changes one run proposes, as on the site.
-const MAX_EDITS: usize = 500;
-
 /// The artifact the site's rules leave for this brief.
 ///
 /// # Errors
@@ -42,7 +39,7 @@ pub fn draft_of(brief: &Brief) -> Result<HarnessOutput, String> {
         "blocks": task.post.blocks,
     }))
     .map_err(|e| fail(e.to_string()))?;
-    let report = freshness::correct(&mut document.blocks, &facts, today, MAX_EDITS);
+    let report = freshness::correct(&mut document.blocks, &facts, today, freshness::MAX_EDITS);
     let errors: Vec<String> = document
         .validate()
         .err()
@@ -109,6 +106,7 @@ pub fn tally<'a>(briefs: impl IntoIterator<Item = &'a Brief>) -> Result<Tally, S
 pub fn run_set(text: &str, out: &mut dyn Write) -> Result<(), String> {
     let briefs = parse_brief_set(text).map_err(|e| e.to_string())?;
     let mut splits: Vec<_> = briefs.iter().map(|b| b.split).collect();
+    splits.sort_by_key(|s| format!("{s:?}"));
     splits.dedup();
     for split in splits {
         let t = tally(briefs.iter().filter(|b| b.split == split))?;

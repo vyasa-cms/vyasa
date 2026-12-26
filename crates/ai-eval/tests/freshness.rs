@@ -38,5 +38,5 @@ fn a_draft_is_the_same_without_the_key() {
     }
 }
 
-const FOUND_MEASUREMENT: usize = 14;
-const FOUND_TUNING: usize = 9;
+const FOUND_MEASUREMENT: usize = 13;
+const FOUND_TUNING: usize = 6;

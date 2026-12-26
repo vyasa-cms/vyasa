@@ -115,6 +115,9 @@ pub fn find(blocks: &[Block], facts: &[Fact], today: NaiveDate) -> Report {
     walk.report
 }
 
+/// The most edits one run writes. A post with more lists the rest to check.
+pub const MAX_EDITS: usize = 500;
+
 /// Compares `blocks` with `facts` and writes the changes into them.
 ///
 /// The report's edits are those that were written, at most `max_edits`. The
