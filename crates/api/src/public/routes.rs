@@ -929,7 +929,9 @@ pub(super) async fn respond_cached_with_edge(
     // No render cache is no reason to lose conditional requests: the page is
     // ETagged either way.
     let cached = key.as_deref().zip(state.render_cache.as_ref());
-    if let Some(page) = cached.and_then(|(key, cache_svc)| cache_svc.get(key)) {
+    // A page may show somebody who may ask a box that the stored one lacks.
+    let stored = cached.filter(|_| !crate::public::asker::is_here());
+    if let Some(page) = stored.and_then(|(key, cache_svc)| cache_svc.get(key)) {
         let cache_control = cache_control_for(edge_seconds, page.changes_at);
         return etag_response(headers, &page, &cache_control);
     }
@@ -937,7 +939,7 @@ pub(super) async fn respond_cached_with_edge(
     match rendered {
         Ok(html) => {
             let page = CachedPage::new(html).changing_at(changes_at);
-            if let Some((key, cache_svc)) = cached {
+            if let Some((key, cache_svc)) = cached.filter(|_| !crate::public::asker::box_shown()) {
                 cache_svc.insert(key, page.clone());
             }
             html_response(&page, &cache_control_for(edge_seconds, changes_at))

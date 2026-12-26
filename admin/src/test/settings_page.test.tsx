@@ -27,6 +27,7 @@ vi.mock("@/api/client", async (importOriginal) => {
       listRoles: vi.fn(),
       registrationInfo: vi.fn(),
       registrySources: vi.fn(),
+      aiUsage: vi.fn(),
     },
   };
 });
@@ -53,6 +54,7 @@ beforeEach(() => {
   // unresolved `vi.fn()` returns `undefined`, which React Query treats as
   // "Query data cannot be undefined" and warns about on every other test
   // in this file that never cared about capabilities or roles at all.
+  mocked.aiUsage.mockResolvedValue({ total_usd: 0, by_purpose: {}, ask_site_today_usd: 0 });
   mocked.myCaps.mockResolvedValue([]);
   mocked.listRoles.mockResolvedValue([]);
   mocked.registrationInfo.mockResolvedValue({ enabled: false, available: false, password_min_length: 8 });
@@ -115,6 +117,24 @@ describe("settings page", () => {
     await user.click(screen.getByRole("button", { name: "Save changes" }));
     await waitFor(() => expect(mocked.putOptions).toHaveBeenCalledTimes(1));
     expect(mocked.putOptions).toHaveBeenCalledWith({ ask_site: "editors", ask_site_day_cap_usd: 2.5 });
+  });
+
+  it("shows what Ask this site has cost today next to its cap", async () => {
+    mocked.getOptions.mockResolvedValue({ ask_site: "editors", ask_site_day_cap_usd: 2.5 } as never);
+    mocked.aiUsage.mockResolvedValue({ total_usd: 3, by_purpose: { ask_site: 3 }, ask_site_today_usd: 0.0312 });
+    mount();
+    const spend = await screen.findByTestId("ask-site-spend");
+    expect(spend).toHaveTextContent("Spent today (UTC): $0.0312 of $2.50.");
+    expect(spend).not.toHaveTextContent("The cap is reached");
+  });
+
+  it("says when the Ask this site cap is reached, with $1 when no cap is set", async () => {
+    mocked.getOptions.mockResolvedValue({ ask_site: "editors", ask_site_day_cap_usd: null } as never);
+    mocked.aiUsage.mockResolvedValue({ total_usd: 1, by_purpose: { ask_site: 1 }, ask_site_today_usd: 1 });
+    mount();
+    expect(await screen.findByTestId("ask-site-spend")).toHaveTextContent(
+      "Spent today (UTC): $1.0000 of $1.00. The cap is reached: questions get search results only.",
+    );
   });
 
   it("shows the official sources read-only", async () => {

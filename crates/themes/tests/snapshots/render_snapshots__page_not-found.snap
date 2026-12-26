@@ -666,6 +666,20 @@ mark {
   color: var(--vy-color-text); font: inherit;
 }
 .vy-signup-subhead { color: var(--vy-color-text-muted); }
+.vy-ask { max-width: 42rem; }
+.vy-ask-form { display: flex; flex-wrap: wrap; gap: .8rem; align-items: end; }
+.vy-ask-field { display: grid; gap: .25rem; font-size: .9rem; flex: 1 1 16rem; min-width: 0; }
+.vy-ask-field input {
+  min-height: 44px; min-width: 0; padding: .55rem .7rem; border: 1px solid var(--vy-color-border);
+  border-radius: var(--vy-radius); background: var(--vy-color-surface);
+  color: var(--vy-color-text); font: inherit;
+}
+.vy-ask-form button { min-height: 44px; }
+.vy-ask-answer:not(:empty) { margin-top: 1.2rem; }
+.vy-ask-answer p { margin: 0 0 .8rem; overflow-wrap: anywhere; }
+.vy-ask-text { white-space: pre-line; }
+.vy-ask-note { color: var(--vy-color-text-muted); font-size: .9rem; }
+.vy-ask-answer a { display: block; width: fit-content; padding-block: .5rem; overflow-wrap: anywhere; }
 /* The honeypot: parked off-screen so people never see it and bots do. */
 .vy-hp { position: absolute !important; left: -9999px !important; width: 1px; height: 1px; }
 /* Explicit widths. Narrow keeps prose readable; wide and full carry the
@@ -791,7 +805,7 @@ mark {
 </style>
 <link rel="stylesheet" href="/custom.css">
 
-<script src="/theme-assets/components.js?v=6849ca7bd39a5579" defer></script>
+<script src="/theme-assets/components.js?v=dca5ca7447b5ea3a" defer></script>
 <script src="/theme-assets/theme-toggle.js?v=f154c1a81836131f"></script></head>
 <body class="vy" data-template="not-found">
 <div class="vy-masthead"></div>

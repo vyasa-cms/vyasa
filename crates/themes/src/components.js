@@ -55,6 +55,77 @@
     root.querySelector('.vy-code-examples').prepend(list);
     select(0);
   });
+  // "Ask this site": the form is a plain search form; with a script the answer
+  // comes into the live region below it. Everything the server sends is set as
+  // text, never as HTML, and only links to paths of this site are drawn.
+  document.querySelectorAll('.vy-ask').forEach((root) => {
+    if (root.dataset.enhanced) return;
+    const form = root.querySelector('.vy-ask-form');
+    const field = form && form.querySelector('input[name="s"]');
+    const region = root.querySelector('.vy-ask-answer');
+    if (!field || !region) return;
+    root.dataset.enhanced = 'true';
+    let busy = false;
+    const line = (words, name) => {
+      const p = document.createElement('p'); p.className = name; p.textContent = words;
+      return p;
+    };
+    const onThisSite = (path) => typeof path === 'string' && /^\/(?![\/\\])/.test(path) && !/[\t\n\r]/.test(path);
+    const pages = (list) => {
+      const ul = document.createElement('ul');
+      (Array.isArray(list) ? list : []).filter((page) => page && onThisSite(page.path)).forEach((page) => {
+        const li = document.createElement('li'); const a = document.createElement('a');
+        a.href = page.path; a.textContent = page.title || page.path;
+        li.append(a); ul.append(li);
+      });
+      return ul.childElementCount ? ul : null;
+    };
+    const searchLink = (question) => {
+      const p = document.createElement('p'); const a = document.createElement('a');
+      a.href = `/search?s=${encodeURIComponent(question)}`; a.textContent = 'Search this site for these words';
+      p.append(a);
+      return p;
+    };
+    form.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      const question = field.value.trim();
+      if (busy || !question) return;
+      busy = true;
+      // On the form, not the live region: a busy region keeps its note unread.
+      form.setAttribute('aria-busy', 'true');
+      region.replaceChildren(line('Looking through this site…', 'vy-ask-note'));
+      try {
+        const reply = await fetch('/api/v1/ask', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ question }),
+        });
+        if (reply.status === 429) {
+          region.replaceChildren(line('Too many questions for now. Please try again later.', 'vy-ask-note'), searchLink(question));
+          return;
+        }
+        if (!reply.ok) throw new Error('no answer');
+        const got = await reply.json();
+        if (got.outcome === 'answered' && got.text) {
+          const links = pages(got.links);
+          region.replaceChildren(
+            line(got.text, 'vy-ask-text'),
+            line('This answer was written by AI from pages on this site and may be wrong', 'vy-ask-note'),
+            ...(links ? [links] : []),
+          );
+          return;
+        }
+        const found = pages(got.results);
+        const said = got.outcome === 'not_found'
+          ? 'The pages of this site do not seem to answer this.' : 'There is no answer right now.';
+        region.replaceChildren(
+          line(found ? `${said} These pages may help:` : said, 'vy-ask-note'), found || searchLink(question),
+        );
+      } catch {
+        // The site's own search answers instead, as it does without a script.
+        region.replaceChildren();
+        form.submit();
+      } finally { busy = false; form.removeAttribute('aria-busy'); }
+    });
+  });
   // In-view hook for theme CSS: any [data-vy-reveal] element gets `vy-in-view`
   // once, when it first scrolls into view (at once without an observer or for
   // visitors who prefer reduced motion), so CSS written against the class can
