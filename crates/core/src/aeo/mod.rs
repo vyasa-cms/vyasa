@@ -11,8 +11,8 @@
 //! Code cannot see a wrong relation between right words. The person who
 //! accepts the proposal is the check for that.
 
-mod facts;
-mod text;
+pub(crate) mod facts;
+pub(crate) mod text;
 
 use std::collections::HashSet;
 use std::fmt;

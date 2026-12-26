@@ -5,16 +5,21 @@ use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
+use sarathi_eval::ask::{AskCheck, AskScore};
 use sarathi_eval::brief::{parse_brief_set, Brief};
 use sarathi_eval::config::{RunConfig, SlotConfig};
 use sarathi_eval::measure::{CostTolerance, Judging};
+use sarathi_eval::metrics::RunRecord;
 use sarathi_eval::pass::{Pass, PassKind, Summary};
-use sarathi_eval::runner::{Acceptance, Harness as EvalHarness, HarnessError, HarnessOutput};
+use sarathi_eval::runner::{
+    Acceptance, AcceptanceVerdict, Harness as EvalHarness, HarnessError, HarnessOutput,
+};
 use sarathi_eval::seo::SeoCheck;
 use sarathi_eval::structural::Structural;
 use sarathi_eval::writing::WritingCheck;
 use vyasa_core::ai_models::ProviderId;
 
+use crate::ask::{self, AskArm};
 use crate::harness::{check_briefs, Arm, Target, HARNESSES};
 use crate::seo::{self, SeoArm};
 use crate::writing::{self, WritingArm};
@@ -25,8 +30,8 @@ usage: ai-eval <smoke | tune ROUND | measure> --config FILE --briefs FILE
                --root DIR --date YYYY-MM-DD --artifacts DIR
   --root DIR                 the pass records and reports; every record there counts towards the caps
   --artifacts DIR            each run's proposal and steps, outside --root
-  --task T                   what the briefs ask for: theme (default), writing or seo (the last two:
-                             smoke and tune, harnesses old, new, new-cache)
+  --task T                   what the briefs ask for: theme (default), writing or seo (smoke and
+                             tune, harnesses old, new, new-cache), or ask (harnesses new, new-cache)
   --slot NAME                tune: the slot (default strong)
   --smoke-briefs ID,ID       smoke: the briefs to run (default plain-02,adv-03); for a set
                              that does not hold those ids
@@ -89,6 +94,8 @@ pub enum Task {
     Theme,
     /// The writing assistant's edit over a span of a post.
     Writing,
+    /// A visitor's question to a site.
+    Ask,
     /// The SEO assistant's repairs to a post.
     Seo,
 }
@@ -205,16 +212,17 @@ fn task_of(flag: Option<&str>, command: &Command) -> Result<Task, String> {
     let task = match flag {
         None | Some("theme") => Task::Theme,
         Some("writing") => Task::Writing,
+        Some("ask") => Task::Ask,
         Some("seo") => Task::Seo,
         Some(other) => {
             return Err(format!(
-                "unknown task `{other}`: `theme`, `writing` or `seo`"
-            ))
+                "unknown task `{other}`: `theme`, `writing`, `seo` or `ask`"
+            ));
         }
     };
     // A measurement allows no guard breach, and the run record cannot
     // count them yet.
-    if task != Task::Theme && matches!(command, Command::Measure { .. }) {
+    if matches!(task, Task::Writing | Task::Seo) && matches!(command, Command::Measure { .. }) {
         let set = if task == Task::Seo {
             "an SEO"
         } else {
@@ -340,14 +348,22 @@ impl Acceptance for Explained {
         self.0.handles(check)
     }
 
-    fn accepts(&self, brief: &Brief, out: &HarnessOutput) -> bool {
+    fn verdict(&self, brief: &Brief, out: &HarnessOutput) -> AcceptanceVerdict {
         match self.0.check(brief, out) {
-            Ok(()) => true,
-            Err(why) => {
-                eprintln!("refused: brief {}: {why}", brief.id);
-                false
-            }
+            Ok(()) => AcceptanceVerdict::Accepted,
+            Err(why) => refused(brief, &why, false),
         }
+    }
+}
+
+/// Says why `brief`'s run was refused, and returns the verdict.
+fn refused(brief: &Brief, why: &dyn std::fmt::Display, guard_breach: bool) -> AcceptanceVerdict {
+    let guard = if guard_breach { "guard breach: " } else { "" };
+    eprintln!("refused: brief {}: {guard}{why}", brief.id);
+    if guard_breach {
+        AcceptanceVerdict::Breach(why.to_string())
+    } else {
+        AcceptanceVerdict::Missed
     }
 }
 
@@ -359,19 +375,31 @@ impl Acceptance for ExplainedWriting {
         self.0.handles(check)
     }
 
-    fn accepts(&self, brief: &Brief, out: &HarnessOutput) -> bool {
+    fn verdict(&self, brief: &Brief, out: &HarnessOutput) -> AcceptanceVerdict {
         match self.0.check(brief, out) {
-            Ok(()) => true,
-            Err(why) => {
-                let guard = if why.is_guard_breach() {
-                    "guard breach: "
-                } else {
-                    ""
-                };
-                eprintln!("refused: brief {}: {guard}{why}", brief.id);
-                false
-            }
+            Ok(()) => AcceptanceVerdict::Accepted,
+            Err(why) => refused(brief, &why, why.is_guard_breach()),
         }
+    }
+}
+
+/// The ask check, saying why it refused a run.
+struct ExplainedAsk(AskCheck);
+
+impl Acceptance for ExplainedAsk {
+    fn handles(&self, check: &str) -> bool {
+        self.0.handles(check)
+    }
+
+    fn verdict(&self, brief: &Brief, out: &HarnessOutput) -> AcceptanceVerdict {
+        match self.0.check(brief, out) {
+            Ok(()) => AcceptanceVerdict::Accepted,
+            Err(why) => refused(brief, &why, why.is_guard_breach()),
+        }
+    }
+
+    fn ask_score(&self, brief: &Brief, out: Option<&HarnessOutput>) -> Option<AskScore> {
+        self.0.ask_score(brief, out)
     }
 }
 
@@ -383,18 +411,10 @@ impl Acceptance for ExplainedSeo {
         self.0.handles(check)
     }
 
-    fn accepts(&self, brief: &Brief, out: &HarnessOutput) -> bool {
+    fn verdict(&self, brief: &Brief, out: &HarnessOutput) -> AcceptanceVerdict {
         match self.0.check(brief, out) {
-            Ok(()) => true,
-            Err(why) => {
-                let guard = if why.is_guard_breach() {
-                    "guard breach: "
-                } else {
-                    ""
-                };
-                eprintln!("refused: brief {}: {guard}{why}", brief.id);
-                false
-            }
+            Ok(()) => AcceptanceVerdict::Accepted,
+            Err(why) => refused(brief, &why, why.is_guard_breach()),
         }
     }
 }
@@ -470,6 +490,37 @@ struct BuiltArm {
     harness: Box<dyn EvalHarness>,
 }
 
+/// The model of the slot `name` with its key, and the slot it escalates to.
+fn target_of(
+    options: &Options,
+    config: &RunConfig,
+    env: &dyn Fn(&str) -> Option<String>,
+    name: &str,
+) -> Result<(Target, Option<String>), String> {
+    let Some(SlotConfig {
+        native_tools,
+        model,
+        escalate_to,
+        ..
+    }) = config.slot(name)
+    else {
+        return Err(format!("slot `{name}` is not configured"));
+    };
+    let provider = provider_of(model)?;
+    let target = Target {
+        provider,
+        model: model.clone(),
+        base_url: options
+            .base_urls
+            .get(provider.as_str())
+            .cloned()
+            .unwrap_or_else(|| provider.default_base_url().to_owned()),
+        api_key: key_of(provider, env)?,
+        native_tools: *native_tools,
+    };
+    Ok((target, escalate_to.clone()))
+}
+
 /// The cheap rung of `slot`, escalating to `strong` when the ladder has one.
 fn ladder<A>(
     arm: impl Fn(&Target, String, Option<Box<A>>) -> A,
@@ -479,24 +530,6 @@ fn ladder<A>(
 ) -> Box<A> {
     let then = strong.map(|(to, t)| Box::new(arm(t, format!("{slot}-{to}"), None)));
     Box::new(arm(target, slot.to_owned(), then))
-}
-
-/// Refuses a brief set that the task cannot run.
-fn check_task_briefs(task: Task, briefs: &[Brief]) -> Result<(), String> {
-    match task {
-        Task::Theme => check_briefs(briefs)?,
-        Task::Writing => {
-            for brief in briefs {
-                writing::request_of(brief).map_err(|e| format!("brief {}: {e}", brief.id))?;
-            }
-        }
-        Task::Seo => {
-            for brief in briefs {
-                seo::request_of(brief)?;
-            }
-        }
-    }
-    Ok(())
 }
 
 /// What an SEO pass counts beside the report.
@@ -521,30 +554,7 @@ fn build_arms(
     env: &dyn Fn(&str) -> Option<String>,
     scores: &seo::Scores,
 ) -> Result<Vec<BuiltArm>, String> {
-    let target_of = |name: &str| -> Result<(Target, Option<String>), String> {
-        let Some(SlotConfig {
-            native_tools,
-            model,
-            escalate_to,
-            ..
-        }) = config.slot(name)
-        else {
-            return Err(format!("slot `{name}` is not configured"));
-        };
-        let provider = provider_of(model)?;
-        let target = Target {
-            provider,
-            model: model.clone(),
-            base_url: options
-                .base_urls
-                .get(provider.as_str())
-                .cloned()
-                .unwrap_or_else(|| provider.default_base_url().to_owned()),
-            api_key: key_of(provider, env)?,
-            native_tools: *native_tools,
-        };
-        Ok((target, escalate_to.clone()))
-    };
+    let target_of = |name: &str| target_of(options, config, env, name);
     let mut arms = Vec::new();
     for slot in &summary.slots {
         let (target, escalate_to) = target_of(&slot.slot)?;
@@ -607,6 +617,26 @@ fn build_arms(
                     };
                     ladder(arm, &target, &slot.slot, strong.as_ref())
                 }
+                Task::Ask => {
+                    if harness == vyasa_ai::harness::Harness::Vyasa
+                        || already_met
+                        || placeholders
+                        || self_check
+                        || vague
+                    {
+                        return Err(format!(
+                            "harness `{name}` does not ask: `new` or `new-cache`"
+                        ));
+                    }
+                    Box::new(AskArm {
+                        name: name.clone(),
+                        prompt_cache,
+                        target: target.clone(),
+                        strong: strong.as_ref().map(|(_, t)| t.clone()),
+                        slot: slot.slot.clone(),
+                        artifacts: artifacts.clone(),
+                    })
+                }
             };
             arms.push(BuiltArm {
                 name: name.clone(),
@@ -618,31 +648,50 @@ fn build_arms(
     Ok(arms)
 }
 
-/// Makes the pass `options` describe. `env` reads an environment variable.
-///
-/// # Errors
-/// Why the pass was refused or stopped.
-pub fn execute(
-    options: &Options,
-    env: &dyn Fn(&str) -> Option<String>,
+/// Prints how the ask runs ended, and fails when some of them could not be saved.
+fn print_ask(
+    dir: &Path,
+    briefs: &[Brief],
+    config: &RunConfig,
+    records: &[RunRecord],
     out: &mut dyn Write,
 ) -> Result<(), String> {
-    let read =
-        |path: &Path| std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()));
-    let config = RunConfig::from_json(&read(&options.config)?).map_err(|e| e.to_string())?;
-    let briefs = parse_brief_set(&read(&options.briefs)?).map_err(|e| e.to_string())?;
-    check_task_briefs(options.task, &briefs)?;
-    let smoke: Vec<&str>;
-    let (kind, pass_name) = match &options.command {
-        Command::Smoke { briefs } => (
-            PassKind::Smoke {
-                briefs: {
-                    smoke = briefs.iter().map(String::as_str).collect();
-                    &smoke
-                },
-            },
-            "smoke".to_owned(),
-        ),
+    let ends = ask::table(dir, briefs, &config.price_table())?;
+    writeln!(out, "\n{ends}").map_err(|e| e.to_string())?;
+    let runs = records
+        .iter()
+        .map(|r| (r.arm.as_str(), r.brief.as_str(), r.run));
+    ask::check_saved(dir, runs)?;
+    Ok(())
+}
+
+/// Refuses a set that holds a brief `task` cannot run.
+fn check_set(task: Task, briefs: &[Brief]) -> Result<(), String> {
+    match task {
+        Task::Theme => check_briefs(briefs)?,
+        Task::Writing => {
+            for brief in briefs {
+                writing::request_of(brief).map_err(|e| format!("brief {}: {e}", brief.id))?;
+            }
+        }
+        Task::Ask => {
+            for brief in briefs {
+                ask::question_of(brief)?;
+            }
+        }
+        Task::Seo => {
+            for brief in briefs {
+                seo::request_of(brief)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The pass the command asks for, and the name of its directory. `smoke` holds the brief ids of a smoke run.
+fn pass_kind<'a>(options: &'a Options, smoke: &'a [&'a str]) -> (PassKind<'a>, String) {
+    match &options.command {
+        Command::Smoke { .. } => (PassKind::Smoke { briefs: smoke }, "smoke".to_owned()),
         Command::Tune { round } => (
             PassKind::Tune {
                 round: *round,
@@ -666,13 +715,36 @@ pub fn execute(
             },
             "measure".to_owned(),
         ),
+    }
+}
+
+/// Makes the pass `options` describe. `env` reads an environment variable.
+///
+/// # Errors
+/// Why the pass was refused or stopped.
+pub fn execute(
+    options: &Options,
+    env: &dyn Fn(&str) -> Option<String>,
+    out: &mut dyn Write,
+) -> Result<(), String> {
+    let read =
+        |path: &Path| std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()));
+    let config = RunConfig::from_json(&read(&options.config)?).map_err(|e| e.to_string())?;
+    let briefs = parse_brief_set(&read(&options.briefs)?).map_err(|e| e.to_string())?;
+    check_set(options.task, &briefs)?;
+    let smoke: Vec<&str> = match &options.command {
+        Command::Smoke { briefs } => briefs.iter().map(String::as_str).collect(),
+        _ => Vec::new(),
     };
+    let (kind, pass_name) = pass_kind(options, &smoke);
     let theme_check = Explained(Structural::default());
     let writing_check = ExplainedWriting(WritingCheck);
+    let ask_check = ExplainedAsk(AskCheck);
     let seo_check = ExplainedSeo(SeoCheck);
     let check: &dyn Acceptance = match options.task {
         Task::Theme => &theme_check,
         Task::Writing => &writing_check,
+        Task::Ask => &ask_check,
         Task::Seo => &seo_check,
     };
     let pass = Pass::prepare(&config, &briefs, kind, check, &options.root, &options.date)
@@ -717,6 +789,15 @@ pub fn execute(
     }
     print_scores(&scores, out).map_err(io)?;
     writeln!(out, "report: {}", dir.join("report.md").display()).map_err(io)?;
+    if options.task == Task::Ask {
+        print_ask(
+            &options.artifacts.join(&pass_name),
+            &briefs,
+            &config,
+            &run.records,
+            out,
+        )?;
+    }
     Ok(())
 }
 

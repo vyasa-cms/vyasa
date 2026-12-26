@@ -61,6 +61,7 @@ describe("alt-text nudge", () => {
       { kind: "image", attrs: { url: "/a.png", alt: "" }, children: [] },
       { kind: "image", attrs: { url: "", alt: "" }, children: [] }, // no file yet: not counted
       { kind: "image", attrs: { url: "/b.png", alt: "A bee" }, children: [] },
+      { kind: "image", attrs: { url: "/line.png", alt: "", decorative: true }, children: [] },
       {
         kind: "gallery",
         attrs: {},
