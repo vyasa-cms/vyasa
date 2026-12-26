@@ -80,7 +80,11 @@ describe("newsletter texts", () => {
     await user.click(await screen.findByRole("button", { name: /^Newsletter/ }));
     const subject = await screen.findByLabelText("Subject");
     await waitFor(() => expect(subject).toHaveValue("Old subject"));
-    expect(subject).toHaveAttribute("maxlength", "60");
+    // The limit counts characters as the server does: an emoji is one, not two.
+    await user.clear(subject);
+    await user.click(subject);
+    await user.paste("a".repeat(59) + "😀x");
+    expect(subject).toHaveValue("a".repeat(59) + "😀");
     await user.clear(subject);
     await user.click(subject);
     await user.paste("New subject");

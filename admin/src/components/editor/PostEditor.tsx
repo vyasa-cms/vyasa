@@ -887,7 +887,7 @@ export function PostEditor({ mode }: { mode: Mode }) {
     const overwrite = await confirm({
       title: "This post changed since you opened it",
       description:
-        "Another tab or another person saved it. Overwrite with your version, or reload theirs — your current text is saved as an autosave first, and you can restore it from the banner or the revision history.",
+        "Another tab or another person saved it. Overwrite with your version, or reload theirs — your current text is saved as an autosave first, and you can restore it from the banner or the revision history. Unsaved settings, such as the newsletter texts, are discarded.",
       confirmLabel: "Overwrite",
       cancelLabel: "Reload theirs",
       destructive: true,

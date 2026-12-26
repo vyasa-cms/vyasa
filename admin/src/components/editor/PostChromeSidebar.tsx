@@ -11,6 +11,9 @@ import { isWithin, rows } from "@/lib/tree";
 import { MediaPicker } from "./MediaPicker";
 import { mediaUrl } from "./blocks";
 
+/** Cuts at `max` characters as the server counts them; native `maxLength` counts an emoji twice. */
+const clip = (v: string, max: number) => [...v].slice(0, max).join("");
+
 export interface ChromeValue {
   slug: string;
   excerpt: string;
@@ -633,16 +636,14 @@ function NewsletterSection({
             <Input
               id="post-newsletter-subject"
               value={value.newsletter_subject}
-              onChange={(e) => onChange({ newsletter_subject: e.target.value })}
-              maxLength={60}
+              onChange={(e) => onChange({ newsletter_subject: clip(e.target.value, 60) })}
             />
           </Field>
           <Field label="Preview line" htmlFor="post-newsletter-preview" hint="The first line of the email. Most inboxes show it beside the subject.">
             <Input
               id="post-newsletter-preview"
               value={value.newsletter_preview}
-              onChange={(e) => onChange({ newsletter_preview: e.target.value })}
-              maxLength={110}
+              onChange={(e) => onChange({ newsletter_preview: clip(e.target.value, 110) })}
             />
           </Field>
           <Field label="Email summary" htmlFor="post-newsletter-summary" hint="Plain text above the link to the post. Defaults to the excerpt.">
@@ -650,8 +651,7 @@ function NewsletterSection({
               id="post-newsletter-summary"
               rows={5}
               value={value.newsletter_summary}
-              onChange={(e) => onChange({ newsletter_summary: e.target.value })}
-              maxLength={1200}
+              onChange={(e) => onChange({ newsletter_summary: clip(e.target.value, 1200) })}
               className="w-full rounded-md border border-input bg-background p-2 text-sm placeholder:text-muted-foreground focus-visible:outline-hidden focus-visible:ring-1 focus-visible:ring-ring"
             />
           </Field>
