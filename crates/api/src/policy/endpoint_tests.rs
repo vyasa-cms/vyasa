@@ -589,14 +589,12 @@ async fn an_entrys_recording_takes_seeing_the_entry() {
         assert_eq!(get(cookie(&c.author), id).await, StatusCode::OK);
         assert_eq!(get(cookie(&c.editor), id).await, StatusCode::OK);
     }
-    assert_eq!(
-        get(cookie(&c.subscriber), s.published).await,
-        StatusCode::OK
-    );
-    assert_eq!(
-        get(cookie(&c.subscriber), MISSING).await,
-        StatusCode::NOT_FOUND
-    );
+    // A subscriber has no admin access, so the route refuses them for any id.
+    for id in [s.published, MISSING] {
+        assert_eq!(get(cookie(&c.subscriber), id).await, StatusCode::FORBIDDEN);
+    }
+    assert_eq!(get(cookie(&c.other), s.published).await, StatusCode::OK);
+    assert_eq!(get(cookie(&c.other), MISSING).await, StatusCode::NOT_FOUND);
 }
 
 /// The ids an entry's response lists as its translations.

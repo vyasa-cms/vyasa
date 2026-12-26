@@ -373,7 +373,7 @@ async fn an_assigned_user_holds_exactly_the_role_and_edits_show_on_refetch() {
         .await
         .expect("clear");
     let tess = ctx.users.get(target.id).await.expect("tess");
-    assert_eq!(effective_caps(&tess), [Capability::ViewAdmin]);
+    assert!(effective_caps(&tess).is_empty());
     ctx.roles
         .delete(&admin, "comment-lead")
         .await

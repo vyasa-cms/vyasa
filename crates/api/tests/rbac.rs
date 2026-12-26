@@ -121,7 +121,7 @@ async fn rbac_enforcement_matrix() {
             .set("cookie", &authed(&sub))
             .call(),
     ));
-    assert_eq!(caps, json!(["view_admin"]), "subscriber caps: {caps}");
+    assert_eq!(caps, json!([]), "subscriber caps: {caps}");
     let caps = json_body(http(
         ureq::get(format!("{base}/api/v1/auth/me/caps").as_str())
             .set("cookie", &authed(&author))

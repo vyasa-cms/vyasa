@@ -1514,7 +1514,7 @@ async fn an_editor_is_never_the_role_a_stranger_gets() {
     let sub_user = common::seed_user(pool, Role::Subscriber).await;
     let sub_cookie = common::login_cookie(base, &sub_user.email, &sub_user.password);
     let (caps_code, caps_body) = outcome(http(
-        ureq::get(&format!("{base}/api/v1/auth/me/capabilities"))
+        ureq::get(&format!("{base}/api/v1/auth/me/caps"))
             .set("cookie", &sub_cookie)
             .call(),
     ));

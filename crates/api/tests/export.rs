@@ -132,6 +132,12 @@ async fn an_archive_round_trips_and_a_second_import_adds_nothing() {
     ));
     assert!(posts.contains("welcome") && posts.contains("about"));
 
+    check_registration_option_order(base, &session);
+}
+
+/// The order of the two registration options inside an archive does not
+/// matter: the flag is applied before the default role.
+fn check_registration_option_order(base: &str, session: &str) {
     // Importing site options succeeds when `registration_default_role` appears
     // before `registration_allow_admin: true`, and refuses an admin role when
     // `registration_allow_admin: false` appears after it.
@@ -146,7 +152,7 @@ async fn an_archive_round_trips_and_a_second_import_adds_nothing() {
     }"#;
     let enable_report: Value = serde_json::from_str(&body(http(
         ureq::post(format!("{base}/api/v1/import?options=true").as_str())
-            .set("cookie", &session)
+            .set("cookie", session)
             .set("content-type", "application/json")
             .send_string(enable_archive),
     )))
@@ -168,7 +174,7 @@ async fn an_archive_round_trips_and_a_second_import_adds_nothing() {
     }"#;
     let disable_report: Value = serde_json::from_str(&body(http(
         ureq::post(format!("{base}/api/v1/import?options=true").as_str())
-            .set("cookie", &session)
+            .set("cookie", session)
             .set("content-type", "application/json")
             .send_string(disable_archive),
     )))

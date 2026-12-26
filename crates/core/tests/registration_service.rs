@@ -537,7 +537,7 @@ async fn a_default_role_with_an_administrative_capability_is_refused_at_save() {
 async fn a_default_role_later_widened_deleted_or_forced_falls_back_to_subscriber() {
     let ctx = setup().await;
     open(&ctx).await;
-    role(&ctx, "member", &["view_admin"]).await;
+    role(&ctx, "member", &["upload_media"]).await;
     ctx.options
         .put("registration_default_role", json!("member"))
         .await
@@ -567,7 +567,7 @@ async fn a_default_role_later_widened_deleted_or_forced_falls_back_to_subscriber
 
     // A role over the site's shared categories: past an author's power,
     // so it falls back too (saved before it was ruled out, or forced).
-    role(&ctx, "taxonomists", &["view_admin", "manage_categories"]).await;
+    role(&ctx, "taxonomists", &["manage_categories"]).await;
     OptionsRepo::new(ctx.pool.clone())
         .set("registration_default_role", &json!("taxonomists"))
         .await

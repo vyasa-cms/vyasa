@@ -164,7 +164,7 @@ async fn roles_are_listed_created_edited_and_deleted() {
     assert_eq!(rows[0]["users"], 1);
     assert_eq!(rows[2]["users"], 2);
     assert_eq!(rows[4]["users"], 0);
-    assert_eq!(rows[4]["capabilities"], json!(["view_admin"]));
+    assert_eq!(rows[4]["capabilities"], json!([]));
     assert_eq!(rows[0]["capabilities"].as_array().unwrap().len(), 13);
     assert!(rows[1]["description"]
         .as_str()
