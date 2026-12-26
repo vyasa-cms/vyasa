@@ -140,8 +140,9 @@ impl Env for Local {
         self.kv.insert(key.to_owned(), value.to_owned());
         Ok(())
     }
-    fn kv_delete(&mut self, key: &str) {
+    fn kv_delete(&mut self, key: &str) -> Result<(), String> {
         self.kv.remove(key);
+        Ok(())
     }
     fn kv_list(&mut self, prefix: &str) -> Result<Vec<String>, String> {
         Ok(self

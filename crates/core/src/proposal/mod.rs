@@ -432,6 +432,8 @@ impl ProposalService {
             return Err(AppError::conflict("this proposal was already decided"));
         }
         let target = Target::of(row)?;
+        // What may be proposed can narrow after a row was stored.
+        check_shape(&target, &row.proposal)?;
         // Checked again inside the write's transaction; here so a moved
         // target is refused before anything else is looked at.
         if self.base(&target).await? != row.proposal_base {

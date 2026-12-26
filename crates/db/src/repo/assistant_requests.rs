@@ -9,9 +9,12 @@ use vyasa_common::AppError;
 const COLUMNS: &str = "id, post_id, task_kind, input, read_hash, status, proposal_id, note,
      result, created_by, created_at, finished_at";
 
-/// Minutes after which an unfinished request counts as abandoned. A run is a
-/// few model calls with their own time limits, so it ends well before this.
+/// Minutes after which a started request counts as abandoned. The job that
+/// runs it gives up well before this.
 const STALE_MINUTES: i32 = 30;
+/// Minutes a request may wait in the job queue, which can be long behind other
+/// work, before it counts as lost.
+const LOST_MINUTES: i32 = 24 * 60;
 
 /// A row of `assistant_requests`.
 #[derive(Clone, Debug, sqlx::FromRow)]
@@ -147,8 +150,8 @@ impl AssistantRequestsRepo {
         .map_err(|err| AppError::db(format!("assistant request start failed: {err}")))
     }
 
-    /// Fails the requests of a post that were started, or queued, too long
-    /// ago to still be running.
+    /// Fails the requests of a post that were started too long ago to still
+    /// be running, or have waited so long that no job will take them.
     ///
     /// # Errors
     /// Returns [`AppError::Db`] on database failure.
@@ -157,11 +160,13 @@ impl AssistantRequestsRepo {
             "UPDATE assistant_requests
              SET status = 'failed', note = 'the run was interrupted; ask again',
                  finished_at = now()
-             WHERE post_id = $1 AND status IN ('queued', 'running')
-               AND COALESCE(started_at, created_at) < now() - make_interval(mins => $2)",
+             WHERE post_id = $1
+               AND ((status = 'running' AND started_at < now() - make_interval(mins => $2))
+                 OR (status = 'queued' AND created_at < now() - make_interval(mins => $3)))",
         )
         .bind(post_id)
         .bind(STALE_MINUTES)
+        .bind(LOST_MINUTES)
         .execute(&self.pool)
         .await
         .map_err(|err| AppError::db(format!("assistant request cleanup failed: {err}")))?;

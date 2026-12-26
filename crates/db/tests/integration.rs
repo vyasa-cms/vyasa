@@ -1175,3 +1175,321 @@ async fn webhook_fanout_matches_subscribed_events() {
         .expect("no subscribers")
         .is_empty());
 }
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn update_plugin_owned_returns_prior_status_and_refuses_other_plugins() {
+    use vyasa_db::content_models::{PostStatus, PostType};
+    use vyasa_db::repo::{NewPost, NewUser, PluginPostPatch, PluginsRepo, PostsRepo, UsersRepo};
+
+    let db = TestDb::new().await;
+    let pool = db.pool().clone();
+    let user_id = vyasa_common::next_id_i64();
+    UsersRepo::new(pool.clone())
+        .insert(&NewUser {
+            id: user_id,
+            email: "plugin-owner-test@example.com",
+            username: "pluginownertest",
+            display_name: "Plugin Owner Test",
+            password_hash: Some("hash"),
+            role: vyasa_db::models::Role::Admin,
+            bio: "",
+        })
+        .await
+        .expect("seed user");
+    let plugins = PluginsRepo::new(pool.clone());
+    let owner = plugins
+        .create("owner-plugin", "0.1.0", b"{}", "aa", &serde_json::json!([]))
+        .await
+        .expect("create owner plugin");
+    let other = plugins
+        .create("other-plugin", "0.1.0", b"{}", "bb", &serde_json::json!([]))
+        .await
+        .expect("create other plugin");
+
+    let posts = PostsRepo::new(pool.clone());
+    let post_id = vyasa_common::next_id_i64();
+    posts
+        .insert(&NewPost {
+            id: post_id,
+            post_type: PostType::Post,
+            status: PostStatus::Draft,
+            slug: "plugin-owned".into(),
+            title: "Initial".into(),
+            content: serde_json::json!({"schema_version": 1, "blocks": []}),
+            excerpt: None,
+            author_id: user_id,
+            parent_id: None,
+            meta: serde_json::json!({}),
+            published_at: None,
+            scheduled_for: None,
+            password_hash: None,
+            layout: None,
+            position: 0,
+            path_prefix: None,
+        })
+        .await
+        .expect("insert post");
+    sqlx::query("INSERT INTO plugin_posts (post_id, plugin_id) VALUES ($1, $2)")
+        .bind(post_id)
+        .bind(owner.id)
+        .execute(&pool)
+        .await
+        .expect("link plugin_posts");
+
+    // Non-owning plugin is refused and leaves the row untouched.
+    let refused = posts
+        .update_plugin_owned(&PluginPostPatch {
+            post_id,
+            plugin_id: other.id,
+            title: Some("Hijacked"),
+            content: None,
+            excerpt: None,
+            status: Some("published"),
+        })
+        .await
+        .expect("refusal query ok");
+    assert_eq!(refused, None);
+    let unchanged = posts.get(post_id).await.expect("reload");
+    assert_eq!(unchanged.title, "Initial");
+    assert_eq!(unchanged.status, PostStatus::Draft);
+
+    // Owner updates draft -> published: returns prior status "draft" and sets published_at.
+    let prior = posts
+        .update_plugin_owned(&PluginPostPatch {
+            post_id,
+            plugin_id: owner.id,
+            title: Some("Live Title"),
+            content: None,
+            excerpt: Some("Summary"),
+            status: Some("published"),
+        })
+        .await
+        .expect("publish update ok");
+    assert_eq!(
+        prior,
+        Some(vyasa_db::repo::PluginPostPrior {
+            status: String::from("draft"),
+            slug: String::from("plugin-owned"),
+            path: None,
+            listing_changed: true,
+        })
+    );
+    let live = posts.get(post_id).await.expect("reload live");
+    assert_eq!(live.title, "Live Title");
+    assert_eq!(live.excerpt.as_deref(), Some("Summary"));
+    assert_eq!(live.status, PostStatus::Published);
+    assert!(live.published_at.is_some());
+
+    // Owner updates published -> draft: returns prior status "published".
+    let prior_live = posts
+        .update_plugin_owned(&PluginPostPatch {
+            post_id,
+            plugin_id: owner.id,
+            title: None,
+            content: None,
+            excerpt: None,
+            status: Some("draft"),
+        })
+        .await
+        .expect("unpublish update ok");
+    assert_eq!(
+        prior_live,
+        Some(vyasa_db::repo::PluginPostPrior {
+            status: String::from("published"),
+            slug: String::from("plugin-owned"),
+            path: None,
+            listing_changed: true,
+        })
+    );
+    assert_eq!(
+        posts.get(post_id).await.expect("reload draft").status,
+        PostStatus::Draft
+    );
+
+    // Missing post id returns None.
+    assert_eq!(
+        posts
+            .update_plugin_owned(&PluginPostPatch {
+                post_id: vyasa_common::next_id_i64(),
+                plugin_id: owner.id,
+                title: Some("Ghost"),
+                content: None,
+                excerpt: None,
+                status: None,
+            })
+            .await
+            .expect("missing query ok"),
+        None
+    );
+
+    pool.close().await;
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn published_listing_candidates_projects_lightweight_fields_and_filters_templates() {
+    use vyasa_db::content_models::{PostStatus, PostType};
+    use vyasa_db::repo::{NewPost, NewUser, PostsRepo, UsersRepo};
+
+    let db = TestDb::new().await;
+    let pool = db.pool().clone();
+    let users = UsersRepo::new(pool.clone());
+    let posts = PostsRepo::new(pool.clone());
+
+    let author_id = vyasa_common::next_id_i64();
+    let username = format!("proj_{author_id}");
+    let email = format!("proj_{author_id}@example.test");
+    let _author = users
+        .insert(&NewUser {
+            id: author_id,
+            username: &username,
+            email: &email,
+            password_hash: Some("h"),
+            display_name: "Author",
+            role: vyasa_db::models::Role::Admin,
+            bio: "",
+        })
+        .await
+        .expect("insert author");
+
+    let custom_a = PostType::register("proj-single-a").expect("register proj-single-a");
+    let custom_b = PostType::register("proj-single-b").expect("register proj-single-b");
+
+    let own_page_id = vyasa_common::next_id_i64();
+    posts
+        .insert(&NewPost {
+            id: own_page_id,
+            post_type: PostType::Page,
+            status: PostStatus::Published,
+            slug: format!("own-page-{own_page_id}"),
+            title: "Own".into(),
+            content: serde_json::json!([{"type": "paragraph", "text": "heavy body"}]),
+            excerpt: Some("heavy excerpt".into()),
+            author_id,
+            parent_id: None,
+            meta: serde_json::json!({"heavy": true}),
+            published_at: Some(chrono::Utc::now()),
+            scheduled_for: None,
+            password_hash: None,
+            layout: Some(serde_json::json!([{"id": "list", "kind": "latest-posts"}])),
+            position: 0,
+            path_prefix: None,
+        })
+        .await
+        .expect("insert own page");
+
+    let plain_page_id = vyasa_common::next_id_i64();
+    posts
+        .insert(&NewPost {
+            id: plain_page_id,
+            post_type: PostType::Page,
+            status: PostStatus::Published,
+            slug: format!("plain-page-{plain_page_id}"),
+            title: "Plain".into(),
+            content: serde_json::json!([]),
+            excerpt: None,
+            author_id,
+            parent_id: None,
+            meta: serde_json::json!({}),
+            published_at: Some(chrono::Utc::now()),
+            scheduled_for: None,
+            password_hash: None,
+            layout: None,
+            position: 0,
+            path_prefix: None,
+        })
+        .await
+        .expect("insert plain page");
+
+    let fallback_custom_id = vyasa_common::next_id_i64();
+    posts
+        .insert(&NewPost {
+            id: fallback_custom_id,
+            post_type: custom_a,
+            status: PostStatus::Published,
+            slug: format!("fallback-{fallback_custom_id}"),
+            title: "Fallback".into(),
+            content: serde_json::json!([]),
+            excerpt: None,
+            author_id,
+            parent_id: None,
+            meta: serde_json::json!({}),
+            published_at: Some(chrono::Utc::now()),
+            scheduled_for: None,
+            password_hash: None,
+            layout: None,
+            position: 0,
+            path_prefix: Some("guides/".into()),
+        })
+        .await
+        .expect("insert fallback custom");
+
+    let excluded_custom_id = vyasa_common::next_id_i64();
+    posts
+        .insert(&NewPost {
+            id: excluded_custom_id,
+            post_type: custom_b,
+            status: PostStatus::Published,
+            slug: format!("excluded-{excluded_custom_id}"),
+            title: "Excluded".into(),
+            content: serde_json::json!([]),
+            excerpt: None,
+            author_id,
+            parent_id: None,
+            meta: serde_json::json!({}),
+            published_at: Some(chrono::Utc::now()),
+            scheduled_for: None,
+            password_hash: None,
+            layout: None,
+            position: 0,
+            path_prefix: None,
+        })
+        .await
+        .expect("insert excluded custom");
+
+    // Without template fallbacks, only entries with their own non-empty layout match.
+    let own_only = posts
+        .published_listing_candidates(&[], false, 0, 100)
+        .await
+        .expect("own-only query");
+    assert!(own_only.iter().any(|r| r.id == own_page_id));
+    assert!(!own_only.iter().any(|r| r.id == plain_page_id));
+    assert!(!own_only.iter().any(|r| r.id == fallback_custom_id));
+
+    // With `"page"` inherited + single entries included:
+    let inherited = posts
+        .published_listing_candidates(&[String::from("page")], true, 0, 100)
+        .await
+        .expect("inherited query");
+    assert!(inherited.iter().any(|r| r.id == own_page_id));
+    assert!(inherited.iter().any(|r| r.id == plain_page_id));
+    let fallback_row = inherited
+        .iter()
+        .find(|r| r.id == fallback_custom_id)
+        .expect("fallback custom entry returned");
+    assert_eq!(
+        fallback_row.path.as_deref(),
+        Some(format!("guides/fallback-{fallback_custom_id}").as_str())
+    );
+    assert!(
+        inherited.iter().any(|r| r.id == excluded_custom_id),
+        "single-template entries are all candidates when single template lists posts"
+    );
+
+    // Batches follow id order and resume after the last id read.
+    let first = posts
+        .published_listing_candidates(&[String::from("page")], true, 0, 2)
+        .await
+        .expect("first batch");
+    let rest = posts
+        .published_listing_candidates(&[String::from("page")], true, first[1].id, 100)
+        .await
+        .expect("rest");
+    let paged: Vec<i64> = first.iter().chain(&rest).map(|r| r.id).collect();
+    let whole: Vec<i64> = inherited.iter().map(|r| r.id).collect();
+    assert_eq!(first.len(), 2);
+    assert_eq!(paged, whole);
+
+    pool.close().await;
+}

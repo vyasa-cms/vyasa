@@ -13,7 +13,8 @@ use vyasa_common::AppError;
 use vyasa_core::block::{Block, BlockKind};
 
 use crate::agent::{AgentOutcome, AgentSpec, ToolDef, Toolbox};
-use crate::harness::{self, sarathi::SarathiModel, Harness};
+use crate::harness::sarathi::{self, SarathiModel, WrapCaller};
+use crate::harness::{self, Harness};
 use crate::provider::LlmProvider;
 use crate::usage::AiUsageSink;
 
@@ -460,13 +461,23 @@ impl<'a> SeoToolbox<'a> {
                 "the text is {n} characters; the limit is {ALT_MAX}"
             ));
         }
-        let (index, block) = self.block(input)?;
+        let (index, _) = self.block(input)?;
+        // Borrow the blocks alone: the run's own repairs are read below.
+        let block = block_mut(&mut self.blocks, index, &mut 0)
+            .ok_or_else(|| format!("there is no block {index}"))?;
         if block.kind != BlockKind::Image {
             return Err(format!("block {index} is not an image"));
         }
         let url = block.attrs.get("url").and_then(Value::as_str);
         if is_file_name(&text, url) {
             return Err("that is the file's name; say what the picture shows".into());
+        }
+        // Only text the run itself wrote, or a file's name, is replaced.
+        let written = block.attrs.get("alt").and_then(Value::as_str);
+        if !self.repairs.contains_key(&Repaired::Alt(index))
+            && written.is_some_and(|a| !a.trim().is_empty() && !is_file_name(a, url))
+        {
+            return Err(format!("block {index} already has alt text; leave it"));
         }
         let Some(attrs) = block.attrs.as_object_mut() else {
             return Err(format!("block {index} has no attributes"));
@@ -743,14 +754,7 @@ pub async fn run<P: LlmProvider>(
 ) -> Result<SeoRun, AppError> {
     request.validate()?;
     let task = request.task();
-    let spec = AgentSpec {
-        purpose: PURPOSE,
-        model,
-        system: SYSTEM,
-        task: &task,
-        max_steps: MAX_STEPS,
-        attachments: Vec::new(),
-    };
+    let spec = spec(model, &task);
     let mut toolbox = SeoToolbox::new(request);
     let agent = harness::run(harness, provider, sarathi, sink, &spec, &mut toolbox).await?;
     let (total_ops, valid_ops) = (toolbox.total_ops, toolbox.valid_ops);
@@ -760,4 +764,41 @@ pub async fn run<P: LlmProvider>(
         valid_ops,
         agent,
     })
+}
+
+/// [`run`] on Sarathi, with `wrap` around the caller: the evaluator records
+/// and replays with it.
+///
+/// # Errors
+///
+/// As [`run`].
+pub async fn run_wrapped<W: WrapCaller>(
+    model: &SarathiModel,
+    wrap: W,
+    sink: &dyn AiUsageSink,
+    request: &SeoRequest,
+) -> Result<SeoRun, AppError> {
+    request.validate()?;
+    let task = request.task();
+    let spec = spec(&model.model, &task);
+    let mut toolbox = SeoToolbox::new(request);
+    let agent = sarathi::run_wrapped(model, wrap, sink, &spec, &mut toolbox).await?;
+    let (total_ops, valid_ops) = (toolbox.total_ops, toolbox.valid_ops);
+    Ok(SeoRun {
+        outcome: toolbox.finish(),
+        total_ops,
+        valid_ops,
+        agent,
+    })
+}
+
+fn spec<'a>(model: &'a str, task: &'a str) -> AgentSpec<'a> {
+    AgentSpec {
+        purpose: PURPOSE,
+        model,
+        system: SYSTEM,
+        task,
+        max_steps: MAX_STEPS,
+        attachments: Vec::new(),
+    }
 }

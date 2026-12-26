@@ -6,6 +6,23 @@ use vyasa_common::AppError;
 
 use crate::state::AppState;
 
+/// The account under an address, if there is one. A failed lookup is an
+/// error, never "no account": an export would leave the account out, and
+/// an erasure would report success and keep it.
+async fn account_for(
+    pool: &sqlx::PgPool,
+    email: &str,
+) -> Result<Option<vyasa_db::models::UserRow>, AppError> {
+    match vyasa_db::repo::UsersRepo::new(pool.clone())
+        .get_by_email(email)
+        .await
+    {
+        Ok(u) => Ok(Some(u)),
+        Err(AppError::NotFound { .. }) => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
 /// What the site holds about one address.
 #[derive(Serialize, utoipa::ToSchema, Default)]
 pub struct PersonalData {
@@ -30,10 +47,7 @@ pub async fn export(state: &AppState, email: &str) -> Result<PersonalData, AppEr
         exported_at: chrono::Utc::now().to_rfc3339(),
         ..Default::default()
     };
-    if let Ok(u) = vyasa_db::repo::UsersRepo::new(pool.clone())
-        .get_by_email(&email)
-        .await
-    {
+    if let Some(u) = account_for(pool, &email).await? {
         out.account = Some(serde_json::json!({
             "id": u.id, "email": u.email, "username": u.username,
             "display_name": u.display_name, "role": u.role.as_str(),
@@ -95,13 +109,12 @@ pub async fn export(state: &AppState, email: &str) -> Result<PersonalData, AppEr
             serde_json::json!({ "id": id, "form": form, "name": name, "message": message, "data": data, "created_at": at })
         })
         .collect();
-    let news: Vec<(i64, String, chrono::DateTime<chrono::Utc>)> = sqlx::query_as(
-        "SELECT id, status, created_at FROM newsletter_subscribers WHERE lower(email) = $1",
-    )
-    .bind(&email)
-    .fetch_all(pool)
-    .await
-    .unwrap_or_default();
+    let news: Vec<(i64, String, chrono::DateTime<chrono::Utc>)> =
+        sqlx::query_as("SELECT id, status, created_at FROM subscribers WHERE lower(email) = $1")
+            .bind(&email)
+            .fetch_all(pool)
+            .await
+            .map_err(|e| AppError::db(format!("privacy subscriptions: {e}")))?;
     out.subscriptions = news
         .into_iter()
         .map(|(id, status, at)| serde_json::json!({ "id": id, "status": status, "created_at": at }))
@@ -130,36 +143,40 @@ pub struct Erasure {
 pub async fn erase(state: &AppState, email: &str) -> Result<Erasure, AppError> {
     let email = email.trim().to_lowercase();
     let pool = &state.pool;
+    // Looked up first, so a failure stops the erasure before any change.
+    let account = account_for(pool, &email).await?;
+    // One transaction: a failure leaves nothing half erased, so a retry
+    // reports the real counts.
+    let db = |e: sqlx::Error| AppError::db(format!("privacy erase: {e}"));
+    let mut tx = pool.begin().await.map_err(db)?;
     let comments_anonymised = sqlx::query(
         "UPDATE comments SET author_name = 'Anonymous', author_email = '', author_user_id = NULL
          WHERE lower(author_email) = $1",
     )
     .bind(&email)
-    .execute(pool)
+    .execute(&mut *tx)
     .await
     .map_err(|e| AppError::db(format!("privacy comments: {e}")))?
     .rows_affected();
     let submissions_deleted = sqlx::query("DELETE FROM form_submissions WHERE lower(email) = $1")
         .bind(&email)
-        .execute(pool)
+        .execute(&mut *tx)
         .await
         .map_err(|e| AppError::db(format!("privacy submissions: {e}")))?
         .rows_affected();
-    let subscriptions_deleted =
-        sqlx::query("DELETE FROM newsletter_subscribers WHERE lower(email) = $1")
-            .bind(&email)
-            .execute(pool)
-            .await
-            .map_or(0, |r| r.rows_affected());
-    let (account_deleted, note) = match vyasa_db::repo::UsersRepo::new(pool.clone())
-        .get_by_email(&email)
+    let subscriptions_deleted = sqlx::query("DELETE FROM subscribers WHERE lower(email) = $1")
+        .bind(&email)
+        .execute(&mut *tx)
         .await
-    {
-        Ok(u) => match state.users.delete(u.id).await {
+        .map_err(|e| AppError::db(format!("privacy subscriptions: {e}")))?
+        .rows_affected();
+    tx.commit().await.map_err(db)?;
+    let (account_deleted, note) = match account {
+        Some(u) => match state.users.delete(u.id).await {
             Ok(()) => (true, String::new()),
             Err(e) => (false, format!("account kept: {e}")),
         },
-        Err(_) => (false, String::new()),
+        None => (false, String::new()),
     };
     Ok(Erasure {
         comments_anonymised,
@@ -197,4 +214,19 @@ pub fn policy_blocks(site: &str, has_newsletter: bool, has_comments: bool) -> se
         p("If this policy changes, the new version is published here with the date it took effect."),
     ]);
     serde_json::json!(blocks)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_failed_account_lookup_is_not_read_as_no_account() {
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://nobody@127.0.0.1:1/none")
+            .unwrap();
+        pool.close().await;
+        let found = account_for(&pool, "ada@example.com").await;
+        assert!(matches!(found, Err(AppError::Db { .. })));
+    }
 }

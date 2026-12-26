@@ -295,15 +295,9 @@ pub fn messages_model(model: &str, base_url: &str, api_key: &str) -> SarathiMode
     }
 }
 
-/// Runs `brief` against a live model and returns the run with its cassette.
-///
-/// # Errors
-/// The brief names no target, or the run failed.
-pub async fn record(
-    brief: &TaskBrief,
-    model: &SarathiModel,
-    recorded_on: &str,
-) -> Result<(TaskRun, Cassette), String> {
+/// Refuses to record with settings a replay, which builds its model with
+/// [`messages_model`], cannot repeat.
+pub(crate) fn replayable(model: &SarathiModel) -> Result<(), String> {
     let replayed = messages_model(&model.model, &model.base_url, &model.api_key);
     if (
         model.provider,
@@ -319,6 +313,19 @@ pub async fn record(
     {
         return Err("a cassette replays only the settings of `messages_model`".to_owned());
     }
+    Ok(())
+}
+
+/// Runs `brief` against a live model and returns the run with its cassette.
+///
+/// # Errors
+/// The brief names no target, or the run failed.
+pub async fn record(
+    brief: &TaskBrief,
+    model: &SarathiModel,
+    recorded_on: &str,
+) -> Result<(TaskRun, Cassette), String> {
+    replayable(model)?;
     let out: Slot<Cassette> = Arc::default();
     let wrap = Record {
         model: model.model.clone(),

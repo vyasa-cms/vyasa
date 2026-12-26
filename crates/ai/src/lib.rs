@@ -5,9 +5,11 @@
 //! provider directly — so retries, validation, and audit stay uniform.
 
 pub mod access;
+pub mod admin;
 pub mod aeo;
 pub mod agent;
 pub mod anthropic;
+pub mod ask;
 pub mod assist;
 pub mod budget;
 pub mod catalog;

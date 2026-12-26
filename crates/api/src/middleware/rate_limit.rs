@@ -78,6 +78,24 @@ impl RateLimiter {
         entry.count += 1;
         true
     }
+
+    /// How long until the window of `ip` in `bucket` is over; zero when it
+    /// has none.
+    #[must_use]
+    pub fn wait(&self, bucket: &str, ip: &str) -> Duration {
+        let Some(&(_, window)) = self.limits.get(bucket) else {
+            return Duration::ZERO;
+        };
+        let map = self
+            .buckets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.get(&(bucket.to_owned(), ip.to_owned()))
+            .and_then(|w| w.window_start)
+            .map_or(Duration::ZERO, |start| {
+                window.saturating_sub(start.elapsed())
+            })
+    }
 }
 
 #[cfg(test)]
@@ -122,16 +140,31 @@ pub const REGISTER: &str = "register";
 /// hour.
 pub const REGISTER_RESEND: &str = "register-resend";
 
-/// Confirmation mails one email address may be sent an hour, whichever
+/// Registration confirmation mails one email address may be sent an hour, whichever
 /// route and client address ask. Keyed by the address ([`address_key`]),
 /// not the client. A password-reset request for an unconfirmed account
 /// counts here too.
 pub const CONFIRMATION_MAIL: &str = "confirmation-mail";
 
+/// Form confirmation mails one email address may be sent an hour, over all
+/// forms. Keyed by [`address_key`]. Apart from [`CONFIRMATION_MAIL`], so
+/// form entries and registrations never use up each other's mails.
+pub const FORM_CONFIRMATION_MAIL: &str = "form-confirmation-mail";
+
 /// Password-reset requests (`/auth/forgot`) one email address may make an
 /// hour, whatever the account and whoever asks. Keyed by
 /// [`address_key`].
 pub const RESET_MAIL: &str = "reset-mail";
+
+/// Requests to the administration assistant one person may make in ten
+/// minutes. Keyed by the user, wherever they are signed in.
+pub const ADMIN_PLAN: &str = "admin-plan";
+
+/// Questions one client address may ask the site (`/api/v1/ask`) a minute.
+pub const ASK_SITE: &str = "ask-site";
+
+/// Questions one client address may ask the site a day.
+pub const ASK_SITE_DAY: &str = "ask-site-day";
 
 /// The key an email address is counted under by every per-address bucket:
 /// [`address_digest`] in hex, so 64 bytes whatever was typed. `None` for
@@ -197,9 +230,12 @@ impl RateLimiter {
 /// far more tightly than ordinary reads.
 ///
 /// `(bucket, max requests, window seconds)`. [`REGISTER`],
-/// [`REGISTER_RESEND`], [`CONFIRMATION_MAIL`] and [`RESET_MAIL`] are not
+/// [`REGISTER_RESEND`], [`CONFIRMATION_MAIL`], [`FORM_CONFIRMATION_MAIL`],
+/// [`RESET_MAIL`], [`ASK_SITE`], [`ASK_SITE_DAY`] and [`ADMIN_PLAN`] are not
 /// picked by [`bucket_for`]: handlers check them where the key is known.
-pub const DEFAULT_LIMITS: [(&str, u32, u64); 9] = [
+pub const DEFAULT_LIMITS: [(&str, u32, u64); 13] = [
+    (ASK_SITE, 5, 60),
+    (ASK_SITE_DAY, 30, 86_400),
     // Credential endpoints: enough for a person who mistypes, not enough to
     // grind through a password list.
     ("auth", 10, 60),
@@ -216,7 +252,9 @@ pub const DEFAULT_LIMITS: [(&str, u32, u64); 9] = [
     (REGISTER, 5, 3600),
     (REGISTER_RESEND, 5, 3600),
     (CONFIRMATION_MAIL, 3, 3600),
+    (FORM_CONFIRMATION_MAIL, 3, 3600),
     (RESET_MAIL, 3, 3600),
+    (ADMIN_PLAN, 10, 600),
 ];
 
 /// Whether the request carries an API key (`Authorization: Bearer vy_...`).
@@ -354,6 +392,20 @@ mod tests {
             );
         }
         assert!(!limiter.check("auth", "1.2.3.4"), "fourth is rejected");
+    }
+
+    #[test]
+    fn the_wait_is_what_is_left_of_the_window() {
+        let limiter = RateLimiter::new(vec![("auth", 1, 60)]);
+        assert_eq!(limiter.wait("auth", "1.1.1.1"), Duration::ZERO);
+        assert!(limiter.check("auth", "1.1.1.1"));
+        let first = limiter.wait("auth", "1.1.1.1");
+        assert!(first > Duration::ZERO && first <= Duration::from_secs(60));
+        std::thread::sleep(Duration::from_millis(5));
+        assert!(!limiter.check("auth", "1.1.1.1"));
+        assert!(limiter.wait("auth", "1.1.1.1") < first);
+        assert_eq!(limiter.wait("auth", "2.2.2.2"), Duration::ZERO);
+        assert_eq!(limiter.wait("no-such-bucket", "1.1.1.1"), Duration::ZERO);
     }
 
     #[test]
@@ -587,6 +639,8 @@ mod tests {
             package_trusted_keys: Vec::new(),
             docs_release_prefixes: Vec::new(),
             cms_assistant: false,
+            cms_freshness: false,
+            cms_import_cleanup: false,
             plugin_quotas: Vec::new(),
             marketplace: vyasa_common::config::SourceConfig::default(),
             updates: vyasa_common::config::SourceConfig::default(),

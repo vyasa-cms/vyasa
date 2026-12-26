@@ -75,9 +75,9 @@ checksum = "683d7910e743518b0e34f1186f92494becacb047c7b6bf616c96772180fef923"
 
 [[package]]
 name = "ammonia"
-version = "4.2.6"
+version = "4.2.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "89ff51a816ac1c26ca15222a619c97b5a88a6b5ffc6884d3c4fdd72bb210b7be"
+checksum = "46e8e86c5554732f3adf61fa85d9e5acd628c3399fce7211147b32a724532156"
 dependencies = [
  "cssparser",
  "html5ever",
@@ -5904,9 +5904,10 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vyasa-ai"
-version = "0.4.9"
+version = "0.4.10"
 dependencies = [
  "base64 0.23.1",
+ "chrono",
  "reqwest",
  "sarathi-core",
  "sarathi-eval",
@@ -5919,6 +5920,7 @@ dependencies = [
  "serde_json",
  "tokio",
  "tracing",
+ "tracing-subscriber",
  "vyasa-common",
  "vyasa-core",
  "vyasa-themes",
@@ -5926,7 +5928,7 @@ dependencies = [
 
 [[package]]
 name = "vyasa-ai-eval"
-version = "0.4.9"
+version = "0.4.10"
 dependencies = [
  "sarathi-core",
  "sarathi-eval",
@@ -5942,7 +5944,7 @@ dependencies = [
 
 [[package]]
 name = "vyasa-api"
-version = "0.4.9"
+version = "0.4.10"
 dependencies = [
  "ammonia",
  "async-graphql",
@@ -6002,7 +6004,7 @@ dependencies = [
 
 [[package]]
 name = "vyasa-common"
-version = "0.4.9"
+version = "0.4.10"
 dependencies = [
  "config",
  "criterion",
@@ -6015,7 +6017,7 @@ dependencies = [
 
 [[package]]
 name = "vyasa-core"
-version = "0.4.9"
+version = "0.4.10"
 dependencies = [
  "ab_glyph",
  "argon2",
@@ -6047,6 +6049,7 @@ dependencies = [
  "unicode-general-category",
  "unicode-normalization",
  "unicode-script",
+ "url",
  "vyasa-common",
  "vyasa-core",
  "vyasa-db",
@@ -6058,7 +6061,7 @@ dependencies = [
 
 [[package]]
 name = "vyasa-db"
-version = "0.4.9"
+version = "0.4.10"
 dependencies = [
  "chrono",
  "hex",
@@ -6075,9 +6078,10 @@ dependencies = [
 
 [[package]]
 name = "vyasa-jobs"
-version = "0.4.9"
+version = "0.4.10"
 dependencies = [
  "chrono",
+ "feed-rs",
  "lettre",
  "rand 0.8.8",
  "reqwest",
@@ -6095,7 +6099,7 @@ dependencies = [
 
 [[package]]
 name = "vyasa-plugins"
-version = "0.4.9"
+version = "0.4.10"
 dependencies = [
  "ammonia",
  "chrono",
@@ -6121,7 +6125,7 @@ dependencies = [
 
 [[package]]
 name = "vyasa-search"
-version = "0.4.9"
+version = "0.4.10"
 dependencies = [
  "hex",
  "serde",
@@ -6138,7 +6142,7 @@ dependencies = [
 
 [[package]]
 name = "vyasa-testkit"
-version = "0.4.9"
+version = "0.4.10"
 dependencies = [
  "ed25519-dalek",
  "hex",
@@ -6155,7 +6159,7 @@ dependencies = [
 
 [[package]]
 name = "vyasa-themes"
-version = "0.4.9"
+version = "0.4.10"
 dependencies = [
  "ammonia",
  "chrono",
