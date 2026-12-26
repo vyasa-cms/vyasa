@@ -39,6 +39,7 @@ pub struct TestServerBuilder {
     current_dir: Option<PathBuf>,
     work_dir: PathBuf,
     first_port: Option<u16>,
+    log_file: Option<PathBuf>,
 }
 
 impl TestServer {
@@ -92,6 +93,7 @@ impl TestServer {
             current_dir: None,
             work_dir,
             first_port: None,
+            log_file: None,
         }
     }
 
@@ -172,6 +174,15 @@ impl TestServerBuilder {
     #[must_use]
     pub fn timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
+        self
+    }
+
+    /// Writes what the server prints on stdout, its log, to `path`
+    /// (default: thrown away). Set `VYASA_LOG__LEVEL` for more than
+    /// warnings.
+    #[must_use]
+    pub fn log_file(mut self, path: impl Into<PathBuf>) -> Self {
+        self.log_file = Some(path.into());
         self
     }
 
@@ -258,7 +269,11 @@ impl TestServerBuilder {
         cmd.envs(self.envs.iter().map(|(k, v)| (k.as_str(), v.as_str())))
             .env("VYASA_BIND_ADDR", format!("127.0.0.1:{port}"))
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
+            .stdout(self.log_file.as_ref().map_or_else(Stdio::null, |path| {
+                std::fs::File::create(path)
+                    .unwrap_or_else(|e| panic!("creating {}: {e}", path.display()))
+                    .into()
+            }))
             .stderr(Stdio::piped());
         if let Some(dir) = &self.current_dir {
             cmd.current_dir(dir);

@@ -11,6 +11,7 @@ use super::*;
 use crate::admin_plan::run::{
     accept, discard, prepare, view, Entry, Outcome, Prepared, View, CHANGED_MEANWHILE,
     CHANGED_SINCE, FAILED, INTERRUPTED, NOT_ALLOWED, NOT_ANSWERED, RIGHTS_CHANGED, SIGNED_OUT,
+    UNANSWERED,
 };
 use crate::error::ApiResult;
 
@@ -77,7 +78,10 @@ async fn site(db: &TestDb) -> Site {
 }
 
 async fn ready(state: &TestState, who: &Principal, steps: &[Action]) -> View {
-    match prepare(state, who, "Please do this", steps).await {
+    let repo = AdminPlansRepo::new(state.pool.clone());
+    let id = repo.ask(who.user().id, "Please do this").await.unwrap();
+    assert!(repo.start(id).await.unwrap().is_some());
+    match prepare(state, who, id, steps).await {
         Ok(Prepared::Ready(view)) => view,
         Ok(other) => panic!("not a plan: {other:?}"),
         Err(error) => panic!("the plan was not stored: {:?}", error.0),
@@ -921,7 +925,7 @@ async fn the_sweep_expires_and_deletes_old_plans() {
     .await;
 
     let swept = AdminPlansRepo::new(state.pool.clone())
-        .sweep(INTERRUPTED)
+        .sweep(INTERRUPTED, UNANSWERED)
         .await
         .unwrap();
     assert_eq!((swept.interrupted, swept.expired, swept.deleted), (0, 2, 1));
@@ -967,7 +971,13 @@ async fn an_expired_plan_does_not_run() {
     let draft = post(&state, EDITOR, "draft", PostStatus::Draft).await;
     let editor = person(&state, EDITOR).await;
     let plan = ready(&state, &editor, &[publish(&[draft])]).await;
-    assert_eq!(plan.expires_at - plan.created_at, Duration::hours(1));
+    // The hour starts when the plan is ready, not when it was asked for.
+    let now: DateTime<Utc> = sqlx::query_scalar("SELECT now()")
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    assert!(plan.expires_at - plan.created_at >= Duration::hours(1));
+    assert!(plan.expires_at - now <= Duration::hours(1));
     sql(
         &db,
         "UPDATE admin_plans SET expires_at = now() - interval '1 second'".to_owned(),
@@ -1063,7 +1073,13 @@ async fn an_interrupted_run_is_not_continued() {
     let before = site(&db).await;
 
     // A run that is still heard of is left alone.
-    assert_eq!(repo.sweep(INTERRUPTED).await.unwrap().interrupted, 0);
+    assert_eq!(
+        repo.sweep(INTERRUPTED, UNANSWERED)
+            .await
+            .unwrap()
+            .interrupted,
+        0
+    );
     assert_eq!(shown(&state, &editor, plan.id).await.status, "running");
 
     sql(
@@ -1071,7 +1087,13 @@ async fn an_interrupted_run_is_not_continued() {
         "UPDATE admin_plans SET progress_at = now() - interval '10 minutes'".to_owned(),
     )
     .await;
-    assert_eq!(repo.sweep(INTERRUPTED).await.unwrap().interrupted, 1);
+    assert_eq!(
+        repo.sweep(INTERRUPTED, UNANSWERED)
+            .await
+            .unwrap()
+            .interrupted,
+        1
+    );
     let stopped = shown(&state, &editor, plan.id).await;
     assert_eq!(stopped.status, "stopped");
     assert_eq!(stopped.reason.as_deref(), Some(INTERRUPTED));
@@ -1083,6 +1105,43 @@ async fn an_interrupted_run_is_not_continued() {
     assert!(!repo.progress(plan.id, &results).await.unwrap());
     assert_eq!(shown(&state, &editor, plan.id).await, stopped);
     assert_eq!(site(&db).await, before);
+}
+
+#[tokio::test]
+async fn a_request_still_in_the_queue_is_not_ended_as_one_without_an_answer() {
+    async fn aged(db: &TestDb, interval: &str) {
+        sql(
+            db,
+            format!(
+                "UPDATE admin_plans SET created_at = now() - interval '{interval}',
+                 progress_at = progress_at - interval '{interval}'"
+            ),
+        )
+        .await;
+    }
+    let db = TestDb::new().await;
+    let state = seeded(&db).await;
+    let editor = person(&state, EDITOR).await;
+    let repo = AdminPlansRepo::new(state.pool.clone());
+    let started = repo.ask(EDITOR, "first").await.unwrap();
+    let waiting = repo.ask(EDITOR, "second").await.unwrap();
+    assert!(repo.start(started).await.unwrap().is_some());
+
+    // Both are 40 minutes old: only the one that was started is given up.
+    aged(&db, "40 minutes").await;
+    let swept = repo.sweep(INTERRUPTED, UNANSWERED).await.unwrap();
+    assert_eq!(swept.unanswered, 1);
+    let failed = shown(&state, &editor, started).await;
+    assert_eq!(failed.status, "failed");
+    assert_eq!(failed.reason.as_deref(), Some(UNANSWERED));
+    assert_eq!(shown(&state, &editor, waiting).await.status, "queued");
+
+    // After a day its job is lost.
+    aged(&db, "25 hours").await;
+    let swept = repo.sweep(INTERRUPTED, UNANSWERED).await.unwrap();
+    assert_eq!(swept.unanswered, 1);
+    assert_eq!(shown(&state, &editor, waiting).await.status, "failed");
+    assert!(repo.start(waiting).await.unwrap().is_none());
 }
 
 // ------------------------------------------------------------- side effects

@@ -508,7 +508,7 @@ safe base to grow from in the studio or by hand.
 
 ## Starter themes (phase 28)
 
-Four packages ship embedded in the binary (`crates/api/src/
+Five packages ship embedded in the binary (`crates/api/src/
 theme_defaults.rs`) and are auto-installed on first boot; **blog** is
 activated automatically when no theme exists. Each stresses a different
 part of the system:
@@ -519,6 +519,13 @@ part of the system:
 | `portfolio` | gallery/grid-first, dark-only palette, zero sidebar (`sidebar_width_px: 0`), custom web font via @font-face, case-study single override |
 | `docs` | page-tree nav (`docs-nav` dynblock), table of contents (`toc` block from heading anchors `#vy-h-N`), page.tera two-column override |
 | `storefront-lite` | product listing via meta + price styling pattern, index.tera shop layout |
+| `technology` | product landing page from layout blocks alone | execution diagrams, code tabs, feature cards, maturity labels; no template override |
+
+A sixth, `community`, is in `themes-starter/community` but not in the binary:
+a dark, reading-first theme for a community site, with a daily brief timeline,
+staff articles, events and a newsletter signup. Package it as described below
+and install it by hand. Its `README.md` lists the menus, categories and pages
+it expects.
 
 ### Authoring checklist
 
@@ -531,7 +538,8 @@ part of the system:
      `[a-z0-9:_-]`, unique per template.
    - `templates/*.tera` (optional) — extends/includes limited to this
      package; compiled against the built-in set at install.
-2. Package: zip the four files at archive root (no directory nesting).
+2. Package: `vyasa theme pack themes-starter/community` writes
+   `community-1.vytheme` (name and version), with the files under `assets/`.
 3. Validate locally:
    ```bash
    cargo test -p vyasa-api theme_defaults   # embedded set sanity
@@ -539,9 +547,12 @@ part of the system:
    ```
 4. Install on a running server:
    ```bash
-   curl -F file=@theme.vytheme -F signature=@theme.vytheme.sig \
-        -H "Cookie: $SESSION" http://localhost:8080/api/v1/themes
+   curl -F file=@community-1.vytheme \
+        -H "Cookie: $SESSION" http://localhost:3000/api/v1/themes
    ```
+   Use your own address if you changed `VYASA_BIND_ADDR`. A theme with a
+   script also needs a signature: pack it with `--key`, then add
+   `-F 'signature=<my-theme-1.vytheme.sig'` (`<` sends the file's contents).
 
 ### Renderer conventions
 

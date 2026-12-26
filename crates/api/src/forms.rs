@@ -477,28 +477,26 @@ async fn hold_entry(
         .take(40)
         .map(char::from)
         .collect();
-    // One address gets at most a few confirmation mails an hour, the
-    // budget registration mails count against too: the sender picks the
+    // One address gets at most a few form confirmation mails an hour
+    // (registration mails have their own budget): the sender picks the
     // recipient, and the per-IP form limit alone would let one client
     // mail an address thousands of times a day. Over it the sender sees
-    // the usual answer and nothing is stored or sent, so the held entry
-    // and its link from the last mail stay as they were.
+    // the usual answer and nothing is stored or sent. The entries already
+    // held keep their links: a new entry never touches an earlier one.
     let under_limit = crate::middleware::rate_limit::address_key(to).is_some_and(|key| {
         state
             .rate_limiter
-            .check(crate::middleware::rate_limit::CONFIRMATION_MAIL, &key)
+            .check(crate::middleware::rate_limit::FORM_CONFIRMATION_MAIL, &key)
     });
     if !under_limit {
         tracing::info!(
             form = %form.slug,
-            limit = crate::middleware::rate_limit::CONFIRMATION_MAIL,
+            limit = crate::middleware::rate_limit::FORM_CONFIRMATION_MAIL,
             "form confirmation suppressed: over the per-address limit"
         );
         return Ok(String::from(CHECK_INBOX));
     }
-    // A repeat submission from the same address replaces its held entry.
-    state.audience.drop_pending_for(&form.slug, to).await?;
-    state
+    let sent_at = state
         .audience
         .add_pending_submission(&vyasa_db::repo::audience::PendingSubmission {
             form: &form.slug,
@@ -514,6 +512,7 @@ async fn hold_entry(
     let ctx = serde_json::json!({
         "site": site_title(state).await,
         "form": form.name,
+        "sent_at": entry_time(sent_at),
         "confirm_url": format!("{base}/form/confirm?token={token}"),
         "delete_url": format!("{base}/form/delete?token={token}"),
     });
@@ -527,6 +526,11 @@ async fn hold_entry(
     }
     state.publisher_notify.notify_one();
     Ok(String::from(CHECK_INBOX))
+}
+
+/// When an entry was sent, as its mail and the pages behind its links say it.
+pub(crate) fn entry_time(at: chrono::DateTime<chrono::Utc>) -> String {
+    at.format("%Y-%m-%d %H:%M UTC").to_string()
 }
 
 /// The answer to a held entry, also when the confirmation mail was

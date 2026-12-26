@@ -74,6 +74,8 @@ const NOT_READABLE: &str = "It could not be read, so it was not changed.";
 pub(super) const CHANGED_MEANWHILE: &str = "it was changed by someone else while the plan ran";
 pub(super) const INTERRUPTED: &str = "The run was interrupted and is not continued. \
     What was changed before stays changed.";
+pub(super) const UNANSWERED: &str = "The assistant was interrupted before it had an answer. \
+    Nothing was changed. Please ask again.";
 
 /// What became of one change of a plan.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -106,6 +108,15 @@ pub struct Entry {
     pub error: Option<String>,
 }
 
+/// A question the assistant asked instead of making a plan.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Question {
+    /// The question.
+    pub question: String,
+    /// The ways the request can be read.
+    pub readings: Vec<String>,
+}
+
 /// A stored plan as its owner sees it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct View {
@@ -113,10 +124,16 @@ pub struct View {
     pub id: i64,
     /// The request as typed.
     pub request: String,
-    /// `ready`, `running`, `done`, `stopped`, `discarded` or `expired`.
+    /// `queued` and `asking` while the assistant works on it. It then is
+    /// `ready`, or ended without a plan: `question`, `refused`, `nothing` or
+    /// `failed`. A plan goes on to `running`, `done`, `stopped`, `discarded`
+    /// or `expired`.
     pub status: String,
-    /// Why it stopped, or why the last accept did not run it.
+    /// Why it was refused or failed, why it stopped, or why the last accept
+    /// did not run it.
     pub reason: Option<String>,
+    /// What the assistant wants to know, when it asked back.
+    pub question: Option<Question>,
     /// What it would do, as shown before the accept.
     pub preview: Vec<Line>,
     /// Every change, in order.
@@ -138,15 +155,16 @@ pub enum Prepared {
     Ready(View),
 }
 
-/// Checks `steps` and stores them as a plan of `principal`. Changes nothing
-/// else.
+/// Checks `steps` and stores them as the plan of the request `id`, which
+/// `principal` made and which is being worked on. Changes nothing else.
 ///
 /// # Errors
 /// When something could not be read, or the plan could not be stored.
+/// `Conflict` when the request has ended meanwhile.
 pub async fn prepare(
     state: &AppState,
     principal: &Principal,
-    request: &str,
+    id: i64,
     steps: &[Action],
 ) -> ApiResult<Prepared> {
     if let Err(refusal) = admin_plan::limits(steps) {
@@ -164,16 +182,18 @@ pub async fn prepare(
     let changes = changes(&plan)?;
     fingerprints["times"] = times(&changes);
     let row = repo
-        .insert(NewAdminPlan {
-            owner_id: principal.user().id,
-            request,
-            steps: to_json(steps)?,
-            preview: to_json(&plan.preview)?,
-            fingerprints,
-            rights: rights(principal),
-            results: to_json(&entries(&changes))?,
-        })
-        .await?;
+        .make_ready(
+            id,
+            NewAdminPlan {
+                steps: to_json(steps)?,
+                preview: to_json(&plan.preview)?,
+                fingerprints,
+                rights: rights(principal),
+                results: to_json(&entries(&changes))?,
+            },
+        )
+        .await?
+        .ok_or_else(|| AppError::conflict("this request has already ended"))?;
     Ok(Prepared::Ready(view_of(row)?))
 }
 
@@ -239,11 +259,12 @@ pub fn spawn_sweep(pool: PgPool) -> JoinHandle<()> {
         let mut interval = tokio::time::interval(SWEEP_EVERY);
         loop {
             interval.tick().await;
-            match repo.sweep(INTERRUPTED).await {
-                Ok(swept) if swept.interrupted == 0 => {}
+            match repo.sweep(INTERRUPTED, UNANSWERED).await {
+                Ok(swept) if swept.interrupted == 0 && swept.unanswered == 0 => {}
                 Ok(swept) => tracing::warn!(
                     interrupted = swept.interrupted,
-                    "administration plans were interrupted while they ran"
+                    unanswered = swept.unanswered,
+                    "administration requests or plans were interrupted"
                 ),
                 Err(err) => tracing::warn!("sweep of administration plans failed: {err}"),
             }
@@ -257,6 +278,8 @@ async fn not_ready(repo: &AdminPlansRepo, id: i64, owner: i64) -> Result<AppErro
         return Ok(AppError::not_found("plan", id));
     };
     Ok(AppError::conflict(match row.status.as_str() {
+        "queued" | "asking" => "this request is still being worked on",
+        "question" | "refused" | "nothing" | "failed" => "there is no plan to accept",
         "running" => "this plan is already running",
         "discarded" => "this plan was discarded",
         "expired" => "this plan has expired; ask again to get a new one",
@@ -280,6 +303,7 @@ fn view_of(row: AdminPlanRow) -> Result<View, AppError> {
         request: row.request,
         status: row.status,
         reason: row.reason,
+        question: row.answer.map(from_json).transpose()?,
         preview: from_json(row.preview)?,
         results,
         created_at: row.created_at,
@@ -287,7 +311,7 @@ fn view_of(row: AdminPlanRow) -> Result<View, AppError> {
     })
 }
 
-fn to_json<T: Serialize + ?Sized>(value: &T) -> Result<Value, AppError> {
+pub(super) fn to_json<T: Serialize + ?Sized>(value: &T) -> Result<Value, AppError> {
     serde_json::to_value(value)
         .map_err(|e| AppError::internal_msg(format!("write admin plan: {e}")))
 }

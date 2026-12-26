@@ -422,7 +422,8 @@ pub struct VyasaConfig {
     /// default: every import is refused.
     pub docs_release_prefixes: Vec<String>,
     /// The content assistant (`VYASA_CMS_ASSISTANT=true`): asking a model
-    /// to change a post, as a proposal a person reviews. Off by default:
+    /// to change a post, as a proposal a person reviews, or for a change of
+    /// the site in plain words, as a plan a person accepts. Off by default:
     /// its routes answer `404`.
     #[serde(default)]
     pub cms_assistant: bool,
@@ -431,6 +432,11 @@ pub struct VyasaConfig {
     /// default: its route answers `404`.
     #[serde(default)]
     pub cms_freshness: bool,
+    /// Import cleanup (`VYASA_CMS_IMPORT_CLEANUP=true`): repairing an
+    /// imported post, as a proposal. Off by default: its route answers
+    /// `404`.
+    #[serde(default)]
+    pub cms_import_cleanup: bool,
 }
 
 /// Default [`VyasaConfig::social_card_cache_bytes`]: 32 MiB.
@@ -533,6 +539,7 @@ struct RawConfig {
     docs_release_prefixes: Option<Vec<String>>,
     cms_assistant: Option<bool>,
     cms_freshness: Option<bool>,
+    cms_import_cleanup: Option<bool>,
 }
 
 impl TryFrom<RawConfig> for VyasaConfig {
@@ -635,6 +642,7 @@ impl TryFrom<RawConfig> for VyasaConfig {
             docs_release_prefixes,
             cms_assistant: raw.cms_assistant.unwrap_or(false),
             cms_freshness: raw.cms_freshness.unwrap_or(false),
+            cms_import_cleanup: raw.cms_import_cleanup.unwrap_or(false),
         })
     }
 }

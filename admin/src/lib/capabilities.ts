@@ -110,10 +110,11 @@ export interface CapabilityInfo {
  *
  * Descriptions and `also` lists are drawn from `docs/ROUTE-ACCESS.md`: an
  * admin grants a capability based on this text, so it names every area the
- * capability opens, not just the headline one. `publish_posts` and
- * `delete_posts` gate no route directly (ownership decides them inside
- * the `/posts` handlers already covered by `edit_posts`), so they have no
- * `areas` and no `also`.
+ * capability opens, not just the headline one. `delete_posts` gates no
+ * route directly (ownership decides it inside the `/posts` handlers already
+ * covered by `edit_posts`), so it has no `areas` and no `also`.
+ * `publish_posts` is decided there too; the only route it opens is the
+ * assistant's.
  */
 export const CAPABILITIES: Record<string, CapabilityInfo> = {
   edit_posts: {
@@ -127,13 +128,15 @@ export const CAPABILITIES: Record<string, CapabilityInfo> = {
       "reordering the entries of a hierarchical content type (the tree)",
       "browsing the media library to insert something (not uploading)",
       "drafting a social card for a post before saving it",
+      "asking the assistant to make changes they could make themselves, if the site has it switched on",
     ],
-    areas: ["ai", "content-types", "embeds", "media", "patterns", "post-types", "posts", "proposals", "social-cards"],
+    areas: ["admin-plans", "ai", "content-types", "embeds", "media", "patterns", "post-types", "posts", "proposals", "social-cards"],
   },
   publish_posts: {
     label: "Publish their own work",
     description: "Make their own posts and pages live, not just draft them.",
-    areas: [],
+    also: ["asking the assistant to make changes they could make themselves, if the site has it switched on"],
+    areas: ["admin-plans"],
   },
   edit_others: {
     label: "Edit anyone's work",
@@ -154,12 +157,14 @@ export const CAPABILITIES: Record<string, CapabilityInfo> = {
   manage_categories: {
     label: "Organize categories & tags",
     description: "Create, rename and remove categories and tags.",
-    areas: ["terms"],
+    also: ["asking the assistant to make changes they could make themselves, if the site has it switched on"],
+    areas: ["admin-plans", "terms"],
   },
   moderate_comments: {
     label: "Moderate comments",
     description: "Approve, mark as spam, or remove comments.",
-    areas: ["comments"],
+    also: ["asking the assistant to make changes they could make themselves, if the site has it switched on"],
+    areas: ["admin-plans", "comments"],
   },
   upload_media: {
     label: "Upload media",

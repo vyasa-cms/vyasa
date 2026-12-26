@@ -5,11 +5,6 @@
 //! need, and asks `policy` which entries the person may edit. [`run`] carries
 //! out a plan its owner has accepted.
 
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the routes that use it are not written yet")
-)]
-
 use std::collections::{BTreeMap, BTreeSet};
 
 use vyasa_common::AppError;
@@ -26,6 +21,8 @@ use crate::middleware::Principal;
 use crate::policy;
 use crate::state::AppState;
 
+mod host;
+pub mod job;
 pub mod run;
 #[cfg(test)]
 mod tests;

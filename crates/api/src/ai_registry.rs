@@ -45,7 +45,7 @@ pub async fn month_cap_usd(state: &AppState) -> Option<f64> {
 ///
 /// Every feature obtains its provider through [`chain`], so this is the
 /// one place the check has to live to cover all of them.
-async fn enforce_month_cap(state: &AppState) -> Result<(), AppError> {
+pub(crate) async fn enforce_month_cap(state: &AppState) -> Result<(), AppError> {
     let Some(cap) = month_cap_usd(state).await else {
         return Ok(());
     };

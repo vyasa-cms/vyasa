@@ -1,7 +1,8 @@
 Confirm your entry on {{ site }}
-You (or someone with your address) filled in "{{ form }}" on {{ site }}.
+You (or someone with your address) filled in "{{ form }}" on {{ site }}
+at {{ sent_at }}.
 
-Confirm with one click:
+See what was entered, and confirm it:
 
     {{ confirm_url }}
 
