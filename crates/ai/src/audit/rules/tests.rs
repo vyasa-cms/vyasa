@@ -173,6 +173,36 @@ fn pictures_headings_and_tables_are_checked_where_they_stand() {
 }
 
 #[test]
+fn what_html_covers_and_listed_galleries_show_is_checked() {
+    let blocks = json!([
+        {"kind": "cover", "attrs": {"url": "/c.png", "text": "Cover"}},
+        {"kind": "heading", "attrs": {"level": 3, "text": "Three"}},
+        {"kind": "html", "attrs": {"html":
+            "<h5>Five</h5><img src=\"/i.png\"><table><tr><td>1</td></tr></table>"}},
+        {"kind": "html", "attrs": {"html":
+            "<h6>Six</h6><img src=\"/i.png\" alt=\"A\"><table><tr><th>N</th></tr></table>"}},
+        {"kind": "gallery", "attrs": {"items": [{"url": "https://e.test/i.png"}]}},
+        {"kind": "gallery", "attrs": {"items": [{"url": "https://e.test/i.png"}]},
+         "children": [{"kind": "image", "attrs": {"url": "/i.png", "alt": "A"}}]}
+    ]);
+    let found = audit(&site(vec![page(1, "/a", &blocks)]));
+    let at: Vec<(&str, &[usize])> = found
+        .iter()
+        .filter(|f| f.detail.kind() != "orphan")
+        .map(|f| (f.detail.kind(), f.block.as_slice()))
+        .collect();
+    assert_eq!(
+        at,
+        [
+            ("skipped_heading", &[2][..]),
+            ("missing_alt", &[2][..]),
+            ("table_without_header", &[2][..]),
+            ("missing_alt", &[4][..]),
+        ]
+    );
+}
+
+#[test]
 fn a_link_that_says_nothing_is_vague() {
     assert_eq!(
         linking("<a href=\"https://elsewhere.test\">Click  Here</a>"),

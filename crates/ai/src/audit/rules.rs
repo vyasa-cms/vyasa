@@ -13,9 +13,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use vyasa_core::content::types::RESERVED_TYPE_SLUGS;
 use vyasa_core::{Block, BlockDocument, BlockKind, PermalinkPattern};
-use vyasa_themes::{contrast_ratio, ColorSlot, HexColor, TokenSet, CONTRAST_THRESHOLD};
+use vyasa_themes::{
+    contrast_ratio, media_src_of, ColorSlot, HexColor, TokenSet, CONTRAST_THRESHOLD,
+};
 
-use super::links::{pieces, read, visit, Piece, Place};
+use super::links::{pieces, read, visit, Piece, Place, Shape};
 
 /// Words in one run compared between pages.
 const RUN: usize = 5;
@@ -259,9 +261,14 @@ fn read_page(
     visit(&page.document, site.now, &mut |block, path, place| {
         let mut broken = Vec::new();
         let mut vague = Vec::new();
+        let mut shapes = Vec::new();
         for piece in pieces(block, place) {
             let (links, words) = match piece {
-                Piece::Html(html) => read_html(&html),
+                Piece::Html(html) => {
+                    let (links, words, found) = read_html(&html);
+                    shapes.extend(found);
+                    (links, words)
+                }
                 Piece::Link { href, text } => (vec![(href, text.clone())], text),
             };
             text.push_str(&words);
@@ -287,24 +294,72 @@ fn read_page(
             let detail = Detail::VagueLink { addresses: vague };
             out.push(Finding::at(page.id, path, detail));
         }
-        if place != Place::Item {
-            if let Some(detail) = shape_of(block, &mut heading) {
-                out.push(Finding::at(page.id, path, detail));
+        let details = match place {
+            // An HTML block writes its own pictures, headings and tables.
+            Place::Own if block.kind == BlockKind::Html => html_shapes(&shapes, &mut heading),
+            Place::Own => shape_of(block, &mut heading).into_iter().collect(),
+            // A gallery leaves out a picture with no source.
+            Place::Picture if media_src_of(&block.attrs).is_some() => {
+                shape_of(block, &mut heading).into_iter().collect()
             }
-        }
+            _ => Vec::new(),
+        };
+        out.extend(
+            details
+                .into_iter()
+                .map(|detail| Finding::at(page.id, path, detail)),
+        );
     });
     runs(&text)
 }
 
-/// The links and the words of a piece of HTML.
-fn read_html(html: &str) -> (Vec<(String, String)>, String) {
+/// The links, words and shapes of a piece of HTML.
+fn read_html(html: &str) -> (Vec<(String, String)>, String, Vec<Shape>) {
     let read = read(html);
     let links = read
         .links
         .iter()
         .map(|(href, start, end)| (href.clone(), read.text[*start..*end].to_owned()))
         .collect();
-    (links, read.text)
+    (links, read.text, read.shapes)
+}
+
+/// What is wrong inside an HTML block, each rule at most once.
+fn html_shapes(shapes: &[Shape], heading: &mut u64) -> Vec<Detail> {
+    let mut skipped = None;
+    for shape in shapes {
+        if let Shape::Heading(level) = *shape {
+            let after = std::mem::replace(heading, level);
+            if level > after + 1 {
+                skipped.get_or_insert(Detail::SkippedHeading { level, after });
+            }
+        }
+    }
+    let mut out: Vec<Detail> = skipped.into_iter().collect();
+    if shapes.contains(&Shape::Picture { named: false }) {
+        out.push(Detail::MissingAlt {});
+    }
+    if shapes.contains(&Shape::Table { named: false }) {
+        out.push(Detail::TableWithoutHeader {});
+    }
+    out
+}
+
+/// Whether a gallery shows a listed picture with no words to stand for it.
+/// It shows its list only when no child is a picture with a source.
+fn unnamed_in_list(gallery: &Block) -> bool {
+    let has_child = gallery
+        .children
+        .iter()
+        .any(|child| child.kind == BlockKind::Image && media_src_of(&child.attrs).is_some());
+    let items = gallery.attrs.get("items").and_then(Value::as_array);
+    !has_child
+        && items.into_iter().flatten().any(|item| {
+            let url = item.get("url").and_then(Value::as_str);
+            let alt = item.get("alt").and_then(Value::as_str);
+            url.is_some_and(|url| url.starts_with("https://"))
+                && alt.is_none_or(|alt| alt.trim().is_empty())
+        })
 }
 
 fn is_vague(label: &str) -> bool {
@@ -323,8 +378,16 @@ fn shape_of(block: &Block, heading: &mut u64) -> Option<Detail> {
     };
     match block.kind {
         BlockKind::Image | BlockKind::MediaText if empty("alt") => Some(Detail::MissingAlt {}),
+        BlockKind::Gallery if unnamed_in_list(block) => Some(Detail::MissingAlt {}),
+        // A cover's words are a second-level heading.
+        BlockKind::Cover if !empty("text") => {
+            *heading = 2;
+            None
+        }
         BlockKind::Heading => {
-            let level = block.attrs.get("level").and_then(Value::as_u64)?;
+            // The level the renderer writes.
+            let level = block.attrs.get("level").and_then(Value::as_u64);
+            let level = level.unwrap_or(2).clamp(2, 6);
             let after = std::mem::replace(heading, level);
             (level > after + 1).then_some(Detail::SkippedHeading { level, after })
         }

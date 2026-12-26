@@ -490,7 +490,7 @@ export interface paths {
             cookie?: never;
         };
         /** The last audits, newest first. */
-        get: operations["list"];
+        get: operations["site_audit_list"];
         put?: never;
         /**
          * Start an audit of the whole site.
@@ -512,7 +512,7 @@ export interface paths {
             cookie?: never;
         };
         /** One audit and how many findings it has of each kind. */
-        get: operations["get"];
+        get: operations["site_audit_get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -6637,7 +6637,9 @@ export interface components {
              * @description What is wrong. Texts in it are plain text written by people: do not
              *     show them as HTML.
              */
-            detail: Record<string, never>;
+            detail: {
+                [key: string]: unknown;
+            };
             /** @description Its id. */
             id: string;
             /**
@@ -8292,7 +8294,7 @@ export interface operations {
             };
         };
     };
-    list: {
+    site_audit_list: {
         parameters: {
             query?: never;
             header?: never;
@@ -8370,7 +8372,7 @@ export interface operations {
             };
         };
     };
-    get: {
+    site_audit_get: {
         parameters: {
             query?: never;
             header?: never;
@@ -8459,9 +8461,9 @@ export interface operations {
                 /** @description Only this rule. */
                 kind?: string | null;
                 /** @description Only this page. */
-                post_id?: number | null;
+                post_id?: string | null;
                 /** @description Findings after this id. */
-                after?: number | null;
+                after?: string | null;
                 /** @description How many, at most 500 (100 if not given). */
                 limit?: number | null;
             };

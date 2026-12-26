@@ -167,25 +167,6 @@ impl SiteAuditsRepo {
         Ok(())
     }
 
-    /// Ends as failed an audit that was taken up and never ended. For the
-    /// queue giving its job a second time, which it does only after the first
-    /// worker's lease ran out.
-    ///
-    /// # Errors
-    /// Returns [`AppError::Db`] on database failure.
-    pub async fn fail_cut_off(&self, id: i64) -> Result<(), AppError> {
-        sqlx::query(
-            "UPDATE site_audits
-             SET status = 'failed', finished_at = now(), error = 'the run was cut off'
-             WHERE id = $1 AND status = 'running' AND started_at IS NOT NULL",
-        )
-        .bind(id)
-        .execute(&self.pool)
-        .await
-        .map_err(|err| AppError::db(format!("audit update failed: {err}")))?;
-        Ok(())
-    }
-
     /// Cancels a running audit: `false` when it had already ended.
     ///
     /// # Errors

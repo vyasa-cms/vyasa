@@ -1,15 +1,17 @@
 //! The job of a site audit: reads what a signed-out reader can open, runs
 //! the rules and stores their findings. It writes nothing else.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
+use tokio::sync::Mutex;
 use vyasa_ai::audit::rules::{self, Detail, Finding, Page, Shapes, Site};
 use vyasa_common::AppError;
 use vyasa_core::BlockDocument;
 use vyasa_db::content_models::PostType;
 use vyasa_db::repo::content_proposals::post_base;
+use vyasa_db::repo::themes::ThemeRow;
 use vyasa_db::repo::{NewSiteAuditFinding, PostsRepo, SiteAuditsRepo};
 use vyasa_themes::TokenSet;
 
@@ -27,6 +29,11 @@ const READ_FOR: Duration = Duration::from_mins(7);
 const PARTIAL: &str = "The site was too large to read in one run. Broken links and pages \
                        nothing links to were not checked, and pages not read are missing.";
 
+/// Held while an audit reads and evaluates. Cancelling frees the running
+/// slot at once, but rule evaluation cannot be stopped: the next audit waits
+/// for it here instead of running beside it.
+static EVALUATING: Mutex<()> = Mutex::const_new(());
+
 /// Runs one audit. A failure is stored on it, so the queue never repeats it.
 ///
 /// # Errors
@@ -34,8 +41,9 @@ const PARTIAL: &str = "The site was too large to read in one run. Broken links a
 pub async fn run(state: &AppState, id: i64) -> Result<(), AppError> {
     let repo = SiteAuditsRepo::new(state.pool.clone());
     if !repo.take_up(id).await? {
-        // Given a second time: the worker that took it up is gone.
-        return repo.fail_cut_off(id).await;
+        // Given a second time. The first worker may only have outlived its
+        // lease; if it is gone, the next start fails the stale run.
+        return Ok(());
     }
     if !state.config.cms_assistant {
         return repo.fail(id, "the site assistant was switched off").await;
@@ -57,6 +65,7 @@ struct Read {
 }
 
 async fn audit(state: &AppState, repo: &SiteAuditsRepo, id: i64) -> Result<(), AppError> {
+    let evaluating = EVALUATING.lock().await;
     let Some(read) = read_site(state, repo, id).await? else {
         return Ok(()); // cancelled
     };
@@ -67,9 +76,16 @@ async fn audit(state: &AppState, repo: &SiteAuditsRepo, id: i64) -> Result<(), A
         partial,
     } = read;
     let pages = i32::try_from(site.pages.len()).unwrap_or(i32::MAX);
-    let mut findings = tokio::task::spawn_blocking(move || rules::audit(&site))
-        .await
-        .map_err(|err| AppError::internal_msg(format!("audit task: {err}")))?;
+    if repo.get(id).await?.status != "running" {
+        return Ok(()); // cancelled
+    }
+    // The guard goes with the task, which outlives a dropped caller.
+    let mut findings = tokio::task::spawn_blocking(move || {
+        let _evaluating = evaluating;
+        rules::audit(&site)
+    })
+    .await
+    .map_err(|err| AppError::internal_msg(format!("audit task: {err}")))?;
     if partial {
         // An unread page may be a link's target or hold the only link to one.
         findings.retain(|f| !matches!(f.detail, Detail::BrokenLink { .. } | Detail::Orphan {}));
@@ -112,6 +128,8 @@ async fn read_site(
     let mut hashes = HashMap::new();
     let mut seen = 0;
     let mut partial = false;
+    let active = state.themes.get_active().await?;
+    let mut shown = layout_menus(state, active.as_ref()).await;
     let posts = PostsRepo::new(state.pool.clone());
     let mut after = 0;
     loop {
@@ -134,6 +152,9 @@ async fn read_site(
                 addresses.push(format!("/post/{}", post.slug));
             }
             seen += 1;
+            if let Some(layout) = &post.layout {
+                menu_slugs(layout, &mut shown);
+            }
             if post.password_hash.is_some() {
                 also_open.extend(addresses);
                 continue;
@@ -159,12 +180,8 @@ async fn read_site(
     // Entries behind a password or with an unreadable document.
     let skipped = i32::try_from(seen - pages.len()).unwrap_or(i32::MAX);
 
-    let mut menu = Vec::new();
-    for found in state.menus.list().await? {
-        let items = state.menus.items(found.id).await?;
-        menu.extend(items.into_iter().map(|item| item.url));
-    }
-    let tokens = match state.themes.get_active().await? {
+    let menu = menu_urls(state, &shown).await?;
+    let tokens = match active {
         Some(active) => serde_json::from_value::<TokenSet>(active.tokens)
             .map_err(|err| AppError::internal_msg(format!("theme tokens: {err}")))?,
         None => TokenSet::default(),
@@ -191,6 +208,53 @@ async fn read_site(
         skipped,
         partial,
     }))
+}
+
+/// Slugs of the menus the theme's and the plugins' layouts render.
+async fn layout_menus(state: &AppState, active: Option<&ThemeRow>) -> HashSet<String> {
+    let mut shown = HashSet::new();
+    if let Some(theme) = active {
+        menu_slugs(&theme.layout, &mut shown);
+    }
+    for name in PostType::custom_types() {
+        let layout = state.plugin_surface.type_layout(name).await;
+        if let Some(Ok(tree)) = layout.map(serde_json::to_value) {
+            menu_slugs(&tree, &mut shown);
+        }
+    }
+    shown
+}
+
+/// Where the items of the `shown` menus lead. A menu no layout renders
+/// links to nothing a reader sees.
+async fn menu_urls(state: &AppState, shown: &HashSet<String>) -> Result<Vec<String>, AppError> {
+    let mut urls = Vec::new();
+    for found in state.menus.list().await? {
+        if shown.contains(&found.slug) {
+            let items = state.menus.items(found.id).await?;
+            urls.extend(items.into_iter().map(|item| item.url));
+        }
+    }
+    Ok(urls)
+}
+
+/// Slugs of the menus the section trees in `tree` render: a `menu` section
+/// with no slug renders `main`.
+fn menu_slugs(tree: &Value, out: &mut HashSet<String>) {
+    match tree {
+        Value::Array(items) => items.iter().for_each(|item| menu_slugs(item, out)),
+        Value::Object(map) => {
+            if map.get("kind").and_then(Value::as_str) == Some("menu") {
+                let slug = map
+                    .get("settings")
+                    .and_then(|settings| settings.get("slug"))
+                    .and_then(Value::as_str);
+                out.insert(slug.unwrap_or("main").to_owned());
+            }
+            map.values().for_each(|value| menu_slugs(value, out));
+        }
+        _ => {}
+    }
 }
 
 /// The host of `site_url`, with its port where it names one.

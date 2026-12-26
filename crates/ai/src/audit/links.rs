@@ -11,7 +11,7 @@ use std::cell::RefCell;
 use chrono::{DateTime, Utc};
 use html5ever::tendril::StrTendril;
 use html5ever::tokenizer::{
-    BufferQueue, TagKind, Token, TokenSink, TokenSinkResult, Tokenizer, TokenizerOpts,
+    BufferQueue, Tag, TagKind, Token, TokenSink, TokenSinkResult, Tokenizer, TokenizerOpts,
 };
 use serde_json::Value;
 use vyasa_core::{Block, BlockDocument, BlockKind};
@@ -58,10 +58,32 @@ pub(super) fn visit(
 pub(super) enum Place {
     /// As its own kind.
     Own,
-    /// Inside a list or footnotes: its text as an item, whatever its kind.
+    /// Inside a list: its text as an item, whatever its kind but a list.
     Item,
+    /// Inside footnotes: its text as an item, whatever its kind.
+    Note,
     /// Inside a gallery: its picture, not its caption.
     Picture,
+}
+
+/// How the children of a block shown as itself are shown, or `None` where
+/// the renderer ignores them.
+fn below(kind: BlockKind) -> Option<Place> {
+    match kind {
+        BlockKind::List => Some(Place::Item),
+        BlockKind::Footnotes => Some(Place::Note),
+        BlockKind::Gallery => Some(Place::Picture),
+        BlockKind::Buttons
+        | BlockKind::Group
+        | BlockKind::Row
+        | BlockKind::Pattern
+        | BlockKind::Columns
+        | BlockKind::Grid
+        | BlockKind::Callout
+        | BlockKind::Details
+        | BlockKind::Plugin => Some(Place::Own),
+        _ => None,
+    }
 }
 
 fn walk(
@@ -72,6 +94,9 @@ fn walk(
     see: &mut dyn FnMut(&Block, &[usize], Place),
 ) {
     for (index, block) in blocks.iter().enumerate() {
+        if inside == Place::Picture && block.kind != BlockKind::Image {
+            continue;
+        }
         path.push(index);
         if block.kind == BlockKind::Timed {
             if timed_is_open(&block.attrs, now) {
@@ -85,13 +110,10 @@ fn walk(
                 inside
             };
             see(block, path, place);
-            if place != Place::Item {
-                let below = match block.kind {
-                    BlockKind::List | BlockKind::Footnotes => Place::Item,
-                    BlockKind::Gallery => Place::Picture,
-                    _ => place,
-                };
-                walk(&block.children, below, path, now, see);
+            if place == Place::Own {
+                if let Some(below) = below(block.kind) {
+                    walk(&block.children, below, path, now, see);
+                }
             }
         }
         path.pop();
@@ -117,7 +139,7 @@ pub(super) fn pieces(block: &Block, place: Place) -> Vec<Piece> {
     };
     match place {
         Place::Own => {}
-        Place::Item => {
+        Place::Item | Place::Note => {
             field(&mut out, "text");
             return out;
         }
@@ -209,15 +231,104 @@ pub(super) struct Read {
     /// Each link's address and the range of `text` it covers.
     pub(super) links: Vec<(String, usize, usize)>,
     open: Option<(String, usize)>,
+    /// The pictures, headings and tables, in reading order.
+    pub(super) shapes: Vec<Shape>,
+    /// For each table still open, its place in `shapes`.
+    tables: Vec<usize>,
+    /// Where the header cell being read began.
+    cell: Option<usize>,
+}
+
+/// Something in HTML with a rule of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Shape {
+    /// A picture, and whether it has words to stand for it.
+    Picture { named: bool },
+    /// A heading of this level.
+    Heading(u64),
+    /// A table, and whether a header cell of it has words.
+    Table { named: bool },
 }
 
 impl Read {
+    fn tag(&mut self, tag: &Tag) {
+        let name = &*tag.name;
+        let start = tag.kind == TagKind::StartTag;
+        let attr = |wanted: &str| tag.attrs.iter().find(|a| &*a.name.local == wanted);
+        if name == "a" {
+            self.close();
+            if start {
+                self.open = attr("href").map(|a| (a.value.to_string(), self.text.len()));
+            }
+            return;
+        }
+        // These part the words on either side; inline tags do not.
+        if BREAKS.contains(&name) {
+            self.text.push(' ');
+        }
+        match (name, start) {
+            ("img", true) => self.shapes.push(Shape::Picture {
+                named: attr("alt").is_some_and(|a| !a.value.trim().is_empty()),
+            }),
+            ("h1" | "h2" | "h3" | "h4" | "h5" | "h6", true) => {
+                if let Ok(level) = name[1..].parse() {
+                    self.shapes.push(Shape::Heading(level));
+                }
+            }
+            ("table", true) => {
+                self.tables.push(self.shapes.len());
+                self.shapes.push(Shape::Table { named: false });
+            }
+            ("table", false) => {
+                self.tables.pop();
+            }
+            ("th", true) => self.cell = Some(self.text.len()),
+            ("th", false) => {
+                let words = self.cell.take().map(|at| &self.text[at..]);
+                if words.is_some_and(|words| !words.trim().is_empty()) {
+                    if let Some(&at) = self.tables.last() {
+                        self.shapes[at] = Shape::Table { named: true };
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn close(&mut self) {
         if let Some((href, start)) = self.open.take() {
             self.links.push((href, start, self.text.len()));
         }
     }
 }
+
+/// The tags the sanitiser lets through that part words.
+const BREAKS: [&str; 24] = [
+    "br",
+    "p",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "ul",
+    "ol",
+    "li",
+    "blockquote",
+    "pre",
+    "hr",
+    "div",
+    "img",
+    "figure",
+    "figcaption",
+    "table",
+    "caption",
+    "tr",
+    "th",
+    "td",
+    "tbody",
+];
 
 struct Sink(RefCell<Read>);
 
@@ -228,13 +339,7 @@ impl TokenSink for Sink {
         let mut read = self.0.borrow_mut();
         match token {
             Token::CharacterTokens(chars) => read.text.push_str(&chars),
-            Token::TagToken(tag) if &*tag.name == "a" => {
-                read.close();
-                if tag.kind == TagKind::StartTag {
-                    let href = tag.attrs.iter().find(|a| &*a.name.local == "href");
-                    read.open = href.map(|a| (a.value.to_string(), read.text.len()));
-                }
-            }
+            Token::TagToken(tag) => read.tag(&tag),
             _ => {}
         }
         TokenSinkResult::Continue
@@ -350,8 +455,23 @@ mod tests {
     }
 
     #[test]
+    fn a_break_parts_words_and_an_inline_tag_does_not() {
+        let found = found(&json!([{"kind": "html", "attrs": {"html":
+            "<a href=\"/a\">click<br>here</a> <a href=\"/b\">cl<em>ick</em></a>"
+        }}]));
+        let texts: Vec<&str> = found.iter().map(|l| l.text.as_str()).collect();
+        assert_eq!(texts, ["click here", "click"]);
+    }
+
+    #[test]
     fn what_a_reader_does_not_get_is_not_listed() {
+        let child = |kind: &str| json!({"kind": kind, "attrs": {"text": a("child")}});
         let found = found(&json!([
+            {"kind": "quote", "attrs": {}, "children": [child("paragraph")]},
+            {"kind": "cover", "attrs": {}, "children": [child("paragraph")]},
+            {"kind": "footnotes", "attrs": {}, "children": [
+                {"kind": "list", "attrs": {}, "children": [child("paragraph")]}
+            ]},
             {"kind": "code", "attrs": {"code": "<a href=\"/code\">x</a>"}},
             {"kind": "html", "attrs": {"html": "<!-- <a href=\"/comment\">x</a> -->"}},
             {"kind": "timed", "attrs": {"from": "2999-01-01T00:00:00Z"}, "children": [

@@ -101,7 +101,7 @@ pub struct SiteAuditFinding {
     pub block: Value,
     /// What is wrong. Texts in it are plain text written by people: do not
     /// show them as HTML.
-    #[schema(value_type = Object)]
+    #[schema(value_type = std::collections::HashMap<String, Value>)]
     pub detail: Value,
     /// The page changed or went away since the audit read it.
     pub stale: bool,
@@ -123,8 +123,10 @@ pub struct SiteAuditFindingsQuery {
     /// Only this rule.
     pub kind: Option<String>,
     /// Only this page.
+    #[param(value_type = Option<String>)]
     pub post_id: Option<i64>,
     /// Findings after this id.
+    #[param(value_type = Option<String>)]
     pub after: Option<i64>,
     /// How many, at most 500 (100 if not given).
     pub limit: Option<i64>,
@@ -172,6 +174,7 @@ pub async fn start(
 
 /// The last audits, newest first.
 #[utoipa::path(get, path = "/api/v1/audits", tag = "assistant",
+    operation_id = "site_audit_list",
     security(("session_cookie" = [])),
     responses(
         (status = 200, body = Vec<SiteAuditSummary>),
@@ -187,6 +190,7 @@ pub async fn list(
 
 /// One audit and how many findings it has of each kind.
 #[utoipa::path(get, path = "/api/v1/audits/{id}", tag = "assistant",
+    operation_id = "site_audit_get",
     security(("session_cookie" = [])),
     params(("id" = String, Path, description = "The audit's id")),
     responses(

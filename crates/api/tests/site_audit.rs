@@ -246,6 +246,38 @@ async fn a_page_only_a_draft_links_to_is_one() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_menu_no_layout_renders_links_to_nothing() {
+    let site = Site::start(true).await;
+    let shown = site.page("Shown", &[], "published").await;
+    let hidden = site.page("Hidden", &[], "published").await;
+    site.sql("UPDATE themes SET is_active = false").await;
+    site.sql(
+        "INSERT INTO themes (id, name, version, is_active, tokens, layout)
+         VALUES (90, 'audited', 1, true, '{}',
+                 '{\"page\": [{\"kind\": \"menu\", \"settings\": {\"slug\": \"used\"}}]}')",
+    )
+    .await;
+    site.sql(
+        "INSERT INTO menus (id, name, slug) VALUES (40, 'Used', 'used'), (41, 'Unused', 'unused')",
+    )
+    .await;
+    site.sql(
+        "INSERT INTO menu_items (id, menu_id, label, url)
+         VALUES (40, 40, 'Page', '/post/shown'), (41, 41, 'Page', '/post/hidden')",
+    )
+    .await;
+    assert_eq!(
+        (shown.slug.as_str(), hidden.slug.as_str()),
+        ("shown", "hidden")
+    );
+
+    let report = site.audit().await;
+    let findings = site.findings(&report, "?kind=orphan");
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    assert_eq!(findings[0]["post_id"], hidden.id.to_string());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn drafts_private_scheduled_and_password_entries_are_not_audited() {
     let site = Site::start(true).await;
     let broken = [link("nowhere-at-all")];
@@ -301,17 +333,14 @@ async fn a_cut_off_audit_is_failed_at_the_next_start() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_job_given_again_fails_only_a_run_that_was_taken_up() {
+async fn an_audit_is_taken_up_once() {
     let site = Site::start(true).await;
     let repo = SiteAuditsRepo::new(site.db.pool().clone());
     let id = repo.start(None).await.unwrap().unwrap().id;
 
-    repo.fail_cut_off(id).await.unwrap();
-    assert_eq!(repo.get(id).await.unwrap().status, "running");
     assert!(repo.take_up(id).await.unwrap());
     assert!(!repo.take_up(id).await.unwrap());
-    repo.fail_cut_off(id).await.unwrap();
-    assert_eq!(repo.get(id).await.unwrap().status, "failed");
+    assert_eq!(repo.get(id).await.unwrap().status, "running");
 }
 
 #[tokio::test(flavor = "multi_thread")]
