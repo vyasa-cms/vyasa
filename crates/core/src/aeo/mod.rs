@@ -166,6 +166,28 @@ pub struct Inserted<'a> {
     pub faq: Option<&'a Block>,
 }
 
+/// The text of a block and its children as a reader sees it, one piece per
+/// line. This is the text a part's facts are looked up in.
+#[must_use]
+pub fn readable(block: &Block) -> String {
+    text::block_text(block)
+}
+
+/// Whether `text` holds an HTML tag. Ask before escaping it: afterwards a
+/// tag is text that readers would see.
+#[must_use]
+pub fn has_tags(text: &str) -> bool {
+    text::has_markup(text)
+}
+
+/// Whether the checks can judge text written for this post. They count words
+/// by the spaces between them, which some languages do not write.
+#[must_use]
+pub fn is_supported(content: &BlockDocument) -> bool {
+    let all: String = content.blocks.iter().map(text::block_text).collect();
+    !facts::is_unspaced(&all)
+}
+
 /// Runs every check on a proposal and returns all problems, so the model
 /// can fix them in one go. An empty list means the proposal may be stored.
 #[must_use]
@@ -175,8 +197,7 @@ pub fn check(
     meta: &serde_json::Value,
     sources: &Sources,
 ) -> Vec<Problem> {
-    let all: String = post.content.blocks.iter().map(text::block_text).collect();
-    if facts::is_unspaced(&all) {
+    if !is_supported(post.content) {
         return vec![Problem::UnsupportedLanguage];
     }
     let mut problems: Vec<Problem> = check_meta(post.meta, meta).err().into_iter().collect();

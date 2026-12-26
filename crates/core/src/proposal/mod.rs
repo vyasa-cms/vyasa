@@ -56,7 +56,11 @@ pub enum TaskKind {
     Writing,
     /// Search fields and internal links.
     Seo,
-    /// Accessibility, links and content audits.
+    /// The parts of a post that answer engines quote.
+    Aeo,
+    /// Repairs of accessibility faults.
+    Access,
+    /// Links and content audits.
     Audit,
     /// Keeping documentation in step with its source.
     DocsSync,
@@ -66,9 +70,11 @@ pub enum TaskKind {
 
 impl TaskKind {
     /// Every task kind.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 7] = [
         Self::Writing,
         Self::Seo,
+        Self::Aeo,
+        Self::Access,
         Self::Audit,
         Self::DocsSync,
         Self::Analytics,
@@ -80,6 +86,8 @@ impl TaskKind {
         match self {
             Self::Writing => "writing",
             Self::Seo => "seo",
+            Self::Aeo => "aeo",
+            Self::Access => "access",
             Self::Audit => "audit",
             Self::DocsSync => "docs_sync",
             Self::Analytics => "analytics",

@@ -15,6 +15,8 @@ use vyasa_db::content_models::PostRow;
 use vyasa_db::repo::content_proposals::post_base;
 use vyasa_db::repo::AssistantRequestsRepo;
 
+use crate::access_assistant;
+use crate::aeo_assistant::{self, AeoInput};
 use crate::error::{ApiError, ApiErrorBody, ApiResult};
 use crate::middleware::Principal;
 use crate::policy;
@@ -27,6 +29,11 @@ use crate::writing_assistant::{self, WritingInput};
 pub struct AssistantPostResponse {
     /// Fingerprint of the post as it is now; send it back with a request.
     pub read_hash: String,
+    /// What the accessibility check finds in the post as it is now, each with
+    /// its `rule`, the `path` of its block (counted from 0), the `link` in
+    /// that block, its `subject` and the `media_id` of an image.
+    #[schema(value_type = Vec<Object>)]
+    pub faults: Vec<serde_json::Value>,
 }
 
 /// The shape of [`Span`] in the API description.
@@ -67,6 +74,25 @@ pub struct SeoAskRequest {
     pub text: Option<String>,
 }
 
+/// A request to repair the accessibility faults of a post.
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AccessAskRequest {
+    /// The post's fingerprint when you read it.
+    pub read_hash: String,
+}
+
+/// A request for the parts answer engines quote.
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AeoAskRequest {
+    /// The post's fingerprint when you read it.
+    pub read_hash: String,
+    /// Anything to keep in mind (up to 2000 characters).
+    #[serde(default)]
+    pub text: Option<String>,
+}
+
 /// The request that was queued.
 #[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct AssistantQueuedResponse {
@@ -85,6 +111,14 @@ pub struct AssistantRequestResponse {
     pub proposal_id: Option<i64>,
     /// Why nothing was proposed, or why the run failed.
     pub note: Option<String>,
+    /// What an answer-engine run wrote: `answer`, `questions` and
+    /// `entry_text`, each with the numbers of the blocks it comes from
+    /// (counted from 1), and `left`, the parts not written and why. Of an
+    /// accessibility run: `repairs`, each with its `rule`, its place, `how` it
+    /// was repaired and the text `before` and `after`, and `left`, the faults
+    /// that stay and `why`.
+    #[schema(value_type = Option<Object>)]
+    pub result: Option<serde_json::Value>,
 }
 
 /// The post, for someone who may ask about it.
@@ -108,7 +142,8 @@ async fn askable(state: &AppState, principal: &Principal, id: i64) -> ApiResult<
         (status = 404, body = ApiErrorBody),
     )
 )]
-/// The fingerprint a request about this post must carry.
+/// The fingerprint a request about this post must carry, and the
+/// accessibility faults a request could repair.
 pub async fn post(
     State(state): State<AppState>,
     principal: Principal,
@@ -117,6 +152,7 @@ pub async fn post(
     let post = askable(&state, &principal, id).await?;
     Ok(Json(AssistantPostResponse {
         read_hash: post_base(&post),
+        faults: access_assistant::faults_of(&post)?,
     }))
 }
 
@@ -186,6 +222,74 @@ pub async fn seo(
 }
 
 #[utoipa::path(
+    post,
+    path = "/api/v1/posts/{id}/assistant/access",
+    tag = "assistant",
+    security(("session_cookie" = []), ("api_key" = [])),
+    params(("id" = i64, Path, description = "Post id")),
+    request_body = AccessAskRequest,
+    responses(
+        (status = 202, body = AssistantQueuedResponse),
+        (status = 403, body = ApiErrorBody),
+        (status = 404, body = ApiErrorBody),
+        (status = 400, body = ApiErrorBody),
+        (status = 409, body = ApiErrorBody),
+        (status = 422, body = ApiErrorBody),
+    )
+)]
+/// Asks for repairs of the accessibility faults the check finds in a post:
+/// image texts, heading levels, table headers and the words of links.
+///
+/// The run changes nothing. It ends with one proposal for a person to review.
+///
+/// # Errors
+///
+/// 400 when the post has no faults or no model is set up, 403 without the
+/// right to edit the post, 404 when the assistant is off, and 409 when the
+/// post changed or a request about it is running.
+pub async fn access(
+    State(state): State<AppState>,
+    principal: Principal,
+    Path(id): Path<i64>,
+    Json(body): Json<AccessAskRequest>,
+) -> ApiResult<(StatusCode, Json<AssistantQueuedResponse>)> {
+    let post = askable(&state, &principal, id).await?;
+    crate::rest::posts::refuse_managed(&state, &[id]).await?;
+    let id = access_assistant::ask(&state, &post, &body.read_hash, principal.user().id).await?;
+    Ok((StatusCode::ACCEPTED, Json(AssistantQueuedResponse { id })))
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/v1/posts/{id}/assistant/aeo",
+    tag = "assistant",
+    security(("session_cookie" = []), ("api_key" = [])),
+    params(("id" = i64, Path, description = "Post id")),
+    request_body = AeoAskRequest,
+    responses(
+        (status = 202, body = AssistantQueuedResponse),
+        (status = 403, body = ApiErrorBody),
+        (status = 404, body = ApiErrorBody),
+        (status = 409, body = ApiErrorBody),
+        (status = 422, body = ApiErrorBody),
+    )
+)]
+/// Asks for the missing parts of a post that answer engines quote: a direct
+/// answer, questions with answers, and a line for `llms.txt`.
+pub async fn aeo(
+    State(state): State<AppState>,
+    principal: Principal,
+    Path(id): Path<i64>,
+    Json(body): Json<AeoAskRequest>,
+) -> ApiResult<(StatusCode, Json<AssistantQueuedResponse>)> {
+    let post = askable(&state, &principal, id).await?;
+    crate::rest::posts::refuse_managed(&state, &[id]).await?;
+    let input = AeoInput { text: body.text };
+    let id = aeo_assistant::ask(&state, &post, input, &body.read_hash, principal.user().id).await?;
+    Ok((StatusCode::ACCEPTED, Json(AssistantQueuedResponse { id })))
+}
+
+#[utoipa::path(
     get,
     path = "/api/v1/posts/{id}/assistant/requests/{request_id}",
     tag = "assistant",
@@ -221,5 +325,6 @@ pub async fn request(
         status: row.status,
         proposal_id: row.proposal_id,
         note: row.note,
+        result: row.result,
     }))
 }

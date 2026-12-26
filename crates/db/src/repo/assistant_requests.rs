@@ -7,7 +7,7 @@ use sqlx::PgPool;
 use vyasa_common::AppError;
 
 const COLUMNS: &str = "id, post_id, task_kind, input, read_hash, status, proposal_id, note,
-     created_by, created_at, finished_at";
+     result, created_by, created_at, finished_at";
 
 /// Minutes after which a started request counts as abandoned. The job that
 /// runs it gives up well before this.
@@ -35,6 +35,9 @@ pub struct AssistantRequestRow {
     pub proposal_id: Option<i64>,
     /// Why nothing was proposed, or why the run failed.
     pub note: Option<String>,
+    /// What the run wrote and where each part comes from, for the person who
+    /// reviews it. Only tasks that name their sources store it.
+    pub result: Option<Value>,
     /// Who asked.
     pub created_by: Option<i64>,
     /// When it was asked.
@@ -95,6 +98,24 @@ impl AssistantRequestsRepo {
         .fetch_optional(&self.pool)
         .await
         .map_err(|err| AppError::db(format!("assistant request insert failed: {err}")))
+    }
+
+    /// Whether a request of this task about the post has not ended.
+    /// [`Self::create`] is what holds the place; this only spares the work
+    /// before it.
+    ///
+    /// # Errors
+    /// Returns [`AppError::Db`] on database failure.
+    pub async fn in_flight(&self, post_id: i64, task_kind: &str) -> Result<bool, AppError> {
+        sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM assistant_requests
+             WHERE post_id = $1 AND task_kind = $2 AND status IN ('queued', 'running'))",
+        )
+        .bind(post_id)
+        .bind(task_kind)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|err| AppError::db(format!("assistant request lookup failed: {err}")))
     }
 
     /// One request.
@@ -191,6 +212,20 @@ impl AssistantRequestsRepo {
             .execute(&self.pool)
             .await
             .map_err(|err| AppError::db(format!("assistant request update failed: {err}")))?;
+        Ok(())
+    }
+
+    /// Stores what a run wrote, with its sources.
+    ///
+    /// # Errors
+    /// Returns [`AppError::Db`] on database failure.
+    pub async fn set_result(&self, id: i64, result: &Value) -> Result<(), AppError> {
+        sqlx::query("UPDATE assistant_requests SET result = $2 WHERE id = $1")
+            .bind(id)
+            .bind(result)
+            .execute(&self.pool)
+            .await
+            .map_err(|err| AppError::db(format!("assistant result not stored: {err}")))?;
         Ok(())
     }
 
