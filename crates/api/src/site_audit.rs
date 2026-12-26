@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, MutexGuard};
 use vyasa_ai::audit::rules::{self, Detail, Finding, Page, Shapes, Site};
 use vyasa_common::AppError;
 use vyasa_core::BlockDocument;
@@ -31,7 +31,8 @@ const PARTIAL: &str = "The site was too large to read in one run. Broken links a
 
 /// Held while an audit reads and evaluates. Cancelling frees the running
 /// slot at once, but rule evaluation cannot be stopped: the next audit waits
-/// for it here instead of running beside it.
+/// for it here instead of running beside it. It is taken before the run is
+/// stamped as started, so the wait does not make the run look cut off.
 static EVALUATING: Mutex<()> = Mutex::const_new(());
 
 /// Runs one audit. A failure is stored on it, so the queue never repeats it.
@@ -40,6 +41,7 @@ static EVALUATING: Mutex<()> = Mutex::const_new(());
 /// Only when the failure itself cannot be stored.
 pub async fn run(state: &AppState, id: i64) -> Result<(), AppError> {
     let repo = SiteAuditsRepo::new(state.pool.clone());
+    let evaluating = EVALUATING.lock().await;
     if !repo.take_up(id).await? {
         // Given a second time. The first worker may only have outlived its
         // lease; if it is gone, the next start fails the stale run.
@@ -48,7 +50,7 @@ pub async fn run(state: &AppState, id: i64) -> Result<(), AppError> {
     if !state.config.cms_assistant {
         return repo.fail(id, "the site assistant was switched off").await;
     }
-    if let Err(err) = audit(state, &repo, id).await {
+    if let Err(err) = audit(state, &repo, id, evaluating).await {
         tracing::warn!(audit = id, "site audit failed: {err}");
         repo.fail(id, "the audit could not finish").await?;
     }
@@ -64,8 +66,12 @@ struct Read {
     partial: bool,
 }
 
-async fn audit(state: &AppState, repo: &SiteAuditsRepo, id: i64) -> Result<(), AppError> {
-    let evaluating = EVALUATING.lock().await;
+async fn audit(
+    state: &AppState,
+    repo: &SiteAuditsRepo,
+    id: i64,
+    evaluating: MutexGuard<'static, ()>,
+) -> Result<(), AppError> {
     let Some(read) = read_site(state, repo, id).await? else {
         return Ok(()); // cancelled
     };
