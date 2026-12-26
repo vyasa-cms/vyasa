@@ -256,21 +256,23 @@ function TimezoneField({ id, value, onChange }: { id: string; value: string; onC
  * comments or the categories everyone files under: a stranger gets at most
  * an author's power over their own work.
  */
-const REGISTRATION_INELIGIBLE_CAPS = [
+const ALWAYS_INELIGIBLE_CAPS = [
   "manage_users", "manage_options", "manage_plugins", "manage_themes", "edit_others", "moderate_comments", "manage_categories",
   "publish_docs",
 ];
 
 /**
  * The role a self-registered account starts with: any built-in or custom
- * role that holds none of `REGISTRATION_INELIGIBLE_CAPS`. The
+ * role that holds none of `ALWAYS_INELIGIBLE_CAPS`, and no `view_admin`
+ * unless `allowAdmin` (`registration_allow_admin`) is opted in. The
  * currently saved value is always offered too, even if it has since
  * become ineligible (widened, or the role deleted) — the run-time fallback
  * to `subscriber` is the server's job, not something this control should
  * paper over by silently swapping the value.
  */
-function RoleSelectField({ id, value, onChange, roles }: { id: string; value: string; onChange: (v: string) => void; roles: RoleResponse[] }) {
-  const eligible = roles.filter((r) => !REGISTRATION_INELIGIBLE_CAPS.some((c) => r.capabilities.includes(c)));
+function RoleSelectField({ id, value, allowAdmin, onChange, roles }: { id: string; value: string; allowAdmin: boolean; onChange: (v: string) => void; roles: RoleResponse[] }) {
+  const ineligibleCaps = allowAdmin ? ALWAYS_INELIGIBLE_CAPS : [...ALWAYS_INELIGIBLE_CAPS, "view_admin"];
+  const eligible = roles.filter((r) => !ineligibleCaps.some((c) => r.capabilities.includes(c)));
   const effective = value === "" ? "subscriber" : value;
   const offered = eligible.some((r) => r.slug === effective);
   return (
@@ -356,7 +358,8 @@ const SECTIONS: Section[] = [
     description: "Whether visitors can make their own account, and what they start out able to do.",
     keys: [
       { key: "registration_enabled", label: "Anyone can create an account", hint: "Off by default. Needs a mail relay and a site address — see the note below.", kind: "toggle" },
-      { key: "registration_default_role", label: "Default role for new accounts", hint: "Offered: roles that hold none of manage users, options, plugins, themes or categories, edit others' content, or moderate comments — so never Administrator or Editor. A stranger who fills in the form gets at most an author's power over their own work.", kind: "role_select" },
+      { key: "registration_allow_admin", label: "Allow new accounts to open the admin", hint: "Off by default: self-registered accounts stay profile-only. Turn on to offer default roles that hold view_admin.", kind: "toggle" },
+      { key: "registration_default_role", label: "Default role for new accounts", hint: "Offered: roles that hold none of manage users, options, plugins, themes or categories, edit others' content, or moderate comments — and view_admin only when admin access for registrations is on.", kind: "role_select" },
     ],
   },
   {
@@ -684,7 +687,7 @@ export function SettingsPage() {
       case "date_format": return <DateFormatField id={id} value={v} onChange={(x) => set(k.key, x)} />;
       case "permalink": return <PermalinkField id={id} value={v} onChange={(x) => set(k.key, x)} />;
       case "keys": return <KeysField id={id} value={v} onChange={(x) => set(k.key, x)} />;
-      case "role_select": return <RoleSelectField id={id} value={v} onChange={(x) => set(k.key, x)} roles={roles.data ?? []} />;
+      case "role_select": return <RoleSelectField id={id} value={v} allowAdmin={values.registration_allow_admin === "true"} onChange={(x) => set(k.key, x)} roles={roles.data ?? []} />;
       case "number":
       case "money":
         return (
@@ -738,18 +741,32 @@ export function SettingsPage() {
               <section key={section.id} id={`settings-${section.id}`} className="scroll-mt-4">
                 <Panel title={section.title} description={section.description}>
                   <div className="grid gap-x-8 gap-y-4 2xl:grid-cols-2">
-                    {section.keys.filter((k) => k.key !== "social_cards" || socialCards.data?.available === true).map((k) => (
+                    {section.keys.filter((k) => k.key !== "social_cards" || socialCards.data?.available === true).map((k) => {
+                      const effectiveDefaultRole = (values.registration_default_role ?? "") === "" ? "subscriber" : values.registration_default_role;
+                      const defaultRoleMeta = k.key === "registration_default_role"
+                        ? (roles.data ?? []).find((r) => r.slug === effectiveDefaultRole)
+                        : undefined;
+                      const adminFallbackActive = k.key === "registration_default_role"
+                        && values.registration_allow_admin !== "true"
+                        && (defaultRoleMeta?.capabilities.includes("view_admin") ?? false);
+                      return (
                       <div key={k.key} className={cn(k.kind === "css" ? "2xl:col-span-2" : "max-w-[70ch]")}>
                         <Field label={k.label} htmlFor={`opt-${k.key}`} hint={k.hint} error={errors[k.key] ?? null}>
                           <div className={WIDTH[k.kind]}>{control(k)}</div>
                         </Field>
+                        {adminFallbackActive ? (
+                          <p className="mt-1 text-xs text-warning" data-testid="registration-admin-fallback">
+                            {defaultRoleMeta?.name ?? effectiveDefaultRole} can open the admin screens, so with admin access off new accounts will become Subscribers.
+                          </p>
+                        ) : null}
                         {k.key === "social_cards" && (socialCards.data?.unknown_post_types?.length ?? 0) > 0 ? (
                           <p className="mt-1 text-xs text-warning" data-testid="social-cards-unknown-types">
                             The theme's card layout names post types this site doesn't have: {socialCards.data?.unknown_post_types?.join(", ")}. Entries of those types can't get a card until a plugin or a content type adds them.
                           </p>
                         ) : null}
                       </div>
-                    ))}
+                      );
+                    })}
                     {section.id === "updates" ? <SourcesPanel /> : null}
                     {section.id === "advanced" ? (
                       <div className="2xl:col-span-2 border-t pt-4">

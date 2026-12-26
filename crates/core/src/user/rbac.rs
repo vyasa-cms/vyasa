@@ -73,7 +73,7 @@ impl Capability {
 /// | editor | content + comments + media incl. others' |
 /// | author | own content + publish + media |
 /// | contributor | own drafts, no publish, no media upload |
-/// | subscriber | admin access only (profile) |
+/// | subscriber | sign in and profile only (no admin access) |
 #[must_use]
 pub fn role_caps(role: Role) -> &'static [Capability] {
     match role {
@@ -109,7 +109,7 @@ pub fn role_caps(role: Role) -> &'static [Capability] {
             Capability::ViewAdmin,
         ],
         Role::Contributor => &[Capability::EditPosts, Capability::ViewAdmin],
-        Role::Subscriber => &[Capability::ViewAdmin],
+        Role::Subscriber => &[],
     }
 }
 
@@ -344,7 +344,7 @@ mod tests {
         assert!(can(&contributor, Capability::EditPosts));
         assert!(!can(&contributor, Capability::PublishPosts));
         assert!(!can(&subscriber, Capability::EditPosts));
-        assert!(can(&subscriber, Capability::ViewAdmin));
+        assert!(!can(&subscriber, Capability::ViewAdmin));
 
         // Every role's grant set only contains known capabilities.
         for role in Role::ALL {
@@ -386,7 +386,7 @@ mod tests {
             Role::Subscriber,
             serde_json::json!({"enabled_caps": ["root", 42]}),
         );
-        assert_eq!(effective_caps(&u).len(), 1); // view_admin only
+        assert!(effective_caps(&u).is_empty());
     }
 
     #[test]

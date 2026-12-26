@@ -604,9 +604,10 @@ fn registration_state(setup: RegistrationSetup<'_>) -> Check {
             "registration",
             Status::Warn,
             format!(
-                "the default role \"{}\" is missing or can do more than a stranger may be \
-                 given (editor-level or administrative capabilities), so new accounts become \
-                 {}s; choose another role",
+                "the default role \"{}\" is missing, grants admin access while \
+                 registration_allow_admin is off, or holds editor-level or administrative \
+                 capabilities, so new accounts become {}s; choose another role or turn on \
+                 registration_allow_admin if only admin access is needed",
                 setup.configured_role, setup.effective_role
             ),
         );
@@ -700,6 +701,19 @@ mod registration_tests {
             fallback.detail.contains("\"moderators\"") && fallback.detail.contains("subscriber"),
             "{}",
             fallback.detail
+        );
+        let admin_fallback = registration(RegistrationSetup {
+            configured_role: "author",
+            ..READY
+        });
+        assert_eq!(admin_fallback.status, Status::Warn);
+        assert!(
+            admin_fallback.detail.contains("\"author\"")
+                && admin_fallback.detail.contains("subscriber")
+                && admin_fallback.detail.contains("admin access")
+                && admin_fallback.detail.contains("registration_allow_admin"),
+            "{}",
+            admin_fallback.detail
         );
     }
 }

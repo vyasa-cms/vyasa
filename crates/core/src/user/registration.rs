@@ -70,13 +70,12 @@ pub const VERIFY_TOKEN_TTL: Duration = Duration::hours(24);
 /// How long an account may stay unconfirmed before it is deleted.
 pub const UNCONFIRMED_ACCOUNT_LIFETIME: Duration = Duration::days(7);
 
-/// Capabilities the role given to self-registered accounts may not hold.
-/// A stranger gets at most an author's power over their own work: not the
-/// running of the site (users, options, plugins, themes), and not power
-/// over other people's work or words (editing others' content, moderating
-/// comments, managing the categories everyone's posts are filed under) --
-/// so of the built-in roles, administrator and editor are never offered.
-pub const FORBIDDEN_DEFAULT_ROLE_CAPS: [Capability; 8] = [
+/// Capabilities the role given to self-registered accounts may not hold
+/// without opting in: never the running of the site (users, options, plugins,
+/// themes, publishing docs) or power over other people's work or shared
+/// categories, and never opening the admin screens (`view_admin`) unless the
+/// site opts in via `registration_allow_admin`.
+pub const FORBIDDEN_DEFAULT_ROLE_CAPS: [Capability; 9] = [
     Capability::ManageUsers,
     Capability::ManageOptions,
     Capability::ManagePlugins,
@@ -86,6 +85,8 @@ pub const FORBIDDEN_DEFAULT_ROLE_CAPS: [Capability; 8] = [
     Capability::ManageCategories,
     // Replacing a product's published documentation.
     Capability::PublishDocs,
+    // Opening the admin screens; requires explicit `registration_allow_admin`.
+    Capability::ViewAdmin,
 ];
 
 /// The longest address accepted (the limit SMTP itself puts on a path).
@@ -131,23 +132,57 @@ pub fn generated_username(display_name: &str) -> String {
     format!("{base}-{suffix}")
 }
 
-/// Whether a built-in role may be the default for registrations.
+const fn cap_forbidden(cap: Capability, allow_admin: bool) -> bool {
+    match cap {
+        Capability::ViewAdmin => !allow_admin,
+        Capability::ManageUsers
+        | Capability::ManageOptions
+        | Capability::ManagePlugins
+        | Capability::ManageThemes
+        | Capability::EditOthers
+        | Capability::ModerateComments
+        | Capability::ManageCategories
+        | Capability::PublishDocs => true,
+        Capability::EditPosts
+        | Capability::PublishPosts
+        | Capability::DeletePosts
+        | Capability::UploadMedia => false,
+    }
+}
+
+/// Whether a built-in role may be the default for registrations with
+/// `allow_admin` controlling whether `view_admin` is permitted.
 #[must_use]
-pub fn builtin_role_may_be_default(role: Role) -> bool {
+pub fn builtin_role_may_be_default_with_admin(role: Role, allow_admin: bool) -> bool {
     !role_caps(role)
         .iter()
-        .any(|cap| FORBIDDEN_DEFAULT_ROLE_CAPS.contains(cap))
+        .any(|cap| cap_forbidden(*cap, allow_admin))
+}
+
+/// Whether a built-in role may be the default for registrations by default
+/// (without `registration_allow_admin`).
+#[must_use]
+pub fn builtin_role_may_be_default(role: Role) -> bool {
+    builtin_role_may_be_default_with_admin(role, false)
 }
 
 /// Whether a custom role holding these capability names may be the default
-/// for registrations.
+/// for registrations with `allow_admin` controlling whether `view_admin` is
+/// permitted.
 #[must_use]
-pub fn capabilities_may_be_default(names: &[String]) -> bool {
+pub fn capabilities_may_be_default_with_admin(names: &[String], allow_admin: bool) -> bool {
     !names.iter().any(|name| {
         FORBIDDEN_DEFAULT_ROLE_CAPS
             .iter()
-            .any(|cap| cap_name(*cap) == name)
+            .any(|cap| cap_forbidden(*cap, allow_admin) && cap_name(*cap) == name)
     })
+}
+
+/// Whether a custom role holding these capability names may be the default
+/// for registrations by default (without `registration_allow_admin`).
+#[must_use]
+pub fn capabilities_may_be_default(names: &[String]) -> bool {
+    capabilities_may_be_default_with_admin(names, false)
 }
 
 /// A confirmation (or reset) token nobody can guess: 256 bits from the
@@ -614,15 +649,18 @@ impl RegistrationService {
     /// written past the option's validation.
     async fn default_role(&self) -> Result<DefaultRole, AppError> {
         let configured = self.options.registration_default_role().await?;
+        let allow_admin = self.options.registration_allow_admin().await?;
         if let Ok(role) = Role::parse(&configured) {
-            return Ok(DefaultRole::Builtin(if builtin_role_may_be_default(role) {
-                role
-            } else {
-                Role::Subscriber
-            }));
+            return Ok(DefaultRole::Builtin(
+                if builtin_role_may_be_default_with_admin(role, allow_admin) {
+                    role
+                } else {
+                    Role::Subscriber
+                },
+            ));
         }
         match self.roles.get(&configured).await {
-            Ok(role) if capabilities_may_be_default(&role.capabilities) => {
+            Ok(role) if capabilities_may_be_default_with_admin(&role.capabilities, allow_admin) => {
                 Ok(DefaultRole::Custom(role.slug))
             }
             Ok(_) | Err(AppError::NotFound { .. }) => Ok(DefaultRole::Builtin(Role::Subscriber)),
@@ -730,20 +768,28 @@ pub fn normalized_email(raw: &str) -> Result<String, AppError> {
 #[cfg(test)]
 mod tests {
     use super::{
-        builtin_role_may_be_default, capabilities_may_be_default, fold_email, fresh_token,
-        generated_username, hash_token, normalized_email, validate_registration, NewRegistration,
+        builtin_role_may_be_default, builtin_role_may_be_default_with_admin,
+        capabilities_may_be_default, capabilities_may_be_default_with_admin, fold_email,
+        fresh_token, generated_username, hash_token, normalized_email, validate_registration,
+        NewRegistration,
     };
     use vyasa_db::models::Role;
 
-    /// A stranger gets at most what an author has: nothing over other
-    /// people's work, nothing over the site.
+    /// Without `registration_allow_admin`, only `subscriber` holds no
+    /// `view_admin`; when opted in, `contributor` and `author` are also
+    /// permitted while `admin` and `editor` stay refused.
     #[test]
     fn administrators_and_editors_are_refused_among_built_in_roles() {
         for role in Role::ALL {
             assert_eq!(
                 builtin_role_may_be_default(role),
+                matches!(role, Role::Subscriber),
+                "default allow_admin=false for {role:?}"
+            );
+            assert_eq!(
+                builtin_role_may_be_default_with_admin(role, true),
                 !matches!(role, Role::Admin | Role::Editor),
-                "{role:?}"
+                "opt-in allow_admin=true for {role:?}"
             );
         }
     }
@@ -753,13 +799,24 @@ mod tests {
         let caps = |names: &[&str]| names.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>();
         assert!(capabilities_may_be_default(&caps(&[])));
         assert!(capabilities_may_be_default(&caps(&[
-            "view_admin",
             "edit_posts",
             "publish_posts",
             "delete_posts",
             "upload_media",
             "not_a_capability",
         ])));
+        assert!(!capabilities_may_be_default(&caps(&["view_admin"])));
+        assert!(capabilities_may_be_default_with_admin(
+            &caps(&[
+                "view_admin",
+                "edit_posts",
+                "publish_posts",
+                "delete_posts",
+                "upload_media",
+                "not_a_capability",
+            ]),
+            true
+        ));
         for cap in [
             "manage_users",
             "manage_options",
@@ -772,7 +829,7 @@ mod tests {
             "publish_docs",
         ] {
             assert!(
-                !capabilities_may_be_default(&caps(&["view_admin", cap])),
+                !capabilities_may_be_default_with_admin(&caps(&["view_admin", cap]), true),
                 "{cap}"
             );
         }

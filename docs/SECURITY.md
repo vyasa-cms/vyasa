@@ -222,17 +222,25 @@ Public self-registration (phase 98) is **off by default**
   anything public — reassignment, the importers, the GraphQL author
   loader and plugin post attribution all skip them — and an account still
   unconfirmed after 7 days is purged by a scheduled job.
-- **A stranger gets at most an author's power.** The default role may not
+- **A stranger gets profile-only access unless opted in.** The default
+  `subscriber` role holds no capabilities (no `view_admin`), so
+  self-registered accounts — and every existing Subscriber account,
+  including one created by an administrator — see only their profile
+  and sign-out in the admin app. In addition, the default role may not
   hold `manage_users`, `manage_options`, `manage_plugins`,
-  `manage_themes`, `edit_others`, `moderate_comments` or
-  `manage_categories` — so of the built-in roles, never Administrator or
-  Editor. Saving such a default is refused; one saved earlier, later
-  widened, deleted or forced into storage falls back to `subscriber` at
-  account-creation time (site health warns), and the Settings select
-  offers only eligible roles.
-- **Both options need a full administrator** —
-  `registration_enabled` and `registration_default_role` are on
-  `FULL_ADMINISTRATOR_OPTION_KEYS` (see Full administrator, above).
+  `manage_themes`, `edit_others`, `moderate_comments`,
+  `manage_categories`, `publish_docs` — nor `view_admin` unless
+  `registration_allow_admin` (default `false`) is turned on. Saving such
+  a default is refused; a site whose saved default role can open the
+  admin screens (`author`, `contributor`, or a custom role with
+  `view_admin`), or one later widened, deleted or forced into storage,
+  falls back to `subscriber` for new accounts unless
+  `registration_allow_admin` is turned on to keep it (site health
+  warns), and the Settings select offers only eligible roles.
+- **Registration switches need a full administrator** —
+  `registration_enabled`, `registration_default_role`, and
+  `registration_allow_admin` are on `FULL_ADMINISTRATOR_OPTION_KEYS`
+  (see Full administrator, above).
 - **The admin "Confirm" action vouches for the mailbox, not the
   password** — it removes the password the account was registered with and
   mails a set-password link (refused, with nothing changed, when there is

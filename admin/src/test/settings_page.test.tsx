@@ -186,7 +186,7 @@ const ALL_CAPS = [
 const ROLES = [
   { slug: "admin", name: "Administrator", description: "", built_in: true, users: 1, capabilities: [...ALL_CAPS] },
   { slug: "editor", name: "Editor", description: "", built_in: true, users: 0, capabilities: ["edit_posts", "publish_posts", "edit_others", "delete_posts", "manage_categories", "moderate_comments", "upload_media", "view_admin"] },
-  { slug: "subscriber", name: "Subscriber", description: "", built_in: true, users: 3, capabilities: ["view_admin"] },
+  { slug: "subscriber", name: "Subscriber", description: "", built_in: true, users: 3, capabilities: [] },
   { slug: "drafter", name: "Drafter", description: "", built_in: false, users: 0, capabilities: ["edit_posts", "view_admin"] },
   { slug: "auditor", name: "Auditor", description: "", built_in: false, users: 0, capabilities: ["manage_options"] },
   { slug: "moderator", name: "Moderator", description: "", built_in: false, users: 0, capabilities: ["moderate_comments", "view_admin"] },
@@ -212,22 +212,24 @@ describe("membership section", () => {
     mount();
     const select = (await screen.findByLabelText("Default role for new accounts")) as HTMLSelectElement;
     const offered = Array.from(select.options).map((o) => o.value);
-    // At most an author's power: nothing over the site, other people's
-    // work or comments, or the categories everyone files posts under.
-    expect(offered).toEqual(["subscriber", "drafter"]);
+    // Without opting in to admin access, subscriber alone (no view_admin) is offered.
+    expect(offered).toEqual(["subscriber"]);
     expect(offered).not.toContain("admin");
     expect(offered).not.toContain("editor");
+    expect(offered).not.toContain("drafter");
     expect(offered).not.toContain("auditor");
     expect(offered).not.toContain("moderator");
     expect(offered).not.toContain("tagger");
     expect(
       screen.getByText(
-        "Offered: roles that hold none of manage users, options, plugins, themes or categories, edit others' content, or moderate comments — so never Administrator or Editor. A stranger who fills in the form gets at most an author's power over their own work.",
+        "Offered: roles that hold none of manage users, options, plugins, themes or categories, edit others' content, or moderate comments — and view_admin only when admin access for registrations is on.",
       ),
     ).toBeInTheDocument();
     expect(select.value).toBe("subscriber");
     const toggle = screen.getByLabelText("Anyone can create an account") as HTMLInputElement;
     expect(toggle.checked).toBe(true);
+    const adminToggle = screen.getByLabelText("Allow new accounts to open the admin") as HTMLInputElement;
+    expect(adminToggle.checked).toBe(false);
   });
 
   it("keeps a since-ineligible saved role on the control instead of silently swapping it", async () => {
@@ -279,7 +281,7 @@ describe("membership section", () => {
     );
   });
 
-  it("saves the toggle and the chosen default role", async () => {
+  it("saves the toggle and the chosen default role once admin access is opted in", async () => {
     const user = userEvent.setup();
     mocked.getOptions.mockResolvedValue({ registration_enabled: false, registration_default_role: "subscriber" } as never);
     mocked.myCaps.mockResolvedValue([...ALL_CAPS]);
@@ -288,10 +290,33 @@ describe("membership section", () => {
     mount();
     const toggle = await screen.findByLabelText("Anyone can create an account");
     await user.click(toggle);
+    await user.click(screen.getByLabelText("Allow new accounts to open the admin"));
     const select = screen.getByLabelText("Default role for new accounts");
     await user.selectOptions(select, "drafter");
     await user.click(screen.getByRole("button", { name: "Save changes" }));
-    await waitFor(() => expect(mocked.putOptions).toHaveBeenCalledWith({ registration_enabled: true, registration_default_role: "drafter" }));
+    await waitFor(() =>
+      expect(mocked.putOptions).toHaveBeenCalledWith({
+        registration_enabled: true,
+        registration_allow_admin: true,
+        registration_default_role: "drafter",
+      }),
+    );
+  });
+
+  it("warns that new accounts will become Subscribers when admin access is turned off while the saved role can open admin", async () => {
+    const user = userEvent.setup();
+    mocked.getOptions.mockResolvedValue({
+      registration_enabled: true,
+      registration_allow_admin: true,
+      registration_default_role: "drafter",
+    } as never);
+    mocked.myCaps.mockResolvedValue([...ALL_CAPS]);
+    mocked.listRoles.mockResolvedValue(ROLES as never);
+    mount();
+    const adminToggle = await screen.findByLabelText("Allow new accounts to open the admin");
+    expect(screen.queryByTestId("registration-admin-fallback")).toBeNull();
+    await user.click(adminToggle);
+    expect(screen.getByTestId("registration-admin-fallback")).toHaveTextContent("Subscribers");
   });
 });
 
