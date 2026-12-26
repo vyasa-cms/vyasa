@@ -153,8 +153,8 @@ async fn may_undo(
         {
             principal.ensure(Capability::PublishPosts)?;
         }
-        super::posts::refuse_managed(state, &[post.id]).await?;
     }
+    super::posts::refuse_managed(state, &[post.id]).await?;
     Ok(Some(post))
 }
 
