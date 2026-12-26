@@ -556,6 +556,10 @@ fn artifact(root: &Path, arm: &str, brief: &str, run: u32) -> PathBuf {
 ///
 /// This reads the disk, so it also finds a run that an earlier, resumed
 /// invocation could not save.
+///
+/// # Errors
+///
+/// Returns a message that counts the runs with no saved file under `artifacts`.
 pub fn check_saved<'a>(
     artifacts: &Path,
     runs: impl IntoIterator<Item = (&'a str, &'a str, u32)>,
