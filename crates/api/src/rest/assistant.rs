@@ -12,7 +12,6 @@ use serde::{Deserialize, Serialize};
 
 use vyasa_ai::writing::{Span, WritingKind};
 use vyasa_common::AppError;
-use vyasa_core::user::Capability;
 use vyasa_db::content_models::PostRow;
 use vyasa_db::repo::content_proposals::post_base;
 use vyasa_db::repo::AssistantRequestsRepo;
@@ -33,6 +32,16 @@ pub struct AssistantPostResponse {
     pub read_hash: String,
 }
 
+/// The shape of [`Span`] in the API description.
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "only described, never built")]
+pub struct WritingSpan {
+    /// Index of the first top-level block.
+    start: usize,
+    /// How many blocks.
+    len: usize,
+}
+
 /// A request for an edit.
 #[derive(Debug, Deserialize, utoipa::ToSchema)]
 #[serde(deny_unknown_fields)]
@@ -44,7 +53,7 @@ pub struct WritingAskRequest {
     pub text: String,
     /// The top-level blocks it applies to; length 0 for `draft` and
     /// `continue`.
-    #[schema(value_type = Object)]
+    #[schema(value_type = WritingSpan)]
     pub span: Span,
     /// The post's fingerprint when you read it.
     pub read_hash: String,
@@ -122,6 +131,7 @@ async fn askable(state: &AppState, principal: &Principal, id: i64) -> ApiResult<
 #[utoipa::path(
     get,
     path = "/api/v1/posts/{id}/assistant",
+    operation_id = "assistant_post",
     tag = "assistant",
     security(("session_cookie" = []), ("api_key" = [])),
     params(("id" = i64, Path, description = "Post id")),
@@ -203,7 +213,7 @@ pub async fn seo(
 ) -> ApiResult<(StatusCode, Json<AssistantQueuedResponse>)> {
     let post = askable(&state, &principal, id).await?;
     crate::rest::posts::refuse_managed(&state, &[id]).await?;
-    let input = SeoInput::new(body.text, principal.ensure(Capability::EditOthers).is_ok());
+    let input = SeoInput::new(body.text);
     let id = seo_assistant::ask(&state, &post, input, &body.read_hash, principal.user().id).await?;
     Ok((StatusCode::ACCEPTED, Json(AssistantQueuedResponse { id })))
 }

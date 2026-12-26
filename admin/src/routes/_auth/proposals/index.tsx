@@ -163,9 +163,12 @@ export function ProposalsPage() {
           <EmptyState
             icon={ListChecks}
             title={
-              status === "pending"
-                ? "Nothing waiting for review"
-                : `No ${status} proposals`
+              // Rows the user may not review are left out of a page.
+              next != null
+                ? "Nothing on this page for you, see older"
+                : status === "pending"
+                  ? "Nothing waiting for review"
+                  : `No ${status} proposals`
             }
           />
         }

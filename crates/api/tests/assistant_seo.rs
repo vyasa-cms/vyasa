@@ -147,7 +147,7 @@ impl Site {
 
     /// A request already stored, as `ask` leaves it or as a job holds it.
     async fn stored(&self, post: i64, asked_by: Option<i64>, status: &str) -> i64 {
-        let input = json!({"text": null, "edit_others": false});
+        let input = json!({"text": null});
         sqlx::query_scalar(
             "INSERT INTO assistant_requests
                  (id, post_id, task_kind, input, read_hash, created_by, status, started_at)
@@ -305,6 +305,45 @@ async fn a_drafts_title_is_not_shown_to_someone_who_may_not_read_it() {
     let sent = serde_json::to_string(&*site.calls.lock().unwrap()).unwrap();
     assert!(sent.contains("sourdough starter"));
     assert!(!sent.contains("Secret merger plan"), "a draft was named");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_editors_run_is_not_told_of_drafts_the_posts_author_may_not_read() {
+    let site = Site::start(true).await;
+    let author = seed_user(site.db.pool(), Role::Author).await;
+    let author = login_cookie(site.server.base(), &author.email, &author.password);
+    let post = site.post_by(&author, "Bread", "draft", BODY);
+    site.post_by(&author, "My rye notes", "draft", "Mine.");
+    site.post("Secret merger plan", "draft", "Not yet.");
+    load(
+        &site.script,
+        vec![
+            vyasa_step("no_change", &json!({"reason": "It is fine."}), ""),
+            vyasa_step("done", &json!({}), "Done."),
+        ],
+    );
+    // The run is told only what the post's author may read, though an admin asked.
+    let request = site.run_as(&site.admin, post);
+    assert_eq!(request["note"], "It is fine.", "{request}");
+    let sent = serde_json::to_string(&*site.calls.lock().unwrap()).unwrap();
+    assert!(sent.contains("My rye notes"));
+    assert!(!sent.contains("Secret merger plan"), "a draft was named");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_link_to_a_post_that_has_moved_is_not_accepted() {
+    let site = Site::start(true).await;
+    let (target, post) = pair(&site);
+    load(&site.script, repairs(target));
+    let request = site.run_as(&site.admin, post);
+    assert_eq!(request["status"], "done", "{request}");
+    site.ok(
+        "PUT",
+        &format!("/api/v1/posts/{target}"),
+        Some(json!({"slug": "starters-moved"})),
+    );
+    let (status, body) = site.accept(&request["proposal_id"]);
+    assert_eq!(status, 409, "{body}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

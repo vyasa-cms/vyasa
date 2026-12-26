@@ -4,9 +4,11 @@
 //! Feature code must go through [`runner::run_structured`] — never call a
 //! provider directly — so retries, validation, and audit stay uniform.
 
+pub mod admin;
 pub mod aeo;
 pub mod agent;
 pub mod anthropic;
+pub mod ask;
 pub mod assist;
 pub mod budget;
 pub mod catalog;
