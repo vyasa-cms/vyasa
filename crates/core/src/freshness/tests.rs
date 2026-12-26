@@ -1,7 +1,7 @@
 use chrono::NaiveDate;
 use serde_json::json;
 
-use super::{find, Fact, FactKind, Report};
+use super::{correct, find, Fact, FactKind, Report};
 use crate::block::types::{Block, BlockKind};
 
 fn day(y: i32, m: u32, d: u32) -> NaiveDate {
@@ -488,4 +488,74 @@ fn a_sheet_is_refused_for_markup_a_long_value_or_too_many_entries() {
     };
     assert!(many(500).is_ok());
     assert!(many(501).is_err());
+}
+
+#[test]
+fn a_sentence_that_says_when_something_began_keeps_the_old_name() {
+    let facts = [rename("evening", "Café Lingua", "Talk Table")];
+    let report = run(
+        &[para(
+            "The evening began in 2018 as Café Lingua, in the kitchen.",
+        )],
+        &facts,
+    );
+    assert_eq!(report, Report::default());
+}
+
+#[test]
+fn a_version_is_matched_by_the_name_before_the_description() {
+    let facts = [
+        fact(
+            "server",
+            FactKind::Version,
+            "Shoebox Photos, the server: newest version",
+            "5.3",
+        ),
+        fact(
+            "app",
+            FactKind::Version,
+            "Shoebox Mobile: newest version",
+            "2.1",
+        ),
+    ];
+    let report = run(&[para("This page is for Shoebox Photos 5.1.")], &facts);
+    assert_eq!(edits(&report), [("5.1", "5.3", "server")]);
+}
+
+#[test]
+fn a_price_is_not_matched_by_a_part_of_the_subject() {
+    let facts = [fact(
+        "child",
+        FactKind::Price,
+        "Day ticket, child",
+        "4 euros",
+    )];
+    let report = run(&[para("A day ticket costs 6 euros.")], &facts);
+    assert_eq!(edits(&report), []);
+}
+
+#[test]
+fn what_cannot_be_written_or_is_over_the_cap_is_listed() {
+    let facts = [fact("day", FactKind::Price, "day ticket", "6 euros")];
+    let mut blocks = [
+        para("A day ticket costs 5 euros."),
+        para("A day ticket costs 4 euros."),
+    ];
+    let report = correct(&mut blocks, &facts, day(2026, 12, 23), 1);
+    assert_eq!(edits(&report), [("5 euros", "6 euros", "day")]);
+    assert_eq!(listed(&report), ["4 euros"]);
+    assert_eq!(blocks[0].attrs["text"], "A day ticket costs 6 euros.");
+    assert_eq!(blocks[1].attrs["text"], "A day ticket costs 4 euros.");
+}
+
+#[test]
+fn the_oldest_supported_version_is_not_taken_for_the_newest() {
+    let facts = [fact(
+        "min",
+        FactKind::Version,
+        "Shoebox Photos, oldest version that gets fixes",
+        "5.0",
+    )];
+    let report = run(&[para("This page is for Shoebox Photos 4.1.")], &facts);
+    assert_eq!(edits(&report), []);
 }

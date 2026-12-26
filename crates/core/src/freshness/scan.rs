@@ -25,8 +25,9 @@ pub(super) enum Found {
 }
 
 /// Words that make a sentence tell of the past.
-const HISTORY: [&str; 13] = [
+const HISTORY: [&str; 14] = [
     "added",
+    "began",
     "since",
     "introduced",
     "was",
@@ -523,6 +524,25 @@ fn subject_words(subject: &str) -> Vec<String> {
         .collect()
 }
 
+/// Words that say an entry holds the newest version of what it names.
+const NEWEST: [&str; 3] = ["newest", "latest", "current"];
+
+/// The words that name what an entry is about. A version entry may describe
+/// its name after a comma or colon (`Lumen Server, the app: newest version`):
+/// then a name of two words or more stands alone.
+fn name_words(fact: &Fact) -> Vec<String> {
+    if fact.kind == FactKind::Version {
+        if let Some((name, rest)) = fact.subject.split_once([',', ':']) {
+            let rest = rest.to_lowercase();
+            let name = subject_words(name);
+            if name.len() > 1 && NEWEST.iter().any(|cue| has_word(&rest, cue)) {
+                return name;
+            }
+        }
+    }
+    subject_words(&fact.subject)
+}
+
 /// Whether the last words of `before` are the subject, in its order.
 fn ends_with_subject(before: &[&str], subject: &[String]) -> bool {
     let mut rest = before.iter().rev();
@@ -842,7 +862,7 @@ fn judge<'f>(place: &Sentence<'_>, value: &Value, sheet: &Sheet<'f>, read: &mut 
     let mut named = false;
     let mut sure: Vec<(usize, &Fact)> = Vec::new();
     for fact in of_kind(sheet.active) {
-        let subject = subject_words(&fact.subject);
+        let subject = name_words(fact);
         if subject.is_empty() || !subject.iter().all(|w| has_word(about, w)) {
             continue;
         }

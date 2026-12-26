@@ -115,6 +115,35 @@ pub fn find(blocks: &[Block], facts: &[Fact], today: NaiveDate) -> Report {
     walk.report
 }
 
+/// Compares `blocks` with `facts` and writes the changes into them.
+///
+/// The report's edits are those that were written, at most `max_edits`. The
+/// others are listed to check, after the values that no entry covers.
+#[must_use]
+pub fn correct(blocks: &mut [Block], facts: &[Fact], today: NaiveDate, max_edits: usize) -> Report {
+    let mut report = find(blocks, facts, today);
+    let over = report.edits.split_off(report.edits.len().min(max_edits));
+    let skipped = apply(blocks, &report.edits);
+    let unwritten: Vec<Check> = skipped
+        .iter()
+        .copied()
+        .chain(&over)
+        .map(|e| Check {
+            block: e.block.clone(),
+            words: e.find.clone(),
+        })
+        .collect();
+    let edits = report
+        .edits
+        .iter()
+        .filter(|edit| !skipped.contains(edit))
+        .cloned()
+        .collect();
+    report.edits = edits;
+    report.check.extend(unwritten);
+    report
+}
+
 struct Walk<'a> {
     sheet: scan::Sheet<'a>,
     report: Report,
