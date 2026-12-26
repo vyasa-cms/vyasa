@@ -320,6 +320,21 @@ impl<'a> WritingToolbox<'a> {
             return Err(format!("the edit loses {lost}; keep it"));
         }
         let allowed = known_addresses(request);
+        // An address written out in text is no link, but a reader can follow it.
+        let mut written = BTreeSet::new();
+        for block in &new {
+            let value = serde_json::to_value(block).map_err(|e| e.to_string())?;
+            kept::each_string(&value, &mut |text| addresses_in(text, &mut written));
+        }
+        // Bare paths are left to the inventory: every closing tag looks like one.
+        if let Some(address) = written
+            .iter()
+            .find(|a| (!a.starts_with('/') || a.starts_with("//")) && !allowed.contains(*a))
+        {
+            return Err(format!(
+                "the edit adds the address {address}, which neither the post nor the request has"
+            ));
+        }
         if let Some(item) = after
             .keys()
             .find(|item| item.address().is_some_and(|a| !allowed.contains(a)))
@@ -337,6 +352,13 @@ impl<'a> WritingToolbox<'a> {
         let Span { start, len } = request.span;
         let mut blocks = request.blocks.clone();
         blocks.splice(start..start + len, new);
+        // The span passed alone; the post it makes must pass too.
+        BlockDocument {
+            schema_version: SCHEMA_VERSION,
+            blocks: blocks.clone(),
+        }
+        .validate()
+        .map_err(|e| e.to_string())?;
         self.outcome = WritingOutcome::Changed {
             blocks,
             summary: summary.to_owned(),
@@ -365,23 +387,103 @@ fn known_addresses(request: &WritingRequest) -> BTreeSet<String> {
         .keys()
         .filter_map(|k| k.address().map(str::to_owned))
         .collect();
-    let mut words = |text: &str| {
-        for word in text.split(|c: char| c.is_whitespace() || matches!(c, '<' | '>' | '"')) {
-            let word = word
-                .trim_start_matches(['(', '['])
-                .trim_end_matches(['.', ',', ';', ':', '!', '?', ')', ']', '\'']);
-            if word.starts_with('/') || word.contains("://") || word.starts_with("mailto:") {
-                out.insert(word.to_owned());
-            }
-        }
-    };
-    words(&request.request);
+    addresses_in(&request.request, &mut out);
     for block in &request.blocks {
         if let Ok(value) = serde_json::to_value(block) {
-            kept::each_string(&value, &mut words);
+            kept::each_string(&value, &mut |text| addresses_in(text, &mut out));
         }
     }
     out
+}
+
+/// The paths and web addresses written in `text`, linked or not.
+fn addresses_in(text: &str, out: &mut BTreeSet<String>) {
+    let text = spelled_out(text);
+    let ends = |c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '<' | '>' | '"' | '\'' | '“' | '”' | '‘' | '’' | '«' | '»'
+            )
+    };
+    for word in text.split(ends) {
+        let word = word
+            .trim_start_matches(['(', '['])
+            .trim_end_matches(['.', ',', ';', ':', '!', '?', ')', ']']);
+        if let Some(address) = address_in(word) {
+            out.insert(address.to_owned());
+        }
+    }
+}
+
+/// The path or web address `word` holds. A web address can have text stuck to
+/// its front (`See:https://…`), which is not part of it.
+fn address_in(word: &str) -> Option<&str> {
+    if word.starts_with('/') {
+        return Some(word);
+    }
+    let lower = word.to_ascii_lowercase();
+    let scheme = lower.find("://").map(|at| {
+        lower[..at]
+            .trim_end_matches(|c: char| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+            .len()
+    });
+    let starts = |prefix: &'static str| {
+        lower
+            .match_indices(prefix)
+            .map(|(at, _)| at)
+            .find(|&at| !lower[..at].ends_with(|c: char| c.is_alphanumeric() || c == '.'))
+    };
+    let www = starts("www.").filter(|&at| lower.len() - at > 4);
+    let from = [scheme, starts("mailto:"), www]
+        .into_iter()
+        .flatten()
+        .min()?;
+    word.get(from..)
+}
+
+/// `text` with the character references that can spell or end an address
+/// decoded once, so that `https&#58;//` reads as a visitor reads it.
+fn spelled_out(text: &str) -> String {
+    let mut parts = text.split('&');
+    let mut out = parts.next().unwrap_or_default().to_owned();
+    for part in parts {
+        if let Some((c, rest)) = reference(part) {
+            out.push(c);
+            out.push_str(rest);
+        } else {
+            out.push('&');
+            out.push_str(part);
+        }
+    }
+    out
+}
+
+/// The character `part` (what follows a `&`) starts with, and the text after it.
+fn reference(part: &str) -> Option<(char, &str)> {
+    if let Some(number) = part.strip_prefix('#') {
+        let (radix, digits) = number
+            .strip_prefix(['x', 'X'])
+            .map_or((10, number), |hex| (16, hex));
+        let end = digits
+            .find(|c: char| !c.is_digit(radix))
+            .unwrap_or(digits.len());
+        let (code, rest) = digits.split_at(end);
+        let c = char::from_u32(u32::from_str_radix(code, radix).ok()?)?;
+        return Some((c, rest.strip_prefix(';').unwrap_or(rest)));
+    }
+    [
+        ("lt;", ' '),
+        ("gt;", ' '),
+        ("quot;", ' '),
+        ("nbsp;", ' '),
+        ("amp;", '&'),
+        ("colon;", ':'),
+        ("sol;", '/'),
+        ("period;", '.'),
+    ]
+    .iter()
+    .find_map(|(name, c)| part.strip_prefix(name).map(|rest| (*c, rest)))
 }
 
 impl Toolbox for WritingToolbox<'_> {
