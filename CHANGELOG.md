@@ -21,6 +21,7 @@ follows [semantic versioning](https://semver.org) as described in
 - Search repair assistant (API only, behind the same `VYASA_CMS_ASSISTANT` flag): ask it to repair a post's search title, search description and internal links. The answer is a proposal to review. It keeps the words of the post as they are (the proposal can change image `alt` texts and heading levels), links only to posts a signed-out reader can open (checked again when you accept), and refuses a title or description that is too long or already used.
 - Answer-engine assistant (behind the same `VYASA_CMS_ASSISTANT` flag; button in the SEO panel, "AI answer engines"): it writes the parts of an entry that answer engines quote and that are missing: a direct answer at the top, questions with answers, and the line for `llms.txt`. Every text names the blocks it comes from, and the panel shows them beside it. The answer is one proposal, accepted or rejected as a whole. When the entry does not answer its own title, you get the reason and no proposal. Entries in languages written without spaces are not supported yet.
 - `ai-eval replay DIR` also replays recorded answer-engine briefs.
+- `ai-eval freshness FILE` runs a set of freshness briefs through the site's own rules, with no model, and reports the outdated values found, the guard breaches and the unsourced values listed.
 - `ai-eval --task seo` runs the SEO briefs through the code the site runs, and reports guard
   breaches and the clean briefs apart.
 
