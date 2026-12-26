@@ -40,10 +40,12 @@ use serde_json::Value;
 use vyasa_common::AppError;
 use vyasa_core::ai_models::{ProviderId, ResolvedModel};
 
+use super::breaker::Recorded;
 use super::SarathiToolbox;
 use crate::agent::{AgentOutcome, AgentSpec, AgentStep, FinishCheck, Toolbox, MAX_STEPS_CEILING};
 use crate::provider::Attachment;
 use crate::usage::AiUsageSink;
+use crate::CircuitBreaker;
 
 /// The answer length a step gets when the registry row sets none: what
 /// Vyasa's own providers send.
@@ -61,11 +63,11 @@ pub enum Wire {
     OpenAi,
 }
 
-/// The model a Sarathi run calls: the registry's primary model, resolved.
+/// The model a Sarathi run calls: one registry model, resolved.
 ///
 /// Sarathi's caller serves one model per session (a failover to another
-/// model would be a protocol switch), so a run uses the chain's first
-/// model only; the month cap was checked when the chain was built.
+/// model would be a protocol switch), so a run uses one model of the chain
+/// only; the month cap was checked when the chain was built.
 #[derive(Clone)]
 pub struct SarathiModel {
     /// The provider's name for `ai_logs` (`anthropic`, `openrouter`, …).
@@ -90,6 +92,10 @@ pub struct SarathiModel {
     /// phase B measurement (PB1, 2026-11-30) passed; the OpenAI wire has no
     /// cache markers.
     pub prompt_cache: bool,
+    /// The model's circuit breaker, when the registry keeps one: each call
+    /// the run sends is recorded on it. The caller skips a model whose
+    /// breaker is open; the run does not ask it.
+    pub breaker: Option<CircuitBreaker>,
 }
 
 /// Never prints the key.
@@ -124,6 +130,7 @@ impl SarathiModel {
             max_tokens,
             native_tools: true,
             prompt_cache: caches_prompt(wire),
+            breaker: None,
         }
     }
 
@@ -246,13 +253,13 @@ pub async fn run_wrapped<W: WrapCaller>(
                     .with_prompt_cache()
                     .map_err(|e| external(&e.detail))?;
             }
-            let caller = wrap.wrap(caller);
+            let caller = wrap.wrap(Recorded::new(caller, model.breaker.clone()));
             run_with(caller, profile, model.provider, sink, spec, toolbox, true).await
         }
         Wire::OpenAi => {
             let caller = sarathi_core::openai::OpenAiCaller::new(chain, model.max_tokens)
                 .map_err(|e| external(&e.detail))?;
-            let caller = wrap.wrap(caller);
+            let caller = wrap.wrap(Recorded::new(caller, model.breaker.clone()));
             run_with(caller, profile, model.provider, sink, spec, toolbox, false).await
         }
     }
@@ -1146,6 +1153,7 @@ pub(crate) mod tests {
                     max_tokens: 16,
                     native_tools: true,
                     prompt_cache: false,
+                    breaker: None,
                 };
                 assert_eq!(model.chain().is_ok(), accepted, "{wire:?} {base_url}");
             }
@@ -1180,6 +1188,7 @@ pub(crate) mod tests {
             max_tokens: 1,
             native_tools: true,
             prompt_cache: false,
+            breaker: None,
         };
         let base = |t: Target| match t {
             Target::Provider { kind, base_url, .. } => (kind.as_str(), base_url),

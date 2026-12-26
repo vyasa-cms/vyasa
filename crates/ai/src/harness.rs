@@ -8,11 +8,13 @@
 //! the same [`AgentOutcome`] from either, so the proposal, the step list
 //! the studio shows and the `ai_logs` rows do not change with the switch.
 //!
-//! A Sarathi run calls the registry's primary model ([`SarathiModel`]);
-//! the run itself is in [`sarathi`]. When the caller has no registry model
-//! to give (the environment-key fallback), a run asked for on Sarathi runs
-//! on Vyasa's loop and says so in a warning.
+//! A Sarathi run calls one registry model ([`SarathiModel`]), the first
+//! whose circuit breaker is not open; the run itself is in [`sarathi`]. When
+//! the caller has no model to give (the environment-key fallback, or every
+//! breaker open), a run asked for on Sarathi runs on Vyasa's loop and says
+//! so in a warning.
 
+mod breaker;
 pub mod sarathi;
 
 use serde_json::Value;
@@ -74,8 +76,8 @@ impl Harness {
 /// Runs one agent on `harness`: the one entry point a surface calls.
 ///
 /// `provider` is Vyasa's failover chain, for Vyasa's loop; `sarathi` is the
-/// chain's primary model, for Sarathi (callers resolve it only when the
-/// harness is Sarathi). Sarathi without a model runs on Vyasa's loop.
+/// first model of that chain whose breaker is not open, for Sarathi
+/// (callers resolve it only when the harness is Sarathi). Sarathi without a model runs on Vyasa's loop.
 ///
 /// # Errors
 /// What the harness returns: [`AppError`] when the provider chain or the
@@ -93,7 +95,7 @@ pub async fn run<P: LlmProvider>(
         (Harness::Sarathi, None) => {
             tracing::warn!(
                 purpose = spec.purpose,
-                "{OPTION_KEY} is \"sarathi\" but no registry model is set up; using the vyasa harness"
+                "{OPTION_KEY} is \"sarathi\" but no registry model is available; using the vyasa harness"
             );
             run_agent(provider, sink, spec, toolbox).await
         }

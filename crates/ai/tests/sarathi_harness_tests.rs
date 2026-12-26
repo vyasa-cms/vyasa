@@ -137,6 +137,7 @@ fn model(url: &str) -> SarathiModel {
         max_tokens: 1024,
         native_tools: true,
         prompt_cache: false,
+        breaker: None,
     }
 }
 
