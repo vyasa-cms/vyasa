@@ -76,23 +76,52 @@ const PATH_MAX_ENTRY: usize = 1_024;
 /// Old one-key-per-page cache entries removed per finished sync.
 const LEGACY_SCAN_DELETES: usize = 100;
 
+/// Key holding the committed generation of a [`PackedMap`], stored outside
+/// `prefix` so listing/counting packs under `prefix` sees only pack chunks.
+fn pack_head_key(prefix: &str) -> String {
+    format!("sync/pack-head/{}", prefix.trim_end_matches('/'))
+}
+
 /// Small key-value map packed into ~40 KB JSON chunks in the host store.
 struct PackedMap {
     prefix: &'static str,
     max_entry: usize,
+    gen: u64,
     map: BTreeMap<String, String>,
-    /// Pack keys that existed when loaded.
-    packs: Vec<String>,
     dirty: bool,
 }
 
 impl PackedMap {
-    /// Reads every pack. A refused read stops the load: a cache that looked
-    /// empty because the host said "not now" made a throttled sync fetch
-    /// every page again, and never finish.
+    /// Reads only the latest committed pack generation. A refused read stops
+    /// the load: a cache that looked empty because the host said "not now"
+    /// made a throttled sync fetch every page again, and never finish.
     fn load<E: Env>(env: &mut E, prefix: &'static str, max_entry: usize) -> Result<Self, String> {
-        let mut packs = env.kv_list(prefix)?;
-        packs.sort();
+        let head = env
+            .kv_get(&pack_head_key(prefix))?
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&g| g > 0);
+        let all_packs = env.kv_list(prefix)?;
+        let (gen, packs) = match head {
+            Some(g) => {
+                let gen_prefix = format!("{prefix}g{g}/");
+                let mut active: Vec<String> = all_packs
+                    .into_iter()
+                    .filter(|k| k.starts_with(&gen_prefix))
+                    .collect();
+                active.sort();
+                (g, active)
+            }
+            None => {
+                // Before the first committed generation (or on legacy pre-gen
+                // sites), ignore any uncommitted `gN/` packs from an aborted flush.
+                let mut legacy: Vec<String> = all_packs
+                    .into_iter()
+                    .filter(|k| !k[prefix.len()..].starts_with('g'))
+                    .collect();
+                legacy.sort();
+                (0, legacy)
+            }
+        };
         let mut map = BTreeMap::new();
         for k in &packs {
             let parsed = env
@@ -105,8 +134,8 @@ impl PackedMap {
         Ok(Self {
             prefix,
             max_entry,
+            gen,
             map,
-            packs,
             dirty: false,
         })
     }
@@ -132,8 +161,21 @@ impl PackedMap {
         }
     }
 
-    /// Writes the packs back (a handful of writes); best effort, a full
-    /// quota only makes the next run read some pages again.
+    fn retain_live_or_managed(
+        &mut self,
+        live: &BTreeSet<&str>,
+        managed: &BTreeMap<String, String>,
+    ) {
+        let before = self.map.len();
+        self.map
+            .retain(|k, _| live.contains(k.as_str()) || managed.contains_key(k));
+        if self.map.len() != before {
+            self.dirty = true;
+        }
+    }
+
+    /// Publishes the full map as a new generation before advancing the commit
+    /// marker, so a partial write leaves the previous committed generation intact.
     fn flush<E: Env>(&mut self, env: &mut E) {
         if !self.dirty {
             return;
@@ -151,24 +193,34 @@ impl PackedMap {
                 c.insert(k, v);
             }
         }
+        let next_gen = self.gen + 1;
+        let gen_prefix = format!("{}g{next_gen}/", self.prefix);
         let mut keys = Vec::new();
         for (i, c) in chunks.iter().enumerate() {
             if c.is_empty() {
                 continue;
             }
-            let key = format!("{}{i:03}", self.prefix);
+            let key = format!("{gen_prefix}{i:03}");
             let json = serde_json::to_string(c).unwrap_or_default();
             if env.kv_set(&key, &json).is_err() {
                 return;
             }
             keys.push(key);
         }
-        for old in &self.packs {
-            if !keys.contains(old) {
-                let _ = env.kv_delete(old);
+        if env
+            .kv_set(&pack_head_key(self.prefix), &next_gen.to_string())
+            .is_err()
+        {
+            return;
+        }
+        if let Ok(all) = env.kv_list(self.prefix) {
+            for old in all {
+                if !keys.contains(&old) {
+                    let _ = env.kv_delete(&old);
+                }
             }
         }
-        self.packs = keys;
+        self.gen = next_gen;
         self.dirty = false;
     }
 }
@@ -1186,12 +1238,56 @@ fn sync<E: Env>(cx: &mut Ctx<E>, hint: Option<&str>) -> Result<(), Stop> {
         }
         pruned?;
     } else {
+        let releasing_order = plan_releasing_moves(&p.entries, &managed, &path_cache);
+        let needed_paths = collect_needed_paths(&p.entries, &managed, &releasing_order);
         let blocked =
-            trash_address_blockers(cx, &p.entries, &wanted, &mut managed, &mut path_cache);
+            trash_address_blockers(cx, &needed_paths, &wanted, &mut managed, &mut path_cache);
         if blocked.is_err() {
             path_cache.flush(cx.env);
         }
         blocked?;
+
+        // Apply address-releasing moves (and any missing parent dirs for them)
+        // in dependency order before creating new entries so new entries claim
+        // their exact slugs without `-2` suffixes.
+        let moved = (|| -> Result<(), Stop> {
+            for key in releasing_order.iter().rev() {
+                let single: BTreeSet<String> = [key.clone()].into_iter().collect();
+                write_entries(WritePass {
+                    cx,
+                    p: &p,
+                    bodies: &mut bodies,
+                    infos: &infos,
+                    sig: &sig,
+                    combined: &combined,
+                    today: &today,
+                    managed: &mut managed,
+                    path_cache: &mut path_cache,
+                    problems: &mut problems,
+                    refused: &mut refused,
+                    due: &mut due,
+                    retry,
+                    retried: &mut retried,
+                    absent: &mut absent,
+                    handled: &mut handled,
+                    kind: WriteKind::OnlyKeys(&single),
+                })?;
+            }
+            Ok(())
+        })();
+        if moved.is_err() {
+            finish_problems(
+                cx,
+                &mut problems,
+                &mut refused,
+                &mut due,
+                &mut retried,
+                retry,
+                false,
+            );
+            path_cache.flush(cx.env);
+        }
+        moved?;
 
         let added = write_entries(WritePass {
             cx,
@@ -1210,7 +1306,7 @@ fn sync<E: Env>(cx: &mut Ctx<E>, hint: Option<&str>) -> Result<(), Stop> {
             retried: &mut retried,
             absent: &mut absent,
             handled: &mut handled,
-            only_new: true,
+            kind: WriteKind::OnlyNew,
         });
         if added.is_err() {
             finish_problems(
@@ -1226,20 +1322,24 @@ fn sync<E: Env>(cx: &mut Ctx<E>, hint: Option<&str>) -> Result<(), Stop> {
         }
         added?;
 
-        let pruned = prune_unwanted(cx, &sig, &wanted, &mut managed, &mut path_cache);
-        if pruned.is_err() {
-            finish_problems(
-                cx,
-                &mut problems,
-                &mut refused,
-                &mut due,
-                &mut retried,
-                retry,
-                false,
-            );
-            path_cache.flush(cx.env);
+        // Defer pruning whenever any wanted addition could not be written
+        // (absent/refused), so existing pages are kept live instead of deleted.
+        if absent.is_empty() {
+            let pruned = prune_unwanted(cx, &sig, &wanted, &mut managed, &mut path_cache);
+            if pruned.is_err() {
+                finish_problems(
+                    cx,
+                    &mut problems,
+                    &mut refused,
+                    &mut due,
+                    &mut retried,
+                    retry,
+                    false,
+                );
+                path_cache.flush(cx.env);
+            }
+            pruned?;
         }
-        pruned?;
     }
 
     let wrote = write_entries(WritePass {
@@ -1259,7 +1359,7 @@ fn sync<E: Env>(cx: &mut Ctx<E>, hint: Option<&str>) -> Result<(), Stop> {
         retried: &mut retried,
         absent: &mut absent,
         handled: &mut handled,
-        only_new: false,
+        kind: WriteKind::All,
     });
     finish_problems(
         cx,
@@ -1271,7 +1371,7 @@ fn sync<E: Env>(cx: &mut Ctx<E>, hint: Option<&str>) -> Result<(), Stop> {
         wrote.is_ok(),
     );
     if wrote.is_ok() {
-        path_cache.retain_live(&wanted);
+        path_cache.retain_live_or_managed(&wanted, &managed);
     }
     path_cache.flush(cx.env);
     wrote?;
@@ -1326,30 +1426,92 @@ fn sync<E: Env>(cx: &mut Ctx<E>, hint: Option<&str>) -> Result<(), Stop> {
     Ok(())
 }
 
+fn plan_releasing_moves(
+    entries: &[PlannedEntry],
+    managed: &BTreeMap<String, String>,
+    path_cache: &PackedMap,
+) -> Vec<String> {
+    let by_key: BTreeMap<&str, &PlannedEntry> = entries
+        .iter()
+        .map(|pe| (pe.planned.key.as_str(), pe))
+        .collect();
+    let mut needed: BTreeSet<String> = entries
+        .iter()
+        .filter(|pe| !managed.contains_key(&pe.planned.key))
+        .map(|pe| pe.planned.site_path.clone())
+        .collect();
+    let mut releasing_order: Vec<String> = Vec::new();
+    let mut releasing_set: BTreeSet<String> = BTreeSet::new();
+    loop {
+        let mut added = false;
+        for pe in entries {
+            let key = &pe.planned.key;
+            if !managed.contains_key(key) || releasing_set.contains(key) {
+                continue;
+            }
+            if path_cache
+                .map
+                .get(key)
+                .is_some_and(|old| *old != pe.planned.site_path && needed.contains(old))
+            {
+                releasing_set.insert(key.clone());
+                releasing_order.push(key.clone());
+                needed.insert(pe.planned.site_path.clone());
+                // Push missing ancestors child-to-parent so iterating `.rev()`
+                // creates root ancestors before child dirs before `pe` itself.
+                let mut parent = pe.planned.parent_key.as_deref();
+                while let Some(pk) = parent {
+                    if managed.contains_key(pk) || !releasing_set.insert(pk.to_owned()) {
+                        break;
+                    }
+                    releasing_order.push(pk.to_owned());
+                    if let Some(p_entry) = by_key.get(pk) {
+                        needed.insert(p_entry.planned.site_path.clone());
+                        parent = p_entry.planned.parent_key.as_deref();
+                    } else {
+                        break;
+                    }
+                }
+                added = true;
+            }
+        }
+        if !added {
+            break;
+        }
+    }
+    releasing_order
+}
+
+fn collect_needed_paths(
+    entries: &[PlannedEntry],
+    managed: &BTreeMap<String, String>,
+    releasing_order: &[String],
+) -> BTreeSet<String> {
+    let releasing_set: BTreeSet<&str> = releasing_order.iter().map(String::as_str).collect();
+    entries
+        .iter()
+        .filter(|pe| {
+            !managed.contains_key(&pe.planned.key)
+                || releasing_set.contains(pe.planned.key.as_str())
+        })
+        .map(|pe| pe.planned.site_path.clone())
+        .collect()
+}
+
 fn trash_address_blockers<E: Env>(
     cx: &mut Ctx<'_, E>,
-    entries: &[PlannedEntry],
+    needed: &BTreeSet<String>,
     wanted: &BTreeSet<&str>,
     managed: &mut BTreeMap<String, String>,
     path_cache: &mut PackedMap,
 ) -> Result<(), Stop> {
-    let needed: BTreeSet<&str> = entries
-        .iter()
-        .filter(|pe| !managed.contains_key(&pe.planned.key))
-        .map(|pe| pe.planned.site_path.as_str())
-        .collect();
     if needed.is_empty() {
         return Ok(());
     }
     let blockers: Vec<String> = managed
         .keys()
         .filter(|k| !wanted.contains(k.as_str()))
-        .filter(|k| {
-            path_cache
-                .map
-                .get(*k)
-                .is_some_and(|p| needed.contains(p.as_str()))
-        })
+        .filter(|k| path_cache.map.get(*k).is_some_and(|p| needed.contains(p)))
         .cloned()
         .collect();
     for key in blockers {
@@ -1433,6 +1595,13 @@ fn prune_unwanted<E: Env>(
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+enum WriteKind<'a> {
+    OnlyNew,
+    OnlyKeys(&'a BTreeSet<String>),
+    All,
+}
+
 struct WritePass<'a, 'b, E: Env> {
     cx: &'a mut Ctx<'b, E>,
     p: &'a FullPlan,
@@ -1450,7 +1619,7 @@ struct WritePass<'a, 'b, E: Env> {
     retried: &'a mut Refused,
     absent: &'a mut BTreeSet<String>,
     handled: &'a mut BTreeSet<String>,
-    only_new: bool,
+    kind: WriteKind<'a>,
 }
 
 fn entry_hashes(
@@ -1501,17 +1670,20 @@ fn write_entries<E: Env>(w: WritePass<'_, '_, E>) -> Result<(), Stop> {
     let outcome = (|| -> Result<(), Stop> {
         for pe in &w.p.entries {
             let key = &pe.planned.key;
-            if !w.only_new && w.handled.contains(key) {
-                continue;
-            }
-            if w.only_new && w.managed.contains_key(key) {
-                continue;
+            match w.kind {
+                WriteKind::OnlyNew if w.managed.contains_key(key) => continue,
+                WriteKind::OnlyKeys(keys) if !keys.contains(key) => continue,
+                WriteKind::All if w.handled.contains(key) => continue,
+                _ => {}
             }
             let (hash, fallback_hash, digest, retry_digest) =
                 entry_hashes(w.cx.cfg, pe, &w.p.entries, w.infos, w.sig, w.combined);
-            if !w.only_new && w.managed.get(key) == Some(&hash) {
+            if !matches!(w.kind, WriteKind::OnlyNew) && w.managed.get(key) == Some(&hash) {
                 w.cx.report.unchanged += 1;
                 w.path_cache.insert(key, &pe.planned.site_path);
+                if matches!(w.kind, WriteKind::OnlyKeys(_)) {
+                    w.handled.insert(key.clone());
+                }
                 continue;
             }
             // What the problems list calls it.
@@ -1525,7 +1697,7 @@ fn write_entries<E: Env>(w: WritePass<'_, '_, E>) -> Result<(), Stop> {
             };
             // On the site in its simpler form at this version: unchanged too,
             // and listed again if it fell off a full list.
-            if !w.only_new
+            if !matches!(w.kind, WriteKind::OnlyNew)
                 && w.managed.get(key) == Some(&fallback_hash)
                 && (!w.retry || w.retried.check(&retry_digest))
             {
@@ -1534,6 +1706,9 @@ fn write_entries<E: Env>(w: WritePass<'_, '_, E>) -> Result<(), Stop> {
                 if !w.problems.contains(key) {
                     w.problems
                         .set(key, &name, simpler, "refused at this version");
+                }
+                if matches!(w.kind, WriteKind::OnlyKeys(_)) {
+                    w.handled.insert(key.clone());
                 }
                 continue;
             }
@@ -1557,7 +1732,7 @@ fn write_entries<E: Env>(w: WritePass<'_, '_, E>) -> Result<(), Stop> {
                 }
                 let why = format!("its parent {parent} is not on the site");
                 w.problems.set(key, &name, left_out, &why);
-                if w.only_new {
+                if !matches!(w.kind, WriteKind::All) {
                     w.handled.insert(key.clone());
                 }
                 continue;
@@ -1572,7 +1747,7 @@ fn write_entries<E: Env>(w: WritePass<'_, '_, E>) -> Result<(), Stop> {
                     w.problems
                         .set(key, &name, left_out, "refused at this version");
                 }
-                if w.only_new {
+                if !matches!(w.kind, WriteKind::All) {
                     w.handled.insert(key.clone());
                 }
                 continue;
@@ -1657,7 +1832,7 @@ fn write_entries<E: Env>(w: WritePass<'_, '_, E>) -> Result<(), Stop> {
                         w.problems.clear(key);
                         w.managed.insert(key.clone(), hash);
                         w.path_cache.insert(key, &pe.planned.site_path);
-                        if w.only_new {
+                        if !matches!(w.kind, WriteKind::All) {
                             w.handled.insert(key.clone());
                         }
                         continue;
@@ -1672,7 +1847,7 @@ fn write_entries<E: Env>(w: WritePass<'_, '_, E>) -> Result<(), Stop> {
                     w.absent.insert(key.clone());
                 }
                 w.problems.set(key, &name, left_out, &refusal);
-                if w.only_new {
+                if !matches!(w.kind, WriteKind::All) {
                     w.handled.insert(key.clone());
                 }
                 continue;
@@ -1699,7 +1874,7 @@ fn write_entries<E: Env>(w: WritePass<'_, '_, E>) -> Result<(), Stop> {
                     w.cx.report.count(put);
                     w.managed.insert(key.clone(), fallback_hash);
                     w.path_cache.insert(key, &pe.planned.site_path);
-                    if w.only_new {
+                    if !matches!(w.kind, WriteKind::All) {
                         w.handled.insert(key.clone());
                     }
                     // Tried again since "Sync now": not again until the next.
@@ -1713,14 +1888,14 @@ fn write_entries<E: Env>(w: WritePass<'_, '_, E>) -> Result<(), Stop> {
                         w.absent.insert(key.clone());
                     }
                     w.problems.set(key, &name, left_out, &refusal);
-                    if w.only_new {
+                    if !matches!(w.kind, WriteKind::All) {
                         w.handled.insert(key.clone());
                     }
                 }
                 Err(e) => return Err(e.into()),
             }
         }
-        if !w.only_new {
+        if matches!(w.kind, WriteKind::All) {
             w.problems.retain(&wanted);
         }
         Ok(())
@@ -6141,5 +6316,161 @@ mod tests {
             fk.kv.borrow().get("sync/complete").map(String::as_str),
             Some("1")
         );
+    }
+
+    #[test]
+    fn a_refused_replacement_defers_pruning_so_the_old_copy_stays_on_the_site() {
+        const SHA3: &str = "3333333333333333333333333333333333333333";
+        let mut files = Files::new();
+        files.insert("docs/intro.md".into(), "# Intro\n".into());
+        files.insert("docs/guides/install.md".into(), "# Install\n".into());
+        let f = fake_with(files);
+        let b = budget(&f);
+        assert!(run(&mut Wrap(&f), &cfg(), None, b).unwrap().finished);
+
+        // Replacement is refused in both full and plain-text forms: old copy must stay.
+        {
+            let mut fk = f.borrow_mut();
+            let mut next = Files::new();
+            next.insert("docs/intro.md".into(), "# Intro\n".into());
+            next.insert(
+                "docs/deploy/install.md".into(),
+                "# Install\n\n<Callout type=\"tip\">Fast.</Callout>\n".into(),
+            );
+            fk.commits.insert(SHA2.into(), next);
+            fk.head = SHA2.into();
+            fk.refuse_kinds = vec!["callout", "code"];
+        }
+        let b = budget(&f);
+        let report = run(&mut Wrap(&f), &cfg(), None, b).unwrap();
+        assert!(report.finished);
+        {
+            let fk = f.borrow();
+            assert!(!fk.entries.contains_key("main:deploy/install.md"));
+            assert!(
+                fk.entries.contains_key("main:guides/install.md"),
+                "old copy was deleted even though replacement failed"
+            );
+            assert!(!fk.kv.borrow().contains_key("sync/pruned"));
+        }
+
+        // Once the replacement succeeds (even with identical sig), pruning runs cleanly.
+        {
+            let mut fk = f.borrow_mut();
+            let mut fixed = Files::new();
+            fixed.insert("docs/intro.md".into(), "# Intro\n".into());
+            fixed.insert(
+                "docs/deploy/install.md".into(),
+                "# Install\n\nPlain.\n".into(),
+            );
+            fk.commits.insert(SHA3.into(), fixed);
+            fk.head = SHA3.into();
+            fk.refuse_kinds.clear();
+        }
+        let b = budget(&f);
+        assert!(run(&mut Wrap(&f), &cfg(), None, b).unwrap().finished);
+        let fk = f.borrow();
+        assert!(fk.entries.contains_key("main:deploy/install.md"));
+        assert!(!fk.entries.contains_key("main:guides/install.md"));
+        assert!(fk.kv.borrow().contains_key("sync/pruned"));
+    }
+
+    #[test]
+    fn a_wanted_page_moving_away_from_a_needed_address_moves_before_the_new_page_is_created() {
+        let mut files = Files::new();
+        files.insert("docs/intro.md".into(), "# Intro\n".into());
+        files.insert(
+            "docs/a.md".into(),
+            "---\ntitle: Alpha\nslug: guide\n---\nAlpha\n".into(),
+        );
+        files.insert("docs/extra.md".into(), "# Extra\n".into());
+        let f = fake_with(files);
+        f.borrow_mut().unique_slugs = true;
+        let b = budget(&f);
+        assert!(run(&mut Wrap(&f), &cfg(), None, b).unwrap().finished);
+        assert_eq!(f.borrow().entries["main:a.md"].0.slug, "guide");
+
+        {
+            let mut fk = f.borrow_mut();
+            let mut next = Files::new();
+            next.insert("docs/intro.md".into(), "# Intro\n".into());
+            next.insert(
+                "docs/a.md".into(),
+                "---\ntitle: Alpha\nslug: archive\n---\nAlpha\n".into(),
+            );
+            next.insert(
+                "docs/b.md".into(),
+                "---\ntitle: Beta\nslug: guide\n---\nBeta\n".into(),
+            );
+            next.insert("docs/c.md".into(), "# Charlie\n".into());
+            next.insert("docs/extra.md".into(), "# Extra v2\n".into());
+            fk.commits.insert(SHA2.into(), next);
+            fk.head = SHA2.into();
+            fk.ops.clear();
+        }
+        let b = budget(&f);
+        assert!(run(&mut Wrap(&f), &cfg(), None, b).unwrap().finished);
+        let fk = f.borrow();
+        assert_eq!(fk.entries["main:a.md"].0.slug, "archive");
+        assert_eq!(
+            fk.entries["main:b.md"].0.slug, "guide",
+            "new page got a suffixed slug instead of claiming the freed address"
+        );
+        let pos = |key: &str| {
+            fk.ops
+                .iter()
+                .position(|(op, k)| op == "put" && k == key)
+                .unwrap_or_else(|| panic!("missing put for {key}: {:?}", fk.ops))
+        };
+        assert!(pos("main:a.md") < pos("main:b.md"), "{:?}", fk.ops);
+        assert!(pos("main:c.md") < pos("main:extra.md"), "{:?}", fk.ops);
+    }
+
+    #[test]
+    fn a_partial_pack_flush_keeps_the_previous_committed_generation_intact() {
+        let f = fake_with(repo_one());
+        let mut cache = PackedMap::load(&mut Wrap(&f), PATH_PACK_PREFIX, PATH_MAX_ENTRY).unwrap();
+        let pad = "x".repeat(450);
+        for i in 0..120 {
+            cache.insert(&format!("k{i:03}"), &format!("/docs/{pad}/{i:03}"));
+        }
+        let gen1 = cache.map.clone();
+        cache.flush(&mut Wrap(&f));
+        assert_eq!(cache.gen, 1);
+
+        // Remove earlier entries so k045 shifts from pack 001 into pack 000 with
+        // a new value, while failing the write of generation 2's second pack.
+        for i in 0..20 {
+            cache.remove(&format!("k{i:03}"));
+        }
+        cache.insert("k045", "/docs/moved-to-earlier-pack");
+        f.borrow_mut().refuse_writes_from = Some(format!("{PATH_PACK_PREFIX}g2/001"));
+        cache.flush(&mut Wrap(&f));
+
+        {
+            let mut fk = f.borrow_mut();
+            fk.refuse_writes_from = None;
+            fk.refusing_writes.set(false);
+        }
+        let reloaded = PackedMap::load(&mut Wrap(&f), PATH_PACK_PREFIX, PATH_MAX_ENTRY).unwrap();
+        assert_eq!(reloaded.gen, 1);
+        assert_eq!(reloaded.map, gen1);
+
+        // Zero-head case: uncommitted g1/000 is ignored when no head marker exists.
+        let f0 = fake_with(repo_one());
+        let mut fresh = PackedMap::load(&mut Wrap(&f0), PATH_PACK_PREFIX, PATH_MAX_ENTRY).unwrap();
+        for i in 0..120 {
+            fresh.insert(&format!("k{i:03}"), &format!("/docs/{pad}/{i:03}"));
+        }
+        f0.borrow_mut().refuse_writes_from = Some(format!("{PATH_PACK_PREFIX}g1/001"));
+        fresh.flush(&mut Wrap(&f0));
+        {
+            let mut fk = f0.borrow_mut();
+            fk.refuse_writes_from = None;
+            fk.refusing_writes.set(false);
+        }
+        let after = PackedMap::load(&mut Wrap(&f0), PATH_PACK_PREFIX, PATH_MAX_ENTRY).unwrap();
+        assert_eq!(after.gen, 0);
+        assert!(after.map.is_empty(), "{:?}", after.map);
     }
 }
