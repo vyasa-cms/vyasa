@@ -29,6 +29,7 @@
 pub mod cli;
 pub mod harness;
 pub mod probe;
+pub mod seo;
 pub mod site;
 pub mod social;
 pub mod tasks;

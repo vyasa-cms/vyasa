@@ -8,6 +8,7 @@ follows [semantic versioning](https://semver.org) as described in
 ## [Unreleased]
 
 ### Added
+- The writing and search repair assistants have their entries in the admin, shown where `VYASA_CMS_ASSISTANT=true`. In the editor, the "Suggested edits" panel asks for an edit of the selected blocks, or writes or continues at the cursor; "Suggest repairs" sits with the search preview, and the post list asks for repairs of up to 20 posts at once. Each request ends in a proposal to review.
 - Import cleanup (API only, off by default; turn it on with `VYASA_CMS_IMPORT_CLEANUP=true`): `POST /api/v1/posts/{id}/import-cleanup` repairs an imported entry (fake headings, typed lists, loose code, old shortcodes, links to the old site, a missing excerpt and `alt` texts) and puts the result in one proposal to review. The text model says what to repair and Vyasa makes the change; the entry is written only when the proposal is accepted. See [docs/IMPORT.md](docs/IMPORT.md).
 - The WordPress importer keeps the original HTML of each post and page it imports, with what the converter could not place, so an imported entry can be checked against it. Read it with `GET /api/v1/posts/{id}/import-source` and remove it with `DELETE` on the same address when the cleanup is done; whoever may edit the entry may do both.
 - Ask this site (off by default; Settings > Assistants): people who can edit posts can ask `POST /api/v1/ask` a question and get an answer from the site's public pages, with links to them. Answers have a daily cap (`ask_site_day_cap_usd`, $1 unless set) next to the monthly one, and a limit per address; past a cap the reply holds search results. The question goes to the AI provider the site chose and is not stored. See docs/AI-MODELS.md.
@@ -22,6 +23,8 @@ follows [semantic versioning](https://semver.org) as described in
 - Social assistant (behind the same `VYASA_CMS_ASSISTANT` flag): "Announcement texts" in the editor's sidebar, and `POST /api/v1/posts/{id}/assistant/social`, draft the texts that announce a post, for X, LinkedIn, the newsletter and a social card. Every number, version and name in them has to be in the post or in what you asked, and a text that fails a check is left out with the reason. "Use" puts a text in the editor's form, which you then save; the others are there to copy. Nothing is sent. The site needs its address set (`site_url`).
 - `ai-eval replay DIR` replays recorded writing, SEO, answer-engine, audit, docs sync and analytics briefs offline.
 - Newsletter: an entry can carry its own email subject (up to 60 characters), preview line (110) and summary (1,200), written in the editor's Newsletter section after the first save and stored in `meta` (`newsletter_subject`, `newsletter_preview`, `newsletter_summary`). Each one left empty falls back as before: the subject to the site name and title, the summary to the excerpt, and no preview line. An entry's meta is public with the entry, and so are these texts.
+- `ai-eval --task seo` runs the SEO briefs through the code the site runs, and reports guard
+  breaches and the clean briefs apart.
 
 ### Changed
 - A page has at most one `FAQPage` in its structured data. The entry's questions and the questions of the FAQ sections on the page go into it together; before, each FAQ section wrote its own next to the entry's.

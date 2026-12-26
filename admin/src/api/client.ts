@@ -144,16 +144,6 @@ export interface SocialResult {
   /** The address the texts carry. */
   address: string;
 }
-
-/** Where a request to the post's assistant stands. */
-export interface AssistantRequest<Result = AnswerEngineResult> {
-  id: string;
-  status: "queued" | "running" | "done" | "failed";
-  proposal_id: string | null;
-  note: string | null;
-  result: Result | null;
-}
-
 export type ProposalResponse = IdAsString<components["schemas"]["ProposalResponse"]>;
 export type ProposalDetail = Omit<components["schemas"]["ProposalDetail"], "proposal"> & {
   proposal: ProposalResponse;
@@ -644,6 +634,25 @@ export function previewFailure(status: number, text: string): ApiError {
 }
 
 const BASE = "";
+
+export type WritingKind = "draft" | "rewrite" | "shorten" | "expand" | "continue" | "fix";
+
+export interface WritingAsk {
+  kind: WritingKind;
+  text: string;
+  span: { start: number; len: number };
+  read_hash: string;
+}
+
+/** Where a request to the post's assistant stands. */
+export interface AssistantRequest<Result = AnswerEngineResult> {
+  id: number | string;
+  status: "queued" | "running" | "done" | "failed";
+  proposal_id: number | string | null;
+  note: string | null;
+  /** Set for a run that returns its own result, such as answer engines or social texts. */
+  result?: Result | null;
+}
 
 async function request<T>(
   path: string,
@@ -1560,9 +1569,6 @@ export const api = {
   askSocial(postId: string, body: { read_hash: string; text?: string }): Promise<{ id: string }> {
     return request(`/api/v1/posts/${postId}/assistant/social`, { method: "POST", body: JSON.stringify(body) });
   },
-  assistantRequest<Result = AnswerEngineResult>(postId: string, id: string): Promise<AssistantRequest<Result>> {
-    return request(`/api/v1/posts/${postId}/assistant/requests/${id}`);
-  },
 
   /* -------------------------------------------------------- proposals */
   listProposals(query: { status: string; before?: string }): Promise<ProposalList> {
@@ -1576,6 +1582,20 @@ export const api = {
   },
   rejectProposal(id: string, reason: string): Promise<ProposalResponse> {
     return request(`/api/v1/proposals/${id}/reject`, { method: "POST", body: JSON.stringify({ reason }) });
+  },
+
+  /* -------------------------------------------------------- assistant */
+  assistantState(postId: string): Promise<{ read_hash: string }> {
+    return request(`/api/v1/posts/${postId}/assistant`);
+  },
+  askWriting(postId: string, body: WritingAsk): Promise<{ id: number | string }> {
+    return request(`/api/v1/posts/${postId}/assistant/writing`, { method: "POST", body: JSON.stringify(body) });
+  },
+  askSearchRepairs(postId: string, readHash: string): Promise<{ id: number | string }> {
+    return request(`/api/v1/posts/${postId}/assistant/seo`, { method: "POST", body: JSON.stringify({ read_hash: readHash }) });
+  },
+  assistantRequest<Result = AnswerEngineResult>(postId: string, requestId: number | string): Promise<AssistantRequest<Result>> {
+    return request(`/api/v1/posts/${postId}/assistant/requests/${requestId}`);
   },
 
   /* -------------------------------------------------------- patterns */

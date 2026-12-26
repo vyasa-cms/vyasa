@@ -44,6 +44,10 @@ import { useAiAvailable } from "./useAiAvailable";
 import { usePostLock } from "./usePostLock";
 import { MOBILE_TOOLBAR_SLOT } from "./canvas/slot";
 import type { CanvasHandle } from "./canvas/CanvasEditor";
+import type { BlockSpan } from "./canvas/serialize";
+import { SearchRepairs } from "@/components/assistant/SearchRepairs";
+import { useAssistant } from "@/components/assistant/useAssistant";
+import { WritingPanel } from "@/components/assistant/WritingPanel";
 
 // TipTap/ProseMirror is ~150 kB gzipped. The canvas is split out and fetched
 // only when it is actually shown.
@@ -369,6 +373,12 @@ export function PostEditor({ mode }: { mode: Mode }) {
   const chromeDirty =
     (!isNew && savedChrome !== null && chromeSnapshot !== savedChrome) || excerptDirty;
   const dirty = contentDirty || chromeDirty;
+  // The assistant reads the post itself, which an autosave or a working copy
+  // does not write: compare with that, not with what was last kept safe.
+  const behindPost = liveContent === null || contentSnapshot !== liveContent || chromeDirty;
+  const assistant = useAssistant(postId, `${liveContent}\n${savedChrome}`);
+  const [blockSpan, setBlockSpan] = React.useState<BlockSpan | null>(null);
+  const [showWriting, setShowWriting] = React.useState(false);
   const unpublished = isLive && liveContent !== null && contentSnapshot !== liveContent;
   // The status the primary button applies: for a draft, publish (or
   // schedule when a date is set); otherwise whatever the sidebar says.
@@ -449,6 +459,7 @@ export function PostEditor({ mode }: { mode: Mode }) {
     setLiveContent(null);
     setWorkingCopyAt(null);
     setSavedLiveExcerpt(null);
+    setBlockSpan(null);
     termsHydratedFor.current = null;
     offeredFor.current = null;
     historyRef.current = [];
@@ -1509,7 +1520,7 @@ export function PostEditor({ mode }: { mode: Mode }) {
     <React.Suspense
       fallback={<div className="min-h-[50vh] animate-pulse rounded-lg bg-muted/40" />}
     >
-      <CanvasEditor ref={canvasRef} value={blocks} onChange={setBlocks} />
+      <CanvasEditor ref={canvasRef} value={blocks} onChange={setBlocks} onSpan={setBlockSpan} />
     </React.Suspense>
   ) : (
     <BlockEditor value={blocks} onChange={pushHistory} />
@@ -1921,6 +1932,32 @@ export function PostEditor({ mode }: { mode: Mode }) {
               </nav>
             ) : null}
 
+            {assistant.available && postId !== undefined ? (
+              <div className="overflow-hidden rounded-lg border bg-card">
+                <button
+                  type="button"
+                  onClick={() => setShowWriting((v) => !v)}
+                  aria-expanded={showWriting}
+                  className="flex w-full items-center gap-2 px-4 py-3 text-left text-sm font-medium hover:bg-muted/50"
+                >
+                  <PenLine className="h-4 w-4 text-primary" aria-hidden="true" />
+                  Suggested edits
+                </button>
+                {/* Kept mounted so a running request survives closing the card. */}
+                <div className="px-3 pb-3" hidden={!showWriting}>
+                  <WritingPanel
+                    key={postId}
+                    postId={postId}
+                    readHash={assistant.readHash}
+                    dirty={behindPost}
+                    live={isLive}
+                    visual={editorMode === "canvas"}
+                    span={editorMode === "canvas" ? blockSpan : null}
+                  />
+                </div>
+              </div>
+            ) : null}
+
             <div className="overflow-hidden rounded-lg border bg-card">
               <button
                 type="button"
@@ -1998,6 +2035,11 @@ export function PostEditor({ mode }: { mode: Mode }) {
                     path={publicPath}
                     imageUrl={chrome.featured_media_url !== "" ? chrome.featured_media_url : firstImageUrl(blocks)}
                   />
+                  {assistant.available && postId !== undefined ? (
+                    <div className="mt-2">
+                      <SearchRepairs key={postId} postId={postId} readHash={assistant.readHash} dirty={behindPost} live={isLive} />
+                    </div>
+                  ) : null}
                 </div>
               ) : null}
             </div>
