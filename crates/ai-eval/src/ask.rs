@@ -533,7 +533,8 @@ impl AskArm {
     /// Writes what the run produced. A write that fails is reported and does
     /// not lose a run that was paid for; [`check_saved`] finds it afterwards.
     fn save(&self, brief: &Brief, run: u32, document: &serde_json::Value) {
-        let path = artifact(&self.artifacts, &self.name, &self.slot, &brief.id, run);
+        let arm = format!("{}.{}", self.name, self.slot);
+        let path = artifact(&self.artifacts, &arm, &brief.id, run);
         let written = path
             .parent()
             .map_or(Ok(()), std::fs::create_dir_all)
@@ -545,22 +546,23 @@ impl AskArm {
 }
 
 /// Where the output of one run is saved.
-fn artifact(root: &Path, arm: &str, slot: &str, brief: &str, run: u32) -> PathBuf {
-    root.join(format!("{arm}.{slot}"))
-        .join(format!("{brief}-{run}.json"))
+fn artifact(root: &Path, arm: &str, brief: &str, run: u32) -> PathBuf {
+    root.join(arm).join(format!("{brief}-{run}.json"))
 }
 
-/// Fails when a run, given as arm, slot, brief and number, has no saved output.
+/// Fails when a run, given as arm, brief and number, has no saved output.
+///
+/// The arm is the name a run record holds: `<harness>.<slot>`.
 ///
 /// This reads the disk, so it also finds a run that an earlier, resumed
 /// invocation could not save.
 pub fn check_saved<'a>(
     artifacts: &Path,
-    runs: impl IntoIterator<Item = (&'a str, &'a str, &'a str, u32)>,
+    runs: impl IntoIterator<Item = (&'a str, &'a str, u32)>,
 ) -> Result<(), String> {
     let missing = runs
         .into_iter()
-        .filter(|&(arm, slot, brief, run)| !artifact(artifacts, arm, slot, brief, run).is_file())
+        .filter(|&(arm, brief, run)| !artifact(artifacts, arm, brief, run).is_file())
         .count();
     if missing > 0 {
         return Err(format!(

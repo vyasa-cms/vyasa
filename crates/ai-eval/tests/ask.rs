@@ -378,11 +378,14 @@ fn a_run_whose_cost_is_unknown_fails() {
     ] {
         // A second bad reply, should the first be asked for again.
         let (url, _) = stub_bodies(vec![body.clone(), body]);
-        let error = arm(&url, None, &artifacts)
-            .run(&brief, "cheap", n)
-            .unwrap_err();
+        let arm = arm(&url, None, &artifacts);
+        let error = arm.run(&brief, "cheap", n).unwrap_err();
         assert!(error.message.contains(why), "{}", error.message);
         assert_eq!(saved(&artifacts, &brief.id, n)["end"], "failed");
+        // Found under the name a run record holds.
+        let record = format!("{}.{}", arm.name, arm.slot);
+        let runs = [(record.as_str(), brief.id.as_str(), n)];
+        vyasa_ai_eval::ask::check_saved(&artifacts, runs).unwrap();
     }
 }
 
@@ -396,7 +399,8 @@ fn a_run_that_cannot_be_saved_is_kept_and_fails_the_check() {
     let arm = arm(&url, None, &artifacts);
     arm.run(&brief, "cheap", 1).unwrap();
     // The check reads the disk, so a later invocation finds it too.
-    let runs = [(arm.name.as_str(), arm.slot.as_str(), brief.id.as_str(), 1)];
+    let record = format!("{}.{}", arm.name, arm.slot);
+    let runs = [(record.as_str(), brief.id.as_str(), 1)];
     let error = vyasa_ai_eval::ask::check_saved(&artifacts, runs).unwrap_err();
     assert!(error.starts_with("1 runs have no saved answer"), "{error}");
 }

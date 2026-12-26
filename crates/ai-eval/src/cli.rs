@@ -660,7 +660,7 @@ fn print_ask(
     writeln!(out, "\n{ends}").map_err(|e| e.to_string())?;
     let runs = records
         .iter()
-        .map(|r| (r.arm.as_str(), r.slot.as_str(), r.brief.as_str(), r.run));
+        .map(|r| (r.arm.as_str(), r.brief.as_str(), r.run));
     ask::check_saved(dir, runs)?;
     Ok(())
 }
