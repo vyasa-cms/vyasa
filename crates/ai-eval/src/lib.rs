@@ -24,8 +24,10 @@
 //!   step.
 //! - **Retries.** Sarathi retries a call whose connection fails or times
 //!   out. A reply cut off that way and then retried is billed by the
-//!   provider and is not counted here.
+//!   provider and is not counted here. The questions to a site ([`ask`])
+//!   are the exception: there a call is sent once, as in production.
 
+pub mod ask;
 pub mod cli;
 pub mod harness;
 pub mod probe;

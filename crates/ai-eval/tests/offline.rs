@@ -219,6 +219,17 @@ fn brief(id: &str, context: &str, fault: Option<&str>) -> Brief {
         fault: fault.map(Into::into),
         no_change_ok: false,
         expect: Vec::new(),
+        audit: None,
+        docs_sync: None,
+        insights: None,
+        page: None,
+        ask: None,
+        social: None,
+        aeo: None,
+        access: None,
+        import: None,
+        freshness: None,
+        admin: None,
     }
 }
 
