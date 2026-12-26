@@ -317,6 +317,8 @@ async fn run_ladder(
     provider: &vyasa_ai::FailoverProvider,
     sarathi: Option<&vyasa_ai::harness::SarathiModel>,
 ) -> Result<(vyasa_ai::agent::AgentOutcome, StudioBox), AppError> {
+    // Set when the cheap rung ran and did not stand.
+    let mut reselected = None;
     if let Some((cheap, row)) = ai_registry::cheap_rung(rung.state, kind).await {
         let cheap_sarathi = (rung.harness == vyasa_ai::harness::Harness::Sarathi)
             .then(|| ai_registry::sarathi_on(rung.state, &row));
@@ -333,7 +335,13 @@ async fn run_ladder(
         if let Err(e) = &outcome {
             tracing::warn!(draft_id, error = %e, "the cheap rung failed; the default model runs");
         }
+        // The cheap rung may have opened the breaker of the model that was
+        // selected before it ran.
+        if rung.harness == vyasa_ai::harness::Harness::Sarathi {
+            reselected = Some(ai_registry::sarathi_model(rung.state, kind).await);
+        }
     }
+    let sarathi = reselected.as_ref().map_or(sarathi, Option::as_ref);
     let (outcome, toolbox) = Box::pin(rung.run(provider, sarathi)).await;
     Ok((outcome?, toolbox))
 }

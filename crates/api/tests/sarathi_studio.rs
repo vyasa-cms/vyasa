@@ -15,7 +15,7 @@ mod common;
 
 use std::time::{Duration, Instant};
 
-use common::stub::{answer, load, stub, vyasa_step, MODEL};
+use common::stub::{answer, load, stub, vyasa_step, DOWN, MODEL};
 use serde_json::{json, Value};
 use sqlx::PgPool;
 use vyasa_db::{models::Role, repo::NewUser, repo::UsersRepo};
@@ -488,6 +488,107 @@ async fn theme_studio_runs_the_cheaper_model_first_and_the_default_when_it_does_
         json!("off"),
     );
     assert_eq!(bad.status(), 400, "{}", bad.into_string().unwrap());
+}
+
+/// When the cheap rung's failure opens the breaker of the model Sarathi had
+/// selected, the default rung of the same run selects the next one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_default_rung_selects_again_after_the_cheap_rung_opens_a_breaker() {
+    const FIRST: &str = "claude-first-down";
+    const CHEAP: &str = "claude-cheap-down";
+    const LAST: &str = "claude-last-up";
+    let (url, script, bodies) = stub().await;
+    let db = TestDb::new().await;
+    seed(db.pool()).await;
+    let server = TestServer::builder(common::BIN, &db)
+        .env("VYASA_SECRET_KEY", "test-secret-for-sealing-keys")
+        .start();
+    let base = server.base();
+    let admin = login(base, "sarathi-admin@example.com");
+    let saved = send(
+        "PUT",
+        base,
+        &admin,
+        "/api/v1/ai/providers/anthropic",
+        json!({"api_key": "sk-ant-test-0000", "base_url": format!("{url}/v1")}),
+    );
+    assert_eq!(saved.status(), 200);
+    for (model, cost) in [(FIRST, 3.0), (CHEAP, 0.8), (LAST, 5.0)] {
+        let r = send(
+            "POST",
+            base,
+            &admin,
+            "/api/v1/ai/models",
+            json!({"provider": "anthropic", "kind": "text", "model": model,
+                   "input_cost_per_mtok": cost, "output_cost_per_mtok": cost * 5.0}),
+        );
+        assert!(r.status() < 300, "{}", r.into_string().unwrap());
+    }
+    for (path, value) in [
+        ("/api/v1/options/ai_harness", json!("sarathi")),
+        ("/api/v1/options/ai_ladder", json!(false)),
+    ] {
+        assert!(send("PUT", base, &admin, path, value).status() < 300);
+    }
+    let draft = json_body(send(
+        "POST",
+        base,
+        &admin,
+        "/api/v1/themes/drafts",
+        json!({}),
+    ))["id"]
+        .as_i64()
+        .unwrap();
+    // One run, and the models it called.
+    let run = || {
+        load(
+            &script,
+            vec![
+                answer(None, &[plan_call("p1"), edit_call("e1")]),
+                answer(None, &[look_call("l1")]),
+                answer(Some("The primary colour is red now."), &[]),
+            ],
+        );
+        ask(base, &admin, draft, "make the primary colour red");
+        bodies
+            .lock()
+            .unwrap()
+            .drain(..)
+            .map(|c| c["model"].as_str().unwrap_or_default().to_owned())
+            .collect::<Vec<_>>()
+    };
+
+    // The first model's breaker opens; runs move to the second.
+    DOWN.lock().unwrap().push(FIRST);
+    assert!(
+        (0..6).any(|_| run().iter().any(|m| m == CHEAP)),
+        "runs never left the first model"
+    );
+
+    // Now the second is down too, and is the ladder's cheap rung. Its
+    // breaker opens on the third failed send, and no send follows on it.
+    // A send is three requests: the provider chain retries a 5xx.
+    DOWN.lock().unwrap().push(CHEAP);
+    assert!(
+        send(
+            "PUT",
+            base,
+            &admin,
+            "/api/v1/options/ai_ladder",
+            json!(true)
+        )
+        .status()
+            < 300
+    );
+    let mut calls = Vec::new();
+    for _ in 0..4 {
+        calls.extend(run());
+        if calls.iter().any(|m| m == LAST) {
+            break;
+        }
+    }
+    let before: Vec<&String> = calls.iter().take_while(|m| *m != LAST).collect();
+    assert_eq!(before, [CHEAP; 3 * 3], "{calls:?}");
 }
 
 /// `POST /posts/{id}/compose` follows `ai_harness`: Vyasa's loop when the

@@ -9,6 +9,9 @@ use tokio::net::TcpListener;
 
 pub type Script = Arc<Mutex<std::vec::IntoIter<String>>>;
 
+/// Models the stub answers with a server error, without using up the script.
+pub static DOWN: Mutex<Vec<&str>> = Mutex::new(Vec::new());
+
 /// A Messages API stub: each call gets the next answer of the current
 /// script; every request body is kept, in order. `count_tokens` answers
 /// without using up the script.
@@ -47,10 +50,17 @@ pub async fn stub() -> (String, Script, Arc<Mutex<Vec<Value>>>) {
                 let (status, answer) = if path.ends_with("/count_tokens") {
                     ("200 OK", r#"{"input_tokens":100}"#.to_owned())
                 } else {
-                    seen.lock()
-                        .unwrap()
-                        .push(serde_json::from_slice(&body).unwrap_or(Value::Null));
-                    match answers.lock().unwrap().next() {
+                    let call: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                    let down = DOWN.lock().unwrap().iter().any(|m| call["model"] == *m);
+                    seen.lock().unwrap().push(call);
+                    if down {
+                        (
+                            "500 Internal Server Error",
+                            r#"{"type":"error","error":{"type":"api_error","message":"down"}}"#
+                                .to_owned(),
+                        )
+                    } else {
+                        match answers.lock().unwrap().next() {
                         Some(a) => ("200 OK", a),
                         // Over-calling shows up as a failed run, not a hang.
                         None => (
@@ -58,6 +68,7 @@ pub async fn stub() -> (String, Script, Arc<Mutex<Vec<Value>>>) {
                             r#"{"type":"error","error":{"type":"invalid_request_error","message":"unscripted call"}}"#
                                 .to_owned(),
                         ),
+                    }
                     }
                 };
                 let resp = format!(

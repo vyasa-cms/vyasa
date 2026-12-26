@@ -17,7 +17,7 @@ follows [semantic versioning](https://semver.org) as described in
 
 ### Fixed
 - WordPress and HTML import: content the converter used to lose or change is kept (headings and rules inside lists and tables, stray text in nested lists, links on pictures that point to another host, a player's fallback links); what no block can hold stays as an HTML block. A picture in kept HTML whose address the site cannot show loses that address, and the import warns about it.
-- On the Sarathi harness (`ai_harness = sarathi`), Theme Studio and the page composer now use the model circuit breakers: a model whose breaker is open is skipped, and a run's provider and network failures count against its model.
+- On the Sarathi harness (`ai_harness = sarathi`), Theme Studio and the page composer now use the model circuit breakers: a model whose breaker is open is skipped, and a run's provider and network failures count against its model. A call that fails after the cooldown opens a breaker again, on both harnesses.
 
 ## [0.4.10] - 2026-12-25
 
