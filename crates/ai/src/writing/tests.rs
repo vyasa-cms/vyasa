@@ -150,6 +150,82 @@ async fn a_block_without_an_address_is_not_added() {
         .expect("the block that was there stays");
 }
 
+#[tokio::test]
+async fn what_is_kept_must_stay_where_a_reader_sees_it() {
+    let link = "<a href=\"/a\">x</a>";
+    for (old, moved) in [
+        (
+            json!({"kind": "image", "attrs": {"mediaId": 7}}),
+            json!({"kind": "paragraph", "attrs": {"text": "t", "mediaId": 7}}),
+        ),
+        (
+            para(link),
+            json!({"kind": "paragraph", "attrs": {"text": "t", "caption": link}}),
+        ),
+        (
+            json!({"kind": "button", "attrs": {"label": "Go", "href": "/go"}}),
+            json!({"kind": "paragraph", "attrs": {"text": "Go", "href": "/go"}}),
+        ),
+    ] {
+        let request = request(json!([old]), 0, 1);
+        let mut toolbox = WritingToolbox::new(&request);
+        let refused = replace(&mut toolbox, json!([moved.clone()])).await;
+        assert!(refused.expect_err("moved").contains("loses"), "{moved}");
+    }
+}
+
+#[tokio::test]
+async fn a_timed_item_of_a_list_is_read_like_any_other() {
+    let list = |text: &str| {
+        json!({"kind": "list", "children": [{
+            "kind": "timed",
+            "attrs": {"from": "2026-01-01T00:00:00Z"},
+            "children": [para(text)],
+        }]})
+    };
+    let request = request(json!([list("<a href=\"/a\">x</a>")]), 0, 1);
+    let mut toolbox = WritingToolbox::new(&request);
+    let gone = replace(&mut toolbox, json!([list("x")])).await;
+    assert!(gone.expect_err("lost").contains("loses"));
+    let both = "<a href=\"/a\">x</a> <a href=\"/new\">y</a>";
+    let added = replace(&mut toolbox, json!([list(both)])).await;
+    assert!(added.expect_err("added").contains("adds"));
+}
+
+#[tokio::test]
+async fn an_address_written_as_text_is_refused_too() {
+    let request = request(json!([para("Read https://known.example/a.")]), 0, 1);
+    let mut toolbox = WritingToolbox::new(&request);
+    for bad in [
+        "Go to https://elsewhere.example/x today.",
+        "Mail mailto:a@elsewhere.example now.",
+        "See (www.elsewhere.example).",
+        "See //elsewhere.example/x.",
+        "Go to https&#58;//elsewhere.example/x today.",
+        "Go to https&#x3A;&sol;&sol;elsewhere.example/x today.",
+        "Reference:https://elsewhere.example/x",
+        "Write to me:mailto:a@elsewhere.example",
+    ] {
+        let refused = replace(&mut toolbox, json!([para(bad)])).await;
+        assert!(
+            refused.expect_err(bad).contains("adds the address"),
+            "{bad}"
+        );
+    }
+    replace(
+        &mut toolbox,
+        json!([para("It is at “https://known.example/a”.")]),
+    )
+    .await
+    .expect("the post's own address");
+    replace(
+        &mut toolbox,
+        json!([para("Reference:https://known.example/a")]),
+    )
+    .await
+    .expect("the post's own address with a word stuck to it");
+}
+
 #[test]
 fn a_selection_too_long_for_the_prompt_is_refused() {
     let long = "word ".repeat(9_000);

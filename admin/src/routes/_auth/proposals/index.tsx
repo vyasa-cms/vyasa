@@ -17,8 +17,18 @@ import { formatRelative } from "@/routes/_auth/index";
 import { cn } from "@/lib/utils";
 
 export const Route = createFileRoute("/_auth/proposals/")({
-  component: ProposalsPage,
+  // `?review=12` opens that proposal, for links from where it was asked for.
+  validateSearch: (search: Record<string, unknown>): { review?: string } =>
+    typeof search.review === "string" || typeof search.review === "number"
+      ? { review: String(search.review) }
+      : {},
+  component: ReviewRoute,
 });
+
+function ReviewRoute() {
+  const { review } = Route.useSearch();
+  return <ProposalsPage key={review} review={review} />;
+}
 
 type Status = "pending" | "accepted" | "rejected";
 
@@ -46,14 +56,16 @@ function show(value: unknown): string {
   return typeof value === "string" ? value : JSON.stringify(value, null, 2);
 }
 
-export function ProposalsPage() {
+export function ProposalsPage({ review }: { review?: string } = {}) {
   const queryClient = useQueryClient();
   const [status, setStatus] = React.useState<Status>("pending");
   // The `before` cursor of each page visited; the last one is shown.
   const [cursors, setCursors] = React.useState<(string | undefined)[]>([
     undefined,
   ]);
-  const [open, setOpen] = React.useState<ProposalResponse | null>(null);
+  const [open, setOpen] = React.useState<{ id: string; summary?: string } | null>(
+    review === undefined ? null : { id: review },
+  );
   const before = cursors[cursors.length - 1];
 
   const list = useQuery({
@@ -225,7 +237,7 @@ function Review({
   onDecided,
 }: {
   id: string;
-  summary: string;
+  summary?: string;
   onClose: () => void;
   onDecided: () => void;
 }) {
@@ -269,12 +281,23 @@ function Review({
   > | null;
   const change = (proposal?.change ?? {}) as Record<string, unknown>;
   const busy = accept.isPending || reject.isPending;
+  const fields = Object.entries(change).map(([name, value]) => (
+    <section key={name} aria-label={name} className="space-y-1">
+      <h3 className="font-medium">{name}</h3>
+      <div className="grid gap-2 md:grid-cols-2">
+        {pending ? <Value label="Now" value={current?.[name]} /> : null}
+        <Value label="Proposed" value={value} />
+      </div>
+    </section>
+  ));
 
   return (
     <Modal
       open
       onClose={onClose}
-      title={summary}
+      title={
+        proposal?.task_kind === "seo" ? "Search repairs" : (summary ?? proposal?.summary ?? "Proposal")
+      }
       description={
         proposal === undefined
           ? undefined
@@ -318,15 +341,21 @@ function Review({
                 : "This changed after the proposal was made, so it can no longer be accepted. Reject it and ask for a new one."}
             </p>
           ) : null}
-          {Object.entries(change).map(([name, value]) => (
-            <section key={name} aria-label={name} className="space-y-1">
-              <h3 className="font-medium">{name}</h3>
-              <div className="grid gap-2 md:grid-cols-2">
-                {pending ? <Value label="Now" value={current?.[name]} /> : null}
-                <Value label="Proposed" value={value} />
-              </div>
-            </section>
-          ))}
+          {proposal.task_kind === "seo" ? (
+            <>
+              <ul aria-label="Repairs" className="list-disc space-y-1 pl-5">
+                {proposal.summary.split("\n").map((line, i) => (
+                  <li key={i} className="break-words">{line}</li>
+                ))}
+              </ul>
+              <details>
+                <summary className="cursor-pointer text-muted-foreground">Full change</summary>
+                <div className="mt-2 space-y-4">{fields}</div>
+              </details>
+            </>
+          ) : (
+            fields
+          )}
           {pending ? (
             <Field label="Reason for rejecting" htmlFor="reject-reason">
               <textarea
