@@ -47,6 +47,7 @@ pub use render::{
     PageContext, PostCard, RenderRequest, SiteMeta, TermCount, TermLink, CARD_IMAGE_SIZES,
 };
 pub use renderer::blocks::media_src_of;
+pub use renderer::blocks::timed_is_open;
 pub use renderer::blocks::RESOLVED_ATTR as PLUGIN_BLOCK_RESOLVED_ATTR;
 pub use renderer::embed::{resolve_embed as resolve_embed_url, EmbedOutcome};
 pub use renderer::markdown::blocks_to_markdown;

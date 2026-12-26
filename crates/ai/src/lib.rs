@@ -9,6 +9,7 @@ pub mod agent;
 pub mod anthropic;
 pub mod ask;
 pub mod assist;
+pub mod audit;
 pub mod budget;
 pub mod catalog;
 pub mod circuit;

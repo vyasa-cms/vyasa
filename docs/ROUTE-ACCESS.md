@@ -42,6 +42,11 @@ unless the setting `ask_site` is on and the caller has `edit_posts`.
 | GET | /audience/subscribers | edit_others |
 | DELETE | /audience/subscribers/{id} | manage_options |
 | GET | /audit-log | manage_options |
+| GET | /audits | edit_others |
+| POST | /audits | edit_others |
+| GET | /audits/{id} | edit_others |
+| POST | /audits/{id}/cancel | edit_others |
+| GET | /audits/{id}/findings | edit_others |
 | POST | /auth/forgot | public |
 | POST | /auth/login | public |
 | POST | /auth/logout | authenticated |
