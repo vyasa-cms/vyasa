@@ -5,8 +5,8 @@
 
 use vyasa_common::AppError;
 
-use super::provider::{LlmProvider, PromptSpec};
-use super::usage::AiUsageSink;
+use super::provider::{LlmProvider, PromptSpec, Usage};
+use super::usage::{AiUsageSink, Billed};
 
 /// Maximum attempts including the first (1 initial + 2 repairs).
 pub const MAX_ATTEMPTS: u32 = 3;
@@ -53,38 +53,24 @@ where
             Ok(value) => {
                 let answered_by = completion.provider.unwrap_or_else(|| provider.name());
                 let model = completion.model.as_deref().unwrap_or(&spec.model);
-                sink.log_success(
+                sink.log_billed(
                     answered_by,
                     model,
                     &spec.purpose,
-                    completion.usage.prompt_tokens,
-                    completion.usage.completion_tokens,
-                );
-                sink.log_cache(
-                    answered_by,
-                    model,
-                    &spec.purpose,
-                    0,
-                    completion.usage.cached_tokens,
+                    billed(completion.usage),
+                    true,
                 );
                 return Ok(value);
             }
             Err(reason) => {
                 last_error.clone_from(&reason);
                 sink.log_failure(provider.name(), &spec.model, &spec.purpose, &reason);
-                sink.log_spend(
+                sink.log_billed(
                     provider.name(),
                     &spec.model,
                     &spec.purpose,
-                    completion.usage.prompt_tokens,
-                    completion.usage.completion_tokens,
-                );
-                sink.log_cache(
-                    provider.name(),
-                    &spec.model,
-                    &spec.purpose,
-                    0,
-                    completion.usage.cached_tokens,
+                    billed(completion.usage),
+                    false,
                 );
                 if attempt < MAX_ATTEMPTS {
                     // Repair prompt: include the previous output and errors.
@@ -126,6 +112,17 @@ where
 ///
 /// Returns the input trimmed when no object is found, so a genuine syntax
 /// error still surfaces as one.
+/// A completion's usage as a billed reply: the providers behind
+/// [`LlmProvider`] report only the cache read, never a write.
+const fn billed(usage: Usage) -> Billed {
+    Billed {
+        prompt: usage.prompt_tokens,
+        completion: usage.completion_tokens,
+        cache_written: 0,
+        cache_read: usage.cached_tokens,
+    }
+}
+
 fn json_payload(raw: &str) -> &str {
     let text = raw.trim();
     let body = text

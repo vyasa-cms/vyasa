@@ -38,6 +38,8 @@ use serde_json::Value;
 use sqlx::PgPool;
 use vyasa_common::AppError;
 
+use crate::repo::content_proposals::{self, ProposalGuard};
+
 /// The most keys the cache holds; past it, it starts again empty (keys
 /// come from code or an options caller, so this is never reached in
 /// practice, but a missing key is cached per key).
@@ -289,6 +291,66 @@ impl OptionsRepo {
         // After the write (see `set_with_redirects`), whatever its result.
         invalidate_cache();
         written.map(|_| ())
+    }
+
+    /// The stored value of `key`, past the read cache: what a proposal's
+    /// base is taken from.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::Db`] on database failure.
+    pub async fn stored(&self, key: &str) -> Result<Option<Value>, AppError> {
+        sqlx::query_scalar("SELECT value FROM options WHERE key = $1")
+            .bind(key)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|err| AppError::db(format!("option read failed: {err}")))
+    }
+
+    /// Writes `value` and accepts the proposal of `guard`, in one
+    /// transaction, only while the stored value matches its base.
+    ///
+    /// # Errors
+    ///
+    /// [`AppError::Conflict`] when the option moved or the proposal was
+    /// already decided; [`AppError::Db`] on database failure.
+    pub async fn set_for_proposal(
+        &self,
+        key: &str,
+        value: &Value,
+        guard: &ProposalGuard,
+    ) -> Result<(), AppError> {
+        let db = |err: sqlx::Error| AppError::db(format!("option set failed: {err}"));
+        let mut tx = self.pool.begin().await.map_err(db)?;
+        content_proposals::claim(&mut tx, guard).await?;
+        let current: Option<Value> =
+            sqlx::query_scalar("SELECT value FROM options WHERE key = $1 FOR UPDATE")
+                .bind(key)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(db)?;
+        if content_proposals::option_base(current.as_ref()) != guard.base {
+            return Err(content_proposals::moved_base());
+        }
+        // A key that was absent has no row to lock: DO NOTHING loses to a
+        // writer that stored it first.
+        let sql = if current.is_some() {
+            "UPDATE options SET value = $2, updated_at = now() WHERE key = $1"
+        } else {
+            "INSERT INTO options (key, value) VALUES ($1, $2) ON CONFLICT (key) DO NOTHING"
+        };
+        let written = sqlx::query(sql)
+            .bind(key)
+            .bind(value)
+            .execute(&mut *tx)
+            .await
+            .map_err(db)?;
+        if written.rows_affected() == 0 {
+            return Err(content_proposals::moved_base());
+        }
+        let committed = tx.commit().await.map_err(db);
+        invalidate_cache();
+        committed
     }
 
     /// The capability names of the custom role `slug`, or `None` when

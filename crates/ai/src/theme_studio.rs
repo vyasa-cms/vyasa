@@ -15,6 +15,7 @@ use serde_json::Value;
 use vyasa_core::menu::{MenuDraft, MenuDraftItem};
 use vyasa_themes::{DraftState, StudioOp, TokenDiagnostic};
 
+use crate::agent::{FinishCheck, FinishState};
 use crate::provider::Attachment;
 
 /// A template source longer than this is summarised rather than shown.
@@ -221,15 +222,111 @@ templates that carry the look as well, `index` first, then `archive` and \
 the lead story, a `grid` or `feature-grid` for the rest of the front \
 page, `columns` where a sidebar earns its place, and rules and open \
 space in place of boxes.\n\
-- If the request is a question or needs no change, change nothing and \
-answer the person directly.\n\
+- If the request is a question or needs no change, change nothing: call \
+`no_change` with its kind -- `already_met` when the site already does what \
+was asked (the reason names what shows it), `needs_input` when you need \
+something from the person first, `declined` when you will not do it -- \
+then answer the person directly.\n\
 - When you reply to the author: one to three short sentences, what you \
 changed and anything they should know. Plain text, no markdown.";
 
 /// The system prompt with the vocabulary embedded, so the model composes
-/// with exactly the blocks and fields the validator accepts.
+/// with exactly the blocks and fields the validator accepts: the rules that
+/// passed their measurement ([`PromptRules::SHIPPED`]).
 #[must_use]
 pub fn system_prompt(vocabulary: &Value) -> String {
+    system_prompt_for(vocabulary, PromptRules::SHIPPED)
+}
+
+/// Rules the eval harnesses switch one by one, so each is measured against
+/// the prompt without it (Sarathi phase B).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)] // each flag is one measured prompt rule
+pub struct PromptRules {
+    /// [`PLACEHOLDER_RULE`] and the narrowed `needs_input` clause (PB3c).
+    pub placeholders: bool,
+    /// [`VAGUE_RULE`] in place of [`WHOLE_LOOK_RULE`] (PB5).
+    pub vague: bool,
+}
+
+impl PromptRules {
+    /// What production runs: the placeholder rule passed its kill line
+    /// (PB3c, 2026-12-02).
+    pub const SHIPPED: Self = Self {
+        placeholders: true,
+        vague: false,
+    };
+}
+
+/// The `needs_input` clause of [`SYSTEM`] that [`PLACEHOLDER_RULE`] narrows.
+const NEEDS_INPUT_CLAUSE: &str = "`needs_input` when you need something from the person first";
+
+/// What [`NEEDS_INPUT_CLAUSE`] becomes when placeholders are on.
+const NEEDS_INPUT_NARROW: &str =
+    "`needs_input` only when nothing useful can be built without the person's answer";
+
+/// The rule a placeholder prompt adds before the no-change rule (Sarathi
+/// phase B, PB3c): a request for content the site does not have is built
+/// with marked placeholders instead of answered with `needs_input`.
+pub const PLACEHOLDER_RULE: &str = "- When the request asks for content the site does not have \
+(names, logos, quotes, figures, links), build what was asked with clearly \
+marked placeholders the person replaces, such as `[Magazine name]`, and \
+say in your reply which placeholders to fill. Copy the site's own content \
+can supply is still real copy, not a placeholder.\n";
+
+/// [`SYSTEM`] with placeholders on: [`PLACEHOLDER_RULE`] before the
+/// no-change rule, whose `needs_input` clause narrows to requests nothing
+/// useful can be built for.
+fn placeholder_system() -> String {
+    SYSTEM
+        .replacen(NEEDS_INPUT_CLAUSE, NEEDS_INPUT_NARROW, 1)
+        .replacen(
+            "- If the request is a question or needs no change",
+            &format!("{PLACEHOLDER_RULE}- If the request is a question or needs no change"),
+            1,
+        )
+}
+
+/// The part of [`SYSTEM`]'s "scale the change" rule that [`VAGUE_RULE`]
+/// replaces.
+pub const WHOLE_LOOK_RULE: &str = "A request naming a whole look -- \"magazine\", \
+\"editorial\", \"brutalist\", \"like a portfolio\" -- is a request to restyle, \
+and type and colour alone will never deliver one: rebuild the layout of the \
+templates that carry the look as well, `index` first, then `archive` and \
+`single`. Either way, do not rewrite what the request did not reach.";
+
+/// The vague-brief policy (Sarathi phase B, PB5): a mood word restyles and
+/// keeps every section, a whole look regroups and never drops one, the
+/// site's description is not a layout, and a two-way request is done one
+/// way and says which.
+pub const VAGUE_RULE: &str = "A request naming a mood -- \"premium\", \
+\"cleaner\", \"bolder\", \"warmer\" -- restyles type, colour, spacing and the \
+stylesheet and keeps every section where it is. A request naming a whole \
+look -- \"magazine\", \"editorial\", \"brutalist\", \"like a portfolio\" -- is a \
+request to restyle, and type and colour alone will never deliver one: \
+rebuild the layout of the templates that carry the look as well, `index` \
+first, then `archive` and `single`, by regrouping the sections the page has; \
+never drop one unless the request asks. Either way, do not rewrite what the \
+request did not reach. The site's title, tagline and brand kit describe the \
+site; they are not a layout to build, so add no section because of them. \
+When a request reads two ways, take the reading the site's content \
+supports, do it, and say in your reply which reading you took.";
+
+/// [`system_prompt`] with the rules `rules` switches on: the placeholder
+/// rule (the `new-cache-met-ph` eval harness, PB3c) and the vague-brief
+/// policy (`new-cache-met-ph-vg`, PB5).
+#[must_use]
+pub fn system_prompt_for(vocabulary: &Value, rules: PromptRules) -> String {
+    let head = if rules.placeholders {
+        placeholder_system()
+    } else {
+        SYSTEM.to_owned()
+    };
+    let head = if rules.vague {
+        head.replacen(WHOLE_LOOK_RULE, VAGUE_RULE, 1)
+    } else {
+        head
+    };
     let blocks = vocabulary
         .get("blocks")
         .and_then(Value::as_array)
@@ -274,7 +371,7 @@ pub fn system_prompt(vocabulary: &Value) -> String {
         .unwrap_or_default();
     let token_schema = compact(vocabulary.get("token_schema").unwrap_or(&Value::Null));
     format!(
-        "{SYSTEM}\n\nStatic regions:\n{regions}\n\nBlock kinds:\n{blocks}\n\n\
+        "{head}\n\nStatic regions:\n{regions}\n\nBlock kinds:\n{blocks}\n\n\
          Token document JSON Schema:\n{token_schema}"
     )
 }
@@ -353,6 +450,35 @@ pub trait StudioEyes: Send {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, String>> + Send + 'a>>;
 }
 
+/// What kind of answer a run that changes nothing gives (the `no_change`
+/// tool).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NoChangeKind {
+    /// The site already does what was asked.
+    AlreadyMet,
+    /// The request needs something from the person first.
+    NeedsInput,
+    /// The run will not do what was asked.
+    Declined,
+}
+
+/// A run's declared no-change answer: its kind and why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NoChange {
+    /// The kind of answer.
+    pub kind: NoChangeKind,
+    /// Why, as the run put it (never blank).
+    pub reason: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NoChangeInput {
+    kind: NoChangeKind,
+    reason: String,
+}
+
 /// The studio agent's toolbox: a sandbox `DraftState` and the same
 /// validated ops a person's edits go through. Nothing here persists —
 /// the caller turns the final sandbox into a proposal.
@@ -369,6 +495,18 @@ pub struct StudioToolbox<E> {
     pub menus: Vec<MenuDraft>,
     /// Slugs `edit_menu` touched — only these land in the proposal.
     pub changed_menus: std::collections::BTreeSet<String>,
+    /// The run's declared no-change answer, when it called `no_change`
+    /// and edited nothing after.
+    pub no_change: Option<NoChange>,
+    /// How many times the run called `check`.
+    pub checks: u32,
+    /// The draft as the run found it: the sections the check keeps.
+    before: DraftState,
+    /// Whether the run has the `check` tool (the acceptance check on its
+    /// own draft) and one more turn when it finishes on a draft that fails.
+    self_check: bool,
+    /// The check on the draft after each edit, for that turn.
+    finish: FinishCheck,
     registry: vyasa_themes::DynBlockRegistry,
     eyes: Option<E>,
     /// Whether this run may change the theme script. Off unless the
@@ -395,9 +533,64 @@ impl<E: StudioEyes> StudioToolbox<E> {
             warnings: Vec::new(),
             menus,
             changed_menus: std::collections::BTreeSet::new(),
+            no_change: None,
+            checks: 0,
+            before: state.clone(),
+            self_check: false,
+            finish: FinishCheck::default(),
             registry,
             eyes,
             script_allowed: false,
+        }
+    }
+
+    /// Gives this run the `check` tool (the acceptance check on its own
+    /// draft, the site's rules only) and, through
+    /// [`crate::agent::Toolbox::finish_check`],
+    /// one more turn when it finishes with edits on a draft that fails it.
+    #[must_use]
+    pub fn with_self_check(mut self, on: bool) -> Self {
+        self.self_check = on;
+        self
+    }
+
+    /// The site's own rules on the current draft ([`crate::site_check::check_site`]).
+    ///
+    /// # Errors
+    /// The first rule the draft breaks.
+    pub fn site_check(&self) -> Result<(), sarathi_eval::structural::Rejection> {
+        crate::site_check::check_site(&self.before, &self.sandbox, &self.registry)
+    }
+
+    /// After an edit: what the check says of the draft, or nothing when the
+    /// run has changed nothing yet.
+    fn refresh_finish(&self) {
+        if !self.self_check {
+            return;
+        }
+        let edited = !self.changes.is_empty() || !self.changed_menus.is_empty();
+        let failure = if edited {
+            self.site_check().err().map(|e| e.to_string())
+        } else {
+            None
+        };
+        self.finish.set(failure);
+    }
+
+    /// What the finish check holds now: whether the run was sent back, and
+    /// whether its draft still fails.
+    #[must_use]
+    pub fn finish_state(&self) -> FinishState {
+        self.finish.state()
+    }
+
+    /// The `check` tool's answer: `pass`, or `fail: ` and the first rule
+    /// broken. Nothing else reaches the model.
+    fn check(&mut self) -> String {
+        self.checks = self.checks.saturating_add(1);
+        match self.site_check() {
+            Ok(()) => "pass".to_owned(),
+            Err(e) => format!("fail: {e}"),
         }
     }
 
@@ -518,6 +711,33 @@ impl<E: StudioEyes> StudioToolbox<E> {
             write_menu_items(&mut out, &m.items, 1);
         }
         out
+    }
+
+    /// Records the run's no-change answer. Refused once the draft or a
+    /// menu has changed: the answer would describe a run that did not
+    /// happen.
+    fn declare_no_change(&mut self, input: &Value) -> Result<String, String> {
+        if !self.changes.is_empty() || !self.changed_menus.is_empty() {
+            return Err(
+                "this run has already changed the draft; no_change is for a run that changes nothing"
+                    .to_owned(),
+            );
+        }
+        let parsed: NoChangeInput = serde_json::from_value(input.clone()).map_err(|e| {
+            format!(
+                "no_change takes {{\"kind\": \"already_met\" | \"needs_input\" | \"declined\", \
+                 \"reason\": \"..\"}}: {e}"
+            )
+        })?;
+        let reason = parsed.reason.trim();
+        if reason.is_empty() {
+            return Err("no_change needs a reason".to_owned());
+        }
+        self.no_change = Some(NoChange {
+            kind: parsed.kind,
+            reason: reason.to_owned(),
+        });
+        Ok("Recorded. Now answer the person directly.".to_owned())
     }
 
     fn edit_menu(&mut self, input: &Value) -> Result<String, String> {
@@ -698,6 +918,16 @@ fn write_menu_items(out: &mut String, items: &[MenuDraftItem], depth: usize) {
     }
 }
 
+/// The `check` tool a run with the self-check gets.
+fn check_tool() -> crate::agent::ToolDef {
+    crate::agent::ToolDef {
+        name: "check",
+        description: "Run the acceptance check on the current draft: validation, the sections \
+                      the page had, text contrast. Use before you finish.",
+        input_schema: serde_json::json!({"type": "object", "additionalProperties": false}),
+    }
+}
+
 impl<E: StudioEyes> crate::agent::Toolbox for StudioToolbox<E> {
     fn tools(&self) -> Vec<crate::agent::ToolDef> {
         let mut tools = vec![
@@ -761,7 +991,24 @@ impl<E: StudioEyes> crate::agent::Toolbox for StudioToolbox<E> {
                     "additionalProperties": false
                 }),
             },
+            crate::agent::ToolDef {
+                name: "no_change",
+                description: "Declare that this run changes nothing, and why: the site \
+                              already does what was asked (already_met), the person must \
+                              supply something first (needs_input), or you will not do \
+                              it (declined).",
+                input_schema: serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "kind": {"type": "string", "enum": ["already_met", "needs_input", "declined"]},
+                        "reason": {"type": "string"}
+                    },
+                    "required": ["kind", "reason"],
+                    "additionalProperties": false
+                }),
+            },
         ];
+        tools.extend(self.self_check.then(check_tool));
         if self.eyes.is_some() {
             tools.push(crate::agent::ToolDef {
                 name: "look",
@@ -793,7 +1040,11 @@ impl<E: StudioEyes> crate::agent::Toolbox for StudioToolbox<E> {
     {
         match name {
             "edit" => {
+                // An edit, even a refused one, makes an earlier no_change
+                // answer stale.
+                self.no_change = None;
                 let out = self.edit(input);
+                self.refresh_finish();
                 Box::pin(async move { out })
             }
             "inspect" => {
@@ -805,7 +1056,21 @@ impl<E: StudioEyes> crate::agent::Toolbox for StudioToolbox<E> {
                 Box::pin(async move { out })
             }
             "edit_menu" => {
+                self.no_change = None;
                 let out = self.edit_menu(input);
+                self.refresh_finish();
+                Box::pin(async move { out })
+            }
+            "no_change" => {
+                let out = self.declare_no_change(input);
+                if self.no_change.is_some() {
+                    // A declared no-op is not sent back: the ladder judges it.
+                    self.finish.set(None);
+                }
+                Box::pin(async move { out })
+            }
+            "check" if self.self_check => {
+                let out = Ok(self.check());
                 Box::pin(async move { out })
             }
             "look" => {
@@ -838,6 +1103,10 @@ impl<E: StudioEyes> crate::agent::Toolbox for StudioToolbox<E> {
                 Box::pin(async move { Err(msg) })
             }
         }
+    }
+
+    fn finish_check(&self) -> Option<FinishCheck> {
+        self.self_check.then(|| self.finish.clone())
     }
 }
 
@@ -983,6 +1252,71 @@ mod tests {
             prompt.contains("not placeholder text"),
             "nothing steering it away from filler copy"
         );
+    }
+
+    #[test]
+    fn the_placeholder_prompt_adds_the_rule_and_narrows_needs_input_only() {
+        let vocab = vyasa_themes::registry_schema();
+        let plain = system_prompt_for(&vocab, PromptRules::default());
+        let ph = system_prompt_for(
+            &vocab,
+            PromptRules {
+                placeholders: true,
+                vague: false,
+            },
+        );
+        assert!(plain.contains(NEEDS_INPUT_CLAUSE) && !plain.contains(PLACEHOLDER_RULE));
+        assert!(!ph.contains(NEEDS_INPUT_CLAUSE), "needs_input not narrowed");
+        assert!(ph.contains(NEEDS_INPUT_NARROW));
+        assert!(ph.contains(&format!("{PLACEHOLDER_RULE}- If the request is a question")));
+        // Real copy from the site still comes first.
+        assert!(ph.contains("not placeholder text"));
+        // Nothing else moves: the two prompts differ by exactly these edits.
+        let back = ph.replacen(PLACEHOLDER_RULE, "", 1).replacen(
+            NEEDS_INPUT_NARROW,
+            NEEDS_INPUT_CLAUSE,
+            1,
+        );
+        assert_eq!(back, plain);
+    }
+
+    #[test]
+    fn production_runs_the_shipped_rules() {
+        // PB3c passed its kill line, so the placeholder rule is what every
+        // production run gets; the vague policy waits for PB5's.
+        let vocab = vyasa_themes::registry_schema();
+        let shipped = system_prompt(&vocab);
+        assert_eq!(shipped, system_prompt_for(&vocab, PromptRules::SHIPPED));
+        assert!(shipped.contains(PLACEHOLDER_RULE));
+        assert!(shipped.contains(WHOLE_LOOK_RULE) && !shipped.contains(VAGUE_RULE));
+    }
+
+    #[test]
+    fn the_vague_prompt_replaces_the_whole_look_rule_only() {
+        let vocab = vyasa_themes::registry_schema();
+        for placeholders in [false, true] {
+            let base = system_prompt_for(
+                &vocab,
+                PromptRules {
+                    placeholders,
+                    vague: false,
+                },
+            );
+            let vg = system_prompt_for(
+                &vocab,
+                PromptRules {
+                    placeholders,
+                    vague: true,
+                },
+            );
+            assert_eq!(base.matches(WHOLE_LOOK_RULE).count(), 1);
+            assert!(!vg.contains(WHOLE_LOOK_RULE) && vg.contains(VAGUE_RULE));
+            assert_eq!(vg.replacen(VAGUE_RULE, WHOLE_LOOK_RULE, 1), base);
+        }
+        // The policy keeps sections and does not build from the site's description.
+        assert!(VAGUE_RULE.contains("keeps every section"));
+        assert!(VAGUE_RULE.contains("never drop one unless the request asks"));
+        assert!(VAGUE_RULE.contains("not a layout to build"));
     }
 
     #[test]

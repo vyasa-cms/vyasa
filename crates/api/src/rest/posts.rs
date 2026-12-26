@@ -453,6 +453,8 @@ pub async fn compose(
     let vocabulary = crate::rest::content_types::vocabulary_with_sources(&state).await?;
     let provider = crate::ai_registry::text(&state).await?;
     let sink = crate::ai_registry::sink(&state).await;
+    let (harness, sarathi) =
+        crate::theme_assistant::pick_harness(&state, vyasa_core::ai_models::ModelKind::Text).await;
     let live_registry = crate::plugin_sections::registry_with_plugins(&state).await;
     let system = vyasa_ai::page_designer::system_prompt(&vocabulary);
     let task = vyasa_ai::page_designer::user_prompt(
@@ -480,8 +482,10 @@ pub async fn compose(
             content: content_for_eyes,
         }),
     );
-    let outcome = vyasa_ai::agent::run_agent(
+    let outcome = vyasa_ai::harness::run(
+        harness,
         provider.as_ref(),
+        sarathi.as_ref(),
         &sink,
         &vyasa_ai::agent::AgentSpec {
             purpose: "page-designer",
@@ -1229,7 +1233,6 @@ pub async fn batch(
     let mut done = 0usize;
     let mut failed: Vec<serde_json::Value> = Vec::new();
     let repo = vyasa_db::repo::PostsRepo::new(state.pool.clone());
-    let terms = vyasa_db::repo::TermsRepo::new(state.pool.clone());
     for id in &body.ids {
         let result: Result<(), AppError> = async {
             // The batch reports a refusal in its own words, per id. Every
@@ -1278,13 +1281,10 @@ pub async fn batch(
                     repo.set_sticky(*id, body.action == "pin").await?;
                 }
                 "add_terms" => {
-                    let mut have = terms.list_for_post(*id).await.unwrap_or_default();
-                    for t in &body.term_ids {
-                        if !have.contains(t) {
-                            have.push(*t);
-                        }
-                    }
-                    terms.set_post_terms(*id, &have).await?;
+                    state
+                        .terms
+                        .change_post_terms(*id, &body.term_ids, &[])
+                        .await?;
                 }
                 other => return Err(AppError::validation(format!("unknown action {other:?}"))),
             }

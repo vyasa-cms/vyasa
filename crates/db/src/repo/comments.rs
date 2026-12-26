@@ -261,27 +261,29 @@ pub struct NewComment<'a> {
 }
 
 impl CommentsRepo {
-    /// Whether any comment carries this importer key.
+    /// The id of the comment that carries this importer key, if any.
     ///
     /// # Errors
     ///
     /// Returns [`AppError::Db`] on database failure.
-    pub async fn has_import_key(&self, key: &str) -> Result<bool, AppError> {
-        Ok(
-            sqlx::query_scalar::<_, i32>("SELECT 1 FROM comments WHERE import_key = $1 LIMIT 1")
-                .bind(key)
-                .fetch_optional(&self.pool)
-                .await
-                .map_err(|err| AppError::db(format!("comment import lookup failed: {err}")))?
-                .is_some(),
-        )
+    pub async fn find_id_by_import_key(&self, key: &str) -> Result<Option<i64>, AppError> {
+        sqlx::query_scalar::<_, i64>("SELECT id FROM comments WHERE import_key = $1 LIMIT 1")
+            .bind(key)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|err| AppError::db(format!("comment import lookup failed: {err}")))
     }
 
     /// Inserts an imported comment as approved, recording its import key.
+    /// `created_at` is the source's date; `None` means now.
     ///
     /// # Errors
     ///
     /// Returns [`AppError::Db`] on database failure.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one argument per imported column"
+    )]
     pub async fn insert_imported(
         &self,
         post_id: i64,
@@ -290,12 +292,13 @@ impl CommentsRepo {
         author_email: &str,
         content_html: &str,
         import_key: &str,
+        created_at: Option<chrono::DateTime<chrono::Utc>>,
     ) -> Result<i64, AppError> {
         let id = vyasa_common::next_id_i64();
         sqlx::query(
             "INSERT INTO comments (id, post_id, parent_id, author_name, author_email,
-                                   content, status, import_key)
-             VALUES ($1, $2, $3, $4, $5, $6, 'approved', $7)",
+                                   content, status, import_key, created_at)
+             VALUES ($1, $2, $3, $4, $5, $6, 'approved', $7, COALESCE($8, now()))",
         )
         .bind(id)
         .bind(post_id)
@@ -304,6 +307,7 @@ impl CommentsRepo {
         .bind(author_email)
         .bind(content_html)
         .bind(import_key)
+        .bind(created_at)
         .execute(&self.pool)
         .await
         .map_err(|err| AppError::db(format!("comment import failed: {err}")))?;

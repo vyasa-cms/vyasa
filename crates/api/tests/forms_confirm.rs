@@ -39,6 +39,150 @@ async fn count(db: &TestDb, sql: &'static str) -> i64 {
     sqlx::query_scalar(sql).fetch_one(db.pool()).await.unwrap()
 }
 
+/// The tokens of a form's entries, oldest entry first.
+async fn tokens(db: &TestDb, form: &str) -> Vec<String> {
+    sqlx::query_scalar("SELECT token FROM form_submissions WHERE form = $1 ORDER BY created_at, id")
+        .bind(form)
+        .fetch_all(db.pool())
+        .await
+        .unwrap()
+}
+
+/// A running site with one form, `trial`, that asks for confirmation.
+async fn trial_site(db: &TestDb) -> TestServer {
+    sqlx::query("INSERT INTO options (key, value) VALUES ('site_url', to_jsonb($1::text))")
+        .bind("http://example.test")
+        .execute(db.pool())
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO forms (id, name, slug, fields, confirm) VALUES (1, 'Trial', 'trial', $1, true)")
+        .bind(json!([
+            {"key": "email", "label": "Email", "kind": "email", "required": true},
+            {"key": "company", "label": "Company <name>"},
+            {"key": "terms", "label": "I agree", "kind": "consent", "required": true}
+        ]))
+        .execute(db.pool())
+        .await
+        .unwrap();
+    TestServer::builder(common::BIN, db).start()
+}
+
+fn enter(base: &str, company: &str) {
+    let sent = body(http(ureq::post(&format!("{base}/form")).send_string(
+        &format!("form=trial&email=ada%40example.com&company={company}&terms=on&path=%2Fpricing"),
+    )));
+    assert!(sent.contains("Check your inbox"), "{sent}");
+}
+
+fn click(base: &str, action: &str, token: &str) -> String {
+    body(http(
+        ureq::post(&format!("{base}/form/{action}")).send_string(&format!("token={token}")),
+    ))
+}
+
+/// Two entries of one address wait side by side: each link confirms or
+/// deletes its own entry, with the answers it was sent with.
+#[tokio::test]
+async fn each_held_entry_keeps_its_own_confirmation_link() {
+    let db = TestDb::new().await;
+    let server = trial_site(&db).await;
+    let base = server.base();
+    for company in ["First", "Second", "Third"] {
+        enter(base, company);
+    }
+    let held = tokens(&db, "trial").await;
+    assert_eq!(held.len(), 3, "every entry stays held");
+
+    let ok = click(base, "confirm", &held[0]);
+    assert!(ok.contains("confirmed"), "{ok}");
+    let gone = click(base, "delete", &held[1]);
+    assert!(gone.contains("deleted"), "{gone}");
+
+    let left: Vec<(String, bool)> = sqlx::query_as(
+        "SELECT data->>'company', confirmed_at IS NOT NULL FROM form_submissions ORDER BY created_at, id",
+    )
+    .fetch_all(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(
+        left,
+        [("First".to_owned(), true), ("Third".to_owned(), false)]
+    );
+}
+
+/// The mail says when its entry was sent, and the pages behind its links show
+/// that entry's answers (escaped, never cached) until it is confirmed.
+#[tokio::test]
+async fn the_mail_names_the_time_and_the_pages_show_the_answers_of_their_entry() {
+    let db = TestDb::new().await;
+    let server = trial_site(&db).await;
+    let base = server.base();
+    enter(base, "%3Cb%3EAcme%3C%2Fb%3E+%26+Co");
+    enter(base, "Other");
+    let held = tokens(&db, "trial").await;
+    assert_eq!(held.len(), 2);
+
+    let sent_at: String = sqlx::query_scalar(
+        "SELECT to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD HH24:MI') || ' UTC'
+         FROM form_submissions WHERE token = $1",
+    )
+    .bind(&held[0])
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    let mail: String = sqlx::query_scalar(
+        "SELECT payload->>'body' FROM jobs
+         WHERE payload->>'template' = 'form_confirm' AND payload->>'body' LIKE '%' || $1 || '%'",
+    )
+    .bind(&held[0])
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert!(mail.contains(&sent_at), "{sent_at}: {mail}");
+    // Whoever fills in the form picks the recipient: no answers in the mail.
+    assert!(
+        !mail.contains("Acme") && !mail.contains("/pricing"),
+        "{mail}"
+    );
+
+    let open = |action: &str, token: &str| {
+        let r = http(ureq::get(&format!("{base}/form/{action}?token={token}")).call());
+        assert_eq!(r.header("cache-control"), Some("no-store"), "{action}");
+        body(r)
+    };
+    for action in ["confirm", "delete"] {
+        let page = open(action, &held[0]);
+        for part in [
+            sent_at.as_str(),
+            "/pricing",
+            "ada@example.com",
+            "Company &lt;name&gt;",
+            "&lt;b&gt;Acme&lt;/b&gt; &amp; Co",
+            "I agree",
+            "yes",
+            "<button",
+        ] {
+            assert!(page.contains(part), "{action} misses {part}: {page}");
+        }
+        assert!(!page.contains("<b>") && !page.contains("Other"), "{page}");
+    }
+
+    // A confirmed, an expired and an unknown entry are not shown.
+    click(base, "confirm", &held[0]);
+    sqlx::query(
+        "UPDATE form_submissions SET created_at = now() - interval '8 days' WHERE token = $1",
+    )
+    .bind(&held[1])
+    .execute(db.pool())
+    .await
+    .unwrap();
+    for token in [held[0].as_str(), held[1].as_str(), "unknown"] {
+        let page = open("confirm", token);
+        assert!(page.contains("<button"), "{page}");
+        assert!(!page.contains("ada@example.com"), "{page}");
+    }
+}
+
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn a_confirming_form_holds_entries_until_the_link_is_clicked() {
@@ -227,8 +371,8 @@ async fn a_confirming_form_holds_entries_until_the_link_is_clicked() {
     assert!(text.contains("now has 1 confirmed entry"), "{text}");
     assert!(text.contains("/admin/forms"), "{text}");
 
-    // A repeat submission replaces its held entry; an invalid address and an
-    // empty one are refused and leave no row.
+    // A repeat submission is held next to the first one; an invalid address
+    // and an empty one are refused and leave no row.
     for addr in ["bob%40example.com", "BOB%40Example.com"] {
         http(
             ureq::post(format!("{base}/form").as_str())
@@ -241,7 +385,7 @@ async fn a_confirming_form_holds_entries_until_the_link_is_clicked() {
             "SELECT count(*) FROM form_submissions WHERE lower(email) = 'bob@example.com'"
         )
         .await,
-        1
+        2
     );
     // (The form endpoint allows five posts a minute per address, so the
     // invalid-address cases share one request.)
@@ -259,13 +403,13 @@ async fn a_confirming_form_holds_entries_until_the_link_is_clicked() {
         0
     );
 
-    // A held entry can be deleted by its own link before it is confirmed.
-    let bob_token: String = sqlx::query_scalar(
-        "SELECT token FROM form_submissions WHERE lower(email) = 'bob@example.com'",
-    )
-    .fetch_one(db.pool())
-    .await
-    .unwrap();
+    // A held entry can be deleted by its own link before it is confirmed;
+    // the other entry of the same address stays.
+    let bob_token: String =
+        sqlx::query_scalar("SELECT token FROM form_submissions WHERE email = 'bob@example.com'")
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
     let held_gone = body(http(
         ureq::post(format!("{base}/form/delete").as_str())
             .send_string(&format!("token={bob_token}")),
@@ -274,10 +418,18 @@ async fn a_confirming_form_holds_entries_until_the_link_is_clicked() {
     assert_eq!(
         count(
             &db,
-            "SELECT count(*) FROM form_submissions WHERE lower(email) = 'bob@example.com'"
+            "SELECT count(*) FROM form_submissions WHERE email = 'bob@example.com'"
         )
         .await,
         0
+    );
+    assert_eq!(
+        count(
+            &db,
+            "SELECT count(*) FROM form_submissions WHERE email = 'BOB@Example.com' AND confirmed_at IS NULL"
+        )
+        .await,
+        1
     );
 
     // The delete link removes a confirmed entry.
@@ -475,7 +627,7 @@ async fn the_early_access_form_collects_confirms_and_exports() {
     assert!(lines.next().is_none(), "one confirmed entry: {csv}");
 }
 
-/// One address gets at most three confirmation mails an hour (the registration budget): a fourth
+/// One address gets at most three confirmation mails an hour from forms: a fourth
 /// entry for it answers as usual and sends and stores nothing. A form without confirmation refuses
 /// an email field holding a list, and a field key that would overwrite a consent time is refused.
 #[tokio::test]
@@ -545,24 +697,16 @@ async fn confirmation_mails_are_capped_per_address_and_every_email_field_is_one_
         assert!(sent.contains("Check your inbox"), "{sent}");
     }
     assert_eq!(mails().await, 3);
-    let token_before: String =
-        sqlx::query_scalar("SELECT token FROM form_submissions WHERE form = 'waitlist'")
-            .fetch_one(db.pool())
-            .await
-            .unwrap();
+    let tokens_before = tokens(&db, "waitlist").await;
+    assert_eq!(tokens_before.len(), 3);
     let fourth = body(http(
         ureq::post(format!("{base}/form").as_str())
             .send_string("form=waitlist&email=ADA%40example.com&path=%2F"),
     ));
     assert!(fourth.contains("Check your inbox"), "{fourth}");
     assert_eq!(mails().await, 3, "a fourth mail went out");
-    // The held entry and the link of the last mail are left as they were.
-    let token_after: String =
-        sqlx::query_scalar("SELECT token FROM form_submissions WHERE form = 'waitlist'")
-            .fetch_one(db.pool())
-            .await
-            .unwrap();
-    assert_eq!(token_before, token_after);
+    // The held entries and the links in their mails are left as they were.
+    assert_eq!(tokens(&db, "waitlist").await, tokens_before);
 
     // Without confirmation an email field still holds one address, not a list.
     let list = body(http(

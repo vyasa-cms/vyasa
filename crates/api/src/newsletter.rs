@@ -45,8 +45,10 @@ async fn send_digest(state: &AppState, post_id: i64) {
     let Ok(post) = state.posts.get(post_id).await else {
         return;
     };
-    // Only entries a subscriber could actually open.
-    if post.password_hash.is_some()
+    // Only entries a subscriber could currently open (status checked against
+    // a delayed event after an unpublish or trash).
+    if post.status != vyasa_db::content_models::PostStatus::Published
+        || post.password_hash.is_some()
         || !crate::policy::publicly_openable(&state.plugin_surface, &state.pool, post.post_type)
             .await
     {
@@ -90,5 +92,108 @@ async fn send_digest(state: &AppState, post_id: i64) {
     if queued > 0 {
         state.publisher_notify.notify_one();
         tracing::info!(post_id, queued, "newsletter: digest queued");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::send_digest;
+    use vyasa_core::post::CreatePost;
+    use vyasa_core::BlockDocument;
+    use vyasa_db::content_models::{PostStatus, PostType};
+
+    #[tokio::test]
+    async fn trashed_post_queues_no_digest_when_published_event_runs_late() {
+        let db = vyasa_testkit::TestDb::new().await;
+        let users = vyasa_db::repo::UsersRepo::new(db.pool().clone());
+        let pw = vyasa_core::user::password::hash_password("pw-secret-1").unwrap();
+        let author = users
+            .insert(&vyasa_db::repo::NewUser {
+                id: 98_201,
+                email: "news@example.test",
+                username: "newsauthor",
+                display_name: "News Author",
+                password_hash: Some(&pw),
+                role: vyasa_db::models::Role::Author,
+                bio: "",
+            })
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO subscribers (id, email, status, token, confirmed_at)
+             VALUES (98202, 'sub@example.test', 'confirmed', 'tok-98202', now())",
+        )
+        .execute(db.pool())
+        .await
+        .unwrap();
+
+        let state = crate::authz::tests::test_state(&db);
+        state
+            .options
+            .set("newsletter_enabled", &serde_json::json!(true))
+            .await
+            .unwrap();
+        state
+            .options
+            .set("site_url", &serde_json::json!("https://example.com"))
+            .await
+            .unwrap();
+
+        let trashed = state
+            .posts
+            .create(CreatePost {
+                post_type: PostType::Post,
+                status: PostStatus::Published,
+                title: "Withdrawn Post".to_owned(),
+                slug: Some("withdrawn-post".to_owned()),
+                content: BlockDocument::new(Vec::new()),
+                excerpt: Some("Gone before send".to_owned()),
+                author_id: author.id,
+                parent_id: None,
+                scheduled_for: None,
+                password: None,
+                term_ids: None,
+                layout: None,
+                position: None,
+            })
+            .await
+            .unwrap();
+        state.posts.trash(trashed.id).await.unwrap();
+
+        send_digest(&state, trashed.id).await;
+        let payloads: Vec<String> = sqlx::query_scalar("SELECT payload::text FROM jobs")
+            .fetch_all(db.pool())
+            .await
+            .unwrap();
+        assert!(payloads.is_empty(), "expected no mail queued: {payloads:?}");
+
+        let live = state
+            .posts
+            .create(CreatePost {
+                post_type: PostType::Post,
+                status: PostStatus::Published,
+                title: "Live Post".to_owned(),
+                slug: Some("live-post".to_owned()),
+                content: BlockDocument::new(Vec::new()),
+                excerpt: Some("Still live".to_owned()),
+                author_id: author.id,
+                parent_id: None,
+                scheduled_for: None,
+                password: None,
+                term_ids: None,
+                layout: None,
+                position: None,
+            })
+            .await
+            .unwrap();
+
+        send_digest(&state, live.id).await;
+        let payloads: Vec<String> = sqlx::query_scalar("SELECT payload::text FROM jobs")
+            .fetch_all(db.pool())
+            .await
+            .unwrap();
+        assert_eq!(payloads.len(), 1, "{payloads:?}");
+        assert!(payloads[0].contains("Live Post"), "{payloads:?}");
+        assert!(!payloads[0].contains("Withdrawn Post"), "{payloads:?}");
     }
 }

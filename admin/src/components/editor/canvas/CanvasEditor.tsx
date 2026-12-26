@@ -8,9 +8,11 @@ import { buildExtensions, isPluginContainer, registerPluginContainers } from "./
 import { cleanPastedHtml } from "../paste";
 import { looksLikeMarkdown, markdownToHtml } from "../markdownPaste";
 import {
+  blockSpan,
   blocksToDoc,
   docToBlocks,
   isEmptyDoc,
+  type BlockSpan,
   type PMNode,
 } from "./serialize";
 import { BubbleToolbar } from "./BubbleToolbar";
@@ -39,6 +41,8 @@ export const CanvasEditor = React.forwardRef<
   {
     value: Block[];
     onChange: (blocks: Block[]) => void;
+    /** Told where the selection stands among the top-level blocks. */
+    onSpan?: (span: BlockSpan) => void;
   }
 >(function CanvasEditor(props, ref) {
   // Plugin blocks that declare a `container` become editable regions, and
@@ -66,8 +70,10 @@ const CanvasEditorInner = React.forwardRef<
   {
     value: Block[];
     onChange: (blocks: Block[]) => void;
+    /** Told where the selection stands among the top-level blocks. */
+    onSpan?: (span: BlockSpan) => void;
   }
->(function CanvasEditorInner({ value, onChange }, ref) {
+>(function CanvasEditorInner({ value, onChange, onSpan }, ref) {
   const wrapRef = React.useRef<HTMLDivElement>(null);
   const editorRef = React.useRef<Editor | null>(null);
   const [slash, setSlash] = React.useState<SlashState | null>(null);
@@ -130,6 +136,12 @@ const CanvasEditorInner = React.forwardRef<
     },
     onSelectionUpdate: ({ editor: e }) => {
       const { selection } = e.state;
+      if (onSpan !== undefined) {
+        const { $from, $to } = selection;
+        // A selection that ends between nodes ends with the one before.
+        const last = $to.depth === 0 ? $to.index(0) - 1 : $to.index(0);
+        onSpan(blockSpan(e.getJSON() as unknown as PMNode, $from.index(0), last, selection.empty));
+      }
       if (selection instanceof NodeSelection && selection.node.type.name === "rpBlock") {
         setSelectedOpaque(selection.from);
         return;

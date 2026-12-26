@@ -6,8 +6,15 @@ Generated from the route table by `cargo test -p vyasa-api route_access_table_is
 The `ANY /plugin/…` row is the one route registered outside `authz::Guarded`: a
 plugin's own route, public, decided by the plugin.
 
+`POST /ask` is public in the table and stricter in its handler: it answers 404
+unless the setting `ask_site` is on and the caller has `edit_posts`.
+
 | Method | Path | Access |
 |---|---|---|
+| POST | /admin-plans | edit_posts or publish_posts or manage_categories or moderate_comments |
+| GET | /admin-plans/{id} | edit_posts or publish_posts or manage_categories or moderate_comments |
+| POST | /admin-plans/{id}/accept | edit_posts or publish_posts or manage_categories or moderate_comments |
+| POST | /admin-plans/{id}/discard | edit_posts or publish_posts or manage_categories or moderate_comments |
 | POST | /ai/assist/{kind} | edit_posts |
 | GET | /ai/available | view_admin |
 | POST | /ai/backfill | manage_options |
@@ -32,6 +39,7 @@ plugin's own route, public, decided by the plugin.
 | GET | /api-keys | authenticated |
 | POST | /api-keys | authenticated |
 | DELETE | /api-keys/{id} | authenticated |
+| POST | /ask | public |
 | GET | /audience/submissions | edit_others |
 | DELETE | /audience/submissions/{id} | manage_options |
 | GET | /audience/subscribers | edit_others |
@@ -69,6 +77,12 @@ plugin's own route, public, decided by the plugin.
 | PUT | /content-types/{slug}/fields/{key} | manage_options |
 | GET | /content-types/{slug}/orphans | manage_options |
 | POST | /content-types/{slug}/orphans/{key}/clean-up | manage_options |
+| POST | /docs/bundles | publish_docs |
+| POST | /docs/bundles/{bundle_id}/activate | publish_docs |
+| POST | /docs/bundles/{bundle_id}/check | publish_docs |
+| POST | /docs/bundles/{bundle_id}/preview-token | publish_docs |
+| POST | /docs/channels/{product}/{slug}/rollback | publish_docs |
+| GET | /docs/status | public |
 | GET | /embeds/preview | edit_posts |
 | GET | /export | manage_options |
 | GET | /forms | edit_others |
@@ -141,6 +155,10 @@ plugin's own route, public, decided by the plugin.
 | DELETE | /posts/{id} | edit_posts |
 | GET | /posts/{id} | authenticated |
 | PUT | /posts/{id} | edit_posts |
+| GET | /posts/{id}/assistant | edit_posts |
+| GET | /posts/{id}/assistant/requests/{request_id} | edit_posts |
+| POST | /posts/{id}/assistant/seo | edit_posts |
+| POST | /posts/{id}/assistant/writing | edit_posts |
 | GET | /posts/{id}/audio | view_admin |
 | POST | /posts/{id}/autofill | edit_posts |
 | PUT | /posts/{id}/autosave | edit_posts |
@@ -151,6 +169,10 @@ plugin's own route, public, decided by the plugin.
 | POST | /posts/{id}/detach | edit_posts |
 | POST | /posts/{id}/duplicate | edit_posts |
 | POST | /posts/{id}/embed | edit_posts |
+| POST | /posts/{id}/freshness | edit_posts |
+| POST | /posts/{id}/import-cleanup | edit_posts |
+| DELETE | /posts/{id}/import-source | edit_posts |
+| GET | /posts/{id}/import-source | edit_posts |
 | GET | /posts/{id}/language | authenticated |
 | PUT | /posts/{id}/language | edit_posts |
 | GET | /posts/{id}/link-check | edit_posts |
@@ -173,6 +195,11 @@ plugin's own route, public, decided by the plugin.
 | POST | /privacy/erase | manage_users |
 | GET | /privacy/export | manage_users |
 | POST | /privacy/policy-page | manage_options |
+| GET | /proposals | edit_posts |
+| POST | /proposals | edit_posts |
+| GET | /proposals/{id} | edit_posts |
+| POST | /proposals/{id}/accept | edit_posts |
+| POST | /proposals/{id}/reject | edit_posts |
 | GET | /redirects | manage_options |
 | POST | /redirects | manage_options |
 | DELETE | /redirects/{*from} | manage_options |
@@ -200,6 +227,7 @@ plugin's own route, public, decided by the plugin.
 | GET | /site-health | manage_options |
 | POST | /site-health/cleanup | manage_options |
 | GET | /social-cards | manage_options |
+| POST | /social-cards/draft | edit_posts |
 | GET | /terms | authenticated |
 | POST | /terms | manage_categories |
 | POST | /terms/merge | manage_categories |

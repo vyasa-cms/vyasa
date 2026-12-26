@@ -25,6 +25,14 @@ pub struct PostCardData {
     pub thumb_focal: Option<String>,
     /// Blurhash of the thumbnail for LQIP placeholders.
     pub blurhash: Option<String>,
+    /// Pixel width of the picture at `thumb_url`, when known.
+    pub thumb_width: Option<u32>,
+    /// Pixel height of the picture at `thumb_url`, when known.
+    pub thumb_height: Option<u32>,
+    /// `srcset` for the picture at `thumb_url`: the renditions its upload
+    /// really has, each with the width its URL serves. Empty when there is
+    /// no choice to offer or the picture is not a media-library upload.
+    pub thumb_srcset: String,
     /// Formatted date string.
     pub date: String,
     /// Author display name.

@@ -4,7 +4,7 @@
 //! order); actions fire-and-forget. A failing plugin is skipped, marked
 //! degraded via the [`DegradedSink`], and never breaks the request.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 /// Hook points wired into real flows.
@@ -118,6 +118,9 @@ pub trait ActionExecutor: Send + Sync {
 #[derive(Default, Clone)]
 pub struct HookRegistry {
     regs: Arc<tokio::sync::RwLock<BTreeMap<HookPoint, Vec<Registration>>>>,
+    /// Plugins whose page-HTML, content or comment filter has returned
+    /// something other than what it was given, since they were registered.
+    rewriters: Arc<tokio::sync::RwLock<BTreeSet<i64>>>,
 }
 
 impl HookRegistry {
@@ -147,6 +150,19 @@ impl HookRegistry {
         for list in map.values_mut() {
             list.retain(|r| r.plugin_id != plugin_id);
         }
+        drop(map);
+        self.rewriters.write().await.remove(&plugin_id);
+    }
+
+    /// The plugins whose page-HTML, content or comment filter has changed
+    /// what it was given since they were registered: they write markup the
+    /// host did not mark as theirs.
+    ///
+    /// Every plugin is registered on every filter point and most return
+    /// their input, so the registration alone says nothing; what a filter
+    /// returned does.
+    pub async fn rewriters(&self) -> BTreeSet<i64> {
+        self.rewriters.read().await.clone()
     }
 
     /// Ordered plugin ids participating in `hook`.
@@ -178,7 +194,19 @@ impl HookRegistry {
     ) -> String {
         for plugin_id in self.ordered(hook).await {
             match executor.invoke(plugin_id, hook, content.clone()).await {
-                Ok(next) => content = next,
+                Ok(next) => {
+                    let marks_page = matches!(
+                        hook,
+                        HookPoint::PageHtml | HookPoint::Content | HookPoint::CommentBody
+                    );
+                    if marks_page
+                        && next != content
+                        && !self.rewriters.read().await.contains(&plugin_id)
+                    {
+                        self.rewriters.write().await.insert(plugin_id);
+                    }
+                    content = next;
+                }
                 Err(reason) => {
                     tracing::warn!(plugin_id, hook = hook.as_str(), "filter failed: {reason}");
                     sink.mark_degraded(plugin_id, &reason);
@@ -213,6 +241,72 @@ impl HookRegistry {
 #[cfg(test)]
 mod tests {
     use super::{HookPoint, HookRegistry, Registration};
+
+    struct Upper;
+
+    impl super::FilterExecutor for Upper {
+        fn invoke(
+            &self,
+            plugin_id: i64,
+            _hook: HookPoint,
+            content: String,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, String>> + Send>>
+        {
+            // Plugin 2 rewrites; plugin 1 returns what it was given.
+            let out = if plugin_id == 2 {
+                content.to_uppercase()
+            } else {
+                content
+            };
+            Box::pin(async move { Ok(out) })
+        }
+    }
+
+    struct NoSink;
+
+    impl super::DegradedSink for NoSink {
+        fn mark_degraded(&self, _plugin_id: i64, _reason: &str) {}
+    }
+
+    #[tokio::test]
+    async fn only_a_filter_that_changes_the_page_counts_as_a_rewriter() {
+        let registry = HookRegistry::new();
+        for plugin_id in [1, 2] {
+            for hook in [HookPoint::PageHtml, HookPoint::SeoTitle] {
+                registry
+                    .register(Registration {
+                        plugin_id,
+                        hook,
+                        priority: 100,
+                    })
+                    .await;
+            }
+        }
+        assert!(
+            registry.rewriters().await.is_empty(),
+            "registration says nothing"
+        );
+        let out = registry
+            .dispatch_filter(HookPoint::SeoTitle, "t".into(), &Upper, &NoSink)
+            .await;
+        assert_eq!(out, "T");
+        assert!(
+            registry.rewriters().await.is_empty(),
+            "a title is not page markup"
+        );
+        registry
+            .dispatch_filter(HookPoint::PageHtml, "<p>x</p>".into(), &Upper, &NoSink)
+            .await;
+        assert_eq!(
+            registry.rewriters().await.into_iter().collect::<Vec<_>>(),
+            vec![2]
+        );
+        registry.forget(2).await;
+        assert!(
+            registry.rewriters().await.is_empty(),
+            "forgotten with its registrations"
+        );
+    }
 
     #[tokio::test]
     async fn registrations_run_in_priority_order_and_can_be_withdrawn() {

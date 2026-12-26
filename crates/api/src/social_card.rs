@@ -10,6 +10,7 @@
 //! Design: `vyasa-internal specs/2026-11-22-social-card-renderer-design.md`.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use axum::body::Bytes;
@@ -24,6 +25,9 @@ use crate::state::AppState;
 
 /// Renders allowed at once, process-wide.
 const MAX_RENDERS: usize = 2;
+/// Draft cards drawn at once, apart from [`MAX_RENDERS`] so that drafts
+/// never delay a page's card.
+const MAX_DRAFT_RENDERS: usize = 1;
 /// Card URLs remembered for edge purges.
 const MAX_RECORDED_URLS: u64 = 10_000;
 
@@ -204,14 +208,33 @@ fn parse_file(file: &str) -> Option<(i64, &str)> {
 
 type RenderResult = Option<Result<Bytes, ()>>;
 
+/// Why a draft card was not drawn.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum DraftError {
+    /// The draft renders are all in use.
+    Busy,
+    /// The render failed.
+    Failed,
+}
+
+/// A served card path as [`SocialCards::peek_urls`] saw it.
+pub struct ServedUrl {
+    /// The public path of the card.
+    pub path: String,
+    generation: u64,
+}
+
 /// The process-wide card cache, the in-flight renders and the render
 /// permits.
 pub struct SocialCards {
     cache: moka::sync::Cache<String, Bytes>,
-    /// Card path → (entry id, post type), for edge purges.
-    served: moka::sync::Cache<String, (i64, &'static str)>,
+    /// Card path → (entry id, post type, generation), for edge purges.
+    served: moka::sync::Cache<String, (i64, &'static str, u64)>,
+    /// Numbers each recording, so a purge forgets only the one it saw.
+    generation: AtomicU64,
     in_flight: Mutex<HashMap<String, tokio::sync::watch::Receiver<RenderResult>>>,
     permits: Arc<tokio::sync::Semaphore>,
+    draft_permits: Arc<tokio::sync::Semaphore>,
 }
 
 impl std::fmt::Debug for SocialCards {
@@ -232,8 +255,10 @@ impl SocialCards {
                 .max_capacity(max_bytes)
                 .build(),
             served: moka::sync::Cache::new(MAX_RECORDED_URLS),
+            generation: AtomicU64::new(0),
             in_flight: Mutex::new(HashMap::new()),
             permits: Arc::new(tokio::sync::Semaphore::new(MAX_RENDERS)),
+            draft_permits: Arc::new(tokio::sync::Semaphore::new(MAX_DRAFT_RENDERS)),
         }
     }
 
@@ -241,29 +266,90 @@ impl SocialCards {
     /// 200 from the route would.
     #[cfg(test)]
     pub(crate) fn record_served_for_test(&self, id: i64, ty: &'static str, key: &str) {
-        self.served.insert(card_path(id, key), (id, ty));
+        self.record_served(card_path(id, key), id, ty);
         self.cache
             .insert(key.to_owned(), Bytes::from_static(b"png"));
     }
 
+    fn record_served(&self, path: String, id: i64, ty: &'static str) {
+        let generation = self.generation.fetch_add(1, Ordering::Relaxed);
+        // Upsert under the per-key lock `forget_urls` takes, so a removal
+        // there cannot drop a record made after it read the entry.
+        self.served
+            .entry(path)
+            .and_upsert_with(|_| (id, ty, generation));
+    }
+
+    /// Returns the served card paths for `id` (and every entry of its type
+    /// when hierarchical) and evicts the in-process PNG cache, while keeping
+    /// the served-path tracking until [`Self::forget_urls`] confirms the edge
+    /// purge succeeded.
+    pub fn peek_urls(&self, id: i64, post_type: PostType) -> Vec<ServedUrl> {
+        self.peek_urls_of(id, post_type.as_str(), labels_from_tree(post_type))
+    }
+
+    fn peek_urls_of(&self, id: i64, name: &str, all_of_type: bool) -> Vec<ServedUrl> {
+        let urls: Vec<ServedUrl> = self
+            .served
+            .iter()
+            .filter(|(_, (entry, ty, _))| *entry == id || (all_of_type && *ty == name))
+            .map(|(path, (_, _, generation))| ServedUrl {
+                path: path.as_ref().clone(),
+                generation,
+            })
+            .collect();
+        self.invalidate_pngs(urls.iter().map(|url| url.path.as_str()));
+        urls
+    }
+
+    /// Removes `urls` from served-path tracking (and evicts any remaining PNG
+    /// cache entries) after the edge purge succeeds. A path served again since
+    /// it was peeked stays tracked: the edge may hold that newer response.
+    pub fn forget_urls(&self, urls: &[ServedUrl]) {
+        use moka::ops::compute::Op;
+        self.invalidate_pngs(urls.iter().map(|url| url.path.as_str()));
+        for url in urls {
+            self.served
+                .entry_by_ref(url.path.as_str())
+                .and_compute_with(|current| match current {
+                    Some(entry) if entry.value().2 == url.generation => Op::Remove,
+                    _ => Op::Nop,
+                });
+        }
+    }
+
+    /// Removes all served-path tracking and cached PNGs recorded for `id`
+    /// after a hard delete's zone purge succeeds.
+    pub fn forget_id(&self, id: i64) {
+        let paths: Vec<String> = self
+            .served
+            .iter()
+            .filter(|(_, (entry, _, _))| *entry == id)
+            .map(|(path, _)| path.as_ref().clone())
+            .collect();
+        self.invalidate_pngs(paths.iter().map(String::as_str));
+        for path in &paths {
+            self.served.invalidate(path);
+        }
+    }
+
     /// Takes the served card paths of entry `id`, or of every entry of
     /// its type when that type has trees (a child's label is its top
-    /// ancestor's title), and drops their cached PNGs.
+    /// ancestor's title), and drops their cached PNGs and tracking.
+    #[cfg(test)]
     pub fn take_urls(&self, id: i64, post_type: PostType) -> Vec<String> {
         self.take_urls_of(id, post_type.as_str(), labels_from_tree(post_type))
     }
 
-    /// [`Self::take_urls`] with the type's name and whether every card of
-    /// that type goes.
+    #[cfg(test)]
     fn take_urls_of(&self, id: i64, name: &str, all_of_type: bool) -> Vec<String> {
-        let paths: Vec<String> = self
-            .served
-            .iter()
-            .filter(|(_, (entry, ty))| *entry == id || (all_of_type && *ty == name))
-            .map(|(path, _)| path.as_ref().clone())
-            .collect();
-        for path in &paths {
-            self.served.invalidate(path);
+        let urls = self.peek_urls_of(id, name, all_of_type);
+        self.forget_urls(&urls);
+        urls.into_iter().map(|url| url.path).collect()
+    }
+
+    fn invalidate_pngs<'a>(&self, paths: impl IntoIterator<Item = &'a str>) {
+        for path in paths {
             if let Some(key) = path
                 .strip_prefix("/_card/")
                 .and_then(|f| f.strip_suffix(".png"))
@@ -273,7 +359,52 @@ impl SocialCards {
                 self.cache.invalidate(key);
             }
         }
-        paths
+    }
+
+    /// A card for text that belongs to no entry. Pass the pair that
+    /// [`vyasa_core::social_card::CardTheme::fit`] returned. Drafts have a
+    /// render limit of their own and are not cached, so they cannot delay
+    /// or evict the cards of pages.
+    ///
+    /// # Errors
+    /// [`DraftError::Busy`] when another draft is being drawn;
+    /// [`DraftError::Failed`] when the render fails (the cause is logged).
+    pub(crate) async fn draft_png(
+        &self,
+        source: Arc<CardSource>,
+        title: String,
+        label: String,
+    ) -> Result<Bytes, DraftError> {
+        self.draft(move || source.theme.render(&title, &label))
+            .await
+    }
+
+    /// Runs one draft render, or refuses at once: nothing queues. The
+    /// permit goes with the render, so a dropped request does not free it
+    /// early.
+    async fn draft<F>(&self, render: F) -> Result<Bytes, DraftError>
+    where
+        F: FnOnce() -> Result<Vec<u8>, String> + Send + 'static,
+    {
+        let permit = Arc::clone(&self.draft_permits)
+            .try_acquire_owned()
+            .map_err(|_| DraftError::Busy)?;
+        let rendered = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            render()
+        })
+        .await;
+        match rendered {
+            Ok(Ok(png)) => Ok(Bytes::from(png)),
+            Ok(Err(e)) => {
+                tracing::warn!("draft social card failed: {e}");
+                Err(DraftError::Failed)
+            }
+            Err(e) => {
+                tracing::error!("draft social card panicked: {e}");
+                Err(DraftError::Failed)
+            }
+        }
     }
 
     /// The PNG for `key`: cached, joined to a render in flight, or a new
@@ -440,8 +571,7 @@ pub async fn card_route(
     };
     state
         .social_cards
-        .served
-        .insert(card.url.clone(), (post.id, post.post_type.as_str()));
+        .record_served(card.url.clone(), post.id, post.post_type.as_str());
     (
         StatusCode::OK,
         [
@@ -460,7 +590,7 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
-    use super::{parse_file, SocialCards, MAX_RENDERS};
+    use super::{parse_file, DraftError, SocialCards, MAX_RENDERS};
 
     const KEY: &str = "0123456789abcdef";
 
@@ -569,6 +699,32 @@ mod tests {
         }
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_second_draft_is_refused_and_page_cards_do_not_wait() {
+        let cards = Arc::new(SocialCards::new(1 << 20));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let gate = Arc::new(std::sync::Barrier::new(2));
+        let first = tokio::spawn({
+            let (cards, r) = (Arc::clone(&cards), gated(&calls, &gate));
+            async move { cards.draft(r).await }
+        });
+        until(|| calls.load(Ordering::SeqCst) == 1).await;
+        // The render outlives its request and keeps its permit.
+        first.abort();
+        let _ = first.await;
+        assert_eq!(cards.draft(|| Ok(vec![4])).await, Err(DraftError::Busy));
+        assert_eq!(*cards.png(KEY, || Ok(vec![9])).await.unwrap(), vec![9]);
+        gate.wait();
+        until(|| cards.draft_permits.available_permits() == 1).await;
+        assert_eq!(*cards.draft(|| Ok(vec![4])).await.unwrap(), vec![4]);
+        cards.cache.run_pending_tasks();
+        assert_eq!(cards.cache.entry_count(), 1, "only the page card");
+        assert_eq!(
+            cards.draft(|| Err("boom".to_owned())).await,
+            Err(DraftError::Failed)
+        );
+    }
+
     #[tokio::test]
     async fn a_failed_render_is_not_cached() {
         let cards = Arc::new(SocialCards::new(1 << 20));
@@ -624,6 +780,21 @@ mod tests {
         );
         assert!(cards.served.get(&post).is_some());
         assert!(cards.take_urls_of(7, "doc", true).is_empty(), "taken once");
+    }
+
+    #[test]
+    fn a_url_served_again_during_a_purge_stays_tracked() {
+        use vyasa_db::content_models::PostType;
+        let cards = SocialCards::new(1 << 20);
+        let seven = serve(&cards, 7, "post", "000000000000000a");
+        let old = serve(&cards, 7, "post", "000000000000000b");
+        let peeked = cards.peek_urls(7, PostType::Post);
+        // A request re-records one card while the edge purge is in flight.
+        serve(&cards, 7, "post", "000000000000000a");
+        cards.forget_urls(&peeked);
+        assert!(cards.served.get(&seven).is_some(), "served since the peek");
+        assert!(cards.served.get(&old).is_none(), "purged");
+        assert_eq!(cards.take_urls(7, PostType::Post), vec![seven]);
     }
 
     #[test]

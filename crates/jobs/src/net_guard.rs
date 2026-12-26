@@ -154,7 +154,8 @@ impl reqwest::dns::Resolve for GuardedResolver {
 #[must_use]
 pub fn redirect_policy(max: usize) -> reqwest::redirect::Policy {
     reqwest::redirect::Policy::custom(move |attempt| {
-        if attempt.previous().len() >= max {
+        // `previous` starts with the address first asked for, which is no hop.
+        if attempt.previous().len() > max {
             attempt.error("too many redirects")
         } else if !url_allowed(attempt.url()) {
             attempt.error("redirect to a non-public address refused")
@@ -363,6 +364,39 @@ mod tests {
             .unwrap();
         let err = client.get(format!("http://{addr}/")).send().await;
         assert!(err.is_err_and(|e| e.is_redirect()));
+    }
+
+    #[tokio::test]
+    async fn as_many_redirects_are_followed_as_allowed() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = requests.clone();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0_u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 302 Found\r\nlocation: /next\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                    )
+                    .await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        // A public name, so that the policy lets the hops through.
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .resolve("hops.example.com", addr)
+            .redirect(redirect_policy(3))
+            .build()
+            .unwrap();
+        let url = format!("http://hops.example.com:{}/", addr.port());
+        let err = client.get(url).send().await;
+        assert!(err.is_err_and(|e| e.is_redirect()));
+        // The first request and three hops.
+        assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 4);
     }
 
     #[tokio::test]

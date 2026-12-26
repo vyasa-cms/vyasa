@@ -73,46 +73,126 @@ pub enum Delivery {
 /// The two fields of a push event the sync needs; the rest of the body is
 /// skipped without being kept.
 #[derive(serde::Deserialize)]
+struct PushRepo<'a> {
+    #[serde(borrow, default)]
+    full_name: Option<std::borrow::Cow<'a, str>>,
+}
+
+#[derive(serde::Deserialize)]
 struct PushBody<'a> {
     #[serde(borrow, default)]
     r#ref: Option<std::borrow::Cow<'a, str>>,
     #[serde(borrow, default)]
     after: Option<std::borrow::Cow<'a, str>>,
+    #[serde(borrow, default)]
+    repository: Option<PushRepo<'a>>,
 }
 
-/// Interprets a verified delivery.
+/// One repository and its primary/secondary refs accepted by the webhook.
+#[derive(Debug, Clone)]
+pub struct Target<'a> {
+    /// Repository `owner/name` (when `None`, matches payloads that omit `repository`).
+    pub repo: Option<&'a str>,
+    /// Branch or tag configured for this target.
+    pub branch: &'a str,
+    /// Additional branches or tags that queue a plain refresh.
+    pub others: &'a [String],
+    /// When true, pushes to `refs/heads/{branch}` carry a direct commit SHA hint;
+    /// when false, matching pushes to `branch` (head or tag) queue `refresh`.
+    pub direct_hint: bool,
+}
+
+/// Interprets a verified delivery for one branch, whichever repository it names.
 #[must_use]
 pub fn interpret(event: &str, body: &str, branch: &str, others: &[String]) -> Delivery {
+    let pushed: Option<PushBody<'_>> = serde_json::from_str(body).ok();
+    let target = Target {
+        repo: pushed
+            .as_ref()
+            .and_then(|p| p.repository.as_ref())
+            .and_then(|r| r.full_name.as_deref()),
+        branch,
+        others,
+        direct_hint: true,
+    };
+    interpret_targets(event, body, &[target]).0
+}
+
+/// Interprets a verified delivery across configured repositories and refs,
+/// returning the delivery plus the hint to keep for the sync task.
+#[must_use]
+pub fn interpret_targets(
+    event: &str,
+    body: &str,
+    targets: &[Target<'_>],
+) -> (Delivery, Option<String>) {
     match event {
-        "ping" => Delivery::Ping,
+        "ping" => (Delivery::Ping, None),
         "push" => {
-            // Only `ref` and `after`: a push of thousands of files is a body of
-            // megabytes, and a whole JSON tree of it takes several times that
-            // in the guest's 64 MiB.
+            // Only `ref`, `after`, and `repository.full_name`: a push of
+            // thousands of files is megabytes, and keeping a whole tree blows
+            // the guest's 64 MiB limit.
             let Ok(v) = serde_json::from_str::<PushBody<'_>>(body) else {
-                return Delivery::Ignored;
+                return (Delivery::Ignored, None);
             };
             let pushed: &str = v.r#ref.as_deref().unwrap_or("");
+            let pushed_repo = v
+                .repository
+                .as_ref()
+                .and_then(|r| r.full_name.as_deref())
+                .filter(|r| !r.is_empty());
+            let sha_opt = v.after.as_deref().filter(|sha| {
+                sha.len() >= 7
+                    && sha.chars().all(|c| c.is_ascii_hexdigit())
+                    && !sha.chars().all(|c| c == '0')
+            });
             let named =
                 |r: &str| pushed == format!("refs/heads/{r}") || pushed == format!("refs/tags/{r}");
-            if others.iter().any(|r| named(r)) && !named(branch) {
-                return Delivery::Refresh;
+
+            let matched: Vec<&Target<'_>> = match pushed_repo {
+                Some(repo_name) => targets
+                    .iter()
+                    .filter(|t| t.repo.is_some_and(|tr| tr.eq_ignore_ascii_case(repo_name)))
+                    .collect(),
+                None => targets.iter().collect(),
+            };
+            if matched.is_empty() {
+                return (Delivery::Ignored, None);
             }
-            let on_branch = pushed == format!("refs/heads/{branch}");
-            match (on_branch, v.after.as_deref()) {
-                (true, Some(sha))
-                    if sha.len() >= 7
-                        && sha.chars().all(|c| c.is_ascii_hexdigit())
-                        && !sha.chars().all(|c| c == '0') =>
-                {
-                    Delivery::Push {
-                        sha: sha.to_owned(),
+
+            let mut matched_direct = false;
+            let mut matched_refresh = false;
+            for t in &matched {
+                if t.direct_hint {
+                    if pushed == format!("refs/heads/{}", t.branch) {
+                        matched_direct = true;
+                        break;
                     }
+                    if t.others.iter().any(|r| named(r)) {
+                        matched_refresh = true;
+                    }
+                } else if named(t.branch) || t.others.iter().any(|r| named(r)) {
+                    matched_refresh = true;
                 }
-                _ => Delivery::Ignored,
             }
+
+            if matched_direct {
+                return match sha_opt {
+                    Some(sha) => (
+                        Delivery::Push {
+                            sha: sha.to_owned(),
+                        },
+                        Some(sha.to_owned()),
+                    ),
+                    None => (Delivery::Ignored, None),
+                };
+            }
+            if matched_refresh {
+                return (Delivery::Refresh, Some("refresh".to_owned()));
+            }
+            (Delivery::Ignored, None)
         }
-        _ => Delivery::Ignored,
+        _ => (Delivery::Ignored, None),
     }
 }
 
@@ -176,6 +256,30 @@ mod tests {
             interpret("push", "not json", "main", &[]),
             Delivery::Ignored
         );
+    }
+
+    #[test]
+    fn a_push_that_names_its_repository_is_read_too() {
+        let body = r#"{"ref":"refs/heads/main","after":"0123456789abcdef0123456789abcdef01234567","repository":{"full_name":"acme/docs"}}"#;
+        assert_eq!(
+            interpret("push", body, "main", &[]),
+            Delivery::Push {
+                sha: "0123456789abcdef0123456789abcdef01234567".into()
+            }
+        );
+        // A target list still ignores a repository it does not name.
+        for repo in [None, Some("acme/other")] {
+            let target = Target {
+                repo,
+                branch: "main",
+                others: &[],
+                direct_hint: true,
+            };
+            assert_eq!(
+                interpret_targets("push", body, &[target]),
+                (Delivery::Ignored, None)
+            );
+        }
     }
 
     #[test]

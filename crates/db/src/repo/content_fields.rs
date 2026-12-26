@@ -103,6 +103,25 @@ impl ContentFieldsRepo {
         .map_err(|err| AppError::db(format!("content field list failed: {err}")))
     }
 
+    /// [`Self::list`] on an existing transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::Db`] on database failure.
+    pub async fn list_in(
+        tx: &mut sqlx::Transaction<'static, sqlx::Postgres>,
+        type_slug: &str,
+    ) -> Result<Vec<ContentFieldRow>, AppError> {
+        sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT {FIELD_COLUMNS} FROM content_fields
+             WHERE type_slug = $1 ORDER BY position, key"
+        )))
+        .bind(type_slug)
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(|err| AppError::db(format!("content field list failed: {err}")))
+    }
+
     /// Every field of every type, by type then position (an export).
     ///
     /// # Errors

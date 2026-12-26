@@ -4,20 +4,26 @@
 //! Feature code must go through [`runner::run_structured`] — never call a
 //! provider directly — so retries, validation, and audit stay uniform.
 
+pub mod admin;
 pub mod agent;
 pub mod anthropic;
+pub mod ask;
 pub mod assist;
 pub mod budget;
 pub mod catalog;
 pub mod circuit;
 pub mod failover;
 pub mod harness;
+pub mod ladder;
 pub mod openai;
 pub mod page_designer;
 pub mod provider;
 pub mod runner;
+pub mod seo;
+pub mod site_check;
 pub mod theme_studio;
 pub mod usage;
+pub mod writing;
 
 pub use anthropic::AnthropicProvider;
 pub use budget::{budget_error, evaluate as evaluate_budget, BudgetCaps, BudgetDecision};
@@ -50,4 +56,4 @@ pub fn default_cost_table() -> std::collections::HashMap<String, ModelCost> {
         ),
     ])
 }
-pub use usage::AiUsageSink;
+pub use usage::{billed_cost, cache_multipliers, AiUsageSink, Billed};

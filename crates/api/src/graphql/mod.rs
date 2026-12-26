@@ -93,6 +93,7 @@ pub async fn graphql_handler(
     State(state): State<AppState>,
     method: Method,
     headers: HeaderMap,
+    charged: Option<axum::Extension<crate::middleware::rate_limit::ChargedApiKey>>,
     req: GraphQLRequest,
 ) -> axum::response::Response {
     let req = req.into_inner();
@@ -104,7 +105,10 @@ pub async fn graphql_handler(
         )
             .into_response();
     }
-    let principal = resolve_principal(&state, &headers).await;
+    let principal = match resolve_principal_or_limit(&state, &headers, charged.as_deref()).await {
+        Ok(p) => p,
+        Err(rejection) => return rejection,
+    };
     let ctx = GqlContext {
         state: state.clone(),
         principal,
@@ -156,10 +160,14 @@ pub async fn playground_handler(State(state): State<AppState>) -> impl IntoRespo
 pub async fn graphql_ws_handler(
     State(state): State<AppState>,
     headers: HeaderMap,
+    charged: Option<axum::Extension<crate::middleware::rate_limit::ChargedApiKey>>,
     ws: WebSocketUpgrade,
     protocol: GraphQLProtocol,
-) -> impl IntoResponse {
-    let principal = resolve_principal(&state, &headers).await;
+) -> axum::response::Response {
+    let principal = match resolve_principal_or_limit(&state, &headers, charged.as_deref()).await {
+        Ok(p) => p,
+        Err(rejection) => return rejection,
+    };
     let ctx = GqlContext {
         state: state.clone(),
         principal,
@@ -180,6 +188,26 @@ pub async fn graphql_ws_handler(
                 .with_data(data)
                 .serve()
         })
+        .into_response()
+}
+
+/// Resolves the request principal, and if the middleware charged the
+/// `api-key` bucket without the key resolving to an [`ApiKeyPrincipal`],
+/// enforces the ordinary per-address limit before running the handler.
+async fn resolve_principal_or_limit(
+    state: &AppState,
+    headers: &HeaderMap,
+    charged: Option<&crate::middleware::rate_limit::ChargedApiKey>,
+) -> Result<Option<crate::middleware::Principal>, axum::response::Response> {
+    let principal = resolve_principal(state, headers).await;
+    if !matches!(principal, Some(crate::middleware::Principal::ApiKey(_))) {
+        if let Some(charged) = charged {
+            if let Some(rejection) = charged.enforce_ordinary(state) {
+                return Err(rejection);
+            }
+        }
+    }
+    Ok(principal)
 }
 
 async fn resolve_principal(

@@ -52,7 +52,7 @@ pub async fn go(
     if !crate::analytics::opted_out(&headers) && !crate::analytics::is_bot(ua) {
         let audience = state.audience.clone();
         let (name, conversion) = (link.name.clone(), link.conversion);
-        tokio::spawn(async move {
+        crate::analytics::spawn_bounded(async move {
             let counted = audience.count(dim::OUTBOUND, &name, "", 1).await;
             let converted = if conversion {
                 audience.count(dim::CONVERSION, &name, "", 1).await

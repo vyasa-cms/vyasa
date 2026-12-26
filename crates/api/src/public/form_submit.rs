@@ -1,10 +1,18 @@
-//! `POST /form` — the no-JavaScript handler behind `signup-form`
-//! sections.
+//! `POST /form` — the handler behind `signup-form` sections and
+//! defined forms: a confirmation page without JavaScript, JSON for the
+//! site theme's script.
 //!
 //! Same discipline as the comment form: a plain urlencoded body (the
 //! site runs `script-src 'self'`), a size cap, a honeypot that answers
 //! bots with the same page a person gets, and a themed-enough
 //! confirmation page instead of a redirect into nothing.
+//!
+//! A request that sends `Accept: application/json` (the site theme's
+//! script) gets the same outcome as JSON instead of the page:
+//! `{ok, message, field_errors}` with 200, 422 (a wrong or missing
+//! answer; `field_errors` maps the input's `name` to its problem), 413,
+//! 429 (the rate limiter, [`rate_limited_json`]), 500 or 503. The page
+//! stays the answer for everything else, the no-JavaScript fallback.
 //!
 //! `mode=newsletter` starts double opt-in: the address is stored
 //! pending and a confirm link goes out; nothing is "subscribed" until
@@ -12,9 +20,10 @@
 //! inbox.
 
 use axum::extract::State;
-use axum::http::StatusCode;
+use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 
+use crate::forms::Refusal;
 use crate::state::AppState;
 
 const MAX_BODY_BYTES: usize = 16 * 1024;
@@ -93,23 +102,164 @@ fn thanks_page(site: &str, message: &str) -> Response {
     .into_response()
 }
 
+/// Whether the request asked for JSON: `application/json` among the
+/// media types of its `Accept` header (case ignored), unless its weight
+/// is `q=0`, an explicit "not JSON". `*/*` alone is not a request for
+/// JSON: a browser posting the form without the script sends it.
+pub(crate) fn wants_json(headers: &HeaderMap) -> bool {
+    headers
+        .get_all(header::ACCEPT)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .any(|range| {
+            let mut parts = range.split(';');
+            let media = parts.next().unwrap_or_default();
+            media.trim().eq_ignore_ascii_case("application/json")
+                && !parts.any(|param| {
+                    param.split_once('=').is_some_and(|(k, v)| {
+                        k.trim().eq_ignore_ascii_case("q")
+                            && v.trim().parse::<f32>().is_ok_and(|q| q == 0.0)
+                    })
+                })
+        })
+}
+
+/// The JSON answer of a rate-limited `POST /form` that asked for JSON.
+pub(crate) fn rate_limited_json() -> Response {
+    let mut response = Outcome::refused(
+        StatusCode::TOO_MANY_REQUESTS,
+        "Too many submissions from your address — wait a minute and try again.",
+    )
+    .json();
+    response.headers_mut().insert(
+        header::RETRY_AFTER,
+        axum::http::HeaderValue::from_static("60"),
+    );
+    response
+}
+
+/// What one submission came to, before it is written as a page or JSON.
+struct Outcome {
+    status: StatusCode,
+    /// The text of the JSON answer.
+    message: String,
+    /// The heading of the page.
+    page: String,
+    /// Input name and its problem, for a 422.
+    field_errors: Vec<(String, String)>,
+}
+
+impl Outcome {
+    /// Accepted; `message` is the success text.
+    fn ok(message: &str) -> Self {
+        Self {
+            status: StatusCode::OK,
+            message: message.to_owned(),
+            page: message.to_owned(),
+            field_errors: Vec::new(),
+        }
+    }
+
+    /// A wrong or missing answer. `problem` has no final period; `field`
+    /// is the input's name when the problem belongs to one.
+    fn invalid(field: Option<&str>, problem: &str) -> Self {
+        Self {
+            status: StatusCode::UNPROCESSABLE_ENTITY,
+            message: format!("{problem}."),
+            page: format!("{problem} — go back and try again."),
+            field_errors: field
+                .map(|f| vec![(f.to_owned(), format!("{problem}."))])
+                .unwrap_or_default(),
+        }
+    }
+
+    /// Refused for a reason that is not the visitor's answers.
+    fn refused(status: StatusCode, message: &str) -> Self {
+        Self {
+            status,
+            message: message.to_owned(),
+            page: message.to_owned(),
+            field_errors: Vec::new(),
+        }
+    }
+
+    /// Something failed on the server's side.
+    fn server_error() -> Self {
+        Self::refused(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Something went wrong on our side — please try again.",
+        )
+    }
+
+    /// `{ok, message, field_errors}` with the outcome's status.
+    fn json(self) -> Response {
+        let field_errors: serde_json::Map<String, serde_json::Value> = self
+            .field_errors
+            .into_iter()
+            .map(|(k, v)| (k, serde_json::Value::String(v)))
+            .collect();
+        (
+            self.status,
+            [(header::CACHE_CONTROL, "no-store")],
+            axum::Json(serde_json::json!({
+                "ok": self.status.is_success(),
+                "message": self.message,
+                "field_errors": field_errors,
+            })),
+        )
+            .into_response()
+    }
+
+    /// JSON when the request asked for it, else the page. The page keeps
+    /// answering 200 whatever the outcome, as it always has.
+    fn answer(self, json: bool, site: &str) -> Response {
+        if json {
+            self.json()
+        } else {
+            thanks_page(site, &self.page)
+        }
+    }
+}
+
 /// Handles one submission.
-pub async fn submit(
-    State(state): State<AppState>,
-    headers: axum::http::HeaderMap,
-    body: String,
-) -> Response {
+pub async fn submit(State(state): State<AppState>, headers: HeaderMap, body: String) -> Response {
+    let json = wants_json(&headers);
+    if body.len() > MAX_BODY_BYTES {
+        if json {
+            return Outcome::refused(StatusCode::PAYLOAD_TOO_LARGE, "The form is too large.")
+                .json();
+        }
+        return (StatusCode::PAYLOAD_TOO_LARGE, "form too large").into_response();
+    }
     // A conversion is counted only for a visitor the analytics counts at all.
     let counted = !crate::analytics::opted_out(&headers)
         && !crate::analytics::is_bot(
             headers
-                .get(axum::http::header::USER_AGENT)
+                .get(header::USER_AGENT)
                 .and_then(|v| v.to_str().ok()),
         );
-    if body.len() > MAX_BODY_BYTES {
-        return (StatusCode::PAYLOAD_TOO_LARGE, "form too large").into_response();
-    }
-    let fields = super::comment_form::parse_form(&body);
+    let site = site_title(&state).await;
+    handle(&state, &site, &body, counted)
+        .await
+        .answer(json, &site)
+}
+
+/// The site's title for the page, or "this site".
+async fn site_title(state: &AppState) -> String {
+    state
+        .options_service
+        .site_identity()
+        .await
+        .map(|i| i.title)
+        .ok()
+        .filter(|t| !t.is_empty())
+        .unwrap_or_else(|| "this site".to_owned())
+}
+
+/// Checks and stores one submission.
+async fn handle(state: &AppState, site: &str, body: &str, counted: bool) -> Outcome {
+    let fields = super::comment_form::parse_form(body);
     let get = |name: &str| {
         fields
             .iter()
@@ -117,49 +267,41 @@ pub async fn submit(
             .map(|(_, v)| v.trim().to_owned())
             .unwrap_or_default()
     };
-    let site = state
-        .options_service
-        .site_identity()
-        .await
-        .map(|i| i.title)
-        .ok()
-        .filter(|t| !t.is_empty())
-        .unwrap_or_else(|| "this site".to_owned());
-
     // Honeypot: a filled `website` gets the success page and no row —
     // a bot that cannot tell it failed does not adapt.
     if !get("website").is_empty() {
-        return thanks_page(&site, "Thanks!");
+        return Outcome::ok("Thanks!");
     }
     // A defined form: its own fields, its own message. Checked before the
     // email test, since a defined form may not have an email field at all.
     let form_slug = get("form");
     if !form_slug.is_empty() {
-        if let Some(def) = crate::forms::by_slug(&state, &form_slug).await {
+        if let Some(def) = crate::forms::by_slug(state, &form_slug).await {
             let path: String = get("path").chars().take(200).collect();
-            return match crate::forms::accept(&state, &def, &fields, &path).await {
+            return match crate::forms::accept(state, &def, &fields, &path).await {
                 Ok(msg) => {
                     if counted {
-                        convert(&state, &def.slug);
+                        convert(state, &def.slug);
                     }
-                    thanks_page(&site, &msg)
+                    Outcome::ok(&msg)
                 }
-                Err(e) => thanks_page(&site, &format!("{e} — go back and try again.")),
+                Err(Refusal::Field { key, message }) => Outcome::invalid(Some(&key), &message),
+                Err(Refusal::Store(err)) => {
+                    tracing::warn!("form submission failed: {err}");
+                    Outcome::server_error()
+                }
             };
         }
     }
     let email = get("email");
     if !email_ok(&email) {
-        return thanks_page(
-            &site,
-            "That email address doesn't look right — go back and try again.",
-        );
+        return Outcome::invalid(Some("email"), "That email address doesn't look right");
     }
     let mode = get("mode");
     let name: String = get("name").chars().take(120).collect();
 
     if mode == "newsletter" {
-        return subscribe(&state, &site, &email, counted).await;
+        return subscribe(state, site, &email, counted).await;
     }
     let form: String = {
         let f = get("form");
@@ -177,16 +319,13 @@ pub async fn submit(
     {
         Ok(_) => {
             if counted {
-                convert(&state, "contact");
+                convert(state, "contact");
             }
-            thanks_page(&site, "Thanks — your message has been received.")
+            Outcome::ok("Thanks — your message has been received.")
         }
         Err(err) => {
             tracing::warn!("form submission failed: {err}");
-            thanks_page(
-                &site,
-                "Something went wrong on our side — please try again.",
-            )
+            Outcome::server_error()
         }
     }
 }
@@ -195,7 +334,7 @@ pub async fn submit(
 fn convert(state: &AppState, name: &str) {
     let audience = state.audience.clone();
     let key = name.to_owned();
-    tokio::spawn(async move {
+    crate::analytics::spawn_bounded(async move {
         if let Err(err) = audience
             .count(vyasa_db::repo::audience::dim::CONVERSION, &key, "", 1)
             .await
@@ -208,13 +347,15 @@ fn convert(state: &AppState, name: &str) {
 /// Stores a pending subscriber and sends the confirm link. Without a
 /// configured site URL there is no clickable link to send, so the form
 /// says so instead of pretending.
-async fn subscribe(state: &AppState, site: &str, email: &str, counted: bool) -> Response {
+const NOT_SET_UP: &str = "Subscriptions aren't set up yet.";
+
+async fn subscribe(state: &AppState, site: &str, email: &str, counted: bool) -> Outcome {
     use rand::Rng as _;
     let Ok(base) = state.options_service.site_url().await else {
-        return thanks_page(site, "Subscriptions aren't set up yet.");
+        return Outcome::refused(StatusCode::SERVICE_UNAVAILABLE, NOT_SET_UP);
     };
     if base.is_empty() {
-        return thanks_page(site, "Subscriptions aren't set up yet.");
+        return Outcome::refused(StatusCode::SERVICE_UNAVAILABLE, NOT_SET_UP);
     }
     let token: String = rand::thread_rng()
         .sample_iter(&rand::distributions::Alphanumeric)
@@ -225,11 +366,11 @@ async fn subscribe(state: &AppState, site: &str, email: &str, counted: bool) -> 
         Ok(row) => row,
         Err(err) => {
             tracing::warn!("subscriber upsert failed: {err}");
-            return thanks_page(site, "Something went wrong on our side — please try again.");
+            return Outcome::server_error();
         }
     };
     if row.status == "confirmed" {
-        return thanks_page(site, "You're already subscribed — nothing to do.");
+        return Outcome::ok("You're already subscribed — nothing to do.");
     }
     let ctx = serde_json::json!({
         "site": site,
@@ -244,11 +385,11 @@ async fn subscribe(state: &AppState, site: &str, email: &str, counted: bool) -> 
             if counted {
                 convert(state, "newsletter");
             }
-            thanks_page(site, "Check your inbox to confirm your subscription.")
+            Outcome::ok("Check your inbox to confirm your subscription.")
         }
         Err(err) => {
             tracing::warn!("confirm email failed: {err}");
-            thanks_page(site, "Something went wrong on our side — please try again.")
+            Outcome::server_error()
         }
     }
 }
@@ -284,14 +425,7 @@ pub struct TokenQuery {
 }
 
 async fn flip(state: &AppState, token: &str, status: &str, done: &str) -> Response {
-    let site = state
-        .options_service
-        .site_identity()
-        .await
-        .map(|i| i.title)
-        .ok()
-        .filter(|t| !t.is_empty())
-        .unwrap_or_else(|| "this site".to_owned());
+    let site = site_title(state).await;
     if token.is_empty() || token.len() > 100 {
         return thanks_page(&site, "That link is not valid.");
     }
@@ -308,58 +442,120 @@ async fn flip(state: &AppState, token: &str, status: &str, done: &str) -> Respon
     }
 }
 
-/// A page with one button. The link in the mail only opens this page; the
-/// change happens on the POST, so a mail scanner that fetches every link
-/// can neither confirm nor delete anyone's entry.
-fn action_page(site: &str, heading: &str, button: &str, action: &str, token: &str) -> Response {
-    let esc = |t: &str| {
-        t.replace('&', "&amp;")
-            .replace('<', "&lt;")
-            .replace('>', "&gt;")
-            .replace('"', "&quot;")
+/// The entry behind a mailed link, as HTML for its page: when and where it
+/// was sent and what it says. Empty for a token that can confirm nothing
+/// (unknown, used, expired) and when the lookup fails; the page then shows
+/// only its button.
+async fn entry_details(state: &AppState, token: &str) -> String {
+    if token.is_empty() || token.len() > 100 {
+        return String::new();
+    }
+    let row = match state
+        .audience
+        .held_submission(token, crate::forms::PENDING_DAYS)
+        .await
+    {
+        Ok(Some(row)) => row,
+        Ok(None) => return String::new(),
+        Err(err) => {
+            tracing::warn!("held form entry not read: {err}");
+            return String::new();
+        }
     };
-    Html(format!(
+    let mut lines = vec![
+        ("Sent".to_owned(), crate::forms::entry_time(row.created_at)),
+        ("Page".to_owned(), row.path),
+    ];
+    let fields: Vec<crate::forms::Field> = crate::forms::by_slug(state, &row.form)
+        .await
+        .and_then(|form| serde_json::from_value(form.fields).ok())
+        .unwrap_or_default();
+    for f in fields {
+        let given = row.data.get(&f.key).and_then(|v| v.as_str());
+        let answer = match (f.kind.as_str(), given.unwrap_or_default()) {
+            ("checkbox" | "consent", "") => "no",
+            ("checkbox" | "consent", _) => "yes",
+            (_, text) => text,
+        };
+        lines.push((f.label, answer.to_owned()));
+    }
+    let mut html = String::from("<dl>");
+    for (label, answer) in lines.iter().filter(|(_, answer)| !answer.is_empty()) {
+        html.push_str("<dt>");
+        html.push_str(&esc(label));
+        html.push_str("</dt><dd>");
+        html.push_str(&esc(answer));
+        html.push_str("</dd>");
+    }
+    html.push_str("</dl>");
+    html
+}
+
+fn esc(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+/// A page with the entry and one button. The link in the mail only opens
+/// this page; the change happens on the POST, so a mail scanner that fetches
+/// every link can neither confirm nor delete anyone's entry. Never cached:
+/// it shows what a person wrote.
+async fn action_page(
+    state: &AppState,
+    heading: &str,
+    button: &str,
+    action: &str,
+    token: &str,
+) -> Response {
+    let site = site_name(state).await;
+    let details = entry_details(state, token).await;
+    let page = format!(
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
          <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
          <meta name=\"robots\" content=\"noindex\"><title>{}</title>\
          <style>body{{font-family:system-ui,sans-serif;display:grid;place-items:center;\
          min-height:100vh;margin:0;background:#fafaf9;color:#1c1917}}\
          main{{max-width:26rem;padding:2rem;text-align:center}}\
+         dl{{text-align:left;overflow-wrap:anywhere}}dt{{font-weight:600}}\
+         dd{{margin:0 0 .6rem;white-space:pre-wrap}}\
          button{{font:inherit;padding:.6rem 1.2rem;cursor:pointer}}</style></head><body><main>\
-         <h1 style=\"font-size:1.2rem\">{}</h1>\
-         <form method=\"post\" action=\"{}\"><input type=\"hidden\" name=\"token\" value=\"{}\">\
+         <h1 style=\"font-size:1.2rem\">{}</h1>{details}\
+         <form method=\"post\" action=\"{action}\">\
+         <input type=\"hidden\" name=\"token\" value=\"{}\">\
          <button type=\"submit\">{}</button></form></main></body></html>",
-        esc(site),
+        esc(&site),
         esc(heading),
-        action,
         esc(token),
         esc(button)
-    ))
-    .into_response()
+    );
+    ([(header::CACHE_CONTROL, "no-store")], Html(page)).into_response()
 }
 
-/// `GET /form/confirm?token=` — shows the confirm button; changes nothing.
+/// `GET /form/confirm?token=` — shows the entry and the confirm button;
+/// changes nothing.
 pub async fn form_confirm_page(
     State(state): State<AppState>,
     axum::extract::Query(q): axum::extract::Query<TokenQuery>,
 ) -> Response {
-    let site = site_name(&state).await;
-    action_page(&site, "Confirm your entry", "Confirm", "confirm", &q.token)
+    action_page(&state, "Confirm your entry", "Confirm", "confirm", &q.token).await
 }
 
-/// `GET /form/delete?token=` — shows the delete button; changes nothing.
+/// `GET /form/delete?token=` — shows the entry and the delete button;
+/// changes nothing.
 pub async fn form_delete_page(
     State(state): State<AppState>,
     axum::extract::Query(q): axum::extract::Query<TokenQuery>,
 ) -> Response {
-    let site = site_name(&state).await;
     action_page(
-        &site,
+        &state,
         "Delete your entry?",
         "Delete my entry",
         "delete",
         &q.token,
     )
+    .await
 }
 
 /// `POST /form/confirm` — the click that makes a held entry count.
@@ -429,7 +625,89 @@ async fn site_name(state: &AppState) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{email_ok, extra_fields};
+    use super::{email_ok, extra_fields, wants_json, Outcome};
+    use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+
+    fn accept(values: &[&'static str]) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        for v in values {
+            h.append(header::ACCEPT, HeaderValue::from_static(v));
+        }
+        h
+    }
+
+    #[test]
+    fn json_is_asked_for_only_by_name() {
+        assert!(wants_json(&accept(&["application/json"])));
+        assert!(wants_json(&accept(&["text/html, Application/JSON;q=0.9"])));
+        assert!(wants_json(&accept(&["text/html", "application/json"])));
+        assert!(!wants_json(&accept(&[])));
+        assert!(!wants_json(&accept(&["*/*"])));
+        assert!(!wants_json(&accept(&[
+            "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+        ])));
+        assert!(!wants_json(&accept(&["application/jsonp"])));
+        assert!(!wants_json(&accept(&["application/json;q=0"])));
+        assert!(!wants_json(&accept(&[
+            "text/html, application/json; Q=0.000"
+        ])));
+        assert!(wants_json(&accept(&["application/json;q=0.1"])));
+    }
+
+    async fn json_of(outcome: Outcome) -> (StatusCode, serde_json::Value) {
+        let response = outcome.json();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    #[tokio::test]
+    async fn outcomes_as_json() {
+        let (status, v) = json_of(Outcome::invalid(
+            Some("email"),
+            "That email address doesn't look right",
+        ))
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(
+            v,
+            serde_json::json!({
+                "ok": false,
+                "message": "That email address doesn't look right.",
+                "field_errors": {"email": "That email address doesn't look right."}
+            })
+        );
+        let (status, v) = json_of(Outcome::ok("Thanks!")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            v,
+            serde_json::json!({"ok": true, "message": "Thanks!", "field_errors": {}})
+        );
+        let (status, v) = json_of(Outcome::server_error()).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(v["ok"], false);
+    }
+
+    #[test]
+    fn the_generic_refusal_keeps_its_old_wording() {
+        let o = Outcome::invalid(Some("email"), "That email address doesn't look right");
+        assert_eq!(
+            o.page,
+            "That email address doesn't look right — go back and try again."
+        );
+    }
+
+    /// A defined form's refusal used to start with the internal error
+    /// label (`validation failed: Topic is required — ...`); it no longer
+    /// shows that label to the visitor.
+    #[test]
+    fn a_defined_forms_refusal_drops_the_validation_label() {
+        let o = Outcome::invalid(Some("topic"), "Topic is required");
+        assert_eq!(o.page, "Topic is required — go back and try again.");
+        assert!(!o.page.contains("validation failed"));
+    }
 
     fn pairs(v: &[(&str, &str)]) -> Vec<(String, String)> {
         v.iter()

@@ -250,7 +250,7 @@ function TimezoneField({ id, value, onChange }: { id: string; value: string; onC
 
 /**
  * Capabilities that make a role too powerful to be handed to anyone who
- * merely fills out a public form: the same seven the server refuses at save
+ * merely fills out a public form: the same eight the server refuses at save
  * time and falls back away from at run time (`FORBIDDEN_DEFAULT_ROLE_CAPS`
  * in `vyasa-core`). Running the site, and power over other people's work or
  * comments or the categories everyone files under: a stranger gets at most
@@ -258,6 +258,7 @@ function TimezoneField({ id, value, onChange }: { id: string; value: string; onC
  */
 const REGISTRATION_INELIGIBLE_CAPS = [
   "manage_users", "manage_options", "manage_plugins", "manage_themes", "edit_others", "moderate_comments", "manage_categories",
+  "publish_docs",
 ];
 
 /**
@@ -375,6 +376,17 @@ const SECTIONS: Section[] = [
     step: "assistants",
     keys: [
       { key: "ai_month_cap_usd", label: "Monthly cap", hint: "Every assistant refuses past it. Empty removes the cap.", placeholder: "20", kind: "money", unit: "USD" },
+      {
+        key: "ask_site",
+        label: "Ask this site",
+        hint: "Text model. Answers a question from the site's public pages and links to the pages it used. The question goes to the provider of the model. A model without a price on the AI models page is not used, because its cost could not be held to the cap.",
+        kind: "select",
+        options: [
+          { value: "off", label: "Off" },
+          { value: "editors", label: "People who can edit posts" },
+        ],
+      },
+      { key: "ask_site_day_cap_usd", label: "Ask this site: daily cap", hint: "Past it, questions get search results without an answer until the next day (UTC). The monthly cap counts too. Empty means 1.", placeholder: "1", kind: "money", unit: "USD" },
       { key: "ai_alt_text", label: "Write alt text for uploaded images", hint: "Vision model, on upload and on demand in the media library.", kind: "toggle" },
       {
         key: "ai_comment_screening",
@@ -397,12 +409,19 @@ const SECTIONS: Section[] = [
       {
         key: "ai_harness",
         label: "Agent harness",
-        hint: "Which loop runs the Theme Studio agent. Both use the same models, budget and usage log. Sarathi is under evaluation and calls your first registered model with native tool use; without a registered model it uses Vyasa's loop and logs a warning.",
+        hint: "Which loop runs the Theme Studio and page composer agents. Both use the same models, budget and usage log. Sarathi is under evaluation and calls your first registered model with native tool use; without a registered model it uses Vyasa's loop and logs a warning.",
         kind: "select",
         options: [
           { value: "vyasa", label: "Vyasa (default)" },
           { value: "sarathi", label: "Sarathi" },
         ],
+      },
+      {
+        key: "ai_ladder",
+        label: "Try a cheaper model first",
+        hint: "Theme Studio on Sarathi: runs the cheapest registered text model priced below the default first, and the default model only when that result fails the site's rules or changes nothing. A request that escalates is billed for both runs. Needs input prices on the Models page; on by default.",
+        kind: "toggle",
+        defaultOn: true,
       },
     ],
   },
@@ -570,9 +589,9 @@ export function SettingsPage() {
   errors["posts_per_page"] = intIn("posts_per_page", 1, 100, true);
   errors["edge_cache_seconds"] = intIn("edge_cache_seconds", 0, 86_400, true);
   errors["media_storage_cap_mb"] = intIn("media_storage_cap_mb", 1, 10_000_000, true);
-  {
-    const v = (values["ai_month_cap_usd"] ?? "").trim();
-    errors["ai_month_cap_usd"] = v !== "" && !(Number(v) >= 0) ? "A non-negative amount." : null;
+  for (const key of ["ai_month_cap_usd", "ask_site_day_cap_usd"]) {
+    const v = (values[key] ?? "").trim();
+    errors[key] = v !== "" && !(Number(v) >= 0) ? "A non-negative amount." : null;
   }
   {
     const v = (values["site_url"] ?? "").trim();

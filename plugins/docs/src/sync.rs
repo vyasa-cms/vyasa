@@ -54,6 +54,11 @@ pub const NEAR_LIMIT_PERCENT: usize = 80;
 /// Key prefix of the commit an unfinished sync works on, per ref: its hash
 /// and GitHub's etag for it, one value, so a 304 names the right commit.
 const WORKING_PREFIX: &str = "sync/working/";
+/// The same pair for the commit the last finished sync imported. The etag is
+/// empty when GitHub was not asked for that commit (a webhook named it).
+const DONE_PREFIX: &str = "sync/done/";
+/// Keys that kept the etag and the commit apart before 0.1.20.
+const OLD_HEAD_PREFIXES: [&str; 2] = ["sync/commit-etag", "sync/head/"];
 /// Key prefix of the packed scan cache. The broker allows 600 key-value
 /// reads a minute even in an extended task, so a site of a thousand pages
 /// cannot keep one key per page: the cache is a few packs of ~40 KB.
@@ -146,7 +151,7 @@ impl ScanCache {
         }
         for old in &self.packs {
             if !keys.contains(old) {
-                env.kv_delete(old);
+                let _ = env.kv_delete(old);
             }
         }
         self.packs = keys;
@@ -268,7 +273,10 @@ pub trait Env {
     /// Quota or size.
     fn kv_set(&mut self, key: &str, value: &str) -> Result<(), String>;
     /// Removes a value.
-    fn kv_delete(&mut self, key: &str);
+    ///
+    /// # Errors
+    /// Quota or storage.
+    fn kv_delete(&mut self, key: &str) -> Result<(), String>;
     /// Keys under a prefix.
     ///
     /// # Errors
@@ -518,7 +526,7 @@ impl Problems {
             return Ok(());
         }
         if self.map.is_empty() && !self.full {
-            env.kv_delete(PROBLEMS_KEY);
+            let _ = env.kv_delete(PROBLEMS_KEY);
         } else {
             env.kv_set(PROBLEMS_KEY, &self.serialized())?;
         }
@@ -624,7 +632,7 @@ impl Refused {
             return;
         }
         if keep.is_empty() {
-            env.kv_delete(self.key);
+            let _ = env.kv_delete(self.key);
         } else if let Ok(t) = serde_json::to_string(&keep) {
             let _ = env.kv_set(self.key, &t);
         }
@@ -837,7 +845,7 @@ pub fn run<E: Env>(
     if cx.env.now_ms() < until
         || matches!(cx.env.kv_get(LEASE_KEY), Ok(Some(v)) if v == until.to_string())
     {
-        cx.env.kv_delete(LEASE_KEY);
+        let _ = cx.env.kv_delete(LEASE_KEY);
     }
     match outcome {
         Ok(()) => {
@@ -853,80 +861,96 @@ pub fn run<E: Env>(
     }
 }
 
+/// The commit kept under `prefix` for the ref `i`, and its etag if one is known.
+fn kept_head<E: Env>(
+    env: &mut E,
+    prefix: &str,
+    i: usize,
+) -> Result<Option<(String, Option<String>)>, String> {
+    Ok(env.kv_get(&format!("{prefix}{i}"))?.and_then(|v| {
+        let (sha, etag) = v.split_once('\n')?;
+        let etag = (!etag.is_empty()).then(|| etag.to_owned());
+        Some((sha.to_owned(), etag))
+    }))
+}
+
 fn sync<E: Env>(cx: &mut Ctx<E>, hint: Option<&str>) -> Result<(), Stop> {
-    // 1. Which commits? One conditional request per branch or tag in use
-    // (the main one, plus any a version is read from): unchanged costs nothing.
-    let mut refs: Vec<String> = vec![cx.cfg.branch.clone()];
-    for r in cx
-        .cfg
-        .version_refs
-        .values()
-        .chain(cx.cfg.sections.iter().filter_map(|s| s.git_ref.as_ref()))
-    {
-        if !refs.contains(r) {
-            refs.push(r.clone());
+    // 1. Which commits? One conditional request per (repo, ref) in use
+    // (the main one, plus any branch/tag/repository a version or section is
+    // read from): unchanged costs nothing.
+    let mut refs: Vec<(Repo, String)> = vec![(cx.cfg.repo.clone(), cx.cfg.branch.clone())];
+    let mut push_ref = |repo: Repo, git_ref: String| {
+        let pair = (repo, git_ref);
+        if !refs.contains(&pair) {
+            refs.push(pair);
         }
+    };
+    for r in cx.cfg.version_refs.values() {
+        push_ref(cx.cfg.repo.clone(), r.clone());
+    }
+    for s in &cx.cfg.sections {
+        let repo = s.repo.clone().unwrap_or_else(|| cx.cfg.repo.clone());
+        let git_ref = s.git_ref.clone().unwrap_or_else(|| cx.cfg.branch.clone());
+        push_ref(repo, git_ref);
     }
     // Done means done by this importer: after an upgrade that
     // changes what pages are made of, the same commit syncs again.
     let done = cx.env.kv_get("sync/complete")?.as_deref() == Some("1")
         && cx.env.kv_get("sync/format")?.as_deref() == Some(RUN_FORMAT);
+    let has_section_repo = cx.cfg.sections.iter().any(|s| s.repo.is_some());
     let mut heads: Vec<String> = Vec::new();
+    // The etag GitHub gave for each of `heads`, by the same index.
+    let mut etags: Vec<Option<String>> = Vec::new();
     let mut all_unchanged = true;
-    for (i, r) in refs.iter().enumerate() {
-        let (etag_key, head_key) = if i == 0 {
-            ("sync/commit-etag".to_owned(), "sync/head/0".to_owned())
-        } else {
-            (format!("sync/commit-etag/{i}"), format!("sync/head/{i}"))
-        };
-        let sha = match hint {
-            Some(h) if i == 0 && h.len() >= 40 => {
-                all_unchanged = false;
-                h.to_owned()
+    for (i, (repo, r)) in refs.iter().enumerate() {
+        let (sha, etag) = match hint {
+            Some(h) if i == 0 && !has_section_repo && h.len() >= 40 => {
+                // A redelivery, or a push that a poll was quicker to import.
+                let imported = if done {
+                    kept_head(cx.env, DONE_PREFIX, i)?.filter(|(sha, _)| sha == h)
+                } else {
+                    None
+                };
+                all_unchanged &= imported.is_some();
+                (h.to_owned(), imported.and_then(|(_, etag)| etag))
             }
             _ => {
                 let url = format!(
                     "https://api.github.com/repos/{}/{}/commits/{}",
-                    cx.cfg.repo.owner,
-                    cx.cfg.repo.name,
+                    repo.owner,
+                    repo.name,
                     github::encode_path(r)
                 );
                 // A finished sync asks with the etag of the commit it
-                // finished. An unfinished one asks with the etag of the
-                // commit it is working on, kept beside that commit in one
-                // value: without a token GitHub allows 60 API calls an hour,
-                // and a 304 does not count, while asking for every head in
-                // full each minute used them all within half an hour, so a
-                // long import failed with 403 before it could finish.
-                let (kept, etag) = if done {
-                    (cx.env.kv_get(&head_key)?, cx.env.kv_get(&etag_key)?)
-                } else {
-                    match cx.env.kv_get(&format!("{WORKING_PREFIX}{i}"))? {
-                        Some(v) => match v.split_once('\n') {
-                            Some((sha, e)) => (Some(sha.to_owned()), Some(e.to_owned())),
-                            None => (None, None),
-                        },
-                        None => (None, None),
+                // finished, an unfinished one with that of the commit it is
+                // working on: without a token GitHub allows 60 API calls an
+                // hour, and a 304 does not count, while asking for every head
+                // in full each minute used them all within half an hour, so a
+                // long import failed with 403 before it could finish. Commit
+                // and etag are one value, so a 304 names the right commit.
+                let prefix = if done { DONE_PREFIX } else { WORKING_PREFIX };
+                let kept = kept_head(cx.env, prefix, i)?;
+                let kept_etag = kept.as_ref().and_then(|(_, e)| e.as_deref());
+                let reply = cx.get(&url, "application/vnd.github.sha", kept_etag)?;
+                match kept {
+                    Some((sha, Some(e))) if reply.status == 304 => (sha, Some(e)),
+                    kept => {
+                        let sha = reply.body.trim().to_owned();
+                        // The imported commit itself, whose etag was not known.
+                        let imported = done && kept.is_some_and(|(k, _)| k == sha);
+                        all_unchanged &= imported;
+                        if let Some(e) = &reply.etag {
+                            let prefix = if imported {
+                                DONE_PREFIX
+                            } else {
+                                WORKING_PREFIX
+                            };
+                            let _ = cx
+                                .env
+                                .kv_set(&format!("{prefix}{i}"), &format!("{sha}\n{e}"));
+                        }
+                        (sha, reply.etag)
                     }
-                };
-                let use_etag = kept.is_some() && etag.is_some();
-                let reply = cx.get(
-                    &url,
-                    "application/vnd.github.sha",
-                    if use_etag { etag.as_deref() } else { None },
-                )?;
-                if reply.status == 304 && use_etag {
-                    kept.unwrap_or_default()
-                } else {
-                    all_unchanged = false;
-                    let sha = reply.body.trim().to_owned();
-                    if let Some(e) = &reply.etag {
-                        let _ = cx.env.kv_set(&format!("{etag_key}-next"), e);
-                        let _ = cx
-                            .env
-                            .kv_set(&format!("{WORKING_PREFIX}{i}"), &format!("{sha}\n{e}"));
-                    }
-                    sha
                 }
             }
         };
@@ -934,6 +958,7 @@ fn sync<E: Env>(cx: &mut Ctx<E>, hint: Option<&str>) -> Result<(), Stop> {
             return Err(Stop::Fail("GitHub did not return a commit hash".to_owned()));
         }
         heads.push(sha);
+        etags.push(etag);
     }
     // Unchanged heads mean nothing to do only once the sync of them finished;
     // an unfinished one carries on with them.
@@ -952,15 +977,12 @@ fn sync<E: Env>(cx: &mut Ctx<E>, hint: Option<&str>) -> Result<(), Stop> {
     if new_commit {
         cx.env.kv_set("sync/complete", "0")?;
     }
-    for (i, sha) in heads.iter().enumerate() {
-        cx.env.kv_set(&format!("sync/head/{i}"), sha)?;
-    }
     if new_commit {
         cx.env.kv_set("sync/commit", &combined)?;
     }
-    let commit_of = |r: &str| -> String {
+    let commit_of = |repo: &Repo, r: &str| -> String {
         refs.iter()
-            .position(|x| x == r)
+            .position(|(rr, x)| rr == repo && x == r)
             .map_or_else(|| commit.clone(), |i| heads[i].clone())
     };
 
@@ -968,6 +990,7 @@ fn sync<E: Env>(cx: &mut Ctx<E>, hint: Option<&str>) -> Result<(), Stop> {
     let mut trees: Vec<TreeSpec> = Vec::new();
     if lists_main_tree(cx.cfg) {
         trees.push(TreeSpec {
+            repo: cx.cfg.repo.clone(),
             label: cx.cfg.latest_version.clone(),
             folder: cx.cfg.folder.clone(),
             tag: "main".to_owned(),
@@ -983,26 +1006,29 @@ fn sync<E: Env>(cx: &mut Ctx<E>, hint: Option<&str>) -> Result<(), Stop> {
             .cloned()
             .unwrap_or_else(|| cx.cfg.branch.clone());
         trees.push(TreeSpec {
+            repo: cx.cfg.repo.clone(),
             label: label.clone(),
             folder: folder.clone(),
             tag: format!("v:{label}"),
-            git_ref: git_ref.clone(),
-            commit: commit_of(&git_ref),
+            commit: commit_of(&cx.cfg.repo, &git_ref),
+            git_ref,
         });
     }
     for sec in &cx.cfg.sections {
+        let repo = sec.repo.clone().unwrap_or_else(|| cx.cfg.repo.clone());
         let git_ref = sec.git_ref.clone().unwrap_or_else(|| cx.cfg.branch.clone());
         trees.push(TreeSpec {
             label: sec.slug.clone(),
             folder: sec.folder.clone(),
             tag: format!("s:{}", sec.slug),
-            commit: commit_of(&git_ref),
+            commit: commit_of(&repo, &git_ref),
+            repo,
             git_ref,
         });
     }
     let mut files: Vec<SrcFile> = Vec::new();
     for t in &trees {
-        let listing = list_folder(cx, &t.commit, &t.folder)?;
+        let listing = list_folder(cx, &t.repo, &t.commit, &t.folder)?;
         for e in github::doc_files(&listing, MAX_PAGE_BYTES) {
             files.push(SrcFile {
                 tree: t.clone(),
@@ -1038,7 +1064,7 @@ fn sync<E: Env>(cx: &mut Ctx<E>, hint: Option<&str>) -> Result<(), Stop> {
                 c.clone()
             } else {
                 let url = github::raw_url(
-                    &cx.cfg.repo,
+                    &f.tree.repo,
                     &f.tree.commit,
                     &join_repo_path(&f.tree.folder, &f.path),
                 );
@@ -1130,7 +1156,7 @@ fn sync<E: Env>(cx: &mut Ctx<E>, hint: Option<&str>) -> Result<(), Stop> {
             return Err(stop);
         }
         cx.env.kv_set("sync/pruned", &sig)?;
-        cx.env.kv_delete("sync/prune-cursor");
+        let _ = cx.env.kv_delete("sync/prune-cursor");
     }
     let today = civil_date(cx.env.now_ms());
     let mut problems = Problems::load(cx.env)?;
@@ -1152,13 +1178,21 @@ fn sync<E: Env>(cx: &mut Ctx<E>, hint: Option<&str>) -> Result<(), Stop> {
                 // A page of an unreleased version is `noindex`; the flag is
                 // in its hash, only where set, so releasing the version
                 // rewrites its pages without it (and every other page keeps
-                // the hash it had).
-                Source::Page(f) if cx.cfg.unreleased.contains(&pe.version) => {
-                    format!("{FORMAT}:{}:{sig}|unreleased", f.sha)
+                // the hash it had). Sections with their own repository also
+                // carry that repository in their hash so switching forks
+                // rewrites their links without touching other pages.
+                Source::Page(f) => {
+                    let mut basis = format!("{FORMAT}:{}:{sig}", f.sha);
+                    if cx.cfg.unreleased.contains(&pe.version) {
+                        basis.push_str("|unreleased");
+                    }
+                    if let Some(repo) = section_repo_for_entry(cx.cfg, pe) {
+                        basis.push_str(&format!("|repo:{}/{}", repo.owner, repo.name));
+                    }
+                    basis
                 }
-                Source::Page(f) => format!("{FORMAT}:{}:{sig}", f.sha),
                 Source::Generated => {
-                    let mut basis = generated_basis(pe, &p.entries, &infos);
+                    let mut basis = generated_basis(cx.cfg, pe, &p.entries, &infos);
                     // Only where it is set, so the hash of every other
                     // generated entry stays as it was and is not rewritten.
                     if generated_noindex(cx.cfg, pe) {
@@ -1231,7 +1265,7 @@ fn sync<E: Env>(cx: &mut Ctx<E>, hint: Option<&str>) -> Result<(), Stop> {
             // The entry, and what to write instead when the host refuses it.
             let (entry, fallback) = match &pe.source {
                 Source::Page(f) => {
-                    let url = github::raw_url(&cx.cfg.repo, &f.tree.commit, &name);
+                    let url = github::raw_url(&f.tree.repo, &f.tree.commit, &name);
                     let body = match bodies.remove(&f.sha) {
                         Some(b) => b,
                         None => cx.get(&url, "text/plain", None)?.body,
@@ -1258,7 +1292,7 @@ fn sync<E: Env>(cx: &mut Ctx<E>, hint: Option<&str>) -> Result<(), Stop> {
                                 Some(b) => b.clone(),
                                 None => {
                                     let url = github::raw_url(
-                                        &cx.cfg.repo,
+                                        &f.tree.repo,
                                         &f.tree.commit,
                                         &join_repo_path(&f.tree.folder, &f.path),
                                     );
@@ -1362,7 +1396,7 @@ fn sync<E: Env>(cx: &mut Ctx<E>, hint: Option<&str>) -> Result<(), Stop> {
         refused.save(cx.env, wrote.is_ok());
         due.save(cx.env, wrote.is_ok());
         if retry && wrote.is_ok() {
-            cx.env.kv_delete(RETRY_SIMPLER_KEY);
+            let _ = cx.env.kv_delete(RETRY_SIMPLER_KEY);
         } else if retry {
             retried.save(cx.env, false);
         }
@@ -1384,22 +1418,26 @@ fn sync<E: Env>(cx: &mut Ctx<E>, hint: Option<&str>) -> Result<(), Stop> {
         .into_iter()
         .take(LEGACY_SCAN_DELETES)
     {
-        cx.env.kv_delete(&k);
+        let _ = cx.env.kv_delete(&k);
     }
-    for i in 0..refs.len() {
-        let key = if i == 0 {
-            "sync/commit-etag".to_owned()
-        } else {
-            format!("sync/commit-etag/{i}")
-        };
-        if let Some(next) = cx.env.kv_get(&format!("{key}-next"))? {
-            cx.env.kv_set(&key, &next)?;
+    // The commits this run imported, each with its own etag: one that an
+    // earlier run saw, or that a webhook did not give, belongs to another
+    // commit, and a 304 for it would hide a commit that was never imported.
+    for (i, (sha, etag)) in heads.iter().zip(&etags).enumerate() {
+        let etag = etag.as_deref().unwrap_or_default();
+        cx.env
+            .kv_set(&format!("{DONE_PREFIX}{i}"), &format!("{sha}\n{etag}"))?;
+    }
+    for prefix in OLD_HEAD_PREFIXES {
+        // Only tidying: a refused list must not fail a sync that is done.
+        for k in cx.env.kv_list(prefix).unwrap_or_default() {
+            let _ = cx.env.kv_delete(&k);
         }
     }
     // The working commits of the unfinished sync: a finished one asks with
-    // `sync/commit-etag`, and the next unfinished one starts afresh.
+    // `sync/done/`, and the next unfinished one starts afresh.
     for k in cx.env.kv_list(WORKING_PREFIX)? {
-        cx.env.kv_delete(&k);
+        let _ = cx.env.kv_delete(&k);
     }
     // Listings of commits no longer in use.
     for k in cx.env.kv_list(TREE_PREFIX)? {
@@ -1407,7 +1445,7 @@ fn sync<E: Env>(cx: &mut Ctx<E>, hint: Option<&str>) -> Result<(), Stop> {
             .iter()
             .any(|h| k.starts_with(&format!("{TREE_PREFIX}{h}/")))
         {
-            cx.env.kv_delete(&k);
+            let _ = cx.env.kv_delete(&k);
         }
     }
     cx.env.kv_set("sync/complete", "1")?;
@@ -1419,6 +1457,7 @@ fn sync<E: Env>(cx: &mut Ctx<E>, hint: Option<&str>) -> Result<(), Stop> {
 
 #[derive(Clone)]
 struct TreeSpec {
+    repo: Repo,
     label: String,
     folder: Vec<String>,
     tag: String,
@@ -1522,7 +1561,7 @@ impl Scan {
 }
 
 enum Source {
-    Page(SrcFile),
+    Page(Box<SrcFile>),
     Generated,
 }
 
@@ -1717,7 +1756,7 @@ fn make_plan(
         warnings.extend(w);
         for pl in planned {
             let source = match pages.iter().find(|(f, _)| file_key(f) == pl.key) {
-                Some((f, _)) => Source::Page((*f).clone()),
+                Some((f, _)) => Source::Page(Box::new((*f).clone())),
                 None => Source::Generated,
             };
             if let Source::Page(f) = &source {
@@ -1753,7 +1792,16 @@ fn plan_signature(entries: &[PlannedEntry]) -> String {
     hex(&h.finalize())[..16].to_owned()
 }
 
+fn section_repo_for_entry<'a>(cfg: &'a Config, pe: &PlannedEntry) -> Option<&'a Repo> {
+    let slug = pe.version.strip_prefix(SECTION_PREFIX)?;
+    cfg.sections
+        .iter()
+        .find(|s| s.slug == slug)
+        .and_then(|s| s.repo.as_ref())
+}
+
 fn generated_basis(
+    cfg: &Config,
     pe: &PlannedEntry,
     all: &[PlannedEntry],
     infos: &BTreeMap<String, Scan>,
@@ -1766,6 +1814,9 @@ fn generated_basis(
         pe.planned.position,
         pe.planned.parent_key.as_deref().unwrap_or("")
     );
+    if let Some(repo) = section_repo_for_entry(cfg, pe) {
+        s.push_str(&format!("|repo:{}/{}", repo.owner, repo.name));
+    }
     for c in all
         .iter()
         .filter(|c| c.planned.parent_key.as_deref() == Some(pe.planned.key.as_str()))
@@ -1777,6 +1828,9 @@ fn generated_basis(
             card_text(c, infos),
             c.planned.hide
         ));
+        if let Some(repo) = section_repo_for_entry(cfg, c) {
+            s.push_str(&format!("|repo:{}/{}", repo.owner, repo.name));
+        }
         if let Source::Page(f) = &c.source {
             if !f.path.contains('/') && plan::is_index(&f.path) {
                 s.push_str(&format!("|{}", f.sha));
@@ -1792,6 +1846,7 @@ fn hex(bytes: &[u8]) -> String {
 
 fn list_folder<E: Env>(
     cx: &mut Ctx<E>,
+    repo: &Repo,
     commit: &str,
     folder: &[String],
 ) -> Result<github::Tree, Stop> {
@@ -1803,7 +1858,7 @@ fn list_folder<E: Env>(
     }
     let mut tree_ref = commit.to_owned();
     for seg in folder {
-        let url = github::tree_url(&cx.cfg.repo, &tree_ref, false);
+        let url = github::tree_url(repo, &tree_ref, false);
         let t = github::parse_tree(&cx.get(&url, "application/vnd.github+json", None)?.body)?;
         let Some(next) = t.entries.iter().find(|e| e.is_dir && e.path == *seg) else {
             return Err(Stop::Fail(format!(
@@ -1813,7 +1868,7 @@ fn list_folder<E: Env>(
         };
         tree_ref.clone_from(&next.sha);
     }
-    let url = github::tree_url(&cx.cfg.repo, &tree_ref, true);
+    let url = github::tree_url(repo, &tree_ref, true);
     let t = github::parse_tree(&cx.get(&url, "application/vnd.github+json", None)?.body)?;
     if t.truncated {
         return Err(Stop::Fail("the folder is too large for GitHub to list in one answer; point the importer at a smaller folder".to_owned()));
@@ -1978,8 +2033,8 @@ fn build_page_entry(
             .rsplit_once('/')
             .map_or(String::new(), |(d, _)| d.to_owned()),
         known,
-        blob_base: github::blob_base(&cfg.repo, commit),
-        raw_base: github::raw_base(&cfg.repo, commit),
+        blob_base: github::blob_base(&f.tree.repo, commit),
+        raw_base: github::raw_base(&f.tree.repo, commit),
     };
     let converted = blocks::convert(split.body, &links);
     let scan = infos.get(&file_key(f));
@@ -1987,7 +2042,7 @@ fn build_page_entry(
         .and_then(|s| s.updated.clone())
         .unwrap_or_else(|| today.to_owned());
     let edit = github::edit_url(
-        &cfg.repo,
+        &f.tree.repo,
         &f.tree.git_ref,
         &join_repo_path(&f.tree.folder, &f.path),
     );
@@ -2089,7 +2144,7 @@ fn overview_of<'a>(pe: &PlannedEntry, p: &'a FullPlan) -> Option<(&'a PlannedEnt
                 && !f.path.contains('/')
                 && plan::is_index(&f.path) =>
         {
-            Some((c, f))
+            Some((c, f.as_ref()))
         }
         _ => None,
     })
@@ -2244,6 +2299,8 @@ mod tests {
     #[derive(Default)]
     struct Fake {
         commits: BTreeMap<String, Files>, // commit -> files (full repo paths)
+        other_commits: BTreeMap<String, Files>,
+        other_refs: BTreeMap<String, String>,
         head: String,
         /// Other branches and tags: ref -> commit. Anything else is `head`.
         refs: BTreeMap<String, String>,
@@ -2328,7 +2385,10 @@ mod tests {
 
     impl Fake {
         fn tree_json(&self, commit: &str, tree_ref: &str, recursive: bool) -> Option<String> {
-            let files = self.commits.get(commit)?;
+            let files = self
+                .commits
+                .get(commit)
+                .or_else(|| self.other_commits.get(commit))?;
             // tree_ref is the commit sha or "dir:<prefix>" synthesised below.
             let prefix = tree_ref.strip_prefix("dir:").unwrap_or("");
             let mut entries = Vec::new();
@@ -2393,53 +2453,73 @@ mod tests {
                     body: String::new(),
                 });
             }
-            if url.contains("/commits/") {
-                let inm = headers
-                    .iter()
-                    .find(|(k, _)| *k == "if-none-match")
-                    .map(|(_, v)| v.clone());
-                let r = url.rsplit('/').next().unwrap_or("");
-                let head = f.refs.get(r).unwrap_or(&f.head).clone();
-                let etag = format!("\"{head}\"");
-                if inm.as_deref() == Some(etag.as_str()) {
+            if let Some(rest) = url.strip_prefix("https://api.github.com/repos/") {
+                if let Some((repo_key, after)) = rest.split_once("/commits/") {
+                    let inm = headers
+                        .iter()
+                        .find(|(k, _)| *k == "if-none-match")
+                        .map(|(_, v)| v.clone());
+                    let r = after;
+                    let head = if repo_key == "o/r" {
+                        f.refs.get(r).unwrap_or(&f.head).clone()
+                    } else {
+                        f.other_refs
+                            .get(&format!("{repo_key}@{r}"))
+                            .cloned()
+                            .ok_or_else(|| format!("unknown ref {repo_key}@{r}"))?
+                    };
+                    let etag = format!("\"{head}\"");
+                    if inm.as_deref() == Some(etag.as_str()) {
+                        return Ok(Reply {
+                            status: 304,
+                            etag: None,
+                            body: String::new(),
+                        });
+                    }
                     return Ok(Reply {
-                        status: 304,
-                        etag: None,
-                        body: String::new(),
+                        status: 200,
+                        etag: Some(etag),
+                        body: head,
                     });
                 }
-                return Ok(Reply {
-                    status: 200,
-                    etag: Some(etag),
-                    body: head,
-                });
-            }
-            if let Some(rest) = url.strip_prefix("https://api.github.com/repos/o/r/git/trees/") {
-                let (r, recursive) = rest
-                    .strip_suffix("?recursive=1")
-                    .map_or((rest, false), |r| (r, true));
-                let tree_ref = r.replace("%3A", ":");
-                if f.commits.contains_key(&tree_ref) {
-                    f.walking.clone_from(&tree_ref);
+                if let Some((repo_key, rest)) = rest.split_once("/git/trees/") {
+                    let (r, recursive) = rest
+                        .strip_suffix("?recursive=1")
+                        .map_or((rest, false), |r| (r, true));
+                    let tree_ref = r.replace("%3A", ":");
+                    if f.commits.contains_key(&tree_ref) || f.other_commits.contains_key(&tree_ref)
+                    {
+                        f.walking.clone_from(&tree_ref);
+                    }
+                    let commit = if f.walking.is_empty() {
+                        f.head.clone()
+                    } else {
+                        f.walking.clone()
+                    };
+                    let valid_repo = repo_key == "o/r" || f.other_commits.contains_key(&commit);
+                    let body = valid_repo
+                        .then(|| f.tree_json(&commit, &tree_ref, recursive))
+                        .flatten()
+                        .ok_or("no such tree")?;
+                    return Ok(Reply {
+                        status: 200,
+                        etag: None,
+                        body,
+                    });
                 }
-                let commit = if f.walking.is_empty() {
-                    f.head.clone()
-                } else {
-                    f.walking.clone()
-                };
-                let body = f
-                    .tree_json(&commit, &tree_ref, recursive)
-                    .ok_or("no such tree")?;
-                return Ok(Reply {
-                    status: 200,
-                    etag: None,
-                    body,
-                });
             }
-            if let Some(rest) = url.strip_prefix("https://raw.githubusercontent.com/o/r/") {
-                let (commit, path) = rest.split_once('/').ok_or("bad raw url")?;
-                let path = path.replace("%20", " ");
-                return match f.commits.get(commit).and_then(|fs| fs.get(&path)) {
+            if let Some(rest) = url.strip_prefix("https://raw.githubusercontent.com/") {
+                let mut parts = rest.splitn(4, '/');
+                let owner = parts.next().unwrap_or("");
+                let name = parts.next().unwrap_or("");
+                let commit = parts.next().unwrap_or("");
+                let path = parts.next().ok_or("bad raw url")?.replace("%20", " ");
+                let files = if owner == "o" && name == "r" {
+                    f.commits.get(commit)
+                } else {
+                    f.other_commits.get(commit)
+                };
+                return match files.and_then(|fs| fs.get(&path)) {
                     Some(c) => Ok(Reply {
                         status: 200,
                         etag: None,
@@ -2484,8 +2564,9 @@ mod tests {
                 .insert(key.to_owned(), value.to_owned());
             Ok(())
         }
-        fn kv_delete(&mut self, key: &str) {
+        fn kv_delete(&mut self, key: &str) -> Result<(), String> {
             self.0.borrow().kv.borrow_mut().remove(key);
+            Ok(())
         }
         fn kv_list(&mut self, prefix: &str) -> Result<Vec<String>, String> {
             let f = self.0.borrow();
@@ -2681,6 +2762,130 @@ mod tests {
         assert!(report.up_to_date && report.finished, "{report:?}");
         assert_eq!(f.borrow().requests.len() - before, 1);
         assert_eq!(report.created + report.updated, 0);
+    }
+
+    /// A copy of the repository in which the install page says `body`.
+    fn install_page(f: &RefCell<Fake>, sha: &str, body: &str) {
+        let mut fk = f.borrow_mut();
+        let mut files = fk.commits[SHA1].clone();
+        files.insert(
+            "docs/guides/install.md".into(),
+            format!("# Install\n\n{body}\n"),
+        );
+        fk.commits.insert(sha.to_owned(), files);
+    }
+
+    fn installed(f: &RefCell<Fake>) -> String {
+        f.borrow().entries["main:guides/install.md"]
+            .0
+            .blocks_json
+            .clone()
+    }
+
+    #[test]
+    fn a_late_hint_does_not_keep_the_etag_of_another_commit() {
+        let f = fake_with(repo_one());
+        let b = budget(&f);
+        assert!(run(&mut Wrap(&f), &cfg(), None, b).unwrap().finished);
+        let first = installed(&f);
+        // The branch went to SHA2 and back; the hint for SHA2 arrives late.
+        install_page(&f, SHA2, "Changed body.");
+        let b = budget(&f);
+        assert!(run(&mut Wrap(&f), &cfg(), Some(SHA2), b).unwrap().finished);
+        assert!(installed(&f).contains("Changed body"));
+
+        let b = budget(&f);
+        let r = run(&mut Wrap(&f), &cfg(), None, b).unwrap();
+        assert!(r.finished && !r.up_to_date, "{r:?}");
+        assert_eq!(r.commit, SHA1);
+        assert_eq!(installed(&f), first, "the branch's own commit is served");
+        // And the poll after that is one conditional request again.
+        let before = f.borrow().requests.len();
+        let b = budget(&f);
+        assert!(run(&mut Wrap(&f), &cfg(), None, b).unwrap().up_to_date);
+        assert_eq!(f.borrow().requests.len() - before, 1);
+    }
+
+    #[test]
+    fn a_hint_for_the_imported_commit_plans_nothing_and_keeps_its_etag() {
+        let f = fake_with(repo_one());
+        let b = budget(&f);
+        assert!(run(&mut Wrap(&f), &cfg(), None, b).unwrap().finished);
+        let before = f.borrow().requests.len();
+        let b = budget(&f);
+        let r = run(&mut Wrap(&f), &cfg(), Some(SHA1), b).unwrap();
+        assert!(r.finished && r.up_to_date, "{r:?}");
+        assert_eq!(f.borrow().requests.len(), before);
+        let kept = f.borrow().kv.borrow()["sync/done/0"].clone();
+        assert!(!kept.ends_with('\n'), "the etag was dropped: {kept:?}");
+    }
+
+    #[test]
+    fn the_poll_after_a_hint_learns_the_etag_without_a_new_plan() {
+        let f = fake_with(repo_one());
+        let b = budget(&f);
+        assert!(run(&mut Wrap(&f), &cfg(), Some(SHA1), b).unwrap().finished);
+        // The first poll has no etag to send, the second one has.
+        for _ in 0..2 {
+            let before = f.borrow().requests.len();
+            let b = budget(&f);
+            let r = run(&mut Wrap(&f), &cfg(), None, b).unwrap();
+            assert!(r.finished && r.up_to_date, "{r:?}");
+            assert_eq!(f.borrow().requests.len() - before, 1);
+        }
+        let kept = f.borrow().kv.borrow()["sync/done/0"].clone();
+        assert!(!kept.ends_with('\n'), "no etag was stored: {kept:?}");
+    }
+
+    #[test]
+    fn a_commit_seen_by_a_failed_run_does_not_lend_its_etag() {
+        const SHA_E1: &str = "5555555555555555555555555555555555555555";
+        const SHA_E2: &str = "6666666666666666666666666666666666666666";
+        let f = fake_with(repo_one());
+        let mut c = cfg();
+        c.sections = vec![crate::settings::SectionDef {
+            slug: "engine".into(),
+            title: "Engine".into(),
+            folder: vec!["docs".into()],
+            git_ref: None,
+            repo: Some(github::parse_repo("https://github.com/o/r2").unwrap()),
+        }];
+        let mut plat = Files::new();
+        plat.insert("docs/index.md".into(), "# Engine\n\nHome.\n".into());
+        {
+            let mut fk = f.borrow_mut();
+            fk.other_refs.insert("o/r2@main".into(), SHA_E1.into());
+            fk.other_commits.insert(SHA_E1.into(), plat.clone());
+        }
+        let b = budget(&f);
+        assert!(run(&mut Wrap(&f), &c, None, b).unwrap().finished);
+
+        // The branch moves to SHA2, but the section's repository cannot be read.
+        install_page(&f, SHA2, "Changed body.");
+        {
+            let mut fk = f.borrow_mut();
+            fk.head = SHA2.into();
+            fk.other_refs.clear();
+        }
+        let b = budget(&f);
+        assert!(run(&mut Wrap(&f), &c, None, b).is_err());
+        // The branch goes back, and the section has a new commit: a sync of SHA1.
+        plat.insert("docs/index.md".into(), "# Engine\n\nNew.\n".into());
+        {
+            let mut fk = f.borrow_mut();
+            fk.head = SHA1.into();
+            fk.other_refs.insert("o/r2@main".into(), SHA_E2.into());
+            fk.other_commits.insert(SHA_E2.into(), plat);
+        }
+        let b = budget(&f);
+        assert!(run(&mut Wrap(&f), &c, None, b).unwrap().finished);
+        assert!(!installed(&f).contains("Changed body"));
+
+        f.borrow_mut().head = SHA2.into();
+        let b = budget(&f);
+        let r = run(&mut Wrap(&f), &c, None, b).unwrap();
+        assert!(r.finished && !r.up_to_date, "{r:?}");
+        assert!(installed(&f).contains("Changed body"));
     }
 
     #[test]
@@ -3145,7 +3350,7 @@ mod tests {
 
     #[test]
     fn a_write_refused_while_recording_a_new_commit_leaves_it_unfinished() {
-        for key in ["sync/complete", "sync/head/0", "sync/commit"] {
+        for key in ["sync/complete", "sync/commit"] {
             let f = fake_with(repo_one());
             let b = budget(&f);
             assert!(run(&mut Wrap(&f), &cfg(), None, b).unwrap().finished);
@@ -3418,6 +3623,7 @@ mod tests {
             title: "Engine".into(),
             folder: vec!["docs".into()],
             git_ref: None,
+            repo: None,
         }];
         let pages = |f: &RefCell<Fake>| -> (usize, usize) {
             let fk = f.borrow();
@@ -3481,12 +3687,14 @@ mod tests {
                 title: "Engine 0.2".into(),
                 folder: vec!["docs".into()],
                 git_ref: None,
+                repo: None,
             },
             crate::settings::SectionDef {
                 slug: "engine/next".into(),
                 title: "Engine next".into(),
                 folder: vec!["docs".into()],
                 git_ref: None,
+                repo: None,
             },
         ];
         let reads = |f: &RefCell<Fake>| f.borrow().kv_reads.replace(0);
@@ -3581,6 +3789,7 @@ mod tests {
             title: slug.into(),
             folder: vec!["docs".into()],
             git_ref: git_ref.map(Into::into),
+            repo: None,
         })
         .collect();
         (f, c)
@@ -4247,6 +4456,7 @@ mod tests {
             title: "API reference".into(),
             folder: vec!["api".into()],
             git_ref: None,
+            repo: None,
         }];
         let b = budget(&f);
         assert!(run(&mut Wrap(&f), &c, None, b).unwrap().finished);
@@ -4273,6 +4483,7 @@ mod tests {
             title: "Engine 0.2".into(),
             folder: vec!["api".into()],
             git_ref: None,
+            repo: None,
         }];
         let b = budget(&f);
         assert!(run(&mut Wrap(&f), &c, None, b).unwrap().finished);
@@ -4352,8 +4563,306 @@ mod tests {
             title: "Engine 0.2".into(),
             folder: vec!["api".into()],
             git_ref: None,
+            repo: None,
         }];
         (f, c)
+    }
+
+    #[test]
+    fn a_section_with_its_own_repo_fetches_its_tree_and_raw_files_from_that_repo() {
+        const PLAT_SHA: &str = "3333333333333333333333333333333333333333";
+        let mut plat_files = Files::new();
+        plat_files.insert(
+            "docs/index.md".into(),
+            "# Platform 0.1\n\nOverview with ![diagram](img/arch.png) and [spec](files/spec.txt).\n".into(),
+        );
+        plat_files.insert(
+            "docs/setup.md".into(),
+            "# Setup\n\nInstall platform.\n".into(),
+        );
+
+        let f = fake_with(repo_one());
+        {
+            let mut fk = f.borrow_mut();
+            fk.other_commits.insert(PLAT_SHA.to_owned(), plat_files);
+            fk.other_refs
+                .insert("other/plat@v0.1.0".to_owned(), PLAT_SHA.to_owned());
+        }
+        let mut c = cfg();
+        c.sections = vec![crate::settings::SectionDef {
+            slug: "platform/0.1".into(),
+            title: "Platform 0.1".into(),
+            folder: vec!["docs".into()],
+            git_ref: Some("v0.1.0".into()),
+            repo: Some(Repo {
+                owner: "other".into(),
+                name: "plat".into(),
+            }),
+        }];
+        let b = budget(&f);
+        let report = run(&mut Wrap(&f), &c, None, b).unwrap();
+        assert!(report.finished, "{report:?}");
+
+        let fk = f.borrow();
+        assert!(fk.entries.contains_key("main:intro.md"));
+        assert!(fk.entries.contains_key("s:platform/0.1:setup.md"));
+        let main_intro = &fk.entries["main:intro.md"].0;
+        let plat_setup = &fk.entries["s:platform/0.1:setup.md"].0;
+        let plat_index = &fk.entries["@section/platform/0.1"].0;
+        assert!(
+            main_intro
+                .edit_url
+                .contains("https://github.com/o/r/edit/main/"),
+            "{}",
+            main_intro.edit_url
+        );
+        assert!(
+            plat_setup
+                .edit_url
+                .contains("https://github.com/other/plat/edit/v0.1.0/docs/setup.md"),
+            "{}",
+            plat_setup.edit_url
+        );
+        assert!(
+            plat_index
+                .blocks_json
+                .contains("https://raw.githubusercontent.com/other/plat/"),
+            "{}",
+            plat_index.blocks_json
+        );
+        assert!(
+            plat_index
+                .blocks_json
+                .contains("https://github.com/other/plat/blob/"),
+            "{}",
+            plat_index.blocks_json
+        );
+        assert!(fk
+            .requests
+            .iter()
+            .any(|u| u.starts_with("https://api.github.com/repos/other/plat/commits/v0.1.0")));
+        assert!(fk
+            .requests
+            .iter()
+            .any(|u| u.starts_with("https://api.github.com/repos/other/plat/git/trees/")));
+        assert!(fk
+            .requests
+            .iter()
+            .any(|u| u.starts_with("https://raw.githubusercontent.com/other/plat/")));
+    }
+
+    #[test]
+    fn a_signed_push_from_a_section_repository_on_main_syncs_and_clears_hint() {
+        const PLAT_NEW_SHA: &str = "4444444444444444444444444444444444444444";
+        let mut plat_files = Files::new();
+        plat_files.insert("docs/index.md".into(), "# Platform\n\nHome.\n".into());
+        plat_files.insert(
+            "docs/start.md".into(),
+            "# Getting Started\n\nFrom pushed commit.\n".into(),
+        );
+
+        let settings = crate::settings::Settings::from_json(
+            r#"{
+                "repo_url":"https://github.com/o/r",
+                "branch":"main",
+                "folder":"docs",
+                "webhook_secret":"shh",
+                "sections":"plat = Platform | docs | https://github.com/other/plat"
+            }"#,
+        );
+        let push_body = format!(
+            r#"{{"ref":"refs/heads/main","after":"{PLAT_NEW_SHA}","repository":{{"full_name":"other/plat"}}}}"#
+        );
+        let headers = vec![
+            (
+                "x-hub-signature-256".into(),
+                crate::webhook::sign("shh", push_body.as_bytes()),
+            ),
+            ("x-github-event".into(), "push".into()),
+        ];
+        let outcome = crate::routes::handle("POST", "webhook", &headers, &push_body, &settings);
+        assert_eq!(outcome.status, 202);
+        assert_eq!(outcome.pending.as_deref(), Some("refresh"));
+        let mut pending = outcome.pending;
+
+        let f = fake_with(repo_one());
+        {
+            let mut fk = f.borrow_mut();
+            fk.other_refs
+                .insert("other/plat@main".to_owned(), PLAT_NEW_SHA.to_owned());
+            fk.other_commits.insert(PLAT_NEW_SHA.to_owned(), plat_files);
+        }
+        let c = settings.sync_config().unwrap();
+        let b = budget(&f);
+        let report = run(&mut Wrap(&f), &c, pending.as_deref(), b).unwrap();
+        assert!(report.finished, "{report:?}");
+        if report.finished {
+            pending = None;
+        }
+        assert!(pending.is_none());
+        let fk = f.borrow();
+        assert!(fk.entries.contains_key("main:intro.md"));
+        assert!(fk.entries.contains_key("s:plat:start.md"));
+        assert_eq!(
+            fk.entries["main:intro.md"].0.edit_url,
+            "https://github.com/o/r/edit/main/docs/intro.md"
+        );
+        assert_eq!(
+            fk.entries["s:plat:start.md"].0.edit_url,
+            "https://github.com/other/plat/edit/main/docs/start.md"
+        );
+    }
+
+    #[test]
+    fn unreadable_section_repository_stops_sync_without_changing_pages() {
+        const PLAT_SHA: &str = "7777777777777777777777777777777777777777";
+        let mut plat_files = Files::new();
+        plat_files.insert("docs/index.md".into(), "# Platform\n\nHome.\n".into());
+        plat_files.insert("docs/start.md".into(), "# Start\n\nBody.\n".into());
+
+        let f = fake_with(repo_one());
+        {
+            let mut fk = f.borrow_mut();
+            fk.other_refs
+                .insert("other/plat@main".to_owned(), PLAT_SHA.to_owned());
+            fk.other_commits.insert(PLAT_SHA.to_owned(), plat_files);
+        }
+        let mut c = cfg();
+        c.sections = vec![crate::settings::SectionDef {
+            slug: "plat".into(),
+            title: "Platform".into(),
+            folder: vec!["docs".into()],
+            git_ref: None,
+            repo: Some(Repo {
+                owner: "other".into(),
+                name: "plat".into(),
+            }),
+        }];
+
+        // Initial run populates all entries cleanly and caches commit ETags.
+        let b = budget(&f);
+        let initial = run(&mut Wrap(&f), &c, None, b).unwrap();
+        assert!(initial.finished, "{initial:?}");
+        let snapshot_before: BTreeMap<String, String> = f
+            .borrow()
+            .entries
+            .iter()
+            .map(|(k, (e, h))| (k.clone(), format!("{h}:{}", e.title)))
+            .collect();
+
+        // Update the main repo so a real change exists, queue a refresh, and
+        // make the section repository unreadable.
+        const MAIN_V2: &str = "8888888888888888888888888888888888888888";
+        {
+            let mut fk = f.borrow_mut();
+            let mut next_main = repo_one();
+            next_main.insert("docs/new.md".into(), "# New Main Page\n".into());
+            fk.commits.insert(MAIN_V2.to_owned(), next_main);
+            fk.head = MAIN_V2.to_owned();
+            fk.other_refs.remove("other/plat@main");
+        }
+        let b = budget(&f);
+        let res = run(&mut Wrap(&f), &c, Some("refresh"), b);
+        assert!(
+            res.is_err(),
+            "expected failure when section repo unreadable"
+        );
+
+        let snapshot_after: BTreeMap<String, String> = f
+            .borrow()
+            .entries
+            .iter()
+            .map(|(k, (e, h))| (k.clone(), format!("{h}:{}", e.title)))
+            .collect();
+        assert_eq!(snapshot_after, snapshot_before);
+        assert!(!f.borrow().entries.contains_key("main:new.md"));
+    }
+
+    #[test]
+    fn switching_a_sections_repository_with_identical_files_rewrites_its_links() {
+        const SHA_A: &str = "5555555555555555555555555555555555555555";
+        const SHA_B: &str = "6666666666666666666666666666666666666666";
+        let mut plat_files = Files::new();
+        plat_files.insert(
+            "docs/index.md".into(),
+            "# Platform\n\nSee ![img](img/a.png) and [spec](spec.txt).\n".into(),
+        );
+        plat_files.insert("docs/page.md".into(), "# Page\n\nBody.\n".into());
+
+        let f = fake_with(repo_one());
+        {
+            let mut fk = f.borrow_mut();
+            fk.other_commits
+                .insert(SHA_A.to_owned(), plat_files.clone());
+            fk.other_commits.insert(SHA_B.to_owned(), plat_files);
+            fk.other_refs
+                .insert("fork-a/plat@main".to_owned(), SHA_A.to_owned());
+            fk.other_refs
+                .insert("fork-b/plat@main".to_owned(), SHA_B.to_owned());
+        }
+        let mut c = cfg();
+        c.sections = vec![crate::settings::SectionDef {
+            slug: "plat".into(),
+            title: "Platform".into(),
+            folder: vec!["docs".into()],
+            git_ref: None,
+            repo: Some(Repo {
+                owner: "fork-a".into(),
+                name: "plat".into(),
+            }),
+        }];
+        let b = budget(&f);
+        let first = run(&mut Wrap(&f), &c, None, b).unwrap();
+        assert!(first.finished, "{first:?}");
+        assert!(f.borrow().entries["s:plat:page.md"]
+            .0
+            .edit_url
+            .contains("fork-a/plat"));
+        assert!(f.borrow().entries["@section/plat"]
+            .0
+            .blocks_json
+            .contains("fork-a/plat"));
+
+        c.sections[0].repo = Some(Repo {
+            owner: "fork-b".into(),
+            name: "plat".into(),
+        });
+        f.borrow()
+            .kv
+            .borrow_mut()
+            .insert("sync/complete".into(), "0".into());
+        let b = budget(&f);
+        let second = run(&mut Wrap(&f), &c, None, b).unwrap();
+        assert!(second.finished, "{second:?}");
+        // Section page + generated overview rewritten; main-repo entries unchanged.
+        assert!(second.updated >= 2, "{second:?}");
+        assert!(second.unchanged >= 1, "{second:?}");
+
+        let fk = f.borrow();
+        assert!(
+            fk.entries["s:plat:page.md"]
+                .0
+                .edit_url
+                .contains("https://github.com/fork-b/plat/edit/main/docs/page.md"),
+            "{}",
+            fk.entries["s:plat:page.md"].0.edit_url
+        );
+        assert!(
+            fk.entries["@section/plat"]
+                .0
+                .blocks_json
+                .contains("https://raw.githubusercontent.com/fork-b/plat/"),
+            "{}",
+            fk.entries["@section/plat"].0.blocks_json
+        );
+        assert!(
+            fk.entries["@section/plat"]
+                .0
+                .blocks_json
+                .contains("https://github.com/fork-b/plat/blob/"),
+            "{}",
+            fk.entries["@section/plat"].0.blocks_json
+        );
     }
 
     #[test]
@@ -4744,7 +5253,9 @@ mod tests {
             fn kv_set(&mut self, _: &str, _: &str) -> Result<(), String> {
                 Ok(())
             }
-            fn kv_delete(&mut self, _: &str) {}
+            fn kv_delete(&mut self, _: &str) -> Result<(), String> {
+                Ok(())
+            }
             fn kv_list(&mut self, _: &str) -> Result<Vec<String>, String> {
                 Ok(vec![])
             }

@@ -52,6 +52,13 @@ pub async fn put(
     crate::policy::demo_options(&state, [key.as_str()])?;
     crate::policy::option_write(&principal, [key.as_str()])?;
     state.options_service.put(&key, value).await?;
+    after_write(&state, &principal, &key);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// What every committed write of one option owes the rest of the site: the
+/// single-option PUT and an accepted proposal both come here.
+pub(crate) fn after_write(state: &AppState, principal: &Principal, key: &str) {
     // Site settings can appear anywhere: drop every rendered page.
     state.indexing_flag.invalidate();
     if let Some(cache) = &state.render_cache {
@@ -60,7 +67,7 @@ pub async fn put(
     // The value itself is not recorded: custom_css and site identity can be
     // large, and the useful question is who changed what and when.
     crate::audit::record(
-        &state,
+        state,
         principal.user(),
         "options.write",
         format!("option:{key}"),
@@ -69,11 +76,10 @@ pub async fn put(
     // The key, never the value: an option may hold a secret, and a plugin
     // that wants one has to ask for `db:read:options` and be granted it.
     crate::plugin_hooks::emit(
-        &state,
+        state,
         crate::plugin_hooks::events::OPTION_CHANGED,
         serde_json::json!({ "key": key }),
     );
-    Ok(StatusCode::NO_CONTENT)
 }
 
 /// `PUT /api/v1/options` — write several options in one request.

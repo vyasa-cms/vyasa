@@ -4,8 +4,6 @@ use axum::extract::{Query, State};
 use axum::Json;
 use serde::Deserialize;
 
-use vyasa_db::content_models::PostStatus;
-
 use crate::error::{ApiErrorBody, ApiResult};
 use crate::state::AppState;
 
@@ -68,12 +66,8 @@ pub async fn search(
         post_type: params.post_type.clone().filter(|t| !t.is_empty()),
         term: params.term.clone().filter(|t| t.contains(':')),
     };
-    let mut found: Vec<(i64, vyasa_search::SearchHit)> = index
-        .search_scoped(term, &scope, limit, 0)
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|hit| i64::try_from(hit.id).ok().map(|id| (id, hit)))
-        .collect();
+    let mut found =
+        crate::public_search::candidates(index, term, &scope, limit).unwrap_or_default();
     // With an embedding model registered and semantic search on, the
     // full-text candidates are re-ordered by meaning.
     if crate::ai_features::AiSettings::load(&state)
@@ -94,12 +88,9 @@ pub async fn search(
         let Ok(row) = state.posts.get(id).await else {
             continue;
         };
-        if row.status != PostStatus::Published || row.password_hash.is_some() {
-            continue;
-        }
-        // A type made non-public may still be in the index until its
-        // reindex finishes; never show it to someone who does not edit.
-        if !crate::policy::may_read_type(&state, principal.as_ref(), row.post_type).await {
+        // An entry hidden, or a type made non-public, may still be in the
+        // index until its reindex finishes.
+        if !crate::policy::may_find(&state, principal.as_ref(), &row).await {
             continue;
         }
         hits.push(serde_json::json!({

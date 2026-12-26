@@ -89,8 +89,17 @@ fn home_page_keys_start_with_the_home_key() {
 #[test]
 fn mutation_events_purge_singles_too() {
     for event in [
-        events::Event::Updated(events::PostUpdated { post_id: 1 }),
-        events::Event::Trashed(events::PostTrashed { post_id: 1 }),
+        events::Event::Updated(events::PostUpdated {
+            post_id: 1,
+            was_public: false,
+            prior_public_path: None,
+            listing_changed: true,
+        }),
+        events::Event::Trashed(events::PostTrashed {
+            post_id: 1,
+            was_public: false,
+            prior_public_path: None,
+        }),
         events::Event::Restored(events::PostRestored { post_id: 1 }),
         events::Event::Deleted(events::PostDeleted { post_id: 1 }),
     ] {
@@ -202,4 +211,26 @@ fn publish_event_through_the_bus_purges() {
     });
     cache.apply_domain_event(&received, THEME);
     assert!(cache.get(&keys::home(THEME)).is_none());
+}
+
+#[test]
+fn a_page_is_not_served_past_the_hour_it_changes() {
+    let cache = service();
+    let page_changing = |secs| {
+        CachedPage::new("offer")
+            .changing_at(Some(chrono::Utc::now() + chrono::Duration::seconds(secs)))
+    };
+    let key = keys::home(THEME);
+    cache.insert(&key, page_changing(3600));
+    assert!(cache.get(&key).is_some());
+
+    cache.insert(&key, page_changing(-1));
+    assert!(cache.get(&key).is_none());
+    // The render that follows is counted, and it takes the old page's place.
+    assert_eq!((cache.snapshot().hits, cache.snapshot().misses), (1, 1));
+    cache.insert(&key, CachedPage::new("no offer"));
+    assert_eq!(
+        cache.get(&key).map(|p| p.html.clone()).as_deref(),
+        Some("no offer")
+    );
 }

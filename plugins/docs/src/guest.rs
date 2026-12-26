@@ -9,6 +9,7 @@ wit_bindgen::generate!({
 use sha2::{Digest, Sha256};
 use vyasa::plugin::host;
 
+use crate::pending::{self, Pending};
 use crate::settings::Settings;
 use crate::status::{self, NowAction, Status};
 use crate::sync::{self, Budget, Entry, Env, Managed, Put, Reply};
@@ -16,7 +17,6 @@ use crate::{render, routes, sections};
 
 const SETTINGS_KEY: &str = "cfg/settings";
 const SIG_KEY: &str = "cfg/sig";
-const PENDING_KEY: &str = "sync/pending";
 
 struct Docs;
 
@@ -36,7 +36,7 @@ fn kv_text(key: &str) -> Option<String> {
 struct TaskState {
     settings: Settings,
     prev: Status,
-    pending: Option<String>,
+    pending: Pending,
     incomplete: bool,
     last_run_ms: u64,
 }
@@ -48,9 +48,9 @@ fn task_state() -> Result<TaskState, String> {
             .map(|j| Settings::from_json(&j))
             .unwrap_or_default(),
         prev: Status::parse(host::kv_get(status::STATUS_KEY)?.as_deref()),
-        pending: host::kv_get(PENDING_KEY)?.filter(|p| !p.is_empty()),
+        pending: Pending::read(&mut HostEnv)?,
         incomplete: host::kv_get("sync/complete")?.as_deref() != Some("1"),
-        last_run_ms: host::kv_get("sync/last-run-ms")?
+        last_run_ms: host::kv_get(pending::LAST_RUN_KEY)?
             .and_then(|v| v.parse().ok())
             .unwrap_or(0),
     })
@@ -92,8 +92,8 @@ impl Env for HostEnv {
         host::kv_set(key, value)
     }
 
-    fn kv_delete(&mut self, key: &str) {
-        let _ = host::kv_delete(key);
+    fn kv_delete(&mut self, key: &str) -> Result<(), String> {
+        host::kv_delete(key)
     }
 
     fn kv_list(&mut self, prefix: &str) -> Result<Vec<String>, String> {
@@ -247,7 +247,7 @@ impl Guest for Docs {
         }
         let outcome = routes::handle(&req.method, &req.path, &req.headers, &req.body, &settings());
         if let Some(sha) = &outcome.pending {
-            host::kv_set(PENDING_KEY, sha)?;
+            pending::record(&mut HostEnv, &req.body, sha)?;
         }
         Ok(host::HttpResponse {
             status: outcome.status,
@@ -311,11 +311,11 @@ impl Guest for Docs {
         let incomplete = state.incomplete;
         let last = state.last_run_ms;
         let due =
-            pending.is_some() || incomplete || now.saturating_sub(last) >= s.poll_minutes * 60_000;
+            pending.waiting() || incomplete || now.saturating_sub(last) >= s.poll_minutes * 60_000;
         if !due {
             return Ok(());
         }
-        match host::kv_set("sync/last-run-ms", &now.to_string()) {
+        match host::kv_set(pending::LAST_RUN_KEY, &now.to_string()) {
             Err(e) if e.starts_with(sync::QUOTA_EXCEEDED) => return Ok(()),
             other => other?,
         }
@@ -328,7 +328,7 @@ impl Guest for Docs {
             // 100, not 500: on a slow database a run of 500 page writes is what outlasted the minute (live, 2026-11-29).
             max_writes: if long { 100 } else { 30 },
         };
-        let report = match sync::run(&mut HostEnv, &cfg, pending.as_deref(), budget) {
+        let report = match sync::run(&mut HostEnv, &cfg, pending.hint(), budget) {
             Ok(r) => r,
             Err(e) => {
                 record_status(&Status::after(&prev, now, Err(&e)), &prev);
@@ -344,8 +344,14 @@ impl Guest for Docs {
             return Ok(());
         }
         record_status(&Status::after(&prev, now, Ok(&report)), &prev);
-        if report.finished && pending.is_some() {
-            host::kv_delete(PENDING_KEY)?;
+        if report.finished {
+            // The sync itself is done; a hint left behind costs one more check.
+            if let Err(e) = pending.done(&mut HostEnv) {
+                host::log(
+                    host::LogLevel::Warn,
+                    &format!("docs sync: a webhook hint could not be cleared: {e}"),
+                );
+            }
         }
         let note = format!(
             "docs sync {}: {} created, {} updated, {} unchanged, {} removed, {} requests{}",

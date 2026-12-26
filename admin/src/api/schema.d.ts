@@ -4,6 +4,87 @@
  */
 
 export interface paths {
+    "/api/v1/admin-plans": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Ask for a change of the site in plain words.
+         * @description Answers `202` at once. The plan, a question or a refusal follows; read it
+         *     with `GET /api/v1/admin-plans/{id}`. Nothing changes until you accept the
+         *     plan. At most 10 requests in 10 minutes.
+         */
+        post: operations["ask"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin-plans/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Your request: where it stands, its preview, and what became of it. */
+        get: operations["get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin-plans/{id}/accept": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Accept your plan and make its changes.
+         * @description Answers `202` when the run has started. Only a signed-in person can
+         *     accept, not an API key. A plan with a change that cannot be undone needs
+         *     `confirm_permanent`.
+         */
+        post: operations["accept"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin-plans/{id}/discard": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Throw your plan away. Nothing was changed, and it cannot be accepted any
+         *     more.
+         */
+        post: operations["discard"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/ai/available": {
         parameters: {
             query?: never;
@@ -325,6 +406,23 @@ export interface paths {
         post?: never;
         /** `DELETE /api/v1/api-keys/{id}` — revoke a key. */
         delete: operations["revoke"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/ask": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Answers a question from the site's public pages. */
+        post: operations["ask"];
+        delete?: never;
         options?: never;
         head?: never;
         patch?: never;
@@ -963,6 +1061,109 @@ export interface paths {
          *     the type and its revisions. Refused (409) while a field defines it.
          */
         post: operations["clean_up"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/docs/bundles": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** `POST /api/v1/docs/bundles` — fetch, check and record a docs bundle. */
+        post: operations["docs_bundle_import"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/docs/bundles/{bundle_id}/activate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * `POST /api/v1/docs/bundles/{bundle_id}/activate` — serve a checked bundle on the channel of its version, creating
+         *     the channel on first use; the bundle it served is kept as last-good, and the edge cache is purged (design section
+         *     5, step 4). The live channel is then probed (step 5): its root, up to 20 pages and one search. When the probe
+         *     fails the answer is a conflict, and the channel is switched back to the bundle it served before only where it can
+         *     be: a first activation has no previous bundle and keeps serving the new one, and the switch back itself can fail
+         *     (the previous bundle cannot be unpacked on this node, the channel is frozen, or another activation came first),
+         *     which leaves the probed bundle live; the conflict's message says which. A probe during which the channels changed
+         *     is not judged (also a conflict, nothing switched back).
+         */
+        post: operations["docs_bundle_activate"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/docs/bundles/{bundle_id}/check": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * `POST /api/v1/docs/bundles/{bundle_id}/check` — crawl a verified bundle from this node's cache (every page opens,
+         *     every link into its version resolves, search answers) and record `checked` or `failed` (design section 5, step 3).
+         */
+        post: operations["docs_bundle_check"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/docs/bundles/{bundle_id}/preview-token": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * `POST /api/v1/docs/bundles/{bundle_id}/preview-token` — a token that opens `/docs/_preview/{bundle_id}/…` for an
+         *     hour, for the check (design section 5, step 3). Only a bundle whose HTML passed verify has a preview.
+         */
+        post: operations["docs_bundle_preview_token"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/docs/channels/{product}/{slug}/rollback": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * `POST /api/v1/docs/channels/{product}/{slug}/rollback` — switch a channel back to its previous bundle and purge
+         *     the edge cache (design section 5, step 6).
+         */
+        post: operations["docs_channel_rollback"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1896,6 +2097,74 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/posts/{id}/assistant": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The fingerprint a request about this post must carry. */
+        get: operations["assistant_post"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/posts/{id}/assistant/requests/{request_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Where a request stands. */
+        get: operations["request"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/posts/{id}/assistant/seo": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Asks for search repairs to a post: titles, descriptions and links. */
+        post: operations["seo"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/posts/{id}/assistant/writing": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Asks for an edit of part of a post. */
+        post: operations["writing"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/posts/{id}/audio": {
         parameters: {
             query?: never;
@@ -2085,6 +2354,70 @@ export interface paths {
         /** `POST /api/v1/posts/{id}/embed` — (re)compute the post's embedding now. */
         post: operations["embed"];
         delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/posts/{id}/freshness": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Compares a post with the facts sheet and proposes the corrections. */
+        post: operations["run"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/posts/{id}/import-cleanup": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Proposes repairs to an imported post. */
+        post: operations["run_import_cleanup"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/posts/{id}/import-source": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * `GET /api/v1/posts/{id}/import-source` — what an imported entry was
+         *     converted from.
+         * @description # Errors
+         *
+         *     401/403; 404 when there is no such entry or nothing is kept for it.
+         */
+        get: operations["get_import_source"];
+        put?: never;
+        post?: never;
+        /**
+         * `DELETE /api/v1/posts/{id}/import-source` — the cleanup is finished:
+         *     forget what the entry was converted from. The entry is not changed.
+         * @description # Errors
+         *
+         *     401/403; 404 when there is no such entry or nothing is kept for it.
+         */
+        delete: operations["delete_import_source"];
         options?: never;
         head?: never;
         patch?: never;
@@ -2500,6 +2833,96 @@ export interface paths {
          *     editor to finish. Answers the existing page if one is there.
          */
         post: operations["policy_page"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/proposals": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * `GET /api/v1/proposals` — the review queue, newest first.
+         * @description # Errors
+         *     400 for an unknown status.
+         */
+        get: operations["proposal_list"];
+        put?: never;
+        /**
+         * `POST /api/v1/proposals` — propose a change. Writes no content.
+         * @description # Errors
+         *     403/404 for the target; 400 for a change it cannot take.
+         */
+        post: operations["proposal_create"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/proposals/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * `GET /api/v1/proposals/{id}` — a proposal beside its target.
+         * @description # Errors
+         *     403/404.
+         */
+        get: operations["proposal_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/proposals/{id}/accept": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * `POST /api/v1/proposals/{id}/accept` — write the change as the caller.
+         * @description # Errors
+         *     403/404; 409 when the target moved or the proposal was already decided;
+         *     400 when the target can no longer take the change.
+         */
+        post: operations["proposal_accept"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/proposals/{id}/reject": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * `POST /api/v1/proposals/{id}/reject` — keep it, with the reason.
+         * @description # Errors
+         *     403/404; 409 when already decided; 400 without a reason.
+         */
+        post: operations["proposal_reject"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2961,6 +3384,28 @@ export interface paths {
         get: operations["social_card_status"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/social-cards/draft": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * `POST /api/v1/social-cards/draft` — a PNG of the active theme's card
+         *     with the given text, to look at or save. Nothing is stored against an
+         *     entry or published. Text the card would cut is refused. It does not
+         *     need the `social_cards` option, which only governs pages' own cards.
+         */
+        post: operations["draft_social_card"];
         delete?: never;
         options?: never;
         head?: never;
@@ -3926,6 +4371,34 @@ export interface components {
             timezone?: string | null;
             username?: string | null;
         };
+        /** @description Channel settings an activation may change; all optional (a new channel takes the bundle's label and position 0). */
+        ActivateBody: {
+            /** @description The version switcher's label. */
+            label?: string | null;
+            /** @description Make the channel its product's latest, where `/docs/<product>` goes. */
+            latest?: boolean;
+            /**
+             * Format: int32
+             * @description The switcher position (ascending).
+             */
+            position?: number | null;
+        };
+        /** @description What an activation did. */
+        ActivateReport: {
+            /**
+             * @description False when the channel already served the bundle. The served bundle did not change; the channel settings may
+             *     have (recorded as `docs.activate`).
+             */
+            activated: boolean;
+            /** @description The bundle id. */
+            bundle_id: string;
+            /** @description Live pages the post-activation probe asked, the version root included (0 when no probe ran). */
+            probed_pages: number;
+            /** @description The product. */
+            product: string;
+            /** @description The channel, the bundle's version slug. */
+            slug: string;
+        };
         /** @description One settings field. */
         AdminField: {
             /** @description Default value, as JSON. */
@@ -3943,6 +4416,97 @@ export interface components {
             label: string;
             /** @description Choices, for `select`. */
             options: string[];
+        };
+        /** @description What the person confirms with an accept. */
+        AdminPlanAcceptRequest: {
+            /** @description Must be `true` when a line of the preview cannot be undone. */
+            confirm_permanent?: boolean;
+        };
+        /** @description A request in plain words. */
+        AdminPlanAskRequest: {
+            /** @description What to change, in your own words (1 to 2000 characters). */
+            request: string;
+        };
+        /**
+         * @description One change, as shown before the accept. All texts are plain text written
+         *     by people: do not show them as HTML.
+         */
+        AdminPlanLine: {
+            /** @description Whether this change is for good. */
+            cannot_be_undone: boolean;
+            /** @description The item's id. Missing for a term the plan itself creates. */
+            id?: string | null;
+            /** @description `post`, `term` or `comment`. */
+            kind: string;
+            /** @description The step of the plan that creates the term, from 1. */
+            new_in_step?: number | null;
+            /** @description What else there is to know. */
+            note?: string | null;
+            /** @description The part that changes, as it is now. */
+            now: string;
+            /** @description What people know it by. */
+            title: string;
+            /** @description The same part after the plan. */
+            will_be: string;
+        };
+        /** @description A question asked back instead of a plan. */
+        AdminPlanQuestion: {
+            /** @description The question. */
+            question: string;
+            /** @description What the request could mean. */
+            readings: string[];
+        };
+        /** @description The request that was queued. */
+        AdminPlanQueuedResponse: {
+            /** @description Ask for the plan with this id. */
+            id: string;
+        };
+        /** @description A request and what came of it. */
+        AdminPlanResponse: {
+            /**
+             * Format: date-time
+             * @description When you asked.
+             */
+            created_at: string;
+            /**
+             * Format: date-time
+             * @description Until when the plan can be accepted.
+             */
+            expires_at: string;
+            /** @description Its id. */
+            id: string;
+            /** @description Every change the plan would make. */
+            preview: components["schemas"]["AdminPlanLine"][];
+            question?: components["schemas"]["AdminPlanQuestion"] | null;
+            /** @description Why it was refused, failed, or stopped. */
+            reason?: string | null;
+            /** @description The request as typed. */
+            request: string;
+            /** @description What became of every change, once accepted. */
+            results: components["schemas"]["AdminPlanResult"][];
+            /**
+             * @description `queued` and `asking` while the assistant works on it; then `ready`,
+             *     or without a plan `question`, `refused`, `nothing` or `failed`. An
+             *     accepted plan is `running`, then `done` or `stopped`. One that was not
+             *     accepted ends as `discarded` or `expired`.
+             */
+            status: string;
+        };
+        /** @description What became of one change. */
+        AdminPlanResult: {
+            /** @description Why it failed. */
+            error?: string | null;
+            /** @description The item's id. Missing for a term the plan was to create. */
+            id?: string | null;
+            /** @description `post`, `term` or `comment`. */
+            kind: string;
+            /**
+             * @description `waiting`, `changing`, `changed`, `failed`, `not_tried` or `unsure`
+             *     (the run was cut off during it, so it may have been made).
+             */
+            outcome: string;
+            /** @description The step it belongs to, from 1. */
+            step: number;
         };
         /** @description An administrator's content type as stored. */
         AdminType: {
@@ -4079,6 +4643,71 @@ export interface components {
             /** @description Tarball holding the binary and the matching admin bundle. */
             url: string;
         };
+        /** @description A public page. */
+        AskSiteLink: {
+            /** @description Its path on this site. */
+            path: string;
+            /** @description Its title. */
+            title: string;
+        };
+        /**
+         * @description How a question ended.
+         * @enum {string}
+         */
+        AskSiteOutcome: "answered" | "not_found" | "unavailable";
+        /**
+         * @description A question to the site. Without `Debug`, so that it is not logged by
+         *     accident.
+         */
+        AskSiteRequest: {
+            /** @description The question, 1 to 500 characters. */
+            question: string;
+        };
+        /** @description The answer to a question, with the pages the search found. */
+        AskSiteResponse: {
+            /** @description The pages the answer was taken from; empty without an answer. */
+            links: components["schemas"]["AskSiteLink"][];
+            /** @description How it ended. */
+            outcome: components["schemas"]["AskSiteOutcome"];
+            /** @description The pages the search found, best first. */
+            results: components["schemas"]["AskSiteLink"][];
+            /**
+             * @description The answer, or a line that says why there is none. Show it as plain
+             *     text and make no links from it: a host name that stands on a page can
+             *     stand here too. The checked links are in `links`.
+             */
+            text: string;
+        };
+        /** @description What to ask about a post first. */
+        AssistantPostResponse: {
+            /** @description Fingerprint of the post as it is now; send it back with a request. */
+            read_hash: string;
+        };
+        /** @description The request that was queued. */
+        AssistantQueuedResponse: {
+            /**
+             * Format: int64
+             * @description Ask for its status with this id.
+             */
+            id: number;
+        };
+        /** @description Where a request stands. */
+        AssistantRequestResponse: {
+            /**
+             * Format: int64
+             * @description Request id.
+             */
+            id: number;
+            /** @description Why nothing was proposed, or why the run failed. */
+            note?: string | null;
+            /**
+             * Format: int64
+             * @description The proposal to review, when the run changed something.
+             */
+            proposal_id?: number | null;
+            /** @description `queued`, `running`, `done` or `failed`. */
+            status: string;
+        };
         /** @description Step 6. */
         AssistantsInput: {
             alt_text?: boolean;
@@ -4214,6 +4843,26 @@ export interface components {
             media_ids?: number[] | null;
             /** @description What to change, or a question about the draft. */
             message: string;
+        };
+        /** @description What the check found. */
+        CheckReport: {
+            /** @description The bundle id. */
+            bundle_id: string;
+            /** @description Links into the bundle's version resolved. */
+            links: number;
+            /** @description Pages opened. */
+            pages: number;
+            /** @description All problems found. */
+            problem_count: number;
+            /** @description The first problems found (at most 20). */
+            problems: string[];
+            /** @description False when the bundle had already passed or another check decided first. */
+            ran: boolean;
+            /**
+             * @description The state after the check: `checked` (it can be activated), `failed` (it never will), or the state it was in
+             *     when it had passed before.
+             */
+            state: string;
         };
         /** @description The token from the server log. */
         ClaimBody: {
@@ -4546,6 +5195,29 @@ export interface components {
             /** @description Content type (`post`, `page`, `block`). Defaults to `post`. */
             type?: string | null;
         };
+        /** @description Body of `POST /api/v1/proposals`. */
+        CreateProposalRequest: {
+            /**
+             * @description The `current_base` the change was worked out from; the target as it
+             *     is now when absent.
+             */
+            base?: string | null;
+            /** @description The change. */
+            change: unknown;
+            /** @description What it changes, in words. */
+            summary: string;
+            /**
+             * Format: int64
+             * @description Post or term id.
+             */
+            target_id?: number | null;
+            /** @description Option key. */
+            target_key?: string | null;
+            /** @description `post`, `term` or `option`. */
+            target_kind: string;
+            /** @description `writing`, `seo`, `audit`, `docs_sync` or `analytics`. */
+            task_kind: string;
+        };
         /** @description A new custom role. */
         CreateRoleRequest: {
             /** @description Capability names; each must be one the caller holds. May be empty. */
@@ -4795,6 +5467,42 @@ export interface components {
             /** Format: int64 */
             unread: number;
         };
+        /** @description A value no entry covers. */
+        FreshnessCheck: {
+            /** @description Path of child indexes to the block. */
+            block: number[];
+            /** @description The value as it is written. */
+            words: string;
+        };
+        /** @description An outdated value and the entry that shows it. */
+        FreshnessEdit: {
+            /** @description Path of child indexes to the block. */
+            block: number[];
+            /** @description The day it was checked, `YYYY-MM-DD`. */
+            checked: string;
+            /** @description `id` of the entry. */
+            fact: string;
+            /** @description The words as they are. */
+            find: string;
+            /** @description The words proposed. */
+            replace: string;
+            /** @description What the entry was checked against. */
+            source: string;
+        };
+        /** @description What a run found. */
+        FreshnessResponse: {
+            /** @description Values to check by hand. */
+            check: components["schemas"]["FreshnessCheck"][];
+            /** @description The changes it holds. */
+            edits: components["schemas"]["FreshnessEdit"][];
+            /** @description Entries in the facts sheet. With none, values can only be listed. */
+            facts: number;
+            /**
+             * Format: int64
+             * @description The proposal to review, when anything is outdated.
+             */
+            proposal_id?: number | null;
+        };
         /** @description Image request. */
         ImageBody: {
             /** @description What to draw. */
@@ -4809,6 +5517,25 @@ export interface components {
             flip_v?: boolean;
             /** Format: int32 */
             rotate?: number;
+        };
+        /** @description Something left for a person to look at. */
+        ImportCleanupLeft: {
+            /** @description Position of the block in the proposed post. */
+            block: number;
+            /** @description What was left and why. */
+            reason: string;
+        };
+        /** @description What a run did. */
+        ImportCleanupResponse: {
+            /** @description What a person still has to look at. */
+            left: components["schemas"]["ImportCleanupLeft"][];
+            /** @description What could not be written, and why. */
+            notes: string[];
+            /**
+             * Format: int64
+             * @description The proposal to review, when there is anything to change.
+             */
+            proposal_id?: number | null;
         };
         /** @description What an import did. */
         ImportReport: {
@@ -4825,6 +5552,48 @@ export interface components {
             terms: number;
             users: number;
             warnings: string[];
+        };
+        /** @description What to import. */
+        ImportRequest: {
+            /** @description The archive's expected sha256, 64 hex digits. */
+            sha256: string;
+            /** @description The release asset URL of the bundle's `.tar.zst`, below a `VYASA_DOCS_RELEASE_PREFIXES` prefix. */
+            url: string;
+        };
+        /** @description The source of an imported entry. */
+        ImportSourceResponse: {
+            /**
+             * @description The HTML the entry was converted from. It is the old site's markup
+             *     as it was, scripts included: show it as text, never as a page.
+             */
+            html: string;
+            /**
+             * Format: date-time
+             * @description When the entry was imported.
+             */
+            imported_at: string;
+            /** @description What the converter could not place. */
+            warnings: string[];
+        };
+        /** @description The bundle as recorded. */
+        ImportedBundle: {
+            /** @description The bundle id: the sha256 of its manifest. */
+            bundle_id: string;
+            /** @description False when the site already held this bundle: nothing was stored or changed. */
+            new: boolean;
+            /**
+             * Format: int64
+             * @description Pages in the bundle.
+             */
+            page_count: number;
+            /** @description The product it documents. */
+            product: string;
+            /** @description Lifecycle state (`uploaded` for a new import). */
+            state: string;
+            /** @description The docs version it holds. */
+            version: string;
+            /** @description The version's address segment, the channel slug it can serve. */
+            version_slug: string;
         };
         /** @description The whole registry document. */
         Index: {
@@ -5586,6 +6355,18 @@ export interface components {
             /** @description Every check, in the order they were run. */
             findings: components["schemas"]["Finding"][];
         };
+        /** @description A preview token and where it opens. */
+        PreviewToken: {
+            /**
+             * Format: int64
+             * @description When it stops working (unix seconds).
+             */
+            expires_at: number;
+            /** @description The token, for `?token=` on any preview address of the bundle. */
+            token: string;
+            /** @description The bundle's preview root with the token. */
+            url: string;
+        };
         /** @description Response for preview token. */
         PreviewTokenResponse: {
             /**
@@ -5608,6 +6389,67 @@ export interface components {
             started_at: string;
             /** @description Version being installed. */
             target: string;
+        };
+        /** @description A proposal beside what its target holds now. */
+        ProposalDetail: {
+            /** @description The target's values now; null when the target is gone. */
+            current: unknown;
+            /**
+             * @description The target changed since the proposal was made: it cannot be
+             *     accepted.
+             */
+            moved: boolean;
+            /** @description The proposal. */
+            proposal: components["schemas"]["ProposalResponse"];
+        };
+        /** @description A page of the queue. */
+        ProposalList: {
+            /**
+             * Format: int64
+             * @description Pass as `before` for the next page; null at the end.
+             */
+            next?: number | null;
+            /** @description The proposals the caller may decide. */
+            proposals: components["schemas"]["ProposalResponse"][];
+        };
+        /** @description One proposal. */
+        ProposalResponse: {
+            /** @description The target's fingerprint the change was made from. */
+            base: string;
+            /** @description The change. */
+            change: unknown;
+            /**
+             * Format: date-time
+             * @description When it was made.
+             */
+            created_at: string;
+            /**
+             * Format: date-time
+             * @description When it was accepted or rejected.
+             */
+            decided_at?: string | null;
+            /**
+             * Format: int64
+             * @description Proposal id.
+             */
+            id: number;
+            /** @description Why it was rejected. */
+            reject_reason?: string | null;
+            /** @description `pending`, `accepted` or `rejected`. */
+            status: string;
+            /** @description What it changes, in words. */
+            summary: string;
+            /**
+             * Format: int64
+             * @description Post or term id.
+             */
+            target_id?: number | null;
+            /** @description Option key. */
+            target_key?: string | null;
+            /** @description `post`, `term` or `option`. */
+            target_kind: string;
+            /** @description `writing`, `seo`, `audit`, `docs_sync` or `analytics`. */
+            task_kind: string;
         };
         /** @description Provider settings body. */
         ProviderBody: {
@@ -5686,6 +6528,11 @@ export interface components {
             enabled: boolean;
             /** @description The shortest password accepted. */
             password_min_length: number;
+        };
+        /** @description Body of `POST /api/v1/proposals/{id}/reject`. */
+        RejectProposalRequest: {
+            /** @description Why. */
+            reason: string;
         };
         /** @description One release. */
         Release: {
@@ -5769,6 +6616,17 @@ export interface components {
              */
             users: number;
         };
+        /** @description What a rollback did. */
+        RollbackReport: {
+            /** @description The bundle the channel serves now (its last-good). */
+            active_bundle: string;
+            /** @description The bundle it served before, kept as the roll-forward target. */
+            previous_bundle?: string | null;
+            /** @description The product. */
+            product: string;
+            /** @description The channel. */
+            slug: string;
+        };
         /** @description Request for saving a working copy. */
         SaveRevisionRequest: {
             /** @description Block document. */
@@ -5782,6 +6640,13 @@ export interface components {
             } | null;
             /** @description Title. */
             title: string;
+        };
+        /** @description A request for search repairs. */
+        SeoAskRequest: {
+            /** @description The post's fingerprint when you read it. */
+            read_hash: string;
+            /** @description Anything to keep in mind (up to 2000 characters). */
+            text?: string | null;
         };
         /** @description What the sidebar shows about an entry's place on the site. */
         SeoSignals: {
@@ -5857,6 +6722,13 @@ export interface components {
             site_url_local: boolean;
             /** @description The address answers and it is this server. */
             site_url_verified: boolean;
+        };
+        /** @description The text of a card to draw. */
+        SocialCardDraft: {
+            /** @description The label line; the theme places it. Empty for none. */
+            subtitle?: string;
+            /** @description The large text. */
+            title: string;
         };
         /** @description Whether the active theme can draw social cards, for the settings page. */
         SocialCardStatus: {
@@ -6489,6 +7361,27 @@ export interface components {
             /** @description Crate version of the running binary. */
             version: string;
         };
+        /** @description A request for an edit. */
+        WritingAskRequest: {
+            /** @description `draft`, `rewrite`, `shorten`, `expand`, `continue` or `fix`. */
+            kind: string;
+            /** @description The post's fingerprint when you read it. */
+            read_hash: string;
+            /**
+             * @description The top-level blocks it applies to; length 0 for `draft` and
+             *     `continue`.
+             */
+            span: components["schemas"]["WritingSpan"];
+            /** @description What you want, in your own words (1 to 2000 characters). */
+            text: string;
+        };
+        /** @description The shape of [`Span`] in the API description. */
+        WritingSpan: {
+            /** @description How many blocks. */
+            len: number;
+            /** @description Index of the first top-level block. */
+            start: number;
+        };
     };
     responses: never;
     parameters: never;
@@ -6498,6 +7391,202 @@ export interface components {
 }
 export type $defs = Record<string, never>;
 export interface operations {
+    ask: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AdminPlanAskRequest"];
+            };
+        };
+        responses: {
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminPlanQueuedResponse"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+        };
+    };
+    get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The request's id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminPlanResponse"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+        };
+    };
+    accept: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The request's id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AdminPlanAcceptRequest"];
+            };
+        };
+        responses: {
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminPlanResponse"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+        };
+    };
+    discard: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The request's id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Discarded */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+        };
+    };
     available: {
         parameters: {
             query?: never;
@@ -7071,6 +8160,64 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["ApiErrorBody"];
                 };
+            };
+        };
+    };
+    ask: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AskSiteRequest"];
+            };
+        };
+        responses: {
+            /** @description An answer, or the pages found when there is none */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AskSiteResponse"];
+                };
+            };
+            /** @description The question is empty or too long */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Asked from another site's page */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Asking is off, or not open to the caller */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Too many questions from this address */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
@@ -8329,6 +9476,285 @@ export interface operations {
                 };
             };
             /** @description A field still defines the key */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+        };
+    };
+    docs_bundle_import: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ImportRequest"];
+            };
+        };
+        responses: {
+            /** @description Already held; nothing changed */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ImportedBundle"];
+                };
+            };
+            /** @description Imported and recorded as uploaded */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ImportedBundle"];
+                };
+            };
+            /** @description A malformed hash, a URL off the release prefixes, a hash mismatch or a bad manifest */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Missing publish_docs */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Docs bundles are off */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description The archive is over the size limit */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description The release host could not be fetched */
+            502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+        };
+    };
+    docs_bundle_activate: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The bundle id, 64 hex digits */
+                bundle_id: string;
+            };
+            cookie?: never;
+        };
+        /** @description Optional channel settings */
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["ActivateBody"];
+            };
+        };
+        responses: {
+            /** @description The channel serves the bundle */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ActivateReport"];
+                };
+            };
+            /** @description Missing publish_docs */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Docs bundles are off, or no bundle has that id */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Not checked, still being unpacked, the channel is frozen, or the post-activation probe failed (the channel was switched back where it could be) */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+        };
+    };
+    docs_bundle_check: {
+        parameters: {
+            query?: {
+                /** @description Skip the 10% page-count and size gate against the bundle the channel serves now. */
+                force?: boolean;
+            };
+            header?: never;
+            path: {
+                /** @description The bundle id, 64 hex digits */
+                bundle_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Checked: `state` is checked or failed */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CheckReport"];
+                };
+            };
+            /** @description Missing publish_docs */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Docs bundles are off, or no bundle has that id */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Not verified, still being unpacked, or more than 10% from the active bundle without force */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+        };
+    };
+    docs_bundle_preview_token: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The bundle id, 64 hex digits */
+                bundle_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description A token for the bundle's preview */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PreviewToken"];
+                };
+            };
+            /** @description Missing publish_docs */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Docs bundles are off, or no previewable bundle has that id */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+        };
+    };
+    docs_channel_rollback: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The product */
+                product: string;
+                /** @description The channel slug */
+                slug: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The channel serves its previous bundle */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RollbackReport"];
+                };
+            };
+            /** @description Missing publish_docs */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Docs bundles are off, or no such channel */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description No previous bundle, the channel is frozen, or the previous bundle is still being unpacked */
             409: {
                 headers: {
                     [name: string]: unknown;
@@ -10309,6 +11735,216 @@ export interface operations {
             };
         };
     };
+    assistant_post: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Post id */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AssistantPostResponse"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+        };
+    };
+    request: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Post id */
+                id: number;
+                /** @description Request id */
+                request_id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AssistantRequestResponse"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+        };
+    };
+    seo: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Post id */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SeoAskRequest"];
+            };
+        };
+        responses: {
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AssistantQueuedResponse"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+        };
+    };
+    writing: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Post id */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["WritingAskRequest"];
+            };
+        };
+        responses: {
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AssistantQueuedResponse"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+        };
+    };
     audio: {
         parameters: {
             query?: never;
@@ -10694,6 +12330,212 @@ export interface operations {
                 };
                 content: {
                     "application/json": unknown;
+                };
+            };
+        };
+    };
+    run: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Post id */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FreshnessResponse"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+        };
+    };
+    run_import_cleanup: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Post id */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ImportCleanupResponse"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+        };
+    };
+    get_import_source: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Post id */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The kept source */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ImportSourceResponse"];
+                };
+            };
+            /** @description Not authenticated */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+        };
+    };
+    delete_import_source: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Post id */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Removed */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Not authenticated */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
                 };
             };
         };
@@ -11658,6 +13500,254 @@ export interface operations {
             };
         };
     };
+    proposal_list: {
+        parameters: {
+            query?: {
+                /** @description pending, accepted or rejected */
+                status?: string;
+                /** @description Only proposals older than this id */
+                before?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description A page of proposals */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProposalList"];
+                };
+            };
+            /** @description Unknown status */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+        };
+    };
+    proposal_create: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateProposalRequest"];
+            };
+        };
+        responses: {
+            /** @description The pending proposal */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProposalResponse"];
+                };
+            };
+            /** @description Invalid change */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Target not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+        };
+    };
+    proposal_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Proposal id */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The proposal */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProposalDetail"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+        };
+    };
+    proposal_accept: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Proposal id */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The accepted proposal */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProposalDetail"];
+                };
+            };
+            /** @description The target no longer takes this change */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Moved base or already decided */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+        };
+    };
+    proposal_reject: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Proposal id */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RejectProposalRequest"];
+            };
+        };
+        responses: {
+            /** @description The rejected proposal */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProposalResponse"];
+                };
+            };
+            /** @description No reason given */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Forbidden */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Already decided */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+        };
+    };
     list_redirects: {
         parameters: {
             query?: {
@@ -12469,6 +14559,84 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["SocialCardStatus"];
+                };
+            };
+        };
+    };
+    draft_social_card: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SocialCardDraft"];
+            };
+        };
+        responses: {
+            /** @description The card */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "image/png": components["schemas"]["RawBytes"];
+                };
+            };
+            /** @description The text does not fit, or the theme has no usable card layout */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Not signed in */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description Needs edit_posts, or the request is from another origin (that answer is plain text) */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description The body is over 8 KiB */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/plain": string;
+                };
+            };
+            /** @description Another draft card is being drawn: try again */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            /** @description The card could not be drawn */
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
                 };
             };
         };

@@ -59,12 +59,30 @@ use crate::rest::UserResponse;
         crate::rest::posts::detach,
         crate::rest::posts::restore,
         crate::rest::posts::verify_password,
+        crate::rest::import_cleanup::run,
+        crate::rest::import_source::get,
+        crate::rest::import_source::delete,
         crate::rest::posts::list_revisions,
         crate::rest::posts::get_revision,
         crate::rest::posts::restore_revision,
         crate::rest::posts::compose,
         crate::rest::posts::render,
         crate::rest::theme_studio::accept_proposal,
+        crate::rest::proposals::list,
+        crate::rest::proposals::get,
+        crate::rest::proposals::create,
+        crate::rest::proposals::accept,
+        crate::rest::proposals::reject,
+        crate::rest::ask::ask,
+        crate::rest::assistant::post,
+        crate::rest::assistant::writing,
+        crate::rest::assistant::seo,
+        crate::rest::assistant::request,
+        crate::rest::admin_plan::ask,
+        crate::rest::admin_plan::get,
+        crate::rest::admin_plan::accept,
+        crate::rest::admin_plan::discard,
+        crate::rest::freshness::run,
         crate::rest::posts::save_revision,
         crate::rest::posts::autosave,
         crate::rest::ai_models::overview,
@@ -103,6 +121,11 @@ use crate::rest::UserResponse;
         crate::rest::api_keys::create,
         crate::rest::api_keys::list,
         crate::rest::api_keys::revoke,
+        crate::rest::docs_bundles::import,
+        crate::rest::docs_bundles::preview_token,
+        crate::rest::docs_bundles::check,
+        crate::rest::docs_bundles::activate,
+        crate::rest::docs_bundles::rollback,
         crate::rest::menus::update_item,
         crate::rest::options::put_many,
         crate::rest::plugins::install,
@@ -207,6 +230,7 @@ use crate::rest::UserResponse;
         crate::rest::locks::lock,
         crate::rest::locks::unlock,
         crate::rest::seo::social_card_status,
+        crate::rest::seo::draft_social_card,
         crate::rest::seo::list_redirects,
         crate::rest::seo::add_redirect,
         crate::rest::seo::delete_redirect,
@@ -286,6 +310,9 @@ use crate::rest::UserResponse;
             crate::rest::ai_models::EditModelBody,
             crate::rest::ai_features::ImageBody,
             crate::rest::posts::PreviewTokenResponse,
+            crate::rest::import_cleanup::ImportCleanupResponse,
+            crate::rest::import_cleanup::ImportCleanupLeft,
+            crate::rest::import_source::ImportSourceResponse,
             crate::rest::posts::PostRevisionResponse,
             crate::rest::posts::PostResponse,
             crate::rest::posts::ManagedInfo,
@@ -302,6 +329,31 @@ use crate::rest::UserResponse;
             crate::rest::terms::MergeTermsRequest,
             crate::rest::terms::SetPostTermsRequest,
             crate::rest::terms::TermResponse,
+            crate::rest::proposals::ProposalResponse,
+            crate::rest::proposals::ProposalDetail,
+            crate::rest::proposals::ProposalList,
+            crate::rest::proposals::CreateProposalRequest,
+            crate::rest::proposals::RejectProposalRequest,
+            crate::rest::ask::AskSiteRequest,
+            crate::rest::ask::AskSiteResponse,
+            crate::rest::ask::AskSiteOutcome,
+            crate::rest::ask::AskSiteLink,
+            crate::rest::assistant::AssistantPostResponse,
+            crate::rest::assistant::WritingAskRequest,
+            crate::rest::assistant::WritingSpan,
+            crate::rest::assistant::SeoAskRequest,
+            crate::rest::assistant::AssistantQueuedResponse,
+            crate::rest::assistant::AssistantRequestResponse,
+            crate::rest::admin_plan::AdminPlanAskRequest,
+            crate::rest::admin_plan::AdminPlanQueuedResponse,
+            crate::rest::admin_plan::AdminPlanAcceptRequest,
+            crate::rest::admin_plan::AdminPlanLine,
+            crate::rest::admin_plan::AdminPlanResult,
+            crate::rest::admin_plan::AdminPlanQuestion,
+            crate::rest::admin_plan::AdminPlanResponse,
+            crate::rest::freshness::FreshnessResponse,
+            crate::rest::freshness::FreshnessEdit,
+            crate::rest::freshness::FreshnessCheck,
             crate::rest::comments::CreateCommentRequest,
             crate::rest::comments::CommentResponse,
             crate::rest::media::MediaResponse,
@@ -366,6 +418,7 @@ use crate::rest::UserResponse;
             crate::rest::media::BatchDeleteFailure,
             crate::seo::SeoSignals,
             crate::rest::seo::SocialCardStatus,
+            crate::rest::seo::SocialCardDraft,
             crate::seo::Rival,
             crate::seo::LinkCheck,
             crate::seo::BrokenLink,
@@ -415,6 +468,13 @@ use crate::rest::UserResponse;
             crate::rest::theme_studio::PublishRequest,
             crate::rest::theme_studio::CandidateRequest,
             crate::rest::theme_studio::ChatRequest,
+            crate::rest::docs_bundles::ImportRequest,
+            crate::rest::docs_bundles::ImportedBundle,
+            crate::rest::docs_bundles::PreviewToken,
+            crate::rest::docs_bundles::CheckReport,
+            crate::rest::docs_bundles::ActivateBody,
+            crate::rest::docs_bundles::ActivateReport,
+            crate::rest::docs_bundles::RollbackReport,
         )
     ),
     tags(
@@ -426,8 +486,9 @@ use crate::rest::UserResponse;
         (name = "comments", description = "Comments and moderation"),
         (name = "media", description = "Media library"),
         (name = "themes", description = "Installed themes and the theme studio"),
+        (name = "docs", description = "Versioned docs bundles"),
     ),
-    modifiers(&SecurityAddon)
+    modifiers(&SecurityAddon, &OptionalBodies)
 )]
 pub struct ApiDoc;
 
@@ -456,6 +517,30 @@ impl utoipa::Modify for SecurityAddon {
                         .build(),
                 ),
             );
+        }
+    }
+}
+
+/// Request bodies a handler accepts or does without (`Option<Json<_>>`). `request_body(content = Option<T>)` would
+/// also advertise `null`, which the handler refuses, so the body keeps its plain schema and is marked not required
+/// here.
+pub struct OptionalBodies;
+
+/// The paths whose POST request body is optional.
+const OPTIONAL_BODIES: &[&str] = &["/api/v1/docs/bundles/{bundle_id}/activate"];
+
+impl utoipa::Modify for OptionalBodies {
+    fn modify(&self, openapi: &mut utoipa::openapi::OpenApi) {
+        for path in OPTIONAL_BODIES {
+            if let Some(utoipa::openapi::RefOr::T(body)) = openapi
+                .paths
+                .paths
+                .get_mut(*path)
+                .and_then(|item| item.post.as_mut())
+                .and_then(|op| op.request_body.as_mut())
+            {
+                body.required = Some(utoipa::openapi::Required::False);
+            }
         }
     }
 }

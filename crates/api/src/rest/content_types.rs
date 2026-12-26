@@ -896,15 +896,15 @@ mod tests {
         fn purge<'a>(
             &'a self,
             _urls: Vec<String>,
-        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
-            Box::pin(async {})
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
+            Box::pin(async { true })
         }
 
         fn purge_all<'a>(
             &'a self,
-        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
             self.all.fetch_add(1, Ordering::SeqCst);
-            Box::pin(async {})
+            Box::pin(async { true })
         }
     }
 

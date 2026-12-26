@@ -74,7 +74,9 @@ describe("demo mode", () => {
         <DemoBanner />
       </QueryClientProvider>,
     );
-    expect(await screen.findByText(/resets every hour/i)).toBeInTheDocument();
+    const banner = await screen.findByText(/resets every hour/i);
+    // `warning-foreground` is for the solid fill: on the pale one it is white on yellow.
+    expect(banner).toHaveClass("bg-warning-subtle", "text-foreground");
     unmount();
     vi.mocked(api.setupStatus).mockResolvedValue({ needs_admin: false, needs_setup: false, step: "done", instance: "x", demo: null });
     render(

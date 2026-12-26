@@ -4,6 +4,7 @@ use axum::extract::{Path, Query, State};
 use axum::Json;
 use serde::{Deserialize, Serialize};
 
+use vyasa_common::AppError;
 use vyasa_db::content_models::{CommentRow, CommentStatus};
 
 use crate::error::{ApiError, ApiErrorBody, ApiResult};
@@ -244,6 +245,33 @@ async fn purge_entry_pages(state: &AppState) {
     }
 }
 
+/// Approves a comment, marks it as spam or trashes it, with everything that
+/// goes with it.
+///
+/// # Errors
+///
+/// `NotFound` when there is no such comment.
+pub(crate) async fn moderate(
+    state: &AppState,
+    id: i64,
+    status: CommentStatus,
+) -> Result<CommentRow, AppError> {
+    let row = state.comments.moderate(id, status).await?;
+    // Approved comments are part of the cached page of their entry.
+    purge_entry_pages(state).await;
+    if status == CommentStatus::Approved {
+        vyasa_core::events::emit_comment_approved(row.id, row.post_id);
+        // Distinct from `comment-added`, which fires when a visitor submits:
+        // this is the moment a comment becomes publicly visible.
+        crate::plugin_hooks::emit(
+            state,
+            crate::plugin_hooks::events::COMMENT_APPROVED,
+            serde_json::json!({ "comment_id": row.id, "post_id": row.post_id }),
+        );
+    }
+    Ok(row)
+}
+
 /// `POST /api/v1/comments/{id}/approve` — moderate to approved.
 ///
 /// # Errors
@@ -264,20 +292,7 @@ pub async fn approve(
     State(state): State<AppState>,
     Path(id): Path<i64>,
 ) -> ApiResult<Json<CommentResponse>> {
-    let row = state.comments.moderate(id, CommentStatus::Approved).await?;
-    purge_entry_pages(&state).await;
-    // Approved comments render inside the cached single page (phase 25
-    // dynamic block). Emit so subscribers (search, render-cache when wired)
-    // can invalidate. Direct prefix purge as a safety net when the cache is
-    // wired.
-    vyasa_core::events::emit_comment_approved(row.id, row.post_id);
-    // Distinct from `comment-added`, which fires when a visitor submits:
-    // this is the moment a comment becomes publicly visible.
-    crate::plugin_hooks::emit(
-        &state,
-        crate::plugin_hooks::events::COMMENT_APPROVED,
-        serde_json::json!({ "comment_id": row.id, "post_id": row.post_id }),
-    );
+    let row = moderate(&state, id, CommentStatus::Approved).await?;
     Ok(Json(CommentResponse::from(row)))
 }
 
@@ -301,8 +316,7 @@ pub async fn spam(
     State(state): State<AppState>,
     Path(id): Path<i64>,
 ) -> ApiResult<Json<CommentResponse>> {
-    let row = state.comments.moderate(id, CommentStatus::Spam).await?;
-    purge_entry_pages(&state).await;
+    let row = moderate(&state, id, CommentStatus::Spam).await?;
     Ok(Json(CommentResponse::from(row)))
 }
 
@@ -326,8 +340,7 @@ pub async fn trash(
     State(state): State<AppState>,
     Path(id): Path<i64>,
 ) -> ApiResult<Json<CommentResponse>> {
-    let row = state.comments.moderate(id, CommentStatus::Trash).await?;
-    purge_entry_pages(&state).await;
+    let row = moderate(&state, id, CommentStatus::Trash).await?;
     Ok(Json(CommentResponse::from(row)))
 }
 

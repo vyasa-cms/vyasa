@@ -628,9 +628,10 @@ async fn a_plugin_can_be_turned_on_and_off_while_the_server_runs() {
     assert_eq!(stats.status(), 200, "its route answers again");
     let entry = get(base, "/post/a-review");
     assert!(entry.contains("★★★★"), "its block renders again:\n{entry}");
-    let home = get(base, "/");
+    // Its stylesheet comes back where its block shows (a page without the
+    // block does not link it).
     assert!(
-        home.contains("/plugin-assets/"),
-        "its stylesheet is linked again"
+        entry.contains("/plugin-assets/") && entry.contains(".css"),
+        "its stylesheet is linked again:\n{entry}"
     );
 }

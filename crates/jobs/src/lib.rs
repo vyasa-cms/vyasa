@@ -4,6 +4,7 @@
 
 #![allow(missing_docs)]
 
+pub mod feeds;
 pub mod net_guard;
 pub mod publisher;
 pub mod queue;

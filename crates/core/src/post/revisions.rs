@@ -246,9 +246,9 @@ impl RevisionService {
         let _ = self
             .snapshot_if_changed(post.id, requester_id, &Snapshot::of(&post))
             .await?;
-        let updated = self
+        let outcome = self
             .posts
-            .update(&PostUpdate {
+            .update_with_prior(&PostUpdate {
                 id: post_id,
                 status: None,
                 slug: None,
@@ -271,7 +271,11 @@ impl RevisionService {
                 layout: Some(rev.layout.clone().unwrap_or_else(|| serde_json::json!([]))),
             })
             .await?;
-        crate::events::emit_updated(updated.id);
+        let updated = outcome.row;
+        let prior = outcome.prior;
+        let was_public = prior.status == vyasa_db::content_models::PostStatus::Published;
+        let prior_public_path = was_public.then(|| prior.path.unwrap_or(prior.slug));
+        crate::events::emit_updated(updated.id, was_public, prior_public_path);
         Ok(Restored {
             post: updated,
             dropped_fields,

@@ -29,6 +29,8 @@ const requirements: Record<string, Requirement> = {
   // GET /media accepts upload_media or edit_posts; uploading/editing still needs upload_media.
   media: { anyOf: ["upload_media", "edit_posts"] },
   comments: ["moderate_comments"], forms: ["edit_others"],
+  // GET /proposals takes edit_posts and lists only what the caller may write.
+  proposals: ["edit_posts"],
   // GET /analytics/summary, /audience/submissions and /audience/subscribers all take edit_others;
   // deleting a submission or subscriber needs manage_options.
   audience: ["edit_others"],
@@ -100,7 +102,7 @@ export interface CapabilityInfo {
 }
 
 /**
- * The twelve capabilities the server knows (`Capability::ALL` in
+ * The thirteen capabilities the server knows (`Capability::ALL` in
  * `crates/core/src/user/rbac.rs`), each with a short label and a
  * jargon-free description for the role editor's checklist. Order here is
  * the order the checklist renders in, matching the server's own order
@@ -108,10 +110,11 @@ export interface CapabilityInfo {
  *
  * Descriptions and `also` lists are drawn from `docs/ROUTE-ACCESS.md`: an
  * admin grants a capability based on this text, so it names every area the
- * capability opens, not just the headline one. `publish_posts` and
- * `delete_posts` gate no route directly (ownership decides them inside
- * the `/posts` handlers already covered by `edit_posts`), so they have no
- * `areas` and no `also`.
+ * capability opens, not just the headline one. `delete_posts` gates no
+ * route directly (ownership decides it inside the `/posts` handlers already
+ * covered by `edit_posts`), so it has no `areas` and no `also`.
+ * `publish_posts` is decided there too; the only route it opens is the
+ * assistant's.
  */
 export const CAPABILITIES: Record<string, CapabilityInfo> = {
   edit_posts: {
@@ -121,15 +124,19 @@ export const CAPABILITIES: Record<string, CapabilityInfo> = {
       "AI writing assist, SEO tools and link checks",
       "locking a post while editing it, and its revision history",
       "patterns (reusable content blocks) and the list of content types",
+      "reviewing proposed changes to what they can edit",
       "reordering the entries of a hierarchical content type (the tree)",
       "browsing the media library to insert something (not uploading)",
+      "drafting a social card for a post before saving it",
+      "asking the assistant to make changes they could make themselves, if the site has it switched on",
     ],
-    areas: ["ai", "content-types", "embeds", "media", "patterns", "post-types", "posts"],
+    areas: ["admin-plans", "ai", "content-types", "embeds", "media", "patterns", "post-types", "posts", "proposals", "social-cards"],
   },
   publish_posts: {
     label: "Publish their own work",
     description: "Make their own posts and pages live, not just draft them.",
-    areas: [],
+    also: ["asking the assistant to make changes they could make themselves, if the site has it switched on"],
+    areas: ["admin-plans"],
   },
   edit_others: {
     label: "Edit anyone's work",
@@ -150,12 +157,14 @@ export const CAPABILITIES: Record<string, CapabilityInfo> = {
   manage_categories: {
     label: "Organize categories & tags",
     description: "Create, rename and remove categories and tags.",
-    areas: ["terms"],
+    also: ["asking the assistant to make changes they could make themselves, if the site has it switched on"],
+    areas: ["admin-plans", "terms"],
   },
   moderate_comments: {
     label: "Moderate comments",
     description: "Approve, mark as spam, or remove comments.",
-    areas: ["comments"],
+    also: ["asking the assistant to make changes they could make themselves, if the site has it switched on"],
+    areas: ["admin-plans", "comments"],
   },
   upload_media: {
     label: "Upload media",
@@ -231,9 +240,15 @@ export const CAPABILITIES: Record<string, CapabilityInfo> = {
     also: ["whether AI features are available, and a post's related list"],
     areas: ["ai", "posts"],
   },
+  publish_docs: {
+    label: "Publish documentation",
+    description: "Administrator-level. Import a new version of a product's documentation from its release.",
+    administratorLevel: "they can replace the documentation every visitor reads, from any release on the configured release host",
+    areas: ["docs"],
+  },
 };
 
-/** The twelve capability names, in the order the checklist renders. */
+/** The thirteen capability names, in the order the checklist renders. */
 export const CAPABILITY_ORDER: string[] = Object.keys(CAPABILITIES);
 
 /** A short label for a capability, falling back to its raw name. */

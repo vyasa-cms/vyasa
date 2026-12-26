@@ -70,6 +70,29 @@ pub async fn acquire(
     })
 }
 
+/// Who else has one of `post_ids` open right now, as (post, name) pairs.
+///
+/// # Errors
+/// [`AppError::Db`] on failure.
+pub async fn held_by_others(
+    pool: &PgPool,
+    post_ids: &[i64],
+    user_id: i64,
+) -> Result<Vec<(i64, String)>, AppError> {
+    sqlx::query_as(
+        "SELECT post_id, display_name FROM post_locks
+         WHERE post_id = ANY($1) AND user_id <> $2
+           AND seen_at > now() - $3::bigint * interval '1 second'
+         ORDER BY post_id",
+    )
+    .bind(post_ids)
+    .bind(user_id)
+    .bind(LOCK_TTL_SECS)
+    .fetch_all(pool)
+    .await
+    .map_err(|e| AppError::db(format!("lock: {e}")))
+}
+
 /// Lets go of the lock if `user` holds it.
 ///
 /// # Errors

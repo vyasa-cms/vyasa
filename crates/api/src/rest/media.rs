@@ -506,9 +506,9 @@ pub async fn upload(
     let file_name = file_name.ok_or_else(|| AppError::validation("missing file field"))?;
     let bytes = bytes.ok_or_else(|| AppError::validation("missing file data"))?;
 
-    // The same bytes again are not a second file: the library's copy is
+    // The same file again is not a second file: the library's copy is
     // returned as it is (200, not 201) so the caller can say so.
-    if let Some(existing) = state.media.duplicate_of(&bytes).await? {
+    if let Some(existing) = state.media.duplicate_of_upload(&file_name, &bytes).await? {
         return Ok((StatusCode::OK, Json(MediaResponse::from(existing))));
     }
     if let Some(cap) = storage_cap_bytes(&state).await {
@@ -760,9 +760,19 @@ pub async fn raw(
         HeaderName::from_static("etag"),
         HeaderValue::from_str(&etag).unwrap_or_else(|_| HeaderValue::from_static("\"\"")),
     );
+    // A rendition that was wanted but not served (its job still pending
+    // or failed, or none of that name for this upload) answers with the
+    // original under the rendition's URL: not for good, or a browser and
+    // a CDN would keep the full-size original there for a year after the
+    // rendition is made.
+    let cache_control = if variant.is_some() && served_path.is_none() {
+        "public, max-age=300"
+    } else {
+        "public, max-age=31536000, immutable"
+    };
     response_headers.insert(
         HeaderName::from_static("cache-control"),
-        HeaderValue::from_static("public, max-age=31536000, immutable"),
+        HeaderValue::from_static(cache_control),
     );
     if row.mime.starts_with("image/") {
         // The WebP upgrade depends on the Accept header; caches must key

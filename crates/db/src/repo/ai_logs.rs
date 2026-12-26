@@ -116,6 +116,26 @@ impl AiLogRepo {
         .map_err(|e| AppError::db(format!("ai_logs count failed: {e}")))
     }
 
+    /// What the rows with `purpose` recorded since `since` cost together.
+    ///
+    /// # Errors
+    /// [`AppError::Db`] on failure.
+    pub async fn purpose_spend_since(
+        &self,
+        purpose: &str,
+        since: chrono::DateTime<chrono::Utc>,
+    ) -> Result<f64, AppError> {
+        sqlx::query_scalar::<_, f64>(
+            "SELECT COALESCE(SUM(cost_usd), 0)::float8 FROM ai_logs \
+             WHERE purpose = $1 AND created_at >= $2",
+        )
+        .bind(purpose)
+        .bind(since)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| AppError::db(format!("ai_logs spend failed: {e}")))
+    }
+
     /// Total month-to-date spend across all purposes.
     ///
     /// # Errors

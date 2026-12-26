@@ -337,6 +337,22 @@ impl MediaRepo {
             .map_err(|err| AppError::db(format!("media lookup failed: {err}")))
     }
 
+    /// [`Self::trash_state`] on an existing transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::Db`] on database failure.
+    pub async fn trash_state_in(
+        tx: &mut sqlx::Transaction<'static, sqlx::Postgres>,
+        id: i64,
+    ) -> Result<Option<bool>, AppError> {
+        sqlx::query_scalar("SELECT trashed_at IS NOT NULL FROM media WHERE id = $1")
+            .bind(id)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(|err| AppError::db(format!("media lookup failed: {err}")))
+    }
+
     /// The media items among `ids` that exist outside the trash (one
     /// query, for resolving many references at once).
     ///

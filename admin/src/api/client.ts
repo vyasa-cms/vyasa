@@ -30,7 +30,8 @@ type IdField =
   | "owner_id"
   | "term_id"
   | "menu_id"
-  | "webhook_id";
+  | "webhook_id"
+  | "target_id";
 
 type IdAsString<T> = Omit<T, IdField & keyof T> & {
   [K in IdField & keyof T]: null extends T[K] ? string | null : string;
@@ -119,6 +120,14 @@ export type PaginatedPosts = Omit<
 > & { items: PostResponse[] };
 export type CommentResponse = IdAsString<components["schemas"]["CommentResponse"]>;
 export type MediaResponse = IdAsString<components["schemas"]["MediaResponse"]>;
+export type ProposalResponse = IdAsString<components["schemas"]["ProposalResponse"]>;
+export type ProposalDetail = Omit<components["schemas"]["ProposalDetail"], "proposal"> & {
+  proposal: ProposalResponse;
+};
+export type ProposalList = Omit<components["schemas"]["ProposalList"], "proposals" | "next"> & {
+  proposals: ProposalResponse[];
+  next?: string | number | null;
+};
 export type ApiErrorBody = components["schemas"]["ApiErrorBody"];
 /** A role as `GET /roles` returns it — built-in or custom. */
 export type RoleResponse = components["schemas"]["RoleResponse"];
@@ -601,6 +610,22 @@ export function previewFailure(status: number, text: string): ApiError {
 }
 
 const BASE = "";
+
+export type WritingKind = "draft" | "rewrite" | "shorten" | "expand" | "continue" | "fix";
+
+export interface WritingAsk {
+  kind: WritingKind;
+  text: string;
+  span: { start: number; len: number };
+  read_hash: string;
+}
+
+export interface AssistantRequest {
+  id: number | string;
+  status: "queued" | "running" | "done" | "failed";
+  proposal_id: number | string | null;
+  note: string | null;
+}
 
 async function request<T>(
   path: string,
@@ -1532,6 +1557,34 @@ export const api = {
   },
   markSubmissionsRead(ids: string[]): Promise<{ read: number }> {
     return request("/api/v1/forms/submissions/read", { method: "POST", body: JSON.stringify({ ids: ids.map(Number) }) });
+  },
+
+  /* -------------------------------------------------------- proposals */
+  listProposals(query: { status: string; before?: string }): Promise<ProposalList> {
+    return request(`/api/v1/proposals${queryString(query)}`);
+  },
+  getProposal(id: string): Promise<ProposalDetail> {
+    return request(`/api/v1/proposals/${id}`);
+  },
+  acceptProposal(id: string): Promise<ProposalDetail> {
+    return request(`/api/v1/proposals/${id}/accept`, { method: "POST" });
+  },
+  rejectProposal(id: string, reason: string): Promise<ProposalResponse> {
+    return request(`/api/v1/proposals/${id}/reject`, { method: "POST", body: JSON.stringify({ reason }) });
+  },
+
+  /* -------------------------------------------------------- assistant */
+  assistantState(postId: string): Promise<{ read_hash: string }> {
+    return request(`/api/v1/posts/${postId}/assistant`);
+  },
+  askWriting(postId: string, body: WritingAsk): Promise<{ id: number | string }> {
+    return request(`/api/v1/posts/${postId}/assistant/writing`, { method: "POST", body: JSON.stringify(body) });
+  },
+  askSearchRepairs(postId: string, readHash: string): Promise<{ id: number | string }> {
+    return request(`/api/v1/posts/${postId}/assistant/seo`, { method: "POST", body: JSON.stringify({ read_hash: readHash }) });
+  },
+  assistantRequest(postId: string, requestId: number | string): Promise<AssistantRequest> {
+    return request(`/api/v1/posts/${postId}/assistant/requests/${requestId}`);
   },
 
   /* -------------------------------------------------------- patterns */

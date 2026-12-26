@@ -257,6 +257,17 @@ impl PluginSurface {
         self.inner.read().await.head_html.clone()
     }
 
+    /// Each declared section kind with its plugin.
+    pub async fn section_owners(&self) -> Vec<(String, i64)> {
+        self.inner
+            .read()
+            .await
+            .sections
+            .iter()
+            .map(|(kind, s)| (kind.clone(), s.plugin_id))
+            .collect()
+    }
+
     /// One served asset, by the content hash in its URL.
     pub async fn asset(&self, hash: &str) -> Option<Asset> {
         let inner = self.inner.read().await;
@@ -334,6 +345,24 @@ impl PluginSurface {
     /// custom type `slug`, when it supplies one.
     pub async fn type_layout(&self, slug: &str) -> Option<Vec<vyasa_themes::Section>> {
         self.inner.read().await.layouts.get(slug).cloned()
+    }
+
+    /// Custom type slugs that currently have a plugin-supplied default layout.
+    pub async fn type_layout_slugs(&self) -> Vec<String> {
+        self.inner.read().await.layouts.keys().cloned().collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn insert_type_layout_for_test(
+        &self,
+        slug: &str,
+        tree: Vec<vyasa_themes::Section>,
+    ) {
+        self.inner
+            .write()
+            .await
+            .layouts
+            .insert(slug.to_owned(), tree);
     }
 
     /// Every designer section enabled plugins declare.
@@ -499,15 +528,20 @@ impl PluginSurface {
 /// External files rather than inline `<style>`/`<script>`: it keeps the
 /// rendered page cacheable, keeps plugin code out of every cached HTML
 /// body, and leaves a content-security policy something to name.
+///
+/// Each stylesheet link sits between [`crate::plugin_css`] markers, so a
+/// finished page can drop the ones for plugins it does not show.
 fn head_tags(assets: &BTreeMap<i64, AssetBundle>) -> String {
     let mut out = String::new();
-    for bundle in assets.values() {
+    for (plugin_id, bundle) in assets {
         if let Some(css) = &bundle.css {
             use std::fmt::Write as _;
             let _ = write!(
                 out,
-                "<link rel=\"stylesheet\" href=\"/plugin-assets/{}.css\">",
-                css.hash
+                "{}<link rel=\"stylesheet\" href=\"/plugin-assets/{}.css\">{}",
+                crate::plugin_css::open_marker(*plugin_id),
+                css.hash,
+                crate::plugin_css::CLOSE
             );
         }
     }

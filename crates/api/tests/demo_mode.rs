@@ -70,6 +70,7 @@ async fn a_demo_refuses_what_would_harm_the_site_or_the_next_visitor() {
     let refused: Vec<(&str, String, Option<Value>)> = vec![
         // Full-administrator actions.
         ("POST", "/updates/apply".into(), Some(json!({}))),
+        ("POST", "/ask".into(), Some(json!({"question": "When?"}))),
         ("PUT", "/media/storage".into(), Some(json!({}))),
         ("POST", "/media/storage/test".into(), Some(json!({}))),
         ("POST", "/media/storage/migrate".into(), Some(json!({}))),
@@ -79,6 +80,13 @@ async fn a_demo_refuses_what_would_harm_the_site_or_the_next_visitor() {
             Some(json!({"api_key": "sk-demo", "base_url": ""})),
         ),
         ("DELETE", "/ai/providers/openai".into(), None),
+        // A plan in plain words costs money and changes the site.
+        (
+            "POST",
+            "/admin-plans".into(),
+            Some(json!({"request": "Pin the first post"})),
+        ),
+        ("POST", "/admin-plans/1/accept".into(), Some(json!({}))),
         ("PUT", "/mail/settings".into(), Some(json!({}))),
         (
             "POST",

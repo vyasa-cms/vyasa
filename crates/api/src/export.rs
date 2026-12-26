@@ -1146,7 +1146,9 @@ pub async fn import(
     let mut comment_map: HashMap<i64, i64> = HashMap::new();
     for c in &archive.comments {
         let key = import_key("comment", c.id);
-        if comments_repo.has_import_key(&key).await? {
+        if let Some(existing) = comments_repo.find_id_by_import_key(&key).await? {
+            // A reply imported on a later run still finds this parent.
+            comment_map.insert(c.id, existing);
             report.skipped += 1;
             continue;
         }
@@ -1162,6 +1164,9 @@ pub async fn import(
                 &c.author_email,
                 &c.content,
                 &key,
+                chrono::DateTime::parse_from_rfc3339(&c.created_at)
+                    .ok()
+                    .map(|d| d.with_timezone(&chrono::Utc)),
             )
             .await
         {

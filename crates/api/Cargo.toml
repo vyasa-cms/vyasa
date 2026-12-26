@@ -36,7 +36,7 @@ sqlx = { version = "0.9", default-features = false, features = [
     "tls-rustls",
     "postgres",
 ] }
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "sync"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal", "sync", "time"] }
 tracing = "0.1"
 utoipa = { version = "6", features = ["axum_extras", "chrono", "macros"] }
 utoipa-swagger-ui = { version = "10", features = ["axum", "vendored"] }
@@ -75,12 +75,14 @@ semver = "1.0.28"
 totp-rs = { version = "6", features = ["otpauth"] }
 feed-rs = "3.0.0"
 futures = { version = "0.3.34", features = ["executor"] }
-vyasa-core = { path = "../core" }
+vyasa-core = { path = "../core", features = ["test-util"] }
 vyasa-testkit = { path = "../testkit" }
 serde_json = "1"
 sha2 = "0.11"
 ureq = { version = "2", default-features = false, features = ["json", "tls"] }
 zip = { version = "9", default-features = false, features = ["deflate"] }
 tempfile = "3.27.0"
+tar = { version = "0.4", default-features = false }
+zstd = { version = "0.14", default-features = false }
 tower = { version = "0.5", features = ["util"] }
 

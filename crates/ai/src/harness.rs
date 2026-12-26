@@ -106,10 +106,36 @@ pub async fn run<P: LlmProvider>(
 pub const LOOK_EVIDENCE: &str = "look";
 
 /// Tools that change nothing, by name, across Vyasa's surfaces.
-const READ_ONLY_TOOLS: &[&str] = &["inspect", "look", "menus", "content"];
+const READ_ONLY_TOOLS: &[&str] = &[
+    "inspect",
+    "look",
+    "menus",
+    "content",
+    "no_change",
+    "check",
+    "read_post",
+    "search",
+    "read_page",
+    "answer",
+    "not_found",
+    "find_posts",
+    "find_terms",
+    "find_comments",
+    "propose",
+    "ask",
+    "refuse",
+];
 
 /// Tools that edit the sandbox draft, by name, across Vyasa's surfaces.
-const EDIT_TOOLS: &[&str] = &["edit", "edit_menu"];
+const EDIT_TOOLS: &[&str] = &[
+    "edit",
+    "edit_menu",
+    "replace_span",
+    "set_search_fields",
+    "set_alt",
+    "set_heading_level",
+    "add_link",
+];
 
 /// A surface's [`Toolbox`] offered to Sarathi.
 ///

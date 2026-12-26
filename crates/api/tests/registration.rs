@@ -791,6 +791,36 @@ async fn an_exhausted_mail_budget_does_not_let_a_squatters_password_stand() {
     );
 }
 
+/// Confirmation mails of forms are counted on their own: an address that got
+/// as many as it may have can still register and gets that mail.
+#[tokio::test]
+async fn form_confirmations_leave_the_registration_mails_alone() {
+    let db = TestDb::new().await;
+    let pool = db.pool();
+    open(pool).await;
+    sqlx::query(
+        "INSERT INTO forms (id, name, slug, fields, confirm) VALUES (1, 'Trial', 'trial', $1, true)",
+    )
+    .bind(json!([{"key": "email", "label": "Email", "kind": "email", "required": true}]))
+    .execute(pool)
+    .await
+    .unwrap();
+    let server = server(&db);
+    let base = server.base();
+
+    for _ in 0..4 {
+        let sent = http(
+            ureq::post(&format!("{base}/form"))
+                .set("X-Forwarded-For", &next_ip())
+                .send_string("form=trial&email=reader%40example.com&path=%2F"),
+        );
+        assert_eq!(sent.status(), 200);
+    }
+    assert_eq!(mails_to(pool, "reader@example.com").await.len(), 3);
+    registered(pool, base, "reader@example.com").await;
+    assert_eq!(mails_to(pool, "reader@example.com").await.len(), 4);
+}
+
 /// The confirmation token of a fresh, uncontested
 /// registration of `email` with [`PASSWORD`].
 async fn registered(pool: &PgPool, base: &str, email: &str) -> String {

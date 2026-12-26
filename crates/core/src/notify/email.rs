@@ -290,7 +290,7 @@ mod tests {
             "plugin": "bookshelf", "subject": "Hello", "body": "A message.",
             "excerpt": "One line about the post.",
             "unsubscribe_url": "https://x.test/newsletter/unsubscribe?token=t",
-            "form": "Contact us", "path": "/contact",
+            "form": "Contact us", "path": "/contact", "sent_at": "2026-12-24 20:00 UTC",
             "confirm_url": "https://x.test/form/confirm?token=t",
             "delete_url": "https://x.test/form/delete?token=t",
             "count": 3, "admin_url": "https://x.test/admin/forms",

@@ -4,6 +4,8 @@
 //! escaped; inline-HTML-bearing fields go through the ammonia allowlist in
 //! [`super`]. Container kinds recurse into their children.
 
+use std::borrow::Cow;
+use std::collections::HashMap;
 use std::fmt::Write as _;
 
 use vyasa_core::block::{Block, BlockKind};
@@ -66,18 +68,55 @@ pub const RESOLVED_ATTR: &str = "__vyasa_resolved_html";
 /// Returns [`RenderError`] when a block is structurally invalid for its
 /// kind (e.g. a list without children).
 pub fn render_blocks(blocks: &[Block]) -> Result<String, RenderError> {
+    render_blocks_in_ctx(blocks, None)
+}
+
+/// Renders a full block document using precomputed `srcset` attributes keyed
+/// by media id.
+///
+/// For any media-library image/gallery source:
+/// - if its id is mapped to a non-empty string, that string is used as `srcset`;
+/// - if its id is absent from `media` or mapped to `""`, `srcset` and `sizes`
+///   are omitted so the browser only receives `src`.
+///
+/// # Errors
+/// Returns [`RenderError`] when a block is structurally invalid for its
+/// kind (e.g. a list without children).
+pub fn render_blocks_with_media<S: std::hash::BuildHasher>(
+    blocks: &[Block],
+    media: &HashMap<u64, String, S>,
+) -> Result<String, RenderError> {
+    render_blocks_in_ctx(blocks, Some(media))
+}
+
+pub(crate) trait MediaSrcsetMap {
+    fn srcset(&self, id: u64) -> Option<&str>;
+}
+
+impl<S: std::hash::BuildHasher> MediaSrcsetMap for HashMap<u64, String, S> {
+    fn srcset(&self, id: u64) -> Option<&str> {
+        self.get(&id).map(String::as_str)
+    }
+}
+
+fn render_blocks_in_ctx(
+    blocks: &[Block],
+    media: Option<&dyn MediaSrcsetMap>,
+) -> Result<String, RenderError> {
     // What a block may need from the document around it: the headings,
-    // for a table of contents, and the time, for a block with a window.
+    // for a table of contents, the time, for a block with a window, and
+    // the known media `srcset`s when resolved by the caller.
     let ctx = DocContext {
         toc: toc_from_blocks(blocks),
         now: chrono::Utc::now(),
         headings: std::cell::Cell::new(0),
+        media,
     };
     render_blocks_in(blocks, &ctx)
 }
 
 /// Document-level facts a block renders against.
-struct DocContext {
+struct DocContext<'a> {
     toc: Vec<super::super::dynblocks::queries::TocEntryData>,
     now: chrono::DateTime<chrono::Utc>,
     /// Headings numbered per document, in order, so `#vy-h-N` from
@@ -85,9 +124,10 @@ struct DocContext {
     /// process-wide counter that never reset, so every table of contents
     /// pointed at ids from some earlier render.
     headings: std::cell::Cell<usize>,
+    media: Option<&'a dyn MediaSrcsetMap>,
 }
 
-impl DocContext {
+impl DocContext<'_> {
     fn next_heading_id(&self) -> String {
         let n = self.headings.get() + 1;
         self.headings.set(n);
@@ -95,7 +135,7 @@ impl DocContext {
     }
 }
 
-fn render_blocks_in(blocks: &[Block], ctx: &DocContext) -> Result<String, RenderError> {
+fn render_blocks_in(blocks: &[Block], ctx: &DocContext<'_>) -> Result<String, RenderError> {
     let mut out = String::new();
     for b in blocks {
         out.push_str(&render_block_in(b, ctx)?);
@@ -104,31 +144,63 @@ fn render_blocks_in(blocks: &[Block], ctx: &DocContext) -> Result<String, Render
     Ok(out)
 }
 
-/// Whether any timed block in `blocks` opens or closes within `secs`
-/// from now, which is when a cached page would go stale.
+/// When a timed block in `blocks`, at any depth, next opens or closes: until
+/// then what they show stays the same.
 #[must_use]
-pub fn timed_boundary_within(blocks: &[Block], secs: i64) -> bool {
-    let now = chrono::Utc::now();
-    timed_boundary_between(blocks, now, now + chrono::Duration::seconds(secs))
+pub fn next_timed_boundary(blocks: &[Block]) -> Option<chrono::DateTime<chrono::Utc>> {
+    next_boundary_after(blocks, chrono::Utc::now())
 }
 
-fn timed_boundary_between(
+fn next_boundary_after(
     blocks: &[Block],
     now: chrono::DateTime<chrono::Utc>,
-    soon: chrono::DateTime<chrono::Utc>,
-) -> bool {
-    blocks.iter().any(|b| {
-        let near = b.kind == BlockKind::Timed
-            && ["from", "until"].iter().any(|key| {
-                b.attrs
-                    .get(*key)
-                    .and_then(serde_json::Value::as_str)
-                    .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-                    .map(|d| d.with_timezone(&chrono::Utc))
-                    .is_some_and(|d| d > now && d <= soon)
-            });
-        near || timed_boundary_between(&b.children, now, soon)
-    })
+) -> Option<chrono::DateTime<chrono::Utc>> {
+    let own = |b: &Block| {
+        ["from", "until"]
+            .iter()
+            .filter(|_| b.kind == BlockKind::Timed)
+            .filter_map(|key| b.attrs.get(*key)?.as_str())
+            .filter_map(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+            .map(|d| d.with_timezone(&chrono::Utc))
+            .filter(|d| *d > now)
+            .min()
+    };
+    blocks
+        .iter()
+        .flat_map(|b| [own(b), next_boundary_after(&b.children, now)])
+        .flatten()
+        .min()
+}
+
+/// `blocks` without the timed blocks, at any depth, that are outside their
+/// window now: what the page shows. For every public output that is not the
+/// page itself (Markdown, an excerpt).
+#[must_use]
+pub fn blocks_open_now(blocks: &[Block]) -> Cow<'_, [Block]> {
+    blocks_open_at(blocks, chrono::Utc::now())
+}
+
+fn blocks_open_at(blocks: &[Block], now: chrono::DateTime<chrono::Utc>) -> Cow<'_, [Block]> {
+    fn closed(b: &Block, now: chrono::DateTime<chrono::Utc>) -> bool {
+        b.kind == BlockKind::Timed && !timed_is_open(&b.attrs, now)
+    }
+    fn any_closed(blocks: &[Block], now: chrono::DateTime<chrono::Utc>) -> bool {
+        blocks
+            .iter()
+            .any(|b| closed(b, now) || any_closed(&b.children, now))
+    }
+    fn drop_closed(blocks: &mut Vec<Block>, now: chrono::DateTime<chrono::Utc>) {
+        blocks.retain(|b| !closed(b, now));
+        for block in blocks {
+            drop_closed(&mut block.children, now);
+        }
+    }
+    if !any_closed(blocks, now) {
+        return Cow::Borrowed(blocks);
+    }
+    let mut open = blocks.to_vec();
+    drop_closed(&mut open, now);
+    Cow::Owned(open)
 }
 
 /// Whether a timed block is inside its window at `now`. A bound that is
@@ -143,6 +215,31 @@ fn timed_is_open(attrs: &serde_json::Value, now: chrono::DateTime<chrono::Utc>) 
             .map(|d| d.with_timezone(&chrono::Utc))
     };
     bound("from").is_none_or(|from| now >= from) && bound("until").is_none_or(|until| now < until)
+}
+
+/// The items of a block whose children are items (a list, footnotes, a group
+/// of buttons): a timed block among them stands for its own children when
+/// `is_open` says so, and for nothing otherwise.
+pub(super) fn items_of<'a>(
+    children: &'a [Block],
+    is_open: &dyn Fn(&Block) -> bool,
+) -> Vec<&'a Block> {
+    let mut items = Vec::with_capacity(children.len());
+    for child in children {
+        if child.kind != BlockKind::Timed {
+            items.push(child);
+        } else if is_open(child) {
+            items.extend(items_of(&child.children, is_open));
+        }
+    }
+    items
+}
+
+/// [`items_of`] at `now`, or `None` when the block has children but none of
+/// them is an item now: it then renders nothing.
+fn items_open_at(block: &Block, now: chrono::DateTime<chrono::Utc>) -> Option<Vec<&Block>> {
+    let items = items_of(&block.children, &|b| timed_is_open(&b.attrs, now));
+    (block.children.is_empty() || !items.is_empty()).then_some(items)
 }
 
 fn render_callout(block: &Block, ctx: &DocContext) -> Result<String, RenderError> {
@@ -257,7 +354,7 @@ fn render_form(attrs: &serde_json::Value) -> String {
     out
 }
 
-fn render_toc(attrs: &serde_json::Value, ctx: &DocContext) -> String {
+fn render_toc(attrs: &serde_json::Value, ctx: &DocContext<'_>) -> String {
     let depth = attrs
         .get("depth")
         .and_then(serde_json::Value::as_u64)
@@ -289,7 +386,7 @@ fn render_toc(attrs: &serde_json::Value, ctx: &DocContext) -> String {
 /// library images as `/api/v1/media/{id}/raw`, so a renderer that only took
 /// `https://` turned every uploaded image into a render error — and a render
 /// error is a 500 for the whole post.
-/// [`media_src`] for callers outside the renderer.
+/// `media_src` for callers outside the renderer.
 ///
 /// Unescaped: this feeds a URL into a header or an attribute the caller
 /// escapes itself, and double-escaping an ampersand in a query string
@@ -318,27 +415,38 @@ fn media_src(attrs: &serde_json::Value) -> Option<String> {
 }
 
 /// `srcset`/`sizes` attributes for a media-library URL, so browsers pick
-/// a real derivative instead of always downloading the original.
+/// a derivative instead of always downloading the original.
 ///
-/// Only `/api/v1/media/{id}/raw` sources qualify — the widths are the
-/// pipeline's fixed sizes, and the endpoint gracefully serves the
-/// original when a variant does not exist (small uploads, old rows), so
-/// a candidate is never a 404. External URLs get nothing: their sizes
-/// are unknowable from here.
-pub(crate) fn responsive_attrs(src: &str) -> String {
+/// When `media` is `None` (no database lookup was available, as in
+/// sections, previews, exports and static callers), emits the fixed
+/// 320w/768w/1280w list. When `Some`, looks up the resolved `srcset` by
+/// media id; a missing id or empty `srcset` emits neither attribute so
+/// unresized originals or non-raster formats (SVG/GIF) offer no nonexistent
+/// variants.
+pub(crate) fn responsive_attrs(src: &str, media: Option<&dyn MediaSrcsetMap>) -> String {
     let Some(id) = src
         .strip_prefix("/api/v1/media/")
         .and_then(|rest| rest.strip_suffix("/raw"))
         .filter(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|id| id.parse::<u64>().ok())
     else {
         return String::new();
     };
-    format!(
-        " srcset=\"/api/v1/media/{id}/raw?variant=thumb 320w, \
-         /api/v1/media/{id}/raw?variant=medium 768w, \
-         /api/v1/media/{id}/raw?variant=large 1280w\" \
-         sizes=\"(min-width: 1100px) 780px, 100vw\""
-    )
+    match media {
+        None => format!(
+            " srcset=\"/api/v1/media/{id}/raw?variant=thumb 320w, \
+             /api/v1/media/{id}/raw?variant=medium 768w, \
+             /api/v1/media/{id}/raw?variant=large 1280w\" \
+             sizes=\"(min-width: 1100px) 780px, 100vw\""
+        ),
+        Some(map) => match map.srcset(id) {
+            Some(srcset) if !srcset.is_empty() => format!(
+                " srcset=\"{}\" sizes=\"(min-width: 1100px) 780px, 100vw\"",
+                esc(srcset)
+            ),
+            _ => String::new(),
+        },
+    }
 }
 
 fn alt_text(attrs: &serde_json::Value) -> String {
@@ -364,12 +472,13 @@ pub fn render_block(block: &Block) -> Result<String, RenderError> {
         toc: toc_from_blocks(std::slice::from_ref(block)),
         now: chrono::Utc::now(),
         headings: std::cell::Cell::new(0),
+        media: None,
     };
     render_block_in(block, &ctx)
 }
 
 #[allow(clippy::too_many_lines)]
-fn render_block_in(block: &Block, ctx: &DocContext) -> Result<String, RenderError> {
+fn render_block_in(block: &Block, ctx: &DocContext<'_>) -> Result<String, RenderError> {
     let attrs = &block.attrs;
     let html = match block.kind {
         BlockKind::Paragraph => {
@@ -387,13 +496,13 @@ fn render_block_in(block: &Block, ctx: &DocContext) -> Result<String, RenderErro
                 inline_text(attrs, "text")
             )
         }
-        BlockKind::List => render_list(block),
+        BlockKind::List => render_list(block, ctx.now),
         BlockKind::Quote => render_quote(attrs),
         BlockKind::Code => render_code(attrs)?,
         BlockKind::Table => render_table(attrs)?,
-        BlockKind::Gallery => render_gallery(block)?,
+        BlockKind::Gallery => render_gallery(block, ctx)?,
         BlockKind::Image | BlockKind::Video | BlockKind::Audio | BlockKind::File => {
-            render_media(block)?
+            render_media(block, ctx)?
         }
         BlockKind::Cover => render_cover(attrs)?,
         BlockKind::MediaText => {
@@ -430,16 +539,16 @@ fn render_block_in(block: &Block, ctx: &DocContext) -> Result<String, RenderErro
         BlockKind::Columns => {
             format!(
                 "<div class=\"vy-columns\">{}</div>",
-                columns_inner(&block.children)?
+                columns_inner(&block.children, ctx)?
             )
         }
         BlockKind::Grid => {
             format!(
                 "<div class=\"vy-grid\">{}</div>",
-                columns_inner(&block.children)?
+                columns_inner(&block.children, ctx)?
             )
         }
-        BlockKind::Buttons => render_buttons_group(block)?,
+        BlockKind::Buttons => render_buttons_group(block, ctx.now)?,
         BlockKind::Button => render_button(attrs)?,
         BlockKind::Separator => "<hr class=\"vy-separator\">".to_owned(),
         BlockKind::PageBreak => "<span class=\"vy-page-break\" data-pagebreak></span>".to_owned(),
@@ -452,7 +561,7 @@ fn render_block_in(block: &Block, ctx: &DocContext) -> Result<String, RenderErro
                 render_blocks_in(&block.children, ctx)?
             )
         }
-        BlockKind::Footnotes => render_footnotes(block),
+        BlockKind::Footnotes => render_footnotes(block, ctx.now),
         BlockKind::Embed => render_embed(attrs),
         BlockKind::Html => format!(
             "<div class=\"vy-html\">{}</div>",
@@ -496,14 +605,14 @@ fn render_block_in(block: &Block, ctx: &DocContext) -> Result<String, RenderErro
     Ok(html)
 }
 
-fn render_gallery(block: &Block) -> Result<String, RenderError> {
+fn render_gallery(block: &Block, ctx: &DocContext<'_>) -> Result<String, RenderError> {
     let mut figs = Vec::new();
     for item in gallery_items(block) {
         figs.push(format!(
             "<img src=\"{}\" alt=\"{}\" loading=\"lazy\"{}>",
             item.0,
             item.1,
-            responsive_attrs(&item.0)
+            responsive_attrs(&item.0, ctx.media)
         ));
     }
     if figs.is_empty() {
@@ -563,7 +672,10 @@ fn render_code(attrs: &serde_json::Value) -> Result<String, RenderError> {
 /// A list's children are its items. A `list` child is a nested list and
 /// belongs inside the item before it (an empty item is opened if there is
 /// none), which is the shape both editors write for indented items.
-fn render_list(block: &Block) -> String {
+fn render_list(block: &Block, now: chrono::DateTime<chrono::Utc>) -> String {
+    let Some(children) = items_open_at(block, now) else {
+        return String::new();
+    };
     let tag = if block
         .attrs
         .get("ordered")
@@ -576,13 +688,17 @@ fn render_list(block: &Block) -> String {
     };
     let mut items = String::new();
     let mut open = false;
-    for child in &block.children {
+    for child in children {
         if child.kind == BlockKind::List {
+            let nested = render_list(child, now);
+            if nested.is_empty() {
+                continue;
+            }
             if !open {
                 items.push_str("<li>");
                 open = true;
             }
-            items.push_str(&render_list(child));
+            items.push_str(&nested);
             continue;
         }
         if open {
@@ -594,10 +710,13 @@ fn render_list(block: &Block) -> String {
     if open {
         items.push_str("</li>\n");
     }
+    if items.is_empty() && !block.children.is_empty() {
+        return String::new();
+    }
     format!("<{tag} class=\"vy-list\">{items}</{tag}>")
 }
 
-fn render_media(block: &Block) -> Result<String, RenderError> {
+fn render_media(block: &Block, ctx: &DocContext<'_>) -> Result<String, RenderError> {
     let attrs = &block.attrs;
     let src = media_src(attrs)
         .ok_or_else(|| err(format!("{} block has no source", block.kind.as_str())))?;
@@ -614,7 +733,7 @@ fn render_media(block: &Block) -> Result<String, RenderError> {
              {}{}>{figcaption}</figure>",
             alt_text(attrs),
             dimensions(attrs),
-            responsive_attrs(&src)
+            responsive_attrs(&src, ctx.media)
         ),
         BlockKind::Video => format!(
             "<figure class=\"vy-video\"><video controls preload=\"metadata\" src=\"{src}\"></video>{figcaption}</figure>"
@@ -692,9 +811,15 @@ fn css_url_escape(url: &str) -> String {
     out
 }
 
-fn render_buttons_group(block: &Block) -> Result<String, RenderError> {
+fn render_buttons_group(
+    block: &Block,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<String, RenderError> {
+    let Some(children) = items_open_at(block, now) else {
+        return Ok(String::new());
+    };
     let mut buttons = Vec::new();
-    for child in &block.children {
+    for child in children {
         if child.kind == BlockKind::Button {
             buttons.push(render_button(&child.attrs)?);
         }
@@ -708,9 +833,12 @@ fn render_buttons_group(block: &Block) -> Result<String, RenderError> {
     ))
 }
 
-fn render_footnotes(block: &Block) -> String {
+fn render_footnotes(block: &Block, now: chrono::DateTime<chrono::Utc>) -> String {
+    let Some(children) = items_open_at(block, now) else {
+        return String::new();
+    };
     let mut items = Vec::new();
-    for child in &block.children {
+    for child in children {
         items.push(format!("<li>{}</li>", inline_text(&child.attrs, "text")));
     }
     format!(
@@ -784,12 +912,12 @@ fn gallery_items(block: &Block) -> Vec<(String, String)> {
     items
 }
 
-fn columns_inner(children: &[Block]) -> Result<String, RenderError> {
+fn columns_inner(children: &[Block], ctx: &DocContext<'_>) -> Result<String, RenderError> {
     let mut cols = Vec::new();
     for child in children {
         cols.push(format!(
             "<div class=\"vy-col\">{}</div>",
-            render_block(child)?
+            render_block_in(child, ctx)?
         ));
     }
     Ok(cols.join(""))
@@ -914,5 +1042,63 @@ mod tests {
         );
         // A link that is not a path or https never becomes an href.
         assert!(!html.contains("javascript:"), "{html}");
+    }
+
+    #[test]
+    fn figure_and_gallery_srcset_follows_media_context() {
+        use std::collections::HashMap;
+        use vyasa_core::block::{Block, BlockKind};
+
+        let img = Block {
+            kind: BlockKind::Image,
+            plugin_kind: None,
+            attrs: serde_json::json!({
+                "mediaId": 42,
+                "alt": "hero",
+                // Author-controlled srcset in attrs must always be ignored.
+                "srcset": "https://evil.example/huge.png 9999w"
+            }),
+            children: vec![],
+        };
+        let gallery = Block {
+            kind: BlockKind::Gallery,
+            plugin_kind: None,
+            attrs: serde_json::json!({}),
+            children: vec![img.clone()],
+        };
+        let blocks = [img, gallery];
+
+        // 1. None context keeps the fixed fallback candidate list.
+        let fixed = super::render_blocks(&blocks).unwrap();
+        assert!(fixed.contains("variant=large 1280w"), "{fixed}");
+        assert!(!fixed.contains("evil.example"), "{fixed}");
+
+        // 2. Some + id present uses the caller's srcset and sizes.
+        let mut present = HashMap::new();
+        present.insert(
+            42_u64,
+            "/api/v1/media/42/raw?variant=thumb 320w, /api/v1/media/42/raw 500w".to_owned(),
+        );
+        let mapped = super::render_blocks_with_media(&blocks, &present).unwrap();
+        assert!(
+            mapped.contains(
+                "srcset=\"/api/v1/media/42/raw?variant=thumb 320w, /api/v1/media/42/raw 500w\" \
+                 sizes=\"(min-width: 1100px) 780px, 100vw\""
+            ),
+            "{mapped}"
+        );
+        assert!(!mapped.contains("variant=large"), "{mapped}");
+        assert!(!mapped.contains("evil.example"), "{mapped}");
+
+        // 3. Some + id missing or empty omits srcset and sizes.
+        let missing = super::render_blocks_with_media(&blocks, &HashMap::new()).unwrap();
+        assert!(!missing.contains("srcset="), "{missing}");
+        assert!(!missing.contains("sizes="), "{missing}");
+
+        let mut empty = HashMap::new();
+        empty.insert(42_u64, String::new());
+        let blank = super::render_blocks_with_media(&blocks, &empty).unwrap();
+        assert!(!blank.contains("srcset="), "{blank}");
+        assert!(!blank.contains("sizes="), "{blank}");
     }
 }

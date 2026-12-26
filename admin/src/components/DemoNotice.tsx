@@ -19,7 +19,7 @@ export function DemoBanner() {
   return (
     <div
       role="note"
-      className="border-b bg-warning-subtle px-4 py-1.5 text-center text-xs text-warning-foreground"
+      className="border-b bg-warning-subtle px-4 py-1.5 text-center text-xs text-foreground"
     >
       This is the Vyasa demo: anyone can sign in, and it resets every hour. Installing
       plugins, sending mail and anything that reaches other servers is switched off.

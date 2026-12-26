@@ -30,12 +30,12 @@ A `GET` that leaves with an HTML `200` on a public path (not `/admin`, `/api`, `
 - Conversions are keyed by a defined form's slug, `contact` or `newsletter`.
 - A search term, `utm_*` value or missing path that may name a person (it holds an `@`, or nine or more digits in a
   row such as a phone or account number) is counted as `(redacted)`, not as typed. The whole value is checked,
-  percent-decoded, before it is cut to length.
+  through up to three layers of percent-encoding, before it is cut to length.
 - The referring host is stored as the request sent it (the host only, never the path or query of the referring page).
 - Visitor hashes are deleted when their UTC day ends (at startup and every ten minutes); day counters and the views
   counter are kept 400 days, then deleted.
-- The writes of a view run after the response. At most 256 views wait to be written; past that a view is not
-  counted, so a burst of traffic cannot take the database connections pages are rendered with.
+- The writes of a view, an outbound click and a conversion run after the response. At most 256 wait to be written;
+  past that one is not counted, so a burst of traffic cannot take the database connections pages are rendered with.
 
 ## What is never counted
 

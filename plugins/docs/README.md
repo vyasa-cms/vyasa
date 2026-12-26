@@ -45,7 +45,7 @@ the layout editor adds `data-docs-copy` to keep the Copy buttons.
 | Latest version | The label of the version served at `/docs`; empty for unversioned docs |
 | Latest label | How the version switcher names it, default `Latest` |
 | Older versions | One `label = folder` per line, for example `v1 = docs-v1` |
-| Sections | One `slug = Title \| folder [@ ref]` per line, for example `sql = SQL reference \| reference/sql` |
+| Sections | One `slug = Title \| folder [@ ref] [\| repository]` per line, for example `sql = SQL reference \| reference/sql`. With a repository, for example `cli = Command line \| docs \| https://github.com/owner/cli`, the section is read from there instead of the main repository |
 | Docs title | The breadcrumb root, default `Docs` |
 | Search placeholder | Default `Search the docs` |
 
@@ -57,6 +57,11 @@ In the GitHub repository open Settings, Webhooks, Add webhook:
 - Content type: `application/json`
 - Secret: the same value as the plugin's **Webhook secret**
 - Events: "Just the push event"
+
+A section with its own repository needs the same webhook, with the same
+secret, in that repository; without it, its changes arrive with the next
+check. If a repository is renamed on GitHub, update its address in the
+settings: pushes are matched by the address set there.
 
 A delivery without a valid signature is answered `401` and does nothing. A
 push to the configured branch queues a sync that runs within the minute;
@@ -164,7 +169,10 @@ docs-v3`; the next sync moves the pages.
 A section is a separate folder served under `/docs/<slug>/` with its own
 sidebar, a breadcrumb that starts at the section title, and a search box
 limited to it (`doc-section:<slug>`). Sections are single-version. Removing a
-line trashes the section's pages on the next sync.
+line trashes the section's pages on the next sync. If a repository's commit or
+file list cannot be read, the sync stops before changing anything on the site;
+a failure later while loading a page stops the run part way and the next run
+carries on.
 
 ## Limits
 

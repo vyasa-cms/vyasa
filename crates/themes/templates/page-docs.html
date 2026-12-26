@@ -1,0 +1,14 @@
+{% extends "base.html" %}
+{% block body %}
+<div class="vy-docs">
+  <aside class="vy-docs__nav" aria-label="Documentation navigation">{{ regions.docs_switcher | default(value="") | safe }}{{ regions.docsnav | default(value="") | safe }}</aside>
+  <article class="vy-docs__main">
+    {{ regions.docs_banner | default(value="") | safe }}
+    {{ regions.breadcrumbs | default(value="") | safe }}
+    {% if regions.toc %}<div class="vy-docs__toc">{{ regions.toc | safe }}</div>{% endif %}
+    {{ regions.content | default(value="") | safe }}
+    {{ regions.docs_edit | default(value="") | safe }}
+    {{ regions.pager | default(value="") | safe }}
+  </article>
+</div>
+{% endblock %}

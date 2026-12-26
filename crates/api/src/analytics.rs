@@ -76,6 +76,10 @@ fn countable_path(path: &str) -> bool {
     !(path.starts_with("/admin")
         || path.starts_with("/api")
         || path.starts_with("/preview")
+        // Docs bundle previews: unreleased bundles seen by publishers and
+        // checkers, never public page views.
+        || path == "/docs/_preview"
+        || path.starts_with("/docs/_preview/")
         || path.starts_with("/metrics")
         // Form posts and the confirm/delete pages behind a mailed link.
         || path == "/form"
@@ -197,6 +201,25 @@ const REDACTED: &str = "(redacted)";
 /// `＠` included) or a phone or account number (nine or more digits in a row, of any script, spaces, `-`, `.`, `(`,
 /// `)` and `+` between them allowed). Dates and version numbers stay below that.
 fn looks_personal(text: &str) -> bool {
+    let mut text = std::borrow::Cow::Borrowed(text);
+    for _ in 0..ENCODING_LAYERS {
+        if holds_personal(&text) {
+            return true;
+        }
+        let decoded = percent_decoded(&text);
+        if decoded == *text {
+            return false;
+        }
+        text = decoded.into();
+    }
+    holds_personal(&text)
+}
+
+/// Layers of percent-encoding [`looks_personal`] looks through, so `%2540` does not hide an `@`.
+const ENCODING_LAYERS: usize = 3;
+
+/// The check itself, on one layer of the text.
+fn holds_personal(text: &str) -> bool {
     if text.contains(['@', '\u{FF20}']) {
         return true;
     }
@@ -218,9 +241,9 @@ fn looks_personal(text: &str) -> bool {
 const PATH_CHARS: usize = 200;
 
 /// The path kept for a missing page: as requested (at most [`PATH_CHARS`] characters), unless it may name a person.
-/// The check reads the whole path, percent-decoded, so `%40` for `@` or `%20` between digits does not hide it.
+/// The check reads the whole path and looks through its percent-encoding, so `%40` for `@` or `%20` between digits does not hide it.
 fn stored_path(path: &str) -> String {
-    if looks_personal(&percent_decoded(path)) {
+    if looks_personal(path) {
         REDACTED.to_owned()
     } else {
         path.chars().take(PATH_CHARS).collect()
@@ -375,7 +398,7 @@ fn facts(state: &AppState, req: &Request) -> Facts {
 /// Counters and view rows older than this many days are deleted.
 const KEEP_DAYS: i32 = 400;
 
-/// Counted responses whose writes may wait at once; past it a view is dropped, not queued (a lost count is
+/// Counter writes that may wait at once; past it a count is dropped, not queued (a lost count is
 /// accepted, a queue that grows with a burst is not).
 const MAX_QUEUED_VIEWS: usize = 256;
 
@@ -398,18 +421,43 @@ fn take_one(counter: &std::sync::atomic::AtomicUsize, max: usize) -> bool {
         .is_ok()
 }
 
-/// Takes a queue slot, or `None` when [`MAX_QUEUED_VIEWS`] views already wait.
-fn queue_slot() -> Option<QueueSlot> {
-    take_one(&QUEUED_VIEWS, MAX_QUEUED_VIEWS).then_some(QueueSlot)
-}
-
 /// A taken queue slot; dropping it frees the slot, whether the write ran, failed or its task was cancelled.
-struct QueueSlot;
+struct QueueSlot(&'static std::sync::atomic::AtomicUsize);
 
 impl Drop for QueueSlot {
     fn drop(&mut self) {
-        QUEUED_VIEWS.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
     }
+}
+
+/// Spawns an analytics counter write without blocking the caller. At most [`MAX_WRITING_VIEWS`] run at once and
+/// [`MAX_QUEUED_VIEWS`] wait; past that the write is dropped and `false` returned. Every counter a visitor can
+/// trigger goes through here: page views, outbound clicks and conversions.
+pub(crate) fn spawn_bounded<F>(write: F) -> bool
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    spawn_on(&QUEUED_VIEWS, MAX_QUEUED_VIEWS, write)
+}
+
+/// [`spawn_bounded`] against a given queue counter.
+fn spawn_on<F>(counter: &'static std::sync::atomic::AtomicUsize, max: usize, write: F) -> bool
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    if !take_one(counter, max) {
+        tracing::debug!("count not recorded: {max} writes already wait");
+        return false;
+    }
+    let slot = QueueSlot(counter);
+    tokio::spawn(async move {
+        let _slot = slot;
+        let Ok(_permit) = WRITING_VIEWS.acquire().await else {
+            return;
+        };
+        write.await;
+    });
+    true
 }
 
 /// Spawns the purge: at startup and every ten minutes it deletes visitor hashes of earlier UTC days, and day counters
@@ -451,16 +499,8 @@ pub async fn middleware(State(state): State<AppState>, req: Request, next: Next)
     {
         return response;
     }
-    let Some(slot) = queue_slot() else {
-        tracing::debug!("view not recorded: {MAX_QUEUED_VIEWS} views already wait");
-        return response;
-    };
     let audience = state.audience.clone();
-    tokio::spawn(async move {
-        let _slot = slot;
-        let Ok(_permit) = WRITING_VIEWS.acquire().await else {
-            return;
-        };
+    spawn_bounded(async move {
         if let Err(err) = record(&audience, &f, status == axum::http::StatusCode::OK).await {
             tracing::debug!("view not recorded: {err}");
         }
@@ -528,6 +568,11 @@ mod tests {
         assert!(!countable_path("/admin/posts"));
         assert!(!countable_path("/api/v1/posts"));
         assert!(!countable_path("/favicon.ico"));
+        assert!(!countable_path("/docs/_preview"));
+        assert!(!countable_path("/docs/_preview/42"));
+        assert!(!countable_path("/docs/_preview/42/latest/sql/select.html"));
+        assert!(countable_path("/docs/latest/sql/select.html"));
+        assert!(countable_path("/docs/_previews"));
         assert!(!countable_path("/form"));
         assert!(!countable_path("/form/confirm"));
         assert!(countable_path("/forms-guide"));
@@ -733,6 +778,35 @@ mod tests {
         assert!(!super::take_one(&n, 3));
         n.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
         assert!(super::take_one(&n, 3));
+    }
+
+    #[tokio::test]
+    async fn a_write_past_the_queue_limit_is_dropped() {
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+        assert!(!super::spawn_on(&N, 1, async { panic!("must not run") }));
+    }
+
+    #[tokio::test]
+    async fn a_finished_write_frees_its_queue_slot() {
+        use std::sync::atomic::Ordering;
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let (done, ran) = tokio::sync::oneshot::channel();
+        assert!(super::spawn_on(&N, 1, async move {
+            let _ = done.send(());
+        }));
+        ran.await.expect("the write runs");
+        while N.load(Ordering::Acquire) != 0 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    #[test]
+    fn an_address_encoded_twice_is_redacted() {
+        assert_eq!(super::stored_path("/u/jane%2540example.com"), "(redacted)");
+        assert_eq!(
+            super::tag_value("jane%252540example.com").as_deref(),
+            Some("(redacted)")
+        );
     }
 
     #[test]

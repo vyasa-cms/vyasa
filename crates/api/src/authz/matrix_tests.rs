@@ -133,6 +133,13 @@ const UNPROVEN: [StatusCode; 4] = [
 /// A declaration stricter than its handler is not visible to the matrix
 /// on any route.
 const BLIND_ROUTES: &[(&str, &str)] = &[
+    // The site assistant is off in the matrix (404). Read 2026-12-25: `ask`
+    // asks for a session and one of the declared capabilities, `accept` for
+    // a session, and all but `ask` find only the caller's own plans.
+    ("/admin-plans", "POST"),
+    ("/admin-plans/{id}", "GET"),
+    ("/admin-plans/{id}/accept", "POST"),
+    ("/admin-plans/{id}/discard", "POST"),
     ("/ai/assist/{kind}", "POST"),
     ("/ai/backfill", "POST"),
     ("/ai/generate", "POST"),
@@ -150,6 +157,11 @@ const BLIND_ROUTES: &[(&str, &str)] = &[
     ("/analytics/links/{name}", "PUT"),
     ("/api-keys", "POST"),
     ("/api-keys/{id}", "DELETE"),
+    // Declared public, and stricter on purpose: 404 while `ask_site` is
+    // off (as in the matrix), and while it is on, 404 to a caller without
+    // `edit_posts`. The route never answers 401; its 403 is about the
+    // page's origin. tests/ask_site.rs covers both.
+    ("/ask", "POST"),
     ("/audience/submissions/{id}", "DELETE"),
     ("/audience/subscribers/{id}", "DELETE"),
     ("/auth/login", "POST"),
@@ -181,6 +193,15 @@ const BLIND_ROUTES: &[(&str, &str)] = &[
     ("/content-types/{slug}/fields/{key}", "DELETE"),
     ("/content-types/{slug}/fields/{key}", "PUT"),
     ("/content-types/{slug}/orphans/{key}/clean-up", "POST"),
+    // Docs bundles are off in the matrix (404); the handler has no check
+    // of its own beyond the route's `publish_docs` (read 2026-12-06; the
+    // preview-token handler 2026-12-07; the check handler 2026-12-07; the
+    // activate and rollback handlers 2026-12-07).
+    ("/docs/bundles", "POST"),
+    ("/docs/bundles/{bundle_id}/activate", "POST"),
+    ("/docs/bundles/{bundle_id}/check", "POST"),
+    ("/docs/bundles/{bundle_id}/preview-token", "POST"),
+    ("/docs/channels/{product}/{slug}/rollback", "POST"),
     ("/embeds/preview", "GET"),
     ("/forms", "POST"),
     ("/forms/submissions/read", "POST"),
@@ -232,6 +253,12 @@ const BLIND_ROUTES: &[(&str, &str)] = &[
     ("/posts/{id}", "DELETE"),
     ("/posts/{id}", "GET"),
     ("/posts/{id}", "PUT"),
+    // The content assistant is off in the matrix (404). Each handler asks
+    // `post_for_edit` once the flag is on, over the route's `edit_posts`.
+    ("/posts/{id}/assistant", "GET"),
+    ("/posts/{id}/assistant/requests/{request_id}", "GET"),
+    ("/posts/{id}/assistant/seo", "POST"),
+    ("/posts/{id}/assistant/writing", "POST"),
     ("/posts/{id}/audio", "GET"),
     ("/posts/{id}/autofill", "POST"),
     ("/posts/{id}/autosave", "PUT"),
@@ -242,6 +269,12 @@ const BLIND_ROUTES: &[(&str, &str)] = &[
     ("/posts/{id}/detach", "POST"),
     ("/posts/{id}/duplicate", "POST"),
     ("/posts/{id}/embed", "POST"),
+    // Content freshness is off in the matrix (404) too.
+    ("/posts/{id}/freshness", "POST"),
+    // Import cleanup is off in the matrix (404) too.
+    ("/posts/{id}/import-cleanup", "POST"),
+    ("/posts/{id}/import-source", "DELETE"),
+    ("/posts/{id}/import-source", "GET"),
     ("/posts/{id}/language", "GET"),
     ("/posts/{id}/language", "PUT"),
     ("/posts/{id}/link-check", "GET"),
@@ -261,6 +294,10 @@ const BLIND_ROUTES: &[(&str, &str)] = &[
     ("/posts/{id}/verify-password", "POST"),
     ("/privacy/erase", "POST"),
     ("/privacy/export", "GET"),
+    ("/proposals", "POST"),
+    ("/proposals/{id}", "GET"),
+    ("/proposals/{id}/accept", "POST"),
+    ("/proposals/{id}/reject", "POST"),
     ("/redirects", "POST"),
     ("/redirects/{*from}", "DELETE"),
     ("/registry/install", "POST"),
@@ -273,6 +310,7 @@ const BLIND_ROUTES: &[(&str, &str)] = &[
     ("/setup/mail/test", "POST"),
     ("/setup/site", "POST"),
     ("/setup/verify-url", "GET"),
+    ("/social-cards/draft", "POST"),
     ("/terms", "POST"),
     ("/terms/merge", "POST"),
     ("/terms/{id}", "GET"),
@@ -450,9 +488,9 @@ async fn every_route_enforces_its_declared_access() {
             .await
             .expect("seed user");
     }
-    // A fresh database has no update channel and no registry configured,
-    // so the handlers that would fetch them stop at validation: nothing
-    // here leaves the process.
+    // The test config turns the update channel off and a fresh database
+    // has no registry configured, so the handlers that would fetch them
+    // stop at validation: nothing here leaves the process.
     let state = test_state(&db);
     let app = rest::router().with_state(state.clone());
     let rules = rest::rules();
@@ -583,6 +621,8 @@ fn render_access_table(rules: &[RouteRule]) -> String {
          (`UPDATE_ROUTE_ACCESS=1` rewrites it). Do not edit by hand.\n\n\
          The `ANY /plugin/…` row is the one route registered outside `authz::Guarded`: a\n\
          plugin's own route, public, decided by the plugin.\n\n\
+         `POST /ask` is public in the table and stricter in its handler: it answers 404\n\
+         unless the setting `ask_site` is on and the caller has `edit_posts`.\n\n\
          | Method | Path | Access |\n|---|---|---|\n",
     );
     for (path, method, access) in rows {

@@ -170,6 +170,97 @@ pub async fn robots(State(state): State<AppState>, headers: HeaderMap) -> Respon
     )
 }
 
+const LLMS_PAGE_SIZE: u32 = 500;
+const LLMS_MAX_ENTRIES: usize = 5_000;
+const LLMS_MAX_SCANNED: usize = 10_000;
+
+fn retain_public_types(
+    rows: &mut Vec<vyasa_db::content_models::PostRow>,
+    public_types: &crate::policy::PublicTypes,
+) {
+    rows.retain(|p| public_types.opens(p.post_type));
+}
+
+/// Loads advertised entries ordered `page`, `post`, then public custom types
+/// in pages of [`LLMS_PAGE_SIZE`] inside one `REPEATABLE READ, READ ONLY`
+/// transaction so batches cannot shift, skip, or repeat rows mid-request.
+/// Stops cleanly once [`LLMS_MAX_ENTRIES`] accepted entries or
+/// [`LLMS_MAX_SCANNED`] candidate rows are reached.
+async fn llms_entries(
+    state: &AppState,
+    base: &str,
+    pattern: &vyasa_core::options::PermalinkPattern,
+) -> Option<(Vec<vyasa_db::content_models::PostRow>, bool)> {
+    let public_custom = crate::policy::PublicTypes::load(&state.plugin_surface, &state.pool).await;
+    let mut custom: Vec<String> = public_custom.slugs();
+    custom.sort();
+
+    let mut types: Vec<PostType> = vec![PostType::Page, PostType::Post];
+    for slug in custom {
+        if let Ok(pt) = PostType::parse(&slug) {
+            if !types.contains(&pt) && public_custom.opens(pt) {
+                types.push(pt);
+            }
+        }
+    }
+
+    let repo = vyasa_db::repo::PostsRepo::new(state.pool.clone());
+    let mut tx = repo.begin_repeatable_read().await.ok()?;
+    let mut out = Vec::new();
+    let mut scanned = 0usize;
+    let mut truncated = false;
+    'types: for post_type in types {
+        let mut offset = 0u32;
+        loop {
+            let want = LLMS_MAX_SCANNED.saturating_sub(scanned).saturating_add(1);
+            let limit = LLMS_PAGE_SIZE.min(u32::try_from(want).unwrap_or(u32::MAX));
+            let filter = PostFilter {
+                status: Some(PostStatus::Published),
+                post_type: Some(post_type),
+                limit,
+                offset,
+                ..PostFilter::default()
+            };
+            // Visibility (`all = false`) drops password-protected rows in SQL.
+            let rows = vyasa_db::repo::PostsRepo::list_visible_in(&mut *tx, &filter, false, None)
+                .await
+                .ok()?;
+            let batch_len = rows.len();
+            for p in rows {
+                if scanned >= LLMS_MAX_SCANNED {
+                    truncated = true;
+                    break 'types;
+                }
+                scanned += 1;
+                let path = pattern.path_for(&p);
+                if !advertised(&p, base, &path) {
+                    continue;
+                }
+                if out.len() >= LLMS_MAX_ENTRIES {
+                    truncated = true;
+                    break 'types;
+                }
+                out.push(p);
+            }
+            if batch_len < limit as usize {
+                break;
+            }
+            let step = u32::try_from(batch_len).unwrap_or(u32::MAX);
+            offset = offset.saturating_add(step);
+        }
+    }
+    tx.commit().await.ok()?;
+    let now_public = crate::policy::PublicTypes::load(&state.plugin_surface, &state.pool).await;
+    retain_public_types(&mut out, &now_public);
+    Some((out, truncated))
+}
+
+/// Where a cut llms file sends its reader next. The sitemap stops at a fixed
+/// number of entries too, so the note does not call it complete.
+fn sitemap_note(base: &str) -> String {
+    format!("More addresses may be in the sitemap, which has a limit too: {base}/sitemap.xml")
+}
+
 /// `GET /llms.txt` — the site's index for AI answer engines.
 ///
 /// The format (llmstxt.org) is deliberately plain markdown: a name, a
@@ -182,12 +273,7 @@ pub async fn llms_txt(State(state): State<AppState>, headers: HeaderMap) -> Resp
     let pattern = crate::permalinks::pattern(&state).await;
     let base = base_url(&state, &headers).await;
     let identity = state.options_service.site_identity().await.ok();
-    let filter = PostFilter {
-        status: Some(PostStatus::Published),
-        limit: 500,
-        ..PostFilter::default()
-    };
-    let Ok(rows) = state.posts.list(&filter).await else {
+    let Some((rows, truncated)) = llms_entries(&state, &base, &pattern).await else {
         return internal();
     };
     let mut out = String::new();
@@ -207,21 +293,12 @@ pub async fn llms_txt(State(state): State<AppState>, headers: HeaderMap) -> Resp
     out.push_str(
         "Every link below serves clean markdown; drop the .md suffix for the themed page.\n",
     );
-    // Grouped by type, pages first — a reader (human or model) scanning
-    // this file wants the site's shape, not a flat pile.
+    // Grouped by type, pages first, then posts, then public custom types.
     let mut sections: std::collections::BTreeMap<&'static str, Vec<String>> =
         std::collections::BTreeMap::new();
-    let public_custom = crate::policy::PublicTypes::load(&state.plugin_surface, &state.pool).await;
     let mut defs = crate::entry_fields::Definitions::default();
-    for p in rows.iter().filter(|p| public_custom.opens(p.post_type)) {
-        // Protected entries are password-gated on the HTML route and 404
-        // on the mirror; advertising them here would be a leak. An entry
-        // that asks search engines to skip it is not offered to models
-        // either, nor one whose canonical is another page.
+    for p in &rows {
         let path = pattern.path_for(p);
-        if !advertised(p, &base, &path) {
-            continue;
-        }
         let excerpt = p.excerpt.as_deref().unwrap_or("").trim().to_owned();
         let mut line = if excerpt.is_empty() {
             format!("- [{}]({base}{path}.md)", p.title)
@@ -238,8 +315,8 @@ pub async fn llms_txt(State(state): State<AppState>, headers: HeaderMap) -> Resp
         }
         sections.entry(p.post_type.as_str()).or_default().push(line);
     }
-    for (kind, lines) in &sections {
-        let heading = match *kind {
+    let write_section = |out: &mut String, kind: &str, lines: &[String]| {
+        let heading = match kind {
             "page" => "Pages".to_owned(),
             "post" => "Posts".to_owned(),
             other => {
@@ -250,6 +327,22 @@ pub async fn llms_txt(State(state): State<AppState>, headers: HeaderMap) -> Resp
             }
         };
         let _ = write!(out, "\n## {heading}\n\n{}\n", lines.join("\n"));
+    };
+    for first in ["page", "post"] {
+        if let Some(lines) = sections.remove(first) {
+            write_section(&mut out, first, &lines);
+        }
+    }
+    for (kind, lines) in &sections {
+        write_section(&mut out, kind, lines);
+    }
+    if truncated {
+        let _ = writeln!(
+            out,
+            "\nTruncated after {} entries (max {LLMS_MAX_ENTRIES} listed, {LLMS_MAX_SCANNED} scanned). {}",
+            rows.len(),
+            sitemap_note(&base)
+        );
     }
     crate::public::cacheable::cacheable(
         &headers,
@@ -269,12 +362,7 @@ pub async fn llms_full_txt(State(state): State<AppState>, headers: HeaderMap) ->
     let pattern = crate::permalinks::pattern(&state).await;
     let base = base_url(&state, &headers).await;
     let identity = state.options_service.site_identity().await.ok();
-    let filter = PostFilter {
-        status: Some(PostStatus::Published),
-        limit: 500,
-        ..PostFilter::default()
-    };
-    let Ok(rows) = state.posts.list(&filter).await else {
+    let Some((rows, truncated)) = llms_entries(&state, &base, &pattern).await else {
         return internal();
     };
     let title = identity
@@ -290,14 +378,16 @@ pub async fn llms_full_txt(State(state): State<AppState>, headers: HeaderMap) ->
     {
         let _ = write!(out, "\n> {tagline}\n");
     }
-    let public_custom = crate::policy::PublicTypes::load(&state.plugin_surface, &state.pool).await;
-    for p in rows.iter().filter(|p| public_custom.opens(p.post_type)) {
+    let mut boundary = None;
+    for p in &rows {
         let path = pattern.path_for(p);
-        if !advertised(p, &base, &path) {
-            continue;
-        }
         let doc: vyasa_core::BlockDocument = serde_json::from_value(p.content.clone())
             .unwrap_or_else(|_| vyasa_core::BlockDocument::new(Vec::new()));
+        // Read before the text is made, so a block that opens meanwhile shortens the lifetime.
+        boundary = boundary
+            .into_iter()
+            .chain(vyasa_themes::next_timed_boundary(&doc.blocks))
+            .min();
         let body = vyasa_themes::blocks_to_markdown(&doc.blocks);
         let _ = write!(
             out,
@@ -307,10 +397,21 @@ pub async fn llms_full_txt(State(state): State<AppState>, headers: HeaderMap) ->
             body.trim()
         );
     }
+    if truncated {
+        let _ = writeln!(
+            out,
+            "\n---\n\nTruncated after {} entries (max {LLMS_MAX_ENTRIES} listed, {LLMS_MAX_SCANNED} scanned). {}",
+            rows.len(),
+            sitemap_note(&base)
+        );
+    }
     crate::public::cacheable::cacheable(
         &headers,
         "text/plain; charset=utf-8",
-        crate::public::cacheable::CRAWLER_MAX_AGE,
+        crate::public::cacheable::max_age_until(
+            crate::public::cacheable::CRAWLER_MAX_AGE,
+            boundary,
+        ),
         out,
     )
 }
@@ -376,5 +477,55 @@ mod tests {
         assert!(!out(&json!({"seo_canonical": "example.com/a"})));
         assert!(!out(&json!({"seo_canonical_path": "docs/a"})));
         assert!(!out(&json!({"seo_canonical_path": "//evil.test/a"})));
+    }
+
+    fn row_with_type(
+        id: i64,
+        post_type: vyasa_db::content_models::PostType,
+    ) -> vyasa_db::content_models::PostRow {
+        let now = chrono::Utc::now();
+        vyasa_db::content_models::PostRow {
+            id,
+            post_type,
+            status: vyasa_db::content_models::PostStatus::Published,
+            slug: format!("s-{id}"),
+            title: format!("T-{id}"),
+            content: json!({}),
+            layout: None,
+            excerpt: None,
+            author_id: 1,
+            parent_id: None,
+            meta: json!({}),
+            published_at: Some(now),
+            scheduled_for: None,
+            sticky: false,
+            lang: String::new(),
+            translation_group: None,
+            position: 0,
+            path: None,
+            password_hash: None,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    #[test]
+    fn retain_public_types_keeps_builtin_and_open_types_and_drops_closed_custom_types() {
+        use vyasa_db::content_models::PostType;
+
+        let open_ty = PostType::register("llms-open-custom").expect("register open type");
+        let closed_ty = PostType::register("llms-closed-custom").expect("register closed type");
+        let now_public = crate::policy::PublicTypes::from_slugs([open_ty.as_str().to_owned()]);
+
+        let mut rows = vec![
+            row_with_type(1, PostType::Page),
+            row_with_type(2, PostType::Post),
+            row_with_type(3, PostType::Block),
+            row_with_type(4, open_ty),
+            row_with_type(5, closed_ty),
+        ];
+        super::retain_public_types(&mut rows, &now_public);
+        let kept: Vec<i64> = rows.into_iter().map(|r| r.id).collect();
+        assert_eq!(kept, vec![1, 2, 4]);
     }
 }

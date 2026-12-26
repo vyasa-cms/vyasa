@@ -25,7 +25,7 @@ const Page = Route.options.component as React.ComponentType;
 const ALL_CAPS = [
   "edit_posts", "publish_posts", "edit_others", "delete_posts", "manage_categories",
   "moderate_comments", "upload_media", "manage_users", "manage_themes", "manage_plugins",
-  "manage_options", "view_admin",
+  "manage_options", "view_admin", "publish_docs",
 ];
 
 const ADMIN_ROLE = { slug: "admin", name: "Administrator", description: "Everything.", capabilities: [...ALL_CAPS], built_in: true, users: 1 };
@@ -285,9 +285,9 @@ describe("roles page", () => {
     }
   });
 
-  it("describes the three administrator-level capabilities as such, and what still takes a full administrator", () => {
+  it("describes the four administrator-level capabilities as such, and what still takes a full administrator", () => {
     const flagged = Object.entries(CAPABILITIES).filter(([, info]) => info.administratorLevel !== undefined).map(([name]) => name);
-    expect(flagged.sort()).toEqual(["manage_options", "manage_plugins", "manage_themes"]);
+    expect(flagged.sort()).toEqual(["manage_options", "manage_plugins", "manage_themes", "publish_docs"]);
     for (const name of flagged) {
       expect(CAPABILITIES[name]!.description).toMatch(/Administrator-level/);
     }

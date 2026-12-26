@@ -1,3 +1,5 @@
+//! Also replays the five assistant task kinds offline ([`tasks`]).
+//!
 //! Compares Vyasa's two agent harnesses on a fixed set of Theme Studio
 //! briefs, through `sarathi-eval`'s passes: spend caps, saved records and
 //! reports.
@@ -22,10 +24,15 @@
 //!   step.
 //! - **Retries.** Sarathi retries a call whose connection fails or times
 //!   out. A reply cut off that way and then retried is billed by the
-//!   provider and is not counted here.
+//!   provider and is not counted here. The questions to a site ([`ask`])
+//!   are the exception: there a call is sent once, as in production.
 
+pub mod ask;
 pub mod cli;
 pub mod harness;
 pub mod probe;
+pub mod seo;
 pub mod site;
+pub mod tasks;
 pub mod usage;
+pub mod writing;

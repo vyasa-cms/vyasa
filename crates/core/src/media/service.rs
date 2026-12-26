@@ -197,6 +197,23 @@ impl MediaService {
         self.repo.find_by_sha256(&sha256_hex(bytes)).await
     }
 
+    /// The row that already holds what uploading `bytes` as `file_name`
+    /// would store. An SVG is stored in its sanitised form, never as sent,
+    /// so its raw bytes would not match the row made by the first upload.
+    ///
+    /// # Errors
+    ///
+    /// The error [`Self::upload`] would refuse the file with, or
+    /// `AppError::Db` on failure.
+    pub async fn duplicate_of_upload(
+        &self,
+        file_name: &str,
+        bytes: &[u8],
+    ) -> Result<Option<MediaRow>, AppError> {
+        let (_, _, stored) = prepare_upload(file_name, bytes.to_vec())?;
+        self.duplicate_of(&stored).await
+    }
+
     /// Rotates, flips and crops an image in place. The file keeps its id
     /// and name, so every post that embeds it shows the new version;
     /// derivatives are regenerated.

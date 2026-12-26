@@ -196,6 +196,7 @@ impl BlockKind {
                 | BlockKind::Grid
                 | BlockKind::Buttons
                 | BlockKind::Details
+                | BlockKind::Footnotes
                 | BlockKind::Gallery
                 | BlockKind::Quote
                 | BlockKind::List

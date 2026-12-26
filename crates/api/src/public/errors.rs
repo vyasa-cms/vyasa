@@ -48,7 +48,13 @@ pub async fn not_found_themed(state: &crate::state::AppState) -> Response {
 /// real routes, which is also how it gets its no-cache headers.
 pub async fn themed_fallback(
     axum::extract::State(state): axum::extract::State<crate::state::AppState>,
+    charged: Option<axum::Extension<crate::middleware::rate_limit::ChargedApiKey>>,
 ) -> Response {
+    if let Some(axum::Extension(charged)) = charged {
+        if let Some(rejection) = charged.enforce_ordinary(&state) {
+            return rejection;
+        }
+    }
     not_found_themed(&state).await
 }
 

@@ -1,19 +1,26 @@
 //! REST routes.
 
+pub mod admin_plan;
 pub mod ai;
 pub mod ai_assist;
 pub mod ai_features;
 pub mod ai_models;
 pub mod analytics;
 pub mod api_keys;
+pub mod ask;
+pub mod assistant;
 pub mod audience;
 pub mod auth;
 pub mod comments;
 pub mod content_types;
 pub mod docs;
+pub mod docs_bundles;
 pub mod embed_preview;
 pub mod export;
 pub mod forms;
+pub mod freshness;
+pub mod import_cleanup;
+pub mod import_source;
 pub mod language;
 pub mod link_suggest;
 pub mod locks;
@@ -26,6 +33,7 @@ pub mod plugins;
 pub mod post_tree;
 pub mod posts;
 pub mod privacy;
+pub mod proposals;
 pub mod registration;
 pub mod registry;
 pub mod roles;
@@ -178,11 +186,33 @@ fn post_routes() -> Guarded {
         .at("/posts/{id}/revisions/{rid}/restore", |r| {
             r.post(Cap(EditPosts), posts::restore_revision)
         })
+        .at("/posts/{id}/import-source", |r| {
+            r.get(Cap(EditPosts), import_source::get)
+                .delete(Cap(EditPosts), import_source::delete)
+        })
         .at("/posts/{id}/autosave", |r| {
             r.put(Cap(EditPosts), posts::autosave)
         })
         .at("/posts/{id}/compose", |r| {
             r.post(Cap(EditPosts), posts::compose)
+        })
+        .at("/posts/{id}/assistant", |r| {
+            r.get(Cap(EditPosts), assistant::post)
+        })
+        .at("/posts/{id}/assistant/writing", |r| {
+            r.post(Cap(EditPosts), assistant::writing)
+        })
+        .at("/posts/{id}/assistant/seo", |r| {
+            r.post(Cap(EditPosts), assistant::seo)
+        })
+        .at("/posts/{id}/assistant/requests/{request_id}", |r| {
+            r.get(Cap(EditPosts), assistant::request)
+        })
+        .at("/posts/{id}/freshness", |r| {
+            r.post(Cap(EditPosts), freshness::run)
+        })
+        .at("/posts/{id}/import-cleanup", |r| {
+            r.post(Cap(EditPosts), import_cleanup::run)
         })
         .at("/posts/{id}/language", |r| {
             r.get(Authenticated, language::get)
@@ -243,6 +273,23 @@ fn plugin_routes() -> Guarded {
         .at("/plugins/settings/{id}/{key}", |r| {
             r.get(access, plugins::setting_get)
                 .put(access, plugins::setting_put)
+        })
+}
+
+/// Changing the site by asking. Each handler shows a plan to its owner only.
+fn admin_plan_routes() -> Guarded {
+    use crate::policy::PLANNERS;
+    use Access::AnyOf;
+    Guarded::new()
+        .at("/admin-plans", |r| r.post(AnyOf(PLANNERS), admin_plan::ask))
+        .at("/admin-plans/{id}", |r| {
+            r.get(AnyOf(PLANNERS), admin_plan::get)
+        })
+        .at("/admin-plans/{id}/accept", |r| {
+            r.post(AnyOf(PLANNERS), admin_plan::accept)
+        })
+        .at("/admin-plans/{id}/discard", |r| {
+            r.post(AnyOf(PLANNERS), admin_plan::discard)
         })
 }
 
@@ -630,8 +677,16 @@ fn site_routes() -> Guarded {
             r.get(Cap(ManageOptions), updates::run_status)
         })
         .at("/version", |r| r.get(Public, version))
+        .at("/docs/status", |r| {
+            r.get(Public, crate::public::docs_bundles::status)
+        })
         .at("/audit-log", |r| r.get(Cap(ManageOptions), audit_log))
         .at("/search", |r| r.get(Public, search::search))
+        .at_layered(
+            "/ask",
+            |r| r.post(Public, ask::ask),
+            |methods| methods.layer(axum::extract::DefaultBodyLimit::max(8 * 1024)),
+        )
         .at("/search/reindex", |r| {
             r.post(Cap(ManageOptions), search::reindex)
         })
@@ -709,6 +764,7 @@ fn guarded() -> Guarded {
         .merge(post_routes())
         .merge(taxonomy_routes())
         .merge(ai_routes())
+        .merge(admin_plan_routes())
         .merge(site_routes())
         .merge(ops_routes())
         .merge(plugin_routes())
@@ -716,6 +772,51 @@ fn guarded() -> Guarded {
         .merge(theme_routes())
         .merge(media_routes())
         .merge(content_type_routes())
+        .merge(docs_routes())
+        .merge(proposal_routes())
+}
+
+/// The review queue. The handlers also require the rights of a direct
+/// write of each proposal's target.
+fn proposal_routes() -> Guarded {
+    let access = Access::Cap(Capability::EditPosts);
+    Guarded::new()
+        .at("/proposals", |r| {
+            r.get(access, proposals::list)
+                .post(access, proposals::create)
+        })
+        .at("/proposals/{id}", |r| r.get(access, proposals::get))
+        .at("/proposals/{id}/accept", |r| {
+            r.post(access, proposals::accept)
+        })
+        .at("/proposals/{id}/reject", |r| {
+            r.post(access, proposals::reject)
+        })
+}
+
+/// Versioned docs bundles: the import, preview token, check, activation and
+/// rollback a deploy step calls with a `publish_docs` token. The import's own body limit is the default; the
+/// archive itself is fetched by the server from the release URL.
+fn docs_routes() -> Guarded {
+    Guarded::new()
+        .at("/docs/bundles", |r| {
+            r.post(Access::Cap(Capability::PublishDocs), docs_bundles::import)
+        })
+        .at("/docs/bundles/{bundle_id}/preview-token", |r| {
+            r.post(
+                Access::Cap(Capability::PublishDocs),
+                docs_bundles::preview_token,
+            )
+        })
+        .at("/docs/bundles/{bundle_id}/check", |r| {
+            r.post(Access::Cap(Capability::PublishDocs), docs_bundles::check)
+        })
+        .at("/docs/bundles/{bundle_id}/activate", |r| {
+            r.post(Access::Cap(Capability::PublishDocs), docs_bundles::activate)
+        })
+        .at("/docs/channels/{product}/{slug}/rollback", |r| {
+            r.post(Access::Cap(Capability::PublishDocs), docs_bundles::rollback)
+        })
 }
 
 /// Builds the `/api/v1` router.
@@ -901,6 +1002,12 @@ fn ai_routes() -> Guarded {
         .at("/social-cards", |r| {
             r.get(Cap(ManageOptions), seo::social_card_status)
         })
+        // Two short lines of text: the default body limit is far more.
+        .at_layered(
+            "/social-cards/draft",
+            |r| r.post(Cap(EditPosts), seo::draft_social_card),
+            |methods| methods.layer(axum::extract::DefaultBodyLimit::max(8 * 1024)),
+        )
         .at("/redirects", |r| {
             r.get(Cap(ManageOptions), seo::list_redirects)
                 .post(Cap(ManageOptions), seo::add_redirect)

@@ -689,6 +689,30 @@ pub struct PostRow {
     pub updated_at: DateTime<Utc>,
 }
 
+/// Lightweight projection of a published, unprotected `posts` row used by
+/// edge-cache listing discovery: omits heavy fields (`content`, `excerpt`,
+/// `meta`, `title`, etc.) and loads only the layout and URL-derivation fields.
+#[derive(Clone, Debug, PartialEq, Eq, FromRow)]
+pub struct ListingCandidateRow {
+    /// Snowflake id.
+    pub id: i64,
+    /// Content type (`post`, `page`, or custom type slug).
+    pub post_type: PostType,
+    /// URL slug.
+    pub slug: String,
+    /// Parent id, for hierarchical entries.
+    pub parent_id: Option<i64>,
+    /// Slash-joined path from the root; `None` unless the type is hierarchical.
+    #[sqlx(default)]
+    pub path: Option<String>,
+    /// Stored per-entry section tree JSON, when present.
+    pub layout: Option<serde_json::Value>,
+    /// First publication time (used by date-based post permalink patterns).
+    pub published_at: Option<DateTime<Utc>>,
+    /// Creation time fallback when `published_at` is `None`.
+    pub created_at: DateTime<Utc>,
+}
+
 /// A row of the `post_revisions` table.
 #[derive(Clone, Debug, FromRow, Serialize)]
 pub struct PostRevisionRow {

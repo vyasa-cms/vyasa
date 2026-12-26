@@ -98,6 +98,25 @@ describe("settings page", () => {
     expect(mocked.putOptions).toHaveBeenCalledWith({ edge_cache_seconds: 120, site_language: "pt-BR" });
   });
 
+  it("turns on Ask this site for editors only, with a daily cap", { timeout: 15_000 }, async () => {
+    const user = userEvent.setup();
+    mocked.getOptions.mockResolvedValue({ ask_site: "off", ask_site_day_cap_usd: null } as never);
+    mocked.putOptions.mockClear();
+    mocked.putOptions.mockResolvedValue(undefined);
+    mount();
+    const who = (await screen.findByLabelText("Ask this site")) as HTMLSelectElement;
+    expect(Array.from(who.options).map((o) => o.value)).toEqual(["off", "editors"]);
+    await user.selectOptions(who, "editors");
+    const cap = screen.getByLabelText("Ask this site: daily cap");
+    await user.type(cap, "-1");
+    expect(screen.getByText("A non-negative amount.")).toBeInTheDocument();
+    await user.clear(cap);
+    await user.type(cap, "2.5");
+    await user.click(screen.getByRole("button", { name: "Save changes" }));
+    await waitFor(() => expect(mocked.putOptions).toHaveBeenCalledTimes(1));
+    expect(mocked.putOptions).toHaveBeenCalledWith({ ask_site: "editors", ask_site_day_cap_usd: 2.5 });
+  });
+
   it("shows the official sources read-only", async () => {
     mocked.getOptions.mockResolvedValue({} as never);
     mocked.registrySources.mockResolvedValue({
@@ -161,7 +180,7 @@ describe("settings page", () => {
 const ALL_CAPS = [
   "edit_posts", "publish_posts", "edit_others", "delete_posts", "manage_categories",
   "moderate_comments", "upload_media", "manage_users", "manage_themes", "manage_plugins",
-  "manage_options", "view_admin",
+  "manage_options", "view_admin", "publish_docs",
 ];
 
 const ROLES = [

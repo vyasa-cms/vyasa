@@ -1,7 +1,8 @@
 //! The plugin's one public route: the GitHub webhook.
 
+use crate::github;
 use crate::settings::{self, Settings};
-use crate::webhook::{self, Delivery};
+use crate::webhook::{self, Delivery, Target};
 
 /// The route path, below the plugin's mount point.
 pub const WEBHOOK_PATH: &str = "webhook";
@@ -60,26 +61,61 @@ pub fn handle(
     ) {
         return reply(401, r#"{"error":"bad signature"}"#);
     }
-    let others: Vec<String> = settings::parse_versions(&settings.versions)
+    let mut others: Vec<String> = settings::parse_versions(&settings.versions)
         .map(|(_, refs)| refs.into_values().collect())
         .unwrap_or_default();
-    match webhook::interpret(
-        header("x-github-event").unwrap_or(""),
-        body,
-        &settings.branch,
-        &others,
-    ) {
+    let sections = settings::parse_sections(&settings.sections).unwrap_or_default();
+    let main_repo = github::parse_repo(&settings.repo_url)
+        .ok()
+        .map(|r| format!("{}/{}", r.owner, r.name));
+    let has_section_repo = sections.iter().any(|s| s.repo.is_some());
+    let mut section_targets: Vec<(String, String)> = Vec::new();
+    for s in &sections {
+        if let Some(repo) = &s.repo {
+            let repo_name = format!("{}/{}", repo.owner, repo.name);
+            let branch = s.git_ref.clone().unwrap_or_else(|| settings.branch.clone());
+            if main_repo
+                .as_deref()
+                .is_some_and(|m| m.eq_ignore_ascii_case(&repo_name))
+            {
+                if branch != settings.branch {
+                    others.push(branch);
+                }
+            } else {
+                section_targets.push((repo_name, branch));
+            }
+        } else if let Some(r) = &s.git_ref {
+            others.push(r.clone());
+        }
+    }
+    let mut targets = vec![Target {
+        repo: main_repo.as_deref(),
+        branch: &settings.branch,
+        others: &others,
+        direct_hint: !has_section_repo,
+    }];
+    for (repo_name, branch) in &section_targets {
+        targets.push(Target {
+            repo: Some(repo_name.as_str()),
+            branch: branch.as_str(),
+            others: &[],
+            direct_hint: false,
+        });
+    }
+    let (delivery, pending) =
+        webhook::interpret_targets(header("x-github-event").unwrap_or(""), body, &targets);
+    match delivery {
         Delivery::Refresh => Outcome {
             status: 202,
             body: r#"{"queued":true}"#.to_owned(),
-            pending: Some("refresh".to_owned()),
+            pending,
         },
         Delivery::Ping => reply(200, r#"{"pong":true}"#),
         Delivery::Ignored => reply(200, r#"{"ignored":true}"#),
-        Delivery::Push { sha } => Outcome {
+        Delivery::Push { .. } => Outcome {
             status: 202,
             body: r#"{"queued":true}"#.to_owned(),
-            pending: Some(sha),
+            pending,
         },
     }
 }
@@ -171,5 +207,75 @@ mod tests {
             ("X-GitHub-Event".into(), "push".into()),
         ];
         assert_eq!(handle("POST", "webhook", &h, PUSH, &settings()).status, 202);
+    }
+
+    #[test]
+    fn section_repo_pushes_queue_refresh_while_single_named_main_keeps_bare_sha() {
+        // Main-branch push with a named repository and no section repository -> bare hash.
+        let main_named = r#"{"ref":"refs/heads/main","after":"0123456789abcdef0123456789abcdef01234567","repository":{"full_name":"o/r"}}"#;
+        let o = handle(
+            "POST",
+            "webhook",
+            &signed(main_named, "push"),
+            main_named,
+            &settings(),
+        );
+        assert_eq!(o.status, 202);
+        assert_eq!(
+            o.pending.as_deref(),
+            Some("0123456789abcdef0123456789abcdef01234567")
+        );
+
+        // Unrelated repository is ignored cleanly.
+        let other_repo = r#"{"ref":"refs/heads/main","after":"0123456789abcdef0123456789abcdef01234567","repository":{"full_name":"other/unrelated"}}"#;
+        let o = handle(
+            "POST",
+            "webhook",
+            &signed(other_repo, "push"),
+            other_repo,
+            &settings(),
+        );
+        assert_eq!((o.status, o.pending), (200, None));
+
+        // With a section repository configured on a tag or branch, every matching push queues refresh.
+        let sec_settings = Settings::from_json(
+            r#"{
+                "repo_url":"https://github.com/o/r",
+                "webhook_secret":"shh",
+                "branch":"main",
+                "sections":"plat = Platform | docs @ v0.1.0 | https://github.com/other/plat\nsec = Sec | docs | https://github.com/other/sec"
+            }"#,
+        );
+        let tag_push = r#"{"ref":"refs/tags/v0.1.0","after":"0123456789abcdef0123456789abcdef01234567","repository":{"full_name":"other/plat"}}"#;
+        let o = handle(
+            "POST",
+            "webhook",
+            &signed(tag_push, "push"),
+            tag_push,
+            &sec_settings,
+        );
+        assert_eq!((o.status, o.pending.as_deref()), (202, Some("refresh")));
+
+        let sec_branch_push = r#"{"ref":"refs/heads/main","after":"0123456789abcdef0123456789abcdef01234567","repository":{"full_name":"other/sec"}}"#;
+        let o = handle(
+            "POST",
+            "webhook",
+            &signed(sec_branch_push, "push"),
+            sec_branch_push,
+            &sec_settings,
+        );
+        assert_eq!((o.status, o.pending.as_deref()), (202, Some("refresh")));
+
+        let main_with_sec = handle(
+            "POST",
+            "webhook",
+            &signed(main_named, "push"),
+            main_named,
+            &sec_settings,
+        );
+        assert_eq!(
+            (main_with_sec.status, main_with_sec.pending.as_deref()),
+            (202, Some("refresh"))
+        );
     }
 }

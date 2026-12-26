@@ -34,14 +34,14 @@ use sarathi_core::toolbox::{SharedGate, ToolboxTools, PLAN_TOOL};
 use sarathi_core::{Limits, ModelProfile};
 use sarathi_log::{Body, Log, MemoryStore};
 use sarathi_protocol::{BlockKind, Event, Op, Outcome, RawJson, ResponseView};
-use sarathi_provider::{Chain, Client, Slot, Target};
+use sarathi_provider::{Chain, Client, RetryPolicy, Slot, Target};
 use sarathi_tools::{Hooks, Mode, Policy};
 use serde_json::Value;
 use vyasa_common::AppError;
 use vyasa_core::ai_models::{ProviderId, ResolvedModel};
 
 use super::SarathiToolbox;
-use crate::agent::{AgentOutcome, AgentSpec, AgentStep, Toolbox, MAX_STEPS_CEILING};
+use crate::agent::{AgentOutcome, AgentSpec, AgentStep, FinishCheck, Toolbox, MAX_STEPS_CEILING};
 use crate::provider::Attachment;
 use crate::usage::AiUsageSink;
 
@@ -50,7 +50,7 @@ use crate::usage::AiUsageSink;
 const DEFAULT_MAX_TOKENS: u32 = 4096;
 
 /// The provider name an error carries when the run fails.
-const ERROR_SOURCE: &str = "sarathi";
+pub const ERROR_SOURCE: &str = "sarathi";
 
 /// The wire format Sarathi speaks to a model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,6 +84,12 @@ pub struct SarathiModel {
     /// answers one JSON step at a time, with the tools described in the
     /// system prompt. Registry models use native tools.
     pub native_tools: bool,
+    /// Whether Sarathi's prompt cache is on (Anthropic only): a cache
+    /// breakpoint after the tools and system prompt, and automatic caching
+    /// of the conversation. On for Anthropic registry models since the
+    /// phase B measurement (PB1, 2026-11-30) passed; the OpenAI wire has no
+    /// cache markers.
+    pub prompt_cache: bool,
 }
 
 /// Never prints the key.
@@ -95,6 +101,7 @@ impl std::fmt::Debug for SarathiModel {
             .field("model", &self.model)
             .field("base_url", &self.base_url)
             .field("native_tools", &self.native_tools)
+            .field("prompt_cache", &self.prompt_cache)
             .finish_non_exhaustive()
     }
 }
@@ -103,14 +110,7 @@ impl SarathiModel {
     /// The run's model from a resolved registry row.
     #[must_use]
     pub fn from_resolved(m: &ResolvedModel) -> Self {
-        let wire = match m.provider {
-            ProviderId::Anthropic => Wire::Anthropic,
-            ProviderId::OpenAi
-            | ProviderId::OpenRouter
-            | ProviderId::Gemini
-            | ProviderId::Mistral
-            | ProviderId::Custom => Wire::OpenAi,
-        };
+        let wire = wire_of(m.provider);
         let max_tokens = m.row.settings["max_tokens"]
             .as_u64()
             .and_then(|n| u32::try_from(n).ok())
@@ -123,6 +123,7 @@ impl SarathiModel {
             api_key: m.api_key.clone(),
             max_tokens,
             native_tools: true,
+            prompt_cache: caches_prompt(wire),
         }
     }
 
@@ -152,10 +153,31 @@ impl SarathiModel {
     }
 
     fn chain(&self) -> Result<Chain, AppError> {
-        let client = Client::new(self.target()).map_err(|e| external(&e.to_string()))?;
+        // The settings page accepts an `http` base URL for a gateway on a
+        // private network; `Client::new` would refuse it.
+        let client =
+            Client::new_allowing_http(self.target()).map_err(|e| external(&e.to_string()))?;
         Chain::new(vec![Slot::new(self.provider, client, self.model.clone())])
             .map_err(|e| external(&e.to_string()))
     }
+}
+
+/// How Sarathi talks to a registry provider.
+const fn wire_of(provider: ProviderId) -> Wire {
+    match provider {
+        ProviderId::Anthropic => Wire::Anthropic,
+        ProviderId::OpenAi
+        | ProviderId::OpenRouter
+        | ProviderId::Gemini
+        | ProviderId::Mistral
+        | ProviderId::Custom => Wire::OpenAi,
+    }
+}
+
+/// Whether a registry model gets Sarathi's prompt cache: every Anthropic
+/// model (PB1 measured it on the strong and the cheap model alike).
+const fn caches_prompt(wire: Wire) -> bool {
+    matches!(wire, Wire::Anthropic)
 }
 
 /// Runs one agent on Sarathi against `model`.
@@ -180,6 +202,12 @@ pub trait WrapCaller {
 
     /// Wraps `caller`.
     fn wrap<C: ModelCaller>(self, caller: C) -> Self::Caller<C>;
+
+    /// Whether a call that failed on the way is sent again, unseen by the
+    /// wrapped caller.
+    fn retries(&self) -> bool {
+        true
+    }
 }
 
 /// The caller as built.
@@ -204,12 +232,20 @@ pub async fn run_wrapped<W: WrapCaller>(
     spec: &AgentSpec<'_>,
     toolbox: &mut dyn Toolbox,
 ) -> Result<AgentOutcome, AppError> {
-    let chain = model.chain()?;
+    let mut chain = model.chain()?;
+    if !wrap.retries() {
+        chain = chain.with_retry(RetryPolicy::none());
+    }
     let profile = model.profile();
     match model.wire {
         Wire::Anthropic => {
-            let caller = sarathi_core::anthropic::AnthropicCaller::new(chain, model.max_tokens)
+            let mut caller = sarathi_core::anthropic::AnthropicCaller::new(chain, model.max_tokens)
                 .map_err(|e| external(&e.detail))?;
+            if model.prompt_cache {
+                caller = caller
+                    .with_prompt_cache()
+                    .map_err(|e| external(&e.detail))?;
+            }
             let caller = wrap.wrap(caller);
             run_with(caller, profile, model.provider, sink, spec, toolbox, true).await
         }
@@ -238,6 +274,9 @@ pub async fn run_with<C: ModelCaller>(
     toolbox: &mut dyn Toolbox,
     images: bool,
 ) -> Result<AgentOutcome, AppError> {
+    // Taken before the run borrows the toolbox: the toolbox updates it as
+    // the run edits, and it is read when the run finishes.
+    let finish = toolbox.finish_check();
     let tools = ToolboxTools::new(
         SarathiToolbox::new(toolbox),
         // Every tool runs, as on Vyasa's loop: the run works a sandbox and
@@ -278,41 +317,45 @@ pub async fn run_with<C: ModelCaller>(
     // The answers' views by the seq of the assistant message they became;
     // their ranges point into the response bodies the log keeps.
     let mut views: HashMap<u64, ResponseView> = HashMap::new();
-    let end = driver
-        .run_turn(op, &mut |event| match event {
-            Event::ModelCall { model, .. } => model_name = model.into(),
-            Event::AssistantMessage { seq, view } => {
-                views.insert(seq.0, view);
-            }
-            Event::Usage { usage, .. } => {
-                let prompt = usage
-                    .input_tokens
-                    .saturating_add(usage.cache_creation_input_tokens)
-                    .saturating_add(usage.cache_read_input_tokens);
-                sink.log_success(
-                    provider,
-                    &model_name,
-                    spec.purpose,
-                    clamp_u32(prompt),
-                    clamp_u32(usage.output_tokens),
-                );
-                sink.log_cache(
-                    provider,
-                    &model_name,
-                    spec.purpose,
-                    clamp_u32(usage.cache_creation_input_tokens),
-                    clamp_u32(usage.cache_read_input_tokens),
-                );
-            }
-            Event::Error { kind, detail } => {
-                sink.log_failure(provider, &model_name, spec.purpose, &detail);
-                last_error = Some(format!("{}: {detail}", kind.as_str()));
-            }
-            _ => {}
-        })
+    let mut on_event = |event: Event| match event {
+        Event::ModelCall { model, .. } => model_name = model.into(),
+        Event::AssistantMessage { seq, view } => {
+            views.insert(seq.0, view);
+        }
+        Event::Usage { usage, .. } => {
+            let prompt = usage
+                .input_tokens
+                .saturating_add(usage.cache_creation_input_tokens)
+                .saturating_add(usage.cache_read_input_tokens);
+            sink.log_billed(
+                provider,
+                &model_name,
+                spec.purpose,
+                crate::usage::Billed {
+                    prompt: clamp_u32(prompt),
+                    completion: clamp_u32(usage.output_tokens),
+                    cache_written: clamp_u32(usage.cache_creation_input_tokens),
+                    cache_read: clamp_u32(usage.cache_read_input_tokens),
+                },
+                true,
+            );
+        }
+        Event::Error { kind, detail } => {
+            sink.log_failure(provider, &model_name, spec.purpose, &detail);
+            last_error = Some(format!("{}: {detail}", kind.as_str()));
+        }
+        _ => {}
+    };
+    let mut end = driver
+        .run_turn(op, &mut on_event)
         .await
         .map_err(|e| driver_error(&e))?;
-
+    if let Some(op) = retry_op(finish.as_ref(), end.outcome) {
+        end = driver
+            .run_turn(op, &mut on_event)
+            .await
+            .map_err(|e| driver_error(&e))?;
+    }
     // A refusal is an answer (its reply says so); an interrupt cannot
     // happen (no one holds the handle), so anything else is a failure.
     if !matches!(
@@ -341,6 +384,26 @@ pub async fn run_with<C: ModelCaller>(
         steps,
         ran_out,
     })
+}
+
+/// One more turn when the run finished on a result the surface's own check
+/// refuses: never after a stop on limits or a refusal, and only once (the
+/// check records it). The turn runs under the same per-turn step cap.
+fn retry_op(finish: Option<&FinishCheck>, outcome: Outcome) -> Option<Op> {
+    let f = finish.filter(|_| outcome == Outcome::Finished)?;
+    let state = f.state();
+    let failure = state.failure.filter(|_| !state.retried)?;
+    f.mark_retried();
+    Some(Op::UserMessage {
+        content: RawJson::string(&retry_message(&failure)),
+    })
+}
+
+/// The turn a run gets when it finished on a result its surface's own check
+/// refuses: the failure, and nothing of how it is judged beyond it.
+#[must_use]
+pub fn retry_message(failure: &str) -> String {
+    format!("The acceptance check fails: {failure}. Fix it, or say why it cannot be fixed.")
 }
 
 /// The reply of a run that stopped on its limits before a finish was
@@ -534,7 +597,7 @@ fn driver_error(e: &DriverError) -> AppError {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #![allow(clippy::expect_used, clippy::unwrap_used)]
     use super::*;
     use crate::agent::ToolDef;
@@ -548,27 +611,48 @@ mod tests {
     use std::sync::Mutex;
 
     /// A model that answers from a script, in either wire format.
-    struct Scripted {
+    pub(crate) struct Scripted {
         wire: Wire,
         replies: Mutex<VecDeque<Option<String>>>,
-        bodies: Mutex<Vec<String>>,
+        /// What a failed call says.
+        outage: String,
+        /// Whether a call is sent and never answered.
+        silent: bool,
+        pub(crate) bodies: Mutex<Vec<String>>,
     }
 
     impl Scripted {
-        fn new(wire: Wire, replies: &[String]) -> Self {
+        pub(crate) fn new(wire: Wire, replies: &[String]) -> Self {
             Self {
                 wire,
                 replies: Mutex::new(replies.iter().cloned().map(Some).collect()),
+                outage: "scripted outage".to_owned(),
+                silent: false,
                 bodies: Mutex::new(Vec::new()),
             }
         }
 
         /// A model whose one call fails as an outage.
         fn unreachable(wire: Wire) -> Self {
+            Self::failing(wire, "scripted outage")
+        }
+
+        /// A model whose one call fails, saying `outage`.
+        pub(crate) fn failing(wire: Wire, outage: &str) -> Self {
             Self {
                 wire,
                 replies: Mutex::new(VecDeque::from([None])),
+                outage: outage.to_owned(),
+                silent: false,
                 bodies: Mutex::new(Vec::new()),
+            }
+        }
+
+        /// A model that is sent a call and never answers it.
+        pub(crate) fn silent(wire: Wire) -> Self {
+            Self {
+                silent: true,
+                ..Self::new(wire, &[])
             }
         }
 
@@ -632,10 +716,13 @@ mod tests {
         }
 
         fn send(&self, (): ()) -> BoxFuture<'_, Result<Received, CallFailure>> {
+            if self.silent {
+                return Box::pin(std::future::pending());
+            }
             let reply = self.replies.lock().unwrap().pop_front();
             let out = match reply {
                 Some(Some(b)) => self.answer(&RawJson::from_text(&b).unwrap()),
-                Some(None) => Err(CallFailure::new(ErrorKind::Upstream, "scripted outage")),
+                Some(None) => Err(CallFailure::new(ErrorKind::Upstream, self.outage.as_str())),
                 None => Err(CallFailure::new(ErrorKind::Upstream, "script exhausted")),
             };
             Box::pin(std::future::ready(out))
@@ -649,7 +736,7 @@ mod tests {
     }
 
     /// An answer that calls `calls` (`(id, tool, input)`) after `text`.
-    fn anthropic(text: Option<&str>, calls: &[(&str, &str, Value)]) -> String {
+    pub(crate) fn anthropic(text: Option<&str>, calls: &[(&str, &str, Value)]) -> String {
         let mut blocks = Vec::new();
         if let Some(t) = text {
             blocks.push(json!({"type": "text", "text": t}));
@@ -1042,6 +1129,47 @@ mod tests {
     }
 
     #[test]
+    fn a_gateway_on_plain_http_is_accepted_as_the_settings_page_accepts_it() {
+        for wire in [Wire::Anthropic, Wire::OpenAi] {
+            for (base_url, accepted) in [
+                ("https://gateway.example/v1", true),
+                ("http://localhost:3900/v1", true),
+                ("http://gateway:3900/v1", true),
+                ("ftp://gateway/v1", false),
+            ] {
+                let model = SarathiModel {
+                    provider: "custom",
+                    wire,
+                    model: "m".into(),
+                    base_url: base_url.into(),
+                    api_key: "k".into(),
+                    max_tokens: 16,
+                    native_tools: true,
+                    prompt_cache: false,
+                };
+                assert_eq!(model.chain().is_ok(), accepted, "{wire:?} {base_url}");
+            }
+        }
+    }
+
+    #[test]
+    fn anthropic_registry_rows_get_the_prompt_cache() {
+        for provider in ProviderId::ALL {
+            let wire = wire_of(provider);
+            assert_eq!(
+                wire == Wire::Anthropic,
+                provider == ProviderId::Anthropic,
+                "{provider:?}"
+            );
+            assert_eq!(
+                caches_prompt(wire),
+                provider == ProviderId::Anthropic,
+                "{provider:?}"
+            );
+        }
+    }
+
+    #[test]
     fn registry_rows_map_to_sarathi_targets() {
         let model = |wire, base: &str| SarathiModel {
             provider: "p",
@@ -1051,10 +1179,11 @@ mod tests {
             api_key: "k".to_owned(),
             max_tokens: 1,
             native_tools: true,
+            prompt_cache: false,
         };
         let base = |t: Target| match t {
             Target::Provider { kind, base_url, .. } => (kind.as_str(), base_url),
-            Target::Gateway { .. } => unreachable!("no gateway targets"),
+            _ => unreachable!("only provider targets"),
         };
         assert_eq!(
             base(model(Wire::Anthropic, "https://api.anthropic.com/v1").target()),
@@ -1107,5 +1236,58 @@ mod tests {
         assert_eq!(input_of(r#""not json""#), json!("not json"));
         assert_eq!(input_of(r#"{"a":1}"#), json!({"a": 1}));
         assert_eq!(input_of("{bad"), json!("{bad"));
+    }
+
+    #[tokio::test]
+    async fn an_administration_run_ends_at_the_first_answer() {
+        use crate::admin::tests::FakeHost;
+        use crate::admin::{until_ended, AdminOutcome, AdminToolbox};
+
+        for wire in [Wire::Anthropic, Wire::OpenAi] {
+            let reply = match wire {
+                Wire::Anthropic => anthropic,
+                Wire::OpenAi => openai,
+            };
+            let trash = json!({"steps": [{"action": "trash", "posts": [7]}]});
+            let model = Scripted::new(
+                wire,
+                &[
+                    reply(None, &[("a", "find_posts", json!({}))]),
+                    // Two answers in one reply: the second must not run.
+                    reply(
+                        None,
+                        &[
+                            ("b", "refuse", json!({"reason": "No such page."})),
+                            ("c", "propose", trash),
+                        ],
+                    ),
+                    reply(Some("One more turn."), &[]),
+                ],
+            );
+            let sink = Recorder::default();
+            let host = FakeHost::with_posts(&[(7, "One")]);
+            let mut toolbox = AdminToolbox::new(&host);
+            let end = toolbox.end.clone();
+            let spec = spec(8, Vec::new());
+            let run = run_with(
+                &model,
+                ModelProfile::native(),
+                "anthropic",
+                &sink,
+                &spec,
+                &mut toolbox,
+                false,
+            );
+            let out = until_ended(&end, run).await.unwrap();
+            assert_eq!(
+                out,
+                AdminOutcome::Refused {
+                    reason: "No such page.".into()
+                }
+            );
+            assert!(host.checked.lock().unwrap().is_empty());
+            assert_eq!(model.bodies.lock().unwrap().len(), 2, "no further turn");
+            assert_eq!(sink.rows.lock().unwrap().len(), 2, "both turns are counted");
+        }
     }
 }

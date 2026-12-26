@@ -548,15 +548,17 @@ const PAGE: &str = include_str!("../templates/page.html");
 const SEARCH: &str = include_str!("../templates/search.html");
 const NOT_FOUND: &str = include_str!("../templates/not-found.html");
 const COMPOSED: &str = include_str!("../templates/composed.html");
+/// A page of a docs bundle: `page` for the type slug `docs`, so a theme overrides it by name.
+const PAGE_DOCS: &str = include_str!("../templates/page-docs.html");
 
 /// The built-in template sources by engine name, so editors can show an
 /// author what they are overriding.
 #[must_use]
-pub fn builtin_sources() -> [(&'static str, &'static str); 8] {
+pub fn builtin_sources() -> [(&'static str, &'static str); 9] {
     builtin_templates()
 }
 
-fn builtin_templates() -> [(&'static str, &'static str); 8] {
+fn builtin_templates() -> [(&'static str, &'static str); 9] {
     [
         ("base.html", BASE),
         ("index.html", INDEX),
@@ -566,6 +568,7 @@ fn builtin_templates() -> [(&'static str, &'static str); 8] {
         ("search.html", SEARCH),
         ("not-found.html", NOT_FOUND),
         ("composed.html", COMPOSED),
+        ("page-docs.html", PAGE_DOCS),
     ]
 }
 

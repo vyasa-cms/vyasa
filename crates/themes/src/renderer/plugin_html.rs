@@ -113,8 +113,30 @@ fn allowed_tag_attributes() -> HashMap<&'static str, HashSet<&'static str>> {
     ])
 }
 
+/// Which `id` values a policy keeps as they are; every other valid id is
+/// prefixed `pl-`.
+#[derive(Clone, Copy)]
+enum Ids {
+    /// Plugin output: only ids already prefixed `pl-`.
+    Plugin,
+    /// Docs bundle pages: also the heading anchors the core renderer makes,
+    /// `vy-h-N` (the page's table of contents links them).
+    Docs,
+}
+
+/// `vy-h-` followed by digits only: a heading anchor of the core renderer.
+fn is_heading_anchor(id: &str) -> bool {
+    id.strip_prefix("vy-h-")
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// Decides one attribute: keep it, rewrite it, or drop it (`None`).
-fn filter_attribute<'u>(element: &str, attribute: &str, value: &'u str) -> Option<Cow<'u, str>> {
+fn filter_attribute<'u>(
+    ids: Ids,
+    element: &str,
+    attribute: &str,
+    value: &'u str,
+) -> Option<Cow<'u, str>> {
     let v = value.trim();
     let keep = || Some(Cow::Owned(v.to_owned()));
     match (element, attribute) {
@@ -125,7 +147,7 @@ fn filter_attribute<'u>(element: &str, attribute: &str, value: &'u str) -> Optio
                     .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'));
             if !ok {
                 None
-            } else if v.starts_with("pl-") {
+            } else if v.starts_with("pl-") || (matches!(ids, Ids::Docs) && is_heading_anchor(v)) {
                 keep()
             } else {
                 Some(Cow::Owned(format!("pl-{v}")))
@@ -192,6 +214,29 @@ fn safe_rel(value: &str) -> String {
 ///   a path on this site.
 #[must_use]
 pub fn sanitize_plugin_html(html: &str) -> String {
+    sanitize(html, Ids::Plugin)
+}
+
+/// Sanitizes a page or sidebar of a versioned docs bundle: the plugin
+/// policy ([`sanitize_plugin_html`]), except that the core renderer's
+/// heading anchors (`id="vy-h-N"`, N digits only) are kept, so the page's
+/// table of contents (`#vy-h-N`) still resolves.
+///
+/// Keeping them shadows nothing: the only script that looks an element up
+/// by a `vy-h-N` id is the docs toc and scroll-spy
+/// (`plugins/docs/assets/docs.js`), which wants exactly these anchors. Any
+/// other id is still prefixed `pl-`.
+///
+/// docs-build writes its output through this function, so a bundle holds
+/// fixed points of it, and Vyasa's verify job refuses a bundle file this
+/// function would change.
+#[must_use]
+pub fn sanitize_docs_html(html: &str) -> String {
+    sanitize(html, Ids::Docs)
+}
+
+/// The shared policy; `ids` says which ids are kept unprefixed.
+fn sanitize(html: &str, ids: Ids) -> String {
     let mut builder = ammonia::Builder::default();
     builder
         .tags(allowed_tags())
@@ -202,7 +247,9 @@ pub fn sanitize_plugin_html(html: &str) -> String {
         .set_tag_attribute_value("form", "method", "get")
         .url_relative(ammonia::UrlRelative::PassThrough)
         .link_rel(None)
-        .attribute_filter(filter_attribute);
+        .attribute_filter(move |element: &str, attribute: &str, value: &str| {
+            filter_attribute(ids, element, attribute, value)
+        });
     add_default_rel(&builder.clean(html).to_string())
 }
 
@@ -331,6 +378,33 @@ mod tests {
             assert!(!out.contains(bad), "{bad} survived in {out}");
         }
         assert!(out.contains("class=\"ok\""));
+    }
+
+    #[test]
+    fn docs_html_keeps_the_renderers_heading_ids_only() {
+        let out = sanitize_docs_html(
+            r#"<h2 id="vy-h-12">A</h2><div id="x"></div><div id="vy-h-"></div><div id="vy-h-1a"></div><div id="pl-y"></div>"#,
+        );
+        assert!(out.contains("id=\"vy-h-12\""), "{out}");
+        assert!(out.contains("id=\"pl-x\""), "{out}");
+        assert!(out.contains("id=\"pl-vy-h-\""), "{out}");
+        assert!(out.contains("id=\"pl-vy-h-1a\""), "{out}");
+        assert!(out.contains("id=\"pl-y\""), "{out}");
+        // The plugin policy itself is unchanged: a heading id is prefixed there.
+        assert!(sanitize_plugin_html(r#"<h2 id="vy-h-1">A</h2>"#).contains("id=\"pl-vy-h-1\""));
+    }
+
+    #[test]
+    fn docs_html_is_otherwise_the_plugin_policy() {
+        let html = r#"<p onclick="x()" style="color:red">a &quot;b&quot;</p><a href="/x">x</a><script>y()</script><iframe src="https://e.test"></iframe><button type="submit">b</button>"#;
+        assert_eq!(sanitize_docs_html(html), sanitize_plugin_html(html));
+    }
+
+    #[test]
+    fn docs_html_is_a_fixed_point_once_sanitized() {
+        let html = r##"<nav><ul><li><a href="/docs/x" data-p="x">X</a></li></ul></nav><h2 id="vy-h-1">"Q" &amp; <code>a&lt;b</code></h2><a href="#vy-h-1" rel="next">n</a>"##;
+        let once = sanitize_docs_html(html);
+        assert_eq!(sanitize_docs_html(&once), once);
     }
 
     #[test]

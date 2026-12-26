@@ -65,6 +65,72 @@ fn trash_deletes_from_index() {
 }
 
 #[test]
+fn a_batch_replaces_adds_and_removes_entries() {
+    let dir = tmpdir();
+    let mgr = IndexManager::open(&dir).unwrap();
+    mgr.upsert(&doc(1, "Old", "wombatword")).unwrap();
+    mgr.upsert(&doc(2, "Gone", "kakapoword")).unwrap();
+    mgr.upsert(&doc(3, "Kept", "takaheword")).unwrap();
+    mgr.apply(&[
+        (1, Some(doc(1, "New", "pukekoword"))),
+        (2, None),
+        (4, Some(doc(4, "Added", "moreporkword"))),
+        (9, None),
+    ])
+    .unwrap();
+    assert_eq!(mgr.doc_count(), 3);
+    let ids = |q: &str| -> Vec<u64> {
+        let hits = mgr.search(q, None, 10, 0).unwrap();
+        hits.iter().map(|h| h.id).collect()
+    };
+    assert!(ids("wombatword").is_empty() && ids("kakapoword").is_empty());
+    assert_eq!(ids("pukekoword"), [1]);
+    assert_eq!(ids("takaheword"), [3]);
+    assert_eq!(ids("moreporkword"), [4]);
+    mgr.apply(&[]).unwrap();
+    assert_eq!(mgr.doc_count(), 3);
+    // The last change of an entry counts, and leaves one document.
+    mgr.apply(&[
+        (3, Some(doc(3, "First", "keaword"))),
+        (3, Some(doc(3, "Second", "ruruword"))),
+        (4, Some(doc(4, "Back", "tuiword"))),
+        (4, None),
+    ])
+    .unwrap();
+    assert_eq!(mgr.doc_count(), 2);
+    assert!(ids("keaword").is_empty() && ids("tuiword").is_empty());
+    assert_eq!(ids("ruruword"), [3]);
+}
+
+/// A write that fails while the folder is away (a lost mount) cannot be rolled back either. The writes after it work
+/// again once the folder is back, and none of them panics.
+#[test]
+fn writes_recover_after_a_write_that_could_not_be_rolled_back() {
+    let dir = tmpdir();
+    let away = dir.with_extension("away");
+    let mgr = IndexManager::open(&dir).unwrap();
+    mgr.upsert(&doc(1, "Kept", "takaheword")).unwrap();
+
+    std::fs::rename(&dir, &away).unwrap();
+    let batch = [(2, Some(doc(2, "Lost", "kakapoword")))];
+    assert!(mgr.apply(&batch).is_err(), "the folder is away");
+    assert!(mgr.apply(&batch).is_err(), "still away");
+    assert!(mgr.upsert(&doc(2, "Lost", "kakapoword")).is_err());
+    assert!(mgr.delete(1).is_err());
+
+    std::fs::rename(&away, &dir).unwrap();
+    mgr.apply(&[(3, Some(doc(3, "Added", "moreporkword")))])
+        .unwrap();
+    let ids = |q: &str| -> Vec<u64> {
+        let hits = mgr.search(q, None, 10, 0).unwrap();
+        hits.iter().map(|h| h.id).collect()
+    };
+    assert_eq!(ids("takaheword"), [1]);
+    assert_eq!(ids("moreporkword"), [3]);
+    assert!(ids("kakapoword").is_empty(), "nothing of a failed write");
+}
+
+#[test]
 fn hostile_queries_do_not_crash() {
     let dir = tmpdir();
     let mgr = IndexManager::open(&dir).unwrap();

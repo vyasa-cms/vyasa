@@ -262,7 +262,8 @@ pub fn parse_versions(text: &str) -> Result<ParsedVersions, String> {
 /// Most doc sections one site may declare.
 pub const MAX_SECTIONS: usize = 8;
 
-/// One doc section: a URL prefix, a title, a folder and optionally a ref.
+/// One doc section: a URL prefix, a title, a folder, optionally a ref,
+/// and optionally its own GitHub repository.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SectionDef {
     /// URL segment below the docs base (`sql` serves `/docs/sql/...`).
@@ -273,9 +274,11 @@ pub struct SectionDef {
     pub folder: Vec<String>,
     /// Branch or tag it is read from, when not the plugin's branch.
     pub git_ref: Option<String>,
+    /// Separate repository holding this section, when not the plugin's `repo_url`.
+    pub repo: Option<github::Repo>,
 }
 
-/// Section lines: `slug = Title | folder` or `slug = Title | folder @ ref`.
+/// Section lines: `slug = Title | folder [@ ref] [| https://github.com/owner/name]`.
 ///
 /// # Errors
 /// A message naming the bad line.
@@ -288,7 +291,15 @@ pub fn parse_sections(text: &str) -> Result<Vec<SectionDef>, String> {
     {
         let bad = || format!("Sections: `{line}` is not `slug = Title | folder`");
         let (slug, rest) = line.split_once('=').ok_or_else(bad)?;
-        let (title, folder) = rest.split_once('|').ok_or_else(bad)?;
+        let (title, after_title) = rest.split_once('|').ok_or_else(bad)?;
+        let (folder, repo) = match after_title.rsplit_once('|') {
+            Some((f, r)) if r.trim().starts_with("https://github.com/") => {
+                let parsed =
+                    github::parse_repo(r.trim()).map_err(|e| format!("Sections: `{line}`: {e}"))?;
+                (f, Some(parsed))
+            }
+            _ => (after_title, None),
+        };
         let slug = slug.trim();
         // One or two segments (`engine` or `engine/0.2`): a product and one of its versions.
         let segments: Vec<&str> = slug.split('/').collect();
@@ -330,6 +341,7 @@ pub fn parse_sections(text: &str) -> Result<Vec<SectionDef>, String> {
             title: title.to_owned(),
             folder,
             git_ref: git_ref.map(str::to_owned),
+            repo,
         });
     }
     if out.len() > MAX_SECTIONS {
@@ -360,7 +372,7 @@ pub fn admin_form_with(status_line: &str) -> Value {
             {"key": "latest_version", "label": "Latest version label", "type": "text", "help": "Leave empty for unversioned docs. Pages without a version belong to this one and are served at /docs."},
             {"key": "latest_label", "label": "Name for the latest version", "type": "text", "default": "Latest"},
             {"key": "versions", "label": "Older versions", "type": "textarea", "help": "One per line: `v1 = docs-v1` (label = folder in the same repository), or `next = docs @ main` to read a version from another branch or tag. They are served at /docs/<label>/ and carry a notice pointing to the latest."},
-            {"key": "sections", "label": "Sections", "type": "textarea", "help": "One per line: `sql = SQL reference | reference/sql` (slug = title | folder in the repository), optionally `| folder @ branch-or-tag`. Each is served at /docs/<slug> with its own sidebar; a slug may be `product/version` (`engine/0.2`), served at /docs/engine/0.2. At most 8."},
+            {"key": "sections", "label": "Sections", "type": "textarea", "help": "One per line: `sql = SQL reference | reference/sql` (slug = title | folder in the repository), optionally `| folder @ branch-or-tag`, and optionally `| https://github.com/owner/name` to read that section from another repository. Each is served at /docs/<slug> with its own sidebar; a slug may be `product/version` (`engine/0.2`), served at /docs/engine/0.2. At most 8."},
             {"key": "unreleased_versions", "label": "Unreleased versions", "type": "text", "help": "Labels from the list above, separated by commas, that document unreleased code (for example `next`). The switcher marks them and their notice says so."},
             {"key": "docs_title", "label": "Breadcrumb root", "type": "text", "default": "Docs"},
             {"key": "search_placeholder", "label": "Search placeholder", "type": "text", "default": "Search the docs"},
@@ -394,9 +406,57 @@ mod tests {
         assert_eq!(v.len(), 2);
         assert_eq!(v[0].slug, "sql");
         assert_eq!(v[0].folder, ["reference", "sql"]);
+        assert_eq!(v[0].repo, None);
         assert_eq!(v[1].git_ref.as_deref(), Some("main"));
+        assert_eq!(v[1].repo, None);
         let nested = parse_sections("engine/0.2 = Engine 0.2 | docs @ v0.2.0").unwrap();
         assert_eq!(nested[0].slug, "engine/0.2");
+        let other = parse_sections(
+            "plat/0.1 = Platform 0.1 | docs @ v0.1.0 | https://github.com/other/plat\n\
+             cli = CLI | docs/cli | https://github.com/other/cli",
+        )
+        .unwrap();
+        assert_eq!(other[0].git_ref.as_deref(), Some("v0.1.0"));
+        assert_eq!(
+            other[0].repo,
+            Some(github::Repo {
+                owner: "other".into(),
+                name: "plat".into()
+            })
+        );
+        assert_eq!(other[1].git_ref, None);
+        assert_eq!(
+            other[1].repo,
+            Some(github::Repo {
+                owner: "other".into(),
+                name: "cli".into()
+            })
+        );
+        let pipe_folder = parse_sections("docs = Docs | a|b").unwrap();
+        assert_eq!(pipe_folder[0].folder, vec!["a|b"]);
+        assert_eq!(pipe_folder[0].repo, None);
+        let pipe_folder_and_repo =
+            parse_sections("docs = Docs | a|b | https://github.com/other/docs").unwrap();
+        assert_eq!(pipe_folder_and_repo[0].folder, vec!["a|b"]);
+        assert_eq!(
+            pipe_folder_and_repo[0].repo,
+            Some(github::Repo {
+                owner: "other".into(),
+                name: "docs".into()
+            })
+        );
+        let bad_repo = "plat = Platform | docs | https://github.com/only-owner";
+        let err = parse_sections(bad_repo).unwrap_err();
+        assert!(
+            err.starts_with("Sections:") && err.contains(bad_repo),
+            "{err}"
+        );
+        let empty_gh_repo = "plat = Platform | docs | https://github.com/";
+        let err = parse_sections(empty_gh_repo).unwrap_err();
+        assert!(
+            err.starts_with("Sections:") && err.contains(empty_gh_repo),
+            "{err}"
+        );
         for bad in [
             "a/b/c = T | x",
             "a//b = T | x",

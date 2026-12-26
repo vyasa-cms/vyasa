@@ -1,0 +1,17 @@
+[
+  {"id": "writing", "kind": "writing", "target_kind": "post", "target": "1",
+   "request": "Tighten the title and the excerpt.",
+   "document": {"title": "Some thoughts on how we went about making our deploys faster", "excerpt": "In this post we are going to talk about deploys."}},
+  {"id": "seo", "kind": "seo", "target_kind": "post", "target": "2",
+   "request": "Write a search title and a description for this page.",
+   "document": {"title": "Pricing", "excerpt": "Three plans, billed monthly. The free plan covers one site.", "meta": {}}},
+  {"id": "audit", "kind": "audit", "target_kind": "term", "target": "3",
+   "request": "The category name is misspelt. Fix it.",
+   "document": {"name": "Annoucements", "slug": "announcements", "meta": {}}},
+  {"id": "docs_sync", "kind": "docs_sync", "target_kind": "post", "target": "4",
+   "request": "The command was renamed from `vyasa dump` to `vyasa export`. Update the page.",
+   "document": {"title": "Back up a site", "excerpt": "Run vyasa dump to write the site to a file."}},
+  {"id": "analytics", "kind": "analytics", "target_kind": "option", "target": "site_tagline",
+   "request": "Analytics: 71% of search visits arrive on the recipes section. Say so in the tagline.",
+   "document": {"value": "A personal site"}}
+]

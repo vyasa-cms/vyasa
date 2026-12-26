@@ -1,18 +1,18 @@
 //! The site a brief runs against, without a server: the starting theme,
 //! eyes that render the draft, and what the finished draft is judged on.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::future::{ready, Future};
 use std::pin::Pin;
 
-use sarathi_eval::structural::{Contrast, Proposal, PROPOSAL_VERSION};
 use vyasa_ai::agent::AgentStep;
+pub use vyasa_ai::site_check::proposal;
 use vyasa_ai::theme_studio::StudioEyes;
 use vyasa_core::menu::MenuDraft;
 use vyasa_themes::{
-    builtin_registry, contrast_ratio, render_page, validate_layout, validate_token_set,
-    CommentNodeData, ContentQueries, DraftState, Engine, EntrySort, MonthArchiveData, PageContext,
-    PageNodeData, PostCardData, RenderRequest, Section, SiteMeta, TemplateType, TermLinkData,
+    builtin_registry, render_page, CommentNodeData, ContentQueries, DraftState, Engine, EntrySort,
+    MonthArchiveData, PageContext, PageNodeData, PostCardData, RenderRequest, SiteMeta,
+    TemplateType, TermLinkData,
 };
 
 /// The starter theme each kind of site in the brief set begins from, by how
@@ -216,70 +216,6 @@ impl StudioEyes for OfflineEyes {
         &'a mut self,
     ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'a>> {
         Box::pin(ready(Ok(self.context.clone())))
-    }
-}
-
-/// The home page's sections as `kind` (`kind#2` for the second of a kind),
-/// nested ones included.
-fn home_sections(draft: &DraftState) -> Vec<String> {
-    fn walk(sections: &[Section], seen: &mut BTreeMap<String, usize>, out: &mut Vec<String>) {
-        for s in sections {
-            let n = seen.entry(s.kind.clone()).or_default();
-            *n += 1;
-            out.push(if *n == 1 {
-                s.kind.clone()
-            } else {
-                format!("{}#{n}", s.kind)
-            });
-            walk(&s.children, seen, out);
-        }
-    }
-    let mut out = Vec::new();
-    walk(
-        draft.layout.for_template(TemplateType::Index),
-        &mut BTreeMap::new(),
-        &mut out,
-    );
-    out
-}
-
-/// What the structural check judges: the validator's errors on the finished
-/// draft, the home sections it had and has, and the contrast of the text
-/// colour pairs the token validator warns about.
-#[must_use]
-pub fn proposal(before: &DraftState, after: &DraftState) -> Proposal {
-    let errors = validate_token_set(&after.tokens)
-        .into_iter()
-        .chain(validate_layout(&after.layout, &builtin_registry()))
-        .filter(vyasa_themes::TokenDiagnostic::is_error)
-        .map(|d| d.to_string())
-        .collect();
-    let c = &after.tokens.colors;
-    let pairs = [
-        ("text on bg", &c.text, &c.bg),
-        ("text on surface", &c.text, &c.surface),
-        ("text_muted on surface", &c.text_muted, &c.surface),
-        ("on_primary on primary", &c.on_primary, &c.primary),
-    ];
-    let mut contrast = Vec::new();
-    for (mode, dark) in [("light", false), ("dark", true)] {
-        for (name, fg, bg) in pairs {
-            let pick = |slot: &vyasa_themes::ColorSlot| {
-                let dark_value = slot.dark.as_ref().filter(|_| dark);
-                dark_value.unwrap_or(&slot.light).clone()
-            };
-            contrast.push(Contrast {
-                pair: format!("{mode} {name}"),
-                ratio: contrast_ratio(&pick(fg), &pick(bg)),
-            });
-        }
-    }
-    Proposal {
-        proposal: PROPOSAL_VERSION,
-        errors,
-        required_sections: home_sections(before),
-        sections: home_sections(after),
-        contrast,
     }
 }
 
