@@ -170,6 +170,32 @@ pub async fn robots(State(state): State<AppState>, headers: HeaderMap) -> Respon
     )
 }
 
+/// What `llms.txt` says after an entry's link: the author's own text for
+/// it (`meta.llms_text`), or the excerpt. The author's text is one line of
+/// plain words, so a line break, link or tag in it cannot look like another
+/// entry of the index.
+fn llms_line_text(post: &vyasa_db::content_models::PostRow) -> String {
+    let own = post
+        .meta
+        .get(vyasa_core::aeo::ENTRY_TEXT)
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if own.is_empty() {
+        return post.excerpt.as_deref().unwrap_or("").trim().to_owned();
+    }
+    let mut out = String::with_capacity(own.len());
+    for c in own.chars() {
+        if matches!(c, '\\' | '[' | ']' | '<') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
 const LLMS_PAGE_SIZE: u32 = 500;
 const LLMS_MAX_ENTRIES: usize = 5_000;
 const LLMS_MAX_SCANNED: usize = 10_000;
@@ -299,7 +325,7 @@ pub async fn llms_txt(State(state): State<AppState>, headers: HeaderMap) -> Resp
     let mut defs = crate::entry_fields::Definitions::default();
     for p in &rows {
         let path = pattern.path_for(p);
-        let excerpt = p.excerpt.as_deref().unwrap_or("").trim().to_owned();
+        let excerpt = llms_line_text(p);
         let mut line = if excerpt.is_empty() {
             format!("- [{}]({base}{path}.md)", p.title)
         } else {

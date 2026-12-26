@@ -15,17 +15,21 @@ follows [semantic versioning](https://semver.org) as described in
 - Content freshness (API only, off by default; turn it on with `VYASA_CMS_FRESHNESS=true`): `POST /api/v1/posts/{id}/freshness` compares a post with the facts sheet (the `facts_sheet` option) and puts the corrections in one proposal to review, each citing its source and the day it was checked. Values no entry covers are listed to check by hand. No model and no network.
 - `POST /api/v1/social-cards/draft` draws the active theme's social card from a title and an optional subtitle and returns the PNG. It refuses text the card would cut, answers 429 while another draft is being drawn, and publishes nothing.
 - Writing assistant (API only, off by default; turn it on with `VYASA_CMS_ASSISTANT=true`): ask for a draft, rewrite, shorten, expand, continue or fix of some blocks of a post. The answer is a proposal to review; the post is not written. An edit that drops a link, media, form, pattern or code block, adds a form, pattern, plugin or code block, or adds an address nobody wrote, is refused. A post has one request running at a time.
+- An entry can have its own text for `llms.txt` (SEO panel, "AI answer engines"). It replaces the excerpt there and nowhere else; without one the excerpt is used as before.
+- A group block with the role `faq` marks its Details blocks as the entry's questions and answers.
 - Plain-language admin (API only, off by default; turn it on with `VYASA_CMS_ASSISTANT=true`): ask for a change in your own words with `POST /api/v1/admin-plans`, for example "pin the sports day post". The answer is a preview of what would change, a question, or a refusal. It finds only what you may see, and nothing changes before you accept the preview; a change that cannot be undone needs a second confirmation. An API key cannot ask or accept, and one person can ask 10 times in 10 minutes (migration 0066).
 - Search repair assistant (API only, behind the same `VYASA_CMS_ASSISTANT` flag): ask it to repair a post's search title, search description and internal links. The answer is a proposal to review. It keeps the words of the post as they are (the proposal can change image `alt` texts and heading levels), links only to posts a signed-out reader can open (checked again when you accept), and refuses a title or description that is too long or already used.
 - `ai-eval --task seo` runs the SEO briefs through the code the site runs, and reports guard
   breaches and the clean briefs apart.
 
 ### Changed
+- A page has at most one `FAQPage` in its structured data. The entry's questions and the questions of the FAQ sections on the page go into it together; before, each FAQ section wrote its own next to the entry's.
 - Search: the words of HTML blocks are now searchable (an entry is indexed again when it is next saved).
 
 ### Fixed
 - Docs "On this page" table of contents: headings containing inline formatting (emphasis, strong text, strikethrough, or links), HTML entities, or inline code no longer show raw tags or double-escaped entities; inline formatting tags are stripped, entities are decoded once, only paired `<code>…</code>` spans render as code, and unpaired `<code>` or other tags stay plain text.
 - WordPress and HTML import: content the converter used to lose or change is kept (headings and rules inside lists and tables, stray text in nested lists, links on pictures that point to another host, a player's fallback links); what no block can hold stays as an HTML block. A picture in kept HTML whose address the site cannot show loses that address, and the import warns about it.
+- How-to structured data: the steps inside a Timed block are included while its window is open and left out once it has closed, as on the page.
 
 ## [0.4.10] - 2026-12-25
 

@@ -513,41 +513,7 @@ fn render_faq(s: &MapSettings) -> String {
         );
         acc
     });
-    // Rich-result food: the same questions as FAQPage JSON-LD, inline —
-    // schema.org blocks are valid anywhere in the body, which saves the
-    // head builder from ever needing to know what sections rendered.
-    let schema = faq_schema(items);
-    format!("<div class=\"vy-faq\">{heading}{rows}</div>{schema}")
-}
-
-/// The `FAQPage` structured-data block for a faq section's items; empty
-/// when no item has both a question and an answer.
-fn faq_schema(items: &[serde_json::Value]) -> String {
-    let entities: Vec<serde_json::Value> = items
-        .iter()
-        .filter_map(|item| {
-            let q = item.get("title").and_then(serde_json::Value::as_str)?;
-            let a = item.get("body").and_then(serde_json::Value::as_str)?;
-            (!q.trim().is_empty() && !a.trim().is_empty()).then(|| {
-                serde_json::json!({
-                    "@type": "Question",
-                    "name": q,
-                    "acceptedAnswer": {"@type": "Answer", "text": a}
-                })
-            })
-        })
-        .collect();
-    if entities.is_empty() {
-        return String::new();
-    }
-    let doc = serde_json::json!({
-        "@context": "https://schema.org",
-        "@type": "FAQPage",
-        "mainEntity": entities,
-    });
-    // `</script>` inside a JSON string would close the element early.
-    let json = doc.to_string().replace("</", "<\\/");
-    format!("<script type=\"application/ld+json\">{json}</script>")
+    format!("<div class=\"vy-faq\">{heading}{rows}</div>")
 }
 
 /// A no-JavaScript lead/newsletter form posting to `/form`.
@@ -807,11 +773,24 @@ section_resolver!(resolve_hero, "hero");
 section_resolver!(resolve_feature_grid, "feature-grid");
 section_resolver!(resolve_stats_band, "stats-band");
 section_resolver!(resolve_cta_band, "cta-band");
-section_resolver!(resolve_faq, "faq");
 section_resolver!(resolve_logo_wall, "logo-wall");
 section_resolver!(resolve_image, "image");
 section_resolver!(resolve_video, "video");
 section_resolver!(resolve_signup_form, "signup-form");
+
+/// The faq section: its HTML like any other, and its questions reported for
+/// the page's one `FAQPage`.
+fn resolve_faq<'a>(
+    ctx: &'a super::ResolveContext<'a>,
+    settings: &'a MapSettings,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<BlockPayload, String>> + Send + 'a>>
+{
+    let html = render_faq(settings);
+    if let Some(items) = settings.get("items").and_then(serde_json::Value::as_array) {
+        ctx.faq.add(&html, super::faq::item_pairs(items));
+    }
+    Box::pin(std::future::ready(Ok(BlockPayload::Html(html))))
+}
 
 /// Containers plus marketing sections, registered alongside the blog kinds.
 pub(crate) fn section_kinds() -> Vec<Builtin> {

@@ -5,7 +5,7 @@
 //! context to the sandboxed Tera engine.
 
 use crate::css::tokens_to_css;
-use crate::dynblocks::{BlockPayload, ContentQueries, DynBlockRegistry, ResolveContext};
+use crate::dynblocks::{faq, BlockPayload, ContentQueries, DynBlockRegistry, ResolveContext};
 use crate::engine::{Engine, EngineError};
 use crate::layout::{Layout, Section, TemplateType};
 use crate::tokens::TokenSet;
@@ -144,6 +144,9 @@ pub struct PageContext {
     /// values, prepared by the caller for display). Autoescaped like every
     /// other value. `None` on listings.
     pub entry: Option<serde_json::Value>,
+    /// The entry's own questions and answers, as plain text. They lead the
+    /// page's one `FAQPage`; the FAQ sections on the page follow.
+    pub faq: Vec<(String, String)>,
 }
 
 /// One taxonomy term as a template renders it.
@@ -406,6 +409,7 @@ pub async fn render_page(req: RenderRequest<'_>) -> Result<String, EngineError> 
         reply_to,
         page: page.pagination_page.max(1),
         editor,
+        faq: faq::FaqCollector::new(),
     };
     let default_name = match template {
         TemplateType::Index => "index.html",
@@ -537,6 +541,7 @@ pub async fn render_page(req: RenderRequest<'_>) -> Result<String, EngineError> 
     );
     fill_field_refs(&mut ctx, &engine.field_refs(template_name));
     let html = engine.render_json(template_name, &ctx)?;
+    let faq_script = faq::page_schema(&page.faq, &ctx_resolve.faq, &html);
     // A theme that places the credit itself keeps it only if it really did:
     // the credit is the price of the engine, so a page without it still gets
     // the engine's own line.
@@ -551,7 +556,12 @@ pub async fn render_page(req: RenderRequest<'_>) -> Result<String, EngineError> 
     // `asset_urls` for why on the finished page.
     let html = crate::asset_urls::version_theme_urls(&html, &site.theme_files, false);
     let html = crate::asset_urls::apply_custom_css_link(html, &site.custom_css);
-    Ok(crate::asset_urls::version_components_js(html))
+    let html = crate::asset_urls::version_components_js(html);
+    // Last, so nothing above rewrites an address inside an answer.
+    Ok(match faq_script {
+        Some(script) => faq::insert_schema(html, &script),
+        None => html,
+    })
 }
 
 /// The "Made with Vyasa" line.
