@@ -5928,6 +5928,7 @@ dependencies = [
 name = "vyasa-ai-eval"
 version = "0.4.10"
 dependencies = [
+ "chrono",
  "sarathi-core",
  "sarathi-eval",
  "sarathi-log",
