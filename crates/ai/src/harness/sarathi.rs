@@ -153,7 +153,10 @@ impl SarathiModel {
     }
 
     fn chain(&self) -> Result<Chain, AppError> {
-        let client = Client::new(self.target()).map_err(|e| external(&e.to_string()))?;
+        // The settings page accepts an `http` base URL for a gateway on a
+        // private network; `Client::new` would refuse it.
+        let client =
+            Client::new_allowing_http(self.target()).map_err(|e| external(&e.to_string()))?;
         Chain::new(vec![Slot::new(self.provider, client, self.model.clone())])
             .map_err(|e| external(&e.to_string()))
     }
@@ -1126,6 +1129,30 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_gateway_on_plain_http_is_accepted_as_the_settings_page_accepts_it() {
+        for wire in [Wire::Anthropic, Wire::OpenAi] {
+            for (base_url, accepted) in [
+                ("https://gateway.example/v1", true),
+                ("http://localhost:3900/v1", true),
+                ("http://gateway:3900/v1", true),
+                ("ftp://gateway/v1", false),
+            ] {
+                let model = SarathiModel {
+                    provider: "custom",
+                    wire,
+                    model: "m".into(),
+                    base_url: base_url.into(),
+                    api_key: "k".into(),
+                    max_tokens: 16,
+                    native_tools: true,
+                    prompt_cache: false,
+                };
+                assert_eq!(model.chain().is_ok(), accepted, "{wire:?} {base_url}");
+            }
+        }
+    }
+
+    #[test]
     fn anthropic_registry_rows_get_the_prompt_cache() {
         for provider in ProviderId::ALL {
             let wire = wire_of(provider);
@@ -1156,7 +1183,7 @@ pub(crate) mod tests {
         };
         let base = |t: Target| match t {
             Target::Provider { kind, base_url, .. } => (kind.as_str(), base_url),
-            Target::Gateway { .. } => unreachable!("no gateway targets"),
+            _ => unreachable!("only provider targets"),
         };
         assert_eq!(
             base(model(Wire::Anthropic, "https://api.anthropic.com/v1").target()),

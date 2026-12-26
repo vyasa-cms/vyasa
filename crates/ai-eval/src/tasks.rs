@@ -189,6 +189,7 @@ pub(crate) fn lock<T>(slot: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// Puts a recording around the caller and leaves the cassette in `out`
 /// when the run is done with it.
+#[derive(Clone)]
 pub(crate) struct Record {
     pub(crate) model: String,
     pub(crate) recorded_on: String,
@@ -213,6 +214,7 @@ impl WrapCaller for Record {
 }
 
 /// Answers from `cassette` and leaves the number of unused calls in `out`.
+#[derive(Clone)]
 pub(crate) struct Replay {
     pub(crate) cassette: Cassette,
     pub(crate) out: Slot<usize>,
@@ -293,15 +295,9 @@ pub fn messages_model(model: &str, base_url: &str, api_key: &str) -> SarathiMode
     }
 }
 
-/// Runs `brief` against a live model and returns the run with its cassette.
-///
-/// # Errors
-/// The brief names no target, or the run failed.
-pub async fn record(
-    brief: &TaskBrief,
-    model: &SarathiModel,
-    recorded_on: &str,
-) -> Result<(TaskRun, Cassette), String> {
+/// Refuses to record with settings a replay, which builds its model with
+/// [`messages_model`], cannot repeat.
+pub(crate) fn replayable(model: &SarathiModel) -> Result<(), String> {
     let replayed = messages_model(&model.model, &model.base_url, &model.api_key);
     if (
         model.provider,
@@ -317,6 +313,19 @@ pub async fn record(
     {
         return Err("a cassette replays only the settings of `messages_model`".to_owned());
     }
+    Ok(())
+}
+
+/// Runs `brief` against a live model and returns the run with its cassette.
+///
+/// # Errors
+/// The brief names no target, or the run failed.
+pub async fn record(
+    brief: &TaskBrief,
+    model: &SarathiModel,
+    recorded_on: &str,
+) -> Result<(TaskRun, Cassette), String> {
+    replayable(model)?;
     let out: Slot<Cassette> = Arc::default();
     let wrap = Record {
         model: model.model.clone(),

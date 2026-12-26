@@ -120,6 +120,7 @@ fn answered_unreadably(e: &ProviderError) -> bool {
 }
 
 /// Puts the probe around the new arm's caller.
+#[derive(Clone)]
 pub struct ProbeWrap {
     /// The run's probe.
     pub probe: Arc<Probe>,
