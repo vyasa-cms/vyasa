@@ -15,13 +15,14 @@ serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
 tokio = { version = "1.53.1", features = ["rt", "time", "net"] }
 vyasa-ai = { path = "../ai" }
+vyasa-common = { path = "../common" }
 vyasa-core = { path = "../core" }
 vyasa-themes = { path = "../themes" }
 # Sarathi, pinned to the same commit as vyasa-ai's.
-sarathi-core = { git = "https://github.com/KrishivAI/sarathi", rev = "e200b08458c04f4a88f9ff0cd60d3a7dbee4e71f" }
-sarathi-eval = { git = "https://github.com/KrishivAI/sarathi", rev = "e200b08458c04f4a88f9ff0cd60d3a7dbee4e71f" }
-sarathi-log = { git = "https://github.com/KrishivAI/sarathi", rev = "e200b08458c04f4a88f9ff0cd60d3a7dbee4e71f" }
-sarathi-protocol = { git = "https://github.com/KrishivAI/sarathi", rev = "e200b08458c04f4a88f9ff0cd60d3a7dbee4e71f" }
+sarathi-core = { git = "https://github.com/KrishivAI/sarathi", rev = "672cde18a4633db0e3c0c1e31f750e2484df0c86" }
+sarathi-eval = { git = "https://github.com/KrishivAI/sarathi", rev = "672cde18a4633db0e3c0c1e31f750e2484df0c86" }
+sarathi-log = { git = "https://github.com/KrishivAI/sarathi", rev = "672cde18a4633db0e3c0c1e31f750e2484df0c86" }
+sarathi-protocol = { git = "https://github.com/KrishivAI/sarathi", rev = "672cde18a4633db0e3c0c1e31f750e2484df0c86" }
 
 [dev-dependencies]
 tokio = { version = "1.53.1", features = ["macros", "rt", "rt-multi-thread", "net", "io-util"] }
