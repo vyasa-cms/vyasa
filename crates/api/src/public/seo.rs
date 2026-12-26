@@ -44,65 +44,271 @@ fn kept_out_of_sitemap(meta: &serde_json::Value, base: &str, own_path: &str) -> 
         || crate::public::page_meta::canonical_is_elsewhere(meta, base, own_path)
 }
 
-/// `GET /sitemap.xml` — published posts and pages.
-pub async fn sitemap(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    let pattern = crate::permalinks::pattern(&state).await;
-    let base = base_url(&state, &headers).await;
-    let filter = PostFilter {
-        status: Some(PostStatus::Published),
-        limit: 1000,
-        ..PostFilter::default()
-    };
-    let Ok(rows) = state.posts.list(&filter).await else {
-        return internal();
-    };
-    // Reusable block patterns have no public route, so listing them only
-    // sends crawlers to 404s; nor do entries of a type no longer served
-    // publicly.
-    let public_custom = crate::policy::PublicTypes::load(&state.plugin_surface, &state.pool).await;
-    let rows: Vec<_> = rows
-        .into_iter()
-        .filter(|p| public_custom.opens(p.post_type))
-        .collect();
-    let mut xml = String::from(r#"<?xml version="1.0" encoding="UTF-8"?>"#);
-    xml.push_str("<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">");
+const SITEMAP_BATCH_SIZE: i64 = 1000;
+const SITEMAP_MAX_URLS: usize = 50_000;
+const SITEMAP_MAX_BYTES: usize = 50_000_000;
+const SITEMAP_CACHE_TTL_SECS: u64 = 300;
+const SITEMAP_CACHE_MAX_HOSTS: u64 = 8;
+const SITEMAP_XML_HEAD: &str = r#"<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">"#;
+const SITEMAP_XML_TAIL: &str = "</urlset>";
 
-    // The home page. It was missing entirely: the sitemap listed every post
-    // and page and left out the one URL the site is actually at, which is
-    // the first thing a crawler looks for. Its `lastmod` is the newest
-    // thing on it, since that is when the front page last changed.
-    xml.push_str("<url><loc>");
-    xml.push_str(&esc(&format!("{base}/")));
-    xml.push_str("</loc>");
-    if let Some(newest) = rows.iter().map(|p| p.updated_at).max() {
-        xml.push_str("<lastmod>");
-        xml.push_str(&newest.format("%Y-%m-%d").to_string());
-        xml.push_str("</lastmod>");
+#[derive(Clone, Debug)]
+struct SitemapSnapshot {
+    entries: Vec<SitemapEntry>,
+    chunks: Vec<SitemapChunk>,
+}
+
+/// Process-wide sitemap list cache: keeps one built snapshot per host base URL
+/// for 5 minutes (capped at [`SITEMAP_CACHE_MAX_HOSTS`] hosts so arbitrary
+/// `Host` headers stay bounded) and coalesces concurrent misses onto a single
+/// database scan via [`crate::content_queries::BuildOnceCache`].
+pub struct SitemapCache {
+    inner: crate::content_queries::BuildOnceCache<std::sync::Arc<SitemapSnapshot>>,
+    max_urls: usize,
+    max_bytes: usize,
+}
+
+impl Default for SitemapCache {
+    fn default() -> Self {
+        Self::new()
     }
-    xml.push_str("</url>");
+}
 
-    // Custom-type archives: /{base} lists a type's entries, and a
-    // crawler that only ever sees entry URLs never learns the shelf they
-    // sit on. Only public types with archives — the same rule the router
-    // applies.
+impl SitemapCache {
+    /// Builds the sitemap cache, respecting `VYASA_TESTONLY_SITEMAP_MAX_URLS`
+    /// (`1..=50_000`) when set in integration tests.
+    #[must_use]
+    pub fn new() -> Self {
+        let max_urls = std::env::var("VYASA_TESTONLY_SITEMAP_MAX_URLS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&n| (1..=SITEMAP_MAX_URLS).contains(&n))
+            .unwrap_or(SITEMAP_MAX_URLS);
+        Self::with_limits(max_urls, SITEMAP_MAX_BYTES)
+    }
+
+    #[must_use]
+    fn with_limits(max_urls: usize, max_bytes: usize) -> Self {
+        Self {
+            inner: crate::content_queries::BuildOnceCache::new(
+                moka::sync::Cache::builder()
+                    .max_capacity(SITEMAP_CACHE_MAX_HOSTS)
+                    .time_to_live(std::time::Duration::from_secs(SITEMAP_CACHE_TTL_SECS))
+                    .build(),
+            ),
+            max_urls,
+            max_bytes,
+        }
+    }
+
+    /// Drops every cached host snapshot and blocks any overlapping rebuild from
+    /// storing stale entries.
+    pub fn invalidate(&self) {
+        self.inner.forget();
+    }
+
+    async fn get_or_load(
+        &self,
+        state: &AppState,
+        base: &str,
+    ) -> Result<std::sync::Arc<SitemapSnapshot>, String> {
+        self.get_or_build_with(base, || load_sitemap_entries(state, base))
+            .await
+    }
+
+    async fn get_or_build_with<F, Fut>(
+        &self,
+        base: &str,
+        load: F,
+    ) -> Result<std::sync::Arc<SitemapSnapshot>, String>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<Vec<SitemapEntry>, String>>,
+    {
+        let max_urls = self.max_urls;
+        let max_bytes = self.max_bytes;
+        self.inner
+            .get_or_build(base, || async move {
+                let entries = load().await?;
+                let chunks = partition_sitemap_chunks(&entries, max_urls, max_bytes);
+                Ok(std::sync::Arc::new(SitemapSnapshot { entries, chunks }))
+            })
+            .await
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SitemapEntry {
+    loc: String,
+    lastmod: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SitemapChunk {
+    start: usize,
+    end: usize,
+    lastmod: Option<String>,
+}
+
+fn entry_xml_bytes(e: &SitemapEntry) -> usize {
+    // `<url><loc>` + `</loc>` + `</url>` = 22 bytes; optional `<lastmod>` + `</lastmod>` = 19 bytes.
+    22 + esc(&e.loc).len() + e.lastmod.as_ref().map_or(0, |d| 19 + d.len())
+}
+
+fn partition_sitemap_chunks(
+    entries: &[SitemapEntry],
+    max_urls: usize,
+    max_bytes: usize,
+) -> Vec<SitemapChunk> {
+    let overhead = SITEMAP_XML_HEAD.len() + SITEMAP_XML_TAIL.len();
+    let mut chunks = Vec::new();
+    let mut start = 0usize;
+    let mut cur_bytes = overhead;
+    let mut cur_lastmod: Option<String> = None;
+
+    for (i, e) in entries.iter().enumerate() {
+        let item_bytes = entry_xml_bytes(e);
+        let cur_count = i - start;
+        if cur_count > 0 && (cur_count >= max_urls || cur_bytes + item_bytes > max_bytes) {
+            chunks.push(SitemapChunk {
+                start,
+                end: i,
+                lastmod: cur_lastmod.take(),
+            });
+            start = i;
+            cur_bytes = overhead;
+        }
+        cur_bytes += item_bytes;
+        if let Some(d) = &e.lastmod {
+            if cur_lastmod.as_ref().is_none_or(|cur| d > cur) {
+                cur_lastmod = Some(d.clone());
+            }
+        }
+    }
+    if start < entries.len() || chunks.is_empty() {
+        chunks.push(SitemapChunk {
+            start,
+            end: entries.len(),
+            lastmod: cur_lastmod,
+        });
+    }
+    chunks
+}
+
+fn render_urlset(entries: &[SitemapEntry]) -> String {
+    use std::fmt::Write as _;
+    let mut xml = String::from(SITEMAP_XML_HEAD);
+    for e in entries {
+        xml.push_str("<url><loc>");
+        xml.push_str(&esc(&e.loc));
+        xml.push_str("</loc>");
+        if let Some(d) = &e.lastmod {
+            let _ = write!(xml, "<lastmod>{d}</lastmod>");
+        }
+        xml.push_str("</url>");
+    }
+    xml.push_str(SITEMAP_XML_TAIL);
+    xml
+}
+
+fn render_sitemap_index(base: &str, chunks: &[SitemapChunk]) -> String {
+    use std::fmt::Write as _;
+    let mut xml = String::from(
+        r#"<?xml version="1.0" encoding="UTF-8"?><sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">"#,
+    );
+    for (idx, chunk) in chunks.iter().enumerate() {
+        xml.push_str("<sitemap><loc>");
+        let _ = write!(xml, "{}/sitemap-{}.xml", esc(base), idx + 1);
+        xml.push_str("</loc>");
+        if let Some(d) = &chunk.lastmod {
+            let _ = write!(xml, "<lastmod>{d}</lastmod>");
+        }
+        xml.push_str("</sitemap>");
+    }
+    xml.push_str("</sitemapindex>");
+    xml
+}
+
+/// Parses `sitemap-<n>.xml` (`n >= 1`, no leading zero).
+pub(crate) fn parse_sitemap_part(slug: &str) -> Option<usize> {
+    let num = slug.strip_prefix("sitemap-")?.strip_suffix(".xml")?;
+    if num.is_empty() || num.starts_with('0') || !num.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    num.parse::<usize>().ok().filter(|&n| n >= 1)
+}
+
+async fn load_sitemap_entries(state: &AppState, base: &str) -> Result<Vec<SitemapEntry>, String> {
+    let pattern = crate::permalinks::pattern(state).await;
+    let public_custom = crate::policy::PublicTypes::load(&state.plugin_surface, &state.pool).await;
+    let repo = vyasa_db::repo::PostsRepo::new(state.pool.clone());
+    let mut tx = repo
+        .begin_repeatable_read()
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let mut after_id = 0i64;
+    let mut home_lastmod: Option<chrono::DateTime<chrono::Utc>> = None;
+    let mut type_newest: std::collections::BTreeMap<String, chrono::DateTime<chrono::Utc>> =
+        std::collections::BTreeMap::new();
+    let mut item_entries = Vec::new();
+
+    loop {
+        let batch = vyasa_db::repo::PostsRepo::published_sitemap_candidates_in(
+            &mut *tx,
+            after_id,
+            SITEMAP_BATCH_SIZE,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        let batch_len = batch.len();
+        let Some(last) = batch.last() else {
+            break;
+        };
+        after_id = last.id;
+
+        for row in batch {
+            if !public_custom.opens(row.post_type) {
+                continue;
+            }
+            type_newest
+                .entry(row.post_type.as_str().to_owned())
+                .and_modify(|cur| {
+                    if row.updated_at > *cur {
+                        *cur = row.updated_at;
+                    }
+                })
+                .or_insert(row.updated_at);
+            home_lastmod = Some(home_lastmod.map_or(row.updated_at, |cur| cur.max(row.updated_at)));
+            let path = pattern.path_for_sitemap(&row);
+            if kept_out_of_sitemap(&row.meta, base, &path) {
+                continue;
+            }
+            item_entries.push(SitemapEntry {
+                loc: format!("{base}{path}"),
+                lastmod: Some(row.updated_at.format("%Y-%m-%d").to_string()),
+            });
+        }
+
+        if i64::try_from(batch_len).unwrap_or(i64::MAX) < SITEMAP_BATCH_SIZE {
+            break;
+        }
+    }
+    let _ = tx.commit().await;
+
+    let mut all = Vec::with_capacity(1 + item_entries.len());
+    all.push(SitemapEntry {
+        loc: format!("{base}/"),
+        lastmod: home_lastmod.map(|dt| dt.format("%Y-%m-%d").to_string()),
+    });
+
     for decl in crate::entry_fields::served_types(&state.plugin_surface, &state.pool).await {
-        // A hierarchical type has no listing: its address redirects to the
-        // first root, which the entries below already list.
         if !decl.public || !decl.has_archive || decl.hierarchical {
             continue;
         }
-        // Only archives that hold something: an empty listing wastes a
-        // crawl, and a URL without a lastmod would break the sitemap's own
-        // rule that every entry says when it changed.
-        let Some(newest) = rows
-            .iter()
-            .filter(|p| p.post_type.as_str() == decl.slug)
-            .map(|p| p.updated_at)
-            .max()
-        else {
+        let Some(newest) = type_newest.get(&decl.slug) else {
             continue;
         };
-        // The router serves a page of the same name instead of the archive.
         if state
             .posts
             .get_by_slug(PostType::Page, &decl.base)
@@ -111,41 +317,57 @@ pub async fn sitemap(State(state): State<AppState>, headers: HeaderMap) -> Respo
         {
             continue;
         }
-        xml.push_str("<url><loc>");
-        xml.push_str(&esc(&format!("{base}{}", decl.archive_path())));
-        xml.push_str("</loc><lastmod>");
-        xml.push_str(&newest.format("%Y-%m-%d").to_string());
-        xml.push_str("</lastmod></url>");
+        all.push(SitemapEntry {
+            loc: format!("{base}{}", decl.archive_path()),
+            lastmod: Some(newest.format("%Y-%m-%d").to_string()),
+        });
     }
 
-    for p in &rows {
-        // A protected entry is `noindex` when fetched, so listing it only
-        // sends a crawler to a page that then refuses to be indexed.
-        let path = pattern.path_for(p);
-        if p.password_hash.is_some() || kept_out_of_sitemap(&p.meta, &base, &path) {
-            continue;
-        }
-        // The one permalink rule, not a second copy of it. The copy here
-        // knew Page and "everything else", so a plugin's `book` entry —
-        // published at /book/{slug} — was advertised at /post/{slug}, and
-        // every custom-type URL a crawler was handed was a 404. The feeds
-        // had the same bug and the same fix.
-        xml.push_str("<url><loc>");
-        xml.push_str(&esc(&format!("{base}{path}")));
-        // Without a `lastmod` a crawler has no way to tell an edited page
-        // from an untouched one, so it either re-fetches everything or
-        // re-fetches nothing. Date precision is deliberate: to the second
-        // it changes on every republish and stops meaning anything.
-        xml.push_str("</loc><lastmod>");
-        xml.push_str(&p.updated_at.format("%Y-%m-%d").to_string());
-        xml.push_str("</lastmod></url>");
-    }
-    xml.push_str("</urlset>");
+    all.extend(item_entries);
+    Ok(all)
+}
+
+/// `GET /sitemap.xml` — all published public entries (or a sitemap index
+/// past 50,000 URLs or 50 MB).
+pub async fn sitemap(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let base = base_url(&state, &headers).await;
+    let Ok(snapshot) = state.sitemap_cache.get_or_load(&state, &base).await else {
+        return internal();
+    };
+    let xml = if snapshot.chunks.len() == 1 {
+        render_urlset(&snapshot.entries)
+    } else {
+        render_sitemap_index(&base, &snapshot.chunks)
+    };
     crate::public::cacheable::cacheable(
         &headers,
         "application/xml; charset=utf-8",
         crate::public::cacheable::CRAWLER_MAX_AGE,
         xml,
+    )
+}
+
+/// `GET /sitemap-{n}.xml` — one shard when `/sitemap.xml` is an index.
+pub async fn sitemap_part(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    part: usize,
+) -> Response {
+    let base = base_url(&state, &headers).await;
+    let Ok(snapshot) = state.sitemap_cache.get_or_load(&state, &base).await else {
+        return internal();
+    };
+    let Some(chunk) = (snapshot.chunks.len() > 1)
+        .then(|| part.checked_sub(1).and_then(|i| snapshot.chunks.get(i)))
+        .flatten()
+    else {
+        return crate::public::errors::not_found_themed(&state).await;
+    };
+    crate::public::cacheable::cacheable(
+        &headers,
+        "application/xml; charset=utf-8",
+        crate::public::cacheable::CRAWLER_MAX_AGE,
+        render_urlset(&snapshot.entries[chunk.start..chunk.end]),
     )
 }
 
@@ -527,5 +749,159 @@ mod tests {
         super::retain_public_types(&mut rows, &now_public);
         let kept: Vec<i64> = rows.into_iter().map(|r| r.id).collect();
         assert_eq!(kept, vec![1, 2, 4]);
+    }
+
+    #[test]
+    fn sitemap_chunks_split_on_url_and_byte_limits_and_build_valid_index() {
+        use super::{partition_sitemap_chunks, render_sitemap_index, render_urlset, SitemapEntry};
+
+        let entries: Vec<SitemapEntry> = (1..=5)
+            .map(|i| SitemapEntry {
+                loc: format!("https://x.test/p/{i}"),
+                lastmod: Some(format!("2026-12-0{i}")),
+            })
+            .collect();
+
+        let by_url = partition_sitemap_chunks(&entries, 2, 10_000);
+        assert_eq!(by_url.len(), 3);
+        assert_eq!((by_url[0].start, by_url[0].end), (0, 2));
+        assert_eq!(by_url[0].lastmod.as_deref(), Some("2026-12-02"));
+        assert_eq!((by_url[2].start, by_url[2].end), (4, 5));
+
+        let idx = render_sitemap_index("https://x.test", &by_url);
+        assert!(idx.contains("<sitemapindex "));
+        assert!(idx.contains("https://x.test/sitemap-1.xml"));
+        assert!(idx.contains("https://x.test/sitemap-3.xml"));
+
+        let part1 = render_urlset(&entries[by_url[0].start..by_url[0].end]);
+        assert!(part1.contains("https://x.test/p/1"));
+        assert!(part1.contains("https://x.test/p/2"));
+        assert!(!part1.contains("https://x.test/p/3"));
+
+        // Byte-size cap forces a split even when URL limit is larger.
+        let one_item_xml_overhead = super::SITEMAP_XML_HEAD.len()
+            + super::SITEMAP_XML_TAIL.len()
+            + super::entry_xml_bytes(&entries[0])
+            + 5;
+        let by_bytes = partition_sitemap_chunks(&entries, 100, one_item_xml_overhead);
+        assert_eq!(by_bytes.len(), 5);
+        for chunk in &by_bytes {
+            let xml = render_urlset(&entries[chunk.start..chunk.end]);
+            assert!(xml.len() <= one_item_xml_overhead, "{} bytes", xml.len());
+        }
+    }
+
+    #[test]
+    fn parse_sitemap_part_accepts_only_canonical_positive_numbers() {
+        use super::parse_sitemap_part;
+
+        assert_eq!(parse_sitemap_part("sitemap-1.xml"), Some(1));
+        assert_eq!(parse_sitemap_part("sitemap-42.xml"), Some(42));
+        assert_eq!(parse_sitemap_part("sitemap-0.xml"), None);
+        assert_eq!(parse_sitemap_part("sitemap-01.xml"), None);
+        assert_eq!(parse_sitemap_part("sitemap-.xml"), None);
+        assert_eq!(parse_sitemap_part("sitemap-x.xml"), None);
+        assert_eq!(parse_sitemap_part("sitemap.xml"), None);
+    }
+
+    #[tokio::test]
+    async fn sitemap_cache_coalesces_concurrent_misses_and_serves_hits() {
+        use super::{SitemapCache, SitemapEntry};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let cache = Arc::new(SitemapCache::with_limits(10, 100_000));
+        let builds = Arc::new(AtomicUsize::new(0));
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let gate = Arc::new(tokio::sync::Notify::new());
+
+        let c1 = Arc::clone(&cache);
+        let b1 = Arc::clone(&builds);
+        let e1 = Arc::clone(&entered);
+        let g1 = Arc::clone(&gate);
+        let t1 = tokio::spawn(async move {
+            c1.get_or_build_with("https://a.test", || async move {
+                b1.fetch_add(1, Ordering::SeqCst);
+                e1.notify_one();
+                g1.notified().await;
+                Ok(vec![SitemapEntry {
+                    loc: "https://a.test/".to_owned(),
+                    lastmod: None,
+                }])
+            })
+            .await
+        });
+
+        entered.notified().await;
+        let c2 = Arc::clone(&cache);
+        let b2 = Arc::clone(&builds);
+        let t2 = tokio::spawn(async move {
+            c2.get_or_build_with("https://a.test", || async move {
+                b2.fetch_add(1, Ordering::SeqCst);
+                Ok(Vec::new())
+            })
+            .await
+        });
+
+        tokio::task::yield_now().await;
+        gate.notify_waiters();
+        let (r1, r2) = tokio::join!(t1, t2);
+        assert_eq!(r1.unwrap().unwrap().entries.len(), 1);
+        assert_eq!(r2.unwrap().unwrap().entries.len(), 1);
+        assert_eq!(builds.load(Ordering::SeqCst), 1);
+
+        // Subsequent lookup within TTL reuses the cached snapshot.
+        let r3 = cache
+            .get_or_build_with("https://a.test", || async {
+                builds.fetch_add(1, Ordering::SeqCst);
+                Ok(Vec::new())
+            })
+            .await
+            .unwrap();
+        assert_eq!(r3.entries.len(), 1);
+        assert_eq!(builds.load(Ordering::SeqCst), 1);
+
+        cache.invalidate();
+        let r4 = cache
+            .get_or_build_with("https://a.test", || async {
+                builds.fetch_add(1, Ordering::SeqCst);
+                Ok(vec![SitemapEntry {
+                    loc: "https://a.test/rebuilt".to_owned(),
+                    lastmod: None,
+                }])
+            })
+            .await
+            .unwrap();
+        assert_eq!(r4.entries[0].loc, "https://a.test/rebuilt");
+        assert_eq!(builds.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn sitemap_cache_isolates_hosts_and_bounds_distinct_hosts() {
+        use super::{SitemapCache, SitemapEntry, SITEMAP_CACHE_MAX_HOSTS};
+
+        let cache = SitemapCache::with_limits(10, 100_000);
+        for i in 0..20usize {
+            let host = format!("https://h{i}.test");
+            let snap = cache
+                .get_or_build_with(&host, || {
+                    let h = host.clone();
+                    async move {
+                        Ok(vec![SitemapEntry {
+                            loc: format!("{h}/only-here"),
+                            lastmod: None,
+                        }])
+                    }
+                })
+                .await
+                .unwrap();
+            assert_eq!(snap.entries[0].loc, format!("{host}/only-here"));
+        }
+        assert!(
+            cache.inner.entry_count() <= SITEMAP_CACHE_MAX_HOSTS,
+            "entry count {} exceeded cap {}",
+            cache.inner.entry_count(),
+            SITEMAP_CACHE_MAX_HOSTS
+        );
     }
 }

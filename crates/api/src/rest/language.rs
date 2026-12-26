@@ -191,6 +191,7 @@ pub async fn put(
     }
     // Cached entry pages carry hreflang now; a language edit must not
     // leave stale heads behind. Rare enough that a full purge is fine.
+    state.sitemap_cache.invalidate();
     if let Some(cache) = &state.render_cache {
         cache.invalidate_options();
     }

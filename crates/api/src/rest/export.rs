@@ -96,6 +96,7 @@ pub async fn post(
         let _ = crate::search_indexer::reindex_all(&state).await;
     }
     // New entries, types and fields change what rendered pages list.
+    state.sitemap_cache.invalidate();
     state
         .surface_epoch
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);

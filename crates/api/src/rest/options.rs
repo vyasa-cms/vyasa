@@ -61,6 +61,7 @@ pub async fn put(
 pub(crate) fn after_write(state: &AppState, principal: &Principal, key: &str) {
     // Site settings can appear anywhere: drop every rendered page.
     state.indexing_flag.invalidate();
+    state.sitemap_cache.invalidate();
     if let Some(cache) = &state.render_cache {
         cache.invalidate_options();
     }
@@ -125,6 +126,7 @@ pub async fn put_many(
     }
 
     state.indexing_flag.invalidate();
+    state.sitemap_cache.invalidate();
     if let Some(cache) = &state.render_cache {
         cache.invalidate_options();
     }

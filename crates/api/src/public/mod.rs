@@ -16,7 +16,7 @@ pub mod health;
 pub mod page_meta;
 pub mod plugin_routes;
 pub mod routes;
-mod seo;
+pub(crate) mod seo;
 
 use axum::routing::{get, post};
 use axum::Router;
