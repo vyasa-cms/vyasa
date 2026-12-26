@@ -22,6 +22,8 @@ follows [semantic versioning](https://semver.org) as described in
   breaches and the clean briefs apart.
 
 ### Changed
+- The minimum supported Rust version is 1.98 (was 1.97): wasmtime 52, which runs plugins, needs it. The pinned toolchain stays 1.99.
+- Updated dependencies: wasmtime and wasmtime-wasi 52, tokio 1.55, zip 9.10, zstd 0.14.6, the admin's npm packages and the Cloudflare deploy's wrangler.
 - Search: the words of HTML blocks are now searchable (an entry is indexed again when it is next saved).
 
 ### Fixed
