@@ -34,6 +34,7 @@ pub mod harness;
 pub mod probe;
 pub mod seo;
 pub mod site;
+pub mod social;
 pub mod tasks;
 pub mod usage;
 pub mod writing;

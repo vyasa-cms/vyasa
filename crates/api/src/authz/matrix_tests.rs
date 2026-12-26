@@ -258,6 +258,7 @@ const BLIND_ROUTES: &[(&str, &str)] = &[
     ("/posts/{id}/assistant/aeo", "POST"),
     ("/posts/{id}/assistant/requests/{request_id}", "GET"),
     ("/posts/{id}/assistant/seo", "POST"),
+    ("/posts/{id}/assistant/social", "POST"),
     ("/posts/{id}/assistant/writing", "POST"),
     ("/posts/{id}/audio", "GET"),
     ("/posts/{id}/autofill", "POST"),

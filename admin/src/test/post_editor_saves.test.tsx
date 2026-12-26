@@ -67,6 +67,85 @@ afterEach(() => {
   localStorage.clear();
 });
 
+describe("newsletter texts", () => {
+  it("loads them, saves them in meta and drops an emptied one", async () => {
+    const user = userEvent.setup();
+    vi.mocked(api.getPost).mockResolvedValue({
+      ...structuredClone(post),
+      meta: { kept: "yes", newsletter_subject: "Old subject", newsletter_preview: "Old preview" },
+    } as never);
+    const update = vi.spyOn(api, "updatePost").mockResolvedValue({ ...post, updated_at: "2026-09-02T00:00:00Z" } as never);
+    mount();
+    await user.click(await screen.findByRole("button", { name: "Show settings" }));
+    await user.click(await screen.findByRole("button", { name: /^Newsletter/ }));
+    const subject = await screen.findByLabelText("Subject");
+    await waitFor(() => expect(subject).toHaveValue("Old subject"));
+    expect(subject).toHaveAttribute("maxlength", "60");
+    await user.clear(subject);
+    await user.click(subject);
+    await user.paste("New subject");
+    await user.clear(screen.getByLabelText("Preview line"));
+    await user.click(screen.getByLabelText("Email summary"));
+    await user.paste("One.\nTwo.");
+    await user.click(screen.getAllByRole("button", { name: "Save draft" })[0]!);
+    await waitFor(() => expect(update).toHaveBeenCalledTimes(1));
+    expect(update.mock.calls[0]?.[1]?.meta).toEqual({
+      kept: "yes",
+      newsletter_subject: "New subject",
+      newsletter_summary: "One.\nTwo.",
+      // These two are always sent, empty or not.
+      seo_title: "",
+      seo_description: "",
+    });
+    await user.click(screen.getByLabelText("Preview line"));
+    await user.paste("New preview");
+    await user.click(screen.getAllByRole("button", { name: "Save draft" })[0]!);
+    await waitFor(() => expect(update).toHaveBeenCalledTimes(2));
+    expect(update.mock.calls[1]?.[1]?.meta).toMatchObject({
+      newsletter_subject: "New subject",
+      newsletter_preview: "New preview",
+      newsletter_summary: "One.\nTwo.",
+    });
+  });
+});
+
+describe("announcement texts", () => {
+  it("use_fills_the_form_and_does_not_save", async () => {
+    const user = userEvent.setup();
+    vi.spyOn(api, "assistantPost").mockResolvedValue({ read_hash: "h1" });
+    vi.spyOn(api, "askSocial").mockResolvedValue({ id: "42" });
+    vi.spyOn(api, "assistantRequest").mockResolvedValue({
+      id: "42", status: "done", proposal_id: null, note: null,
+      result: {
+        drafts: { x: "On X", linkedin: "On LinkedIn", newsletter: { subject: "Drafted subject", preview: "", summary: "" }, card: { title: "", label: "" } },
+        left: [],
+        address: "https://example.com/hello",
+      },
+    } as never);
+    const update = vi.spyOn(api, "updatePost").mockResolvedValue({ ...post, updated_at: "2026-09-02T00:00:00Z" } as never);
+    mount();
+    await user.click(await screen.findByRole("button", { name: "Show settings" }));
+    await user.click(await screen.findByRole("button", { name: /^Announcement texts/ }));
+    await user.click(await screen.findByRole("button", { name: "Write the texts" }));
+    await user.click(await screen.findByRole("button", { name: "Use: Newsletter subject" }));
+    await user.click(screen.getByRole("button", { name: /^Newsletter/ }));
+    expect(await screen.findByLabelText("Subject")).toHaveValue("Drafted subject");
+    expect(screen.getByText("Unsaved changes")).toBeInTheDocument();
+    expect(update).not.toHaveBeenCalled();
+    // Using a text is not a change to what the texts are about.
+    expect(screen.queryByTestId("social-outdated")).toBeNull();
+    await user.click(screen.getAllByRole("button", { name: "Save draft" })[0]!);
+    await waitFor(() => expect(update).toHaveBeenCalledTimes(1));
+    expect(update.mock.calls[0]?.[1]?.meta).toEqual({
+      newsletter_subject: "Drafted subject",
+      seo_title: "",
+      seo_description: "",
+    });
+    await user.type(screen.getByPlaceholderText("Post title"), " again");
+    expect(await screen.findByTestId("social-outdated")).toBeInTheDocument();
+  });
+});
+
 describe("post editor saves", () => {
   it("marks only what a save sent as saved, not text typed while it was in flight", async () => {
     const user = userEvent.setup();

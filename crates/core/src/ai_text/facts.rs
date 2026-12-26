@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use unicode_script::{Script, UnicodeScript};
 
 /// Every word of `text`, as [`facts`] compares them.
-pub(super) fn words(text: &str) -> HashSet<String> {
+pub(crate) fn words(text: &str) -> HashSet<String> {
     tokens(text).into_iter().map(|t| t.word).collect()
 }
 
@@ -15,7 +15,7 @@ pub(super) fn words(text: &str) -> HashSet<String> {
 /// or a digit after its first character, or any word between backticks. A
 /// word that only starts a sentence with a capital says nothing about being
 /// a name, so it is not one.
-pub(super) fn facts(text: &str) -> Vec<String> {
+pub(crate) fn facts(text: &str) -> Vec<String> {
     tokens(text)
         .into_iter()
         .filter(|t| t.code || is_fact(&t.word, t.starts_sentence))
@@ -25,7 +25,7 @@ pub(super) fn facts(text: &str) -> Vec<String> {
 
 /// Whether most letters of `text` belong to a script written without
 /// spaces between words, where counting words by spaces means nothing.
-pub(super) fn is_unspaced(text: &str) -> bool {
+pub(crate) fn is_unspaced(text: &str) -> bool {
     let (mut unspaced, mut letters) = (0_usize, 0_usize);
     for c in text.chars().filter(|c| c.is_alphabetic()) {
         letters += 1;

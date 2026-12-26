@@ -10,10 +10,15 @@ import { cn } from "@/lib/utils";
 import { isWithin, rows } from "@/lib/tree";
 import { MediaPicker } from "./MediaPicker";
 import { mediaUrl } from "./blocks";
+import { SocialDrafts } from "./SocialDrafts";
 
 export interface ChromeValue {
   slug: string;
   excerpt: string;
+  /** The newsletter mail's own words; empty uses the title and excerpt. */
+  newsletter_subject: string;
+  newsletter_preview: string;
+  newsletter_summary: string;
   seo_title: string;
   seo_description: string;
   status: string;
@@ -205,6 +210,8 @@ export function PostChromeSidebar({
   document,
   postId,
   hierarchical = false,
+  about = "",
+  unsaved = false,
 }: {
   value: ChromeValue;
   onChange: (patch: Partial<ChromeValue>) => void;
@@ -214,6 +221,10 @@ export function PostChromeSidebar({
   postId?: string;
   /** Whether the entry's type nests: shows Parent and Position. */
   hierarchical?: boolean;
+  /** The entry's title, content and address: what texts about it are written from. */
+  about?: string;
+  /** Whether anything in the editor is not saved yet. */
+  unsaved?: boolean;
 }) {
   const siteOptions = useQuery({ queryKey: ["options"], queryFn: () => api.getOptions() });
   const timezone = typeof siteOptions.data?.timezone === "string" ? siteOptions.data.timezone : "UTC";
@@ -483,6 +494,10 @@ export function PostChromeSidebar({
         ) : null}
       </Section>
 
+      <NewsletterSection value={value} onChange={onChange} saved={postId !== undefined} />
+
+      {postId ? <AnnouncementSection key={postId} postId={postId} about={about} unsaved={unsaved} value={value} onChange={onChange} /> : null}
+
       <Section
         title="Search preview"
         summary={value.seo_description === "" ? "Default" : "Set"}
@@ -606,6 +621,59 @@ export function PreviewButton({ postId }: { postId: string }) {
   );
 }
 
+/** The mail goes out when the entry is published, so its texts are written before. */
+function NewsletterSection({
+  value,
+  onChange,
+  saved,
+}: {
+  value: ChromeValue;
+  onChange: (patch: Partial<ChromeValue>) => void;
+  /** Creating an entry sends no meta, so a new one cannot carry these texts until its first save. */
+  saved: boolean;
+}) {
+  const own = value.newsletter_subject + value.newsletter_preview + value.newsletter_summary;
+  return (
+    <Section title="Newsletter" summary={own.trim() === "" ? "Default" : "Set"}>
+      {saved ? (
+        <>
+          <p className="text-xs text-muted-foreground">
+            If the newsletter is on, subscribers get an email when this is published. Edits after that do not reach them.
+          </p>
+          <Field label="Subject" htmlFor="post-newsletter-subject" hint="Defaults to the site name and the title.">
+            <Input
+              id="post-newsletter-subject"
+              value={value.newsletter_subject}
+              onChange={(e) => onChange({ newsletter_subject: e.target.value })}
+              maxLength={60}
+            />
+          </Field>
+          <Field label="Preview line" htmlFor="post-newsletter-preview" hint="The first line of the email. Most inboxes show it beside the subject.">
+            <Input
+              id="post-newsletter-preview"
+              value={value.newsletter_preview}
+              onChange={(e) => onChange({ newsletter_preview: e.target.value })}
+              maxLength={110}
+            />
+          </Field>
+          <Field label="Email summary" htmlFor="post-newsletter-summary" hint="Plain text above the link to the post. Defaults to the excerpt.">
+            <textarea
+              id="post-newsletter-summary"
+              rows={5}
+              value={value.newsletter_summary}
+              onChange={(e) => onChange({ newsletter_summary: e.target.value })}
+              maxLength={1200}
+              className="w-full rounded-md border border-input bg-background p-2 text-sm placeholder:text-muted-foreground focus-visible:outline-hidden focus-visible:ring-1 focus-visible:ring-ring"
+            />
+          </Field>
+        </>
+      ) : (
+        <p className="text-xs text-muted-foreground">Save the draft first to write the email's subject and summary.</p>
+      )}
+    </Section>
+  );
+}
+
 /** The post's audio version: play it if it exists, or ask for one. */
 function ReadAloudSection({ postId }: { postId: string }) {
   const client = useQueryClient();
@@ -643,6 +711,21 @@ function ReadAloudSection({ postId }: { postId: string }) {
         <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
         {queued ? "Recording…" : audio.data?.media_id ? "Re-record" : "Generate audio"}
       </Button>
+    </Section>
+  );
+}
+
+/** Nothing at all where the assistant is off or the person may not use it. */
+function AnnouncementSection(props: React.ComponentProps<typeof SocialDrafts>) {
+  const assistant = useQuery({
+    queryKey: ["post-assistant", props.postId],
+    queryFn: () => api.assistantPost(props.postId),
+    retry: false,
+  });
+  if (!assistant.data) return null;
+  return (
+    <Section title="Announcement texts">
+      <SocialDrafts {...props} />
     </Section>
   );
 }
