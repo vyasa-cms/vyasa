@@ -191,6 +191,7 @@ pub(crate) fn lock<T>(slot: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// Puts a recording around the caller and leaves the cassette in `out`
 /// when the run is done with it.
+#[derive(Clone)]
 pub(crate) struct Record {
     pub(crate) model: String,
     pub(crate) recorded_on: String,
@@ -215,6 +216,7 @@ impl WrapCaller for Record {
 }
 
 /// Answers from `cassette` and leaves the number of unused calls in `out`.
+#[derive(Clone)]
 pub(crate) struct Replay {
     pub(crate) cassette: Cassette,
     pub(crate) out: Slot<usize>,
