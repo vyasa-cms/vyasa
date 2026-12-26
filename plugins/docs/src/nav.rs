@@ -607,13 +607,133 @@ pub fn toc(page: &Page) -> String {
     out
 }
 
-/// A heading's text for the contents list: escaped, except that a
-/// literal `<code>…</code>` pair (the heading's inline code, which arrives
-/// as text) is drawn as code rather than shown as tags.
+/// A heading's text for the contents list: drops inline formatting tags
+/// the importer leaves (`<em>`, `<strong>`, `<s>`, `<a ...>`), decodes
+/// one layer of host-escaped HTML entities, escapes cleanly, and restores
+/// literal `<code>…</code>` pairs.
 fn toc_text(text: &str) -> String {
-    esc(text)
-        .replace("&lt;code&gt;", "<code>")
-        .replace("&lt;/code&gt;", "</code>")
+    let stripped = strip_inline_tags(text);
+    let plain = |s: &str| esc(&decode_entities_once(s));
+    let mut out = String::with_capacity(stripped.len());
+    let mut rest = stripped.as_str();
+    while let Some(open) = rest.find("<code>") {
+        out.push_str(&plain(&rest[..open]));
+        let after_open = &rest[open + "<code>".len()..];
+        if let Some(close) = after_open.find("</code>") {
+            out.push_str("<code>");
+            out.push_str(&plain(&after_open[..close]));
+            out.push_str("</code>");
+            rest = &after_open[close + "</code>".len()..];
+        } else {
+            out.push_str("&lt;code&gt;");
+            rest = after_open;
+        }
+    }
+    out.push_str(&plain(rest));
+    out
+}
+
+/// Drops inline formatting tags emitted by the docs importer (`em`,
+/// `strong`, `s`, `a`) while preserving `<code>`, `</code>`, and plain `<`
+/// text (including `<script>` so the caller escapes it).
+fn strip_inline_tags(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            if let Some(end) = match_inline_tag(text, i) {
+                i = end;
+                continue;
+            }
+        }
+        let ch = text[i..].chars().next().unwrap_or('\0');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn match_inline_tag(text: &str, start: usize) -> Option<usize> {
+    let rest = &text[start + 1..];
+    for exact in ["em>", "/em>", "strong>", "/strong>", "s>", "/s>", "/a>"] {
+        if rest.starts_with(exact) {
+            return Some(start + 1 + exact.len());
+        }
+    }
+    let after_name = rest.strip_prefix('a')?;
+    if !after_name.starts_with([' ', '>']) {
+        return None;
+    }
+    let mut quote: Option<u8> = None;
+    for (offset, b) in after_name.bytes().enumerate() {
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+        } else if b == b'"' || b == b'\'' {
+            quote = Some(b);
+        } else if b == b'>' {
+            return Some(start + 2 + offset + 1);
+        }
+    }
+    None
+}
+
+/// Single-pass HTML entity decoder: decodes one entity layer and never
+/// re-scans the decoded replacement (`&amp;lt;` becomes `&lt;`, not `<`).
+fn decode_entities_once(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'&' {
+            if let Some((ch, end)) = decode_entity_at(&text[i..]) {
+                out.push(ch);
+                i += end;
+                continue;
+            }
+        }
+        let ch = text[i..].chars().next().unwrap_or('\0');
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn decode_entity_at(s: &str) -> Option<(char, usize)> {
+    for (pat, ch) in [
+        ("&amp;", '&'),
+        ("&lt;", '<'),
+        ("&gt;", '>'),
+        ("&quot;", '"'),
+        ("&#39;", '\''),
+        ("&#x27;", '\''),
+        ("&#X27;", '\''),
+    ] {
+        if s.starts_with(pat) {
+            return Some((ch, pat.len()));
+        }
+    }
+    let rest = s.strip_prefix("&#")?;
+    let semi = rest.as_bytes().iter().take(10).position(|&b| b == b';')?;
+    let body = &rest[..semi];
+    if body.is_empty() {
+        return None;
+    }
+    let code = if let Some(hex) = body.strip_prefix('x').or_else(|| body.strip_prefix('X')) {
+        if hex.is_empty() {
+            return None;
+        }
+        u32::from_str_radix(hex, 16).ok()?
+    } else {
+        body.parse::<u32>().ok()?
+    };
+    if code == 0 {
+        return None;
+    }
+    let ch = char::from_u32(code)?;
+    Some((ch, 2 + semi + 1))
 }
 
 /// Previous and next page in reading order.
@@ -1119,6 +1239,46 @@ mod tests {
             toc_text("<code>agg</code> and <b>x</b>"),
             "<code>agg</code> and &lt;b&gt;x&lt;/b&gt;"
         );
+    }
+
+    #[test]
+    fn toc_text_decodes_host_entities_once_strips_inline_tags_and_escapes_unsafe_tags() {
+        assert_eq!(
+            toc_text("<code>remote(&quot;local&quot;)</code> is not supported"),
+            "<code>remote(&quot;local&quot;)</code> is not supported"
+        );
+        assert_eq!(
+            toc_text("<code>&lt;name&gt;</code>"),
+            "<code>&lt;name&gt;</code>"
+        );
+        assert_eq!(toc_text("a &amp;lt; b"), "a &amp;lt; b");
+        assert_eq!(toc_text("a < b & c"), "a &lt; b &amp; c");
+        assert_eq!(toc_text("<em>x</em> y"), "x y");
+        assert_eq!(
+            toc_text("<strong>bold</strong> <a href=\"https://x.dev\">link</a> <s>old</s>"),
+            "bold link old"
+        );
+        assert_eq!(
+            toc_text("&#65; &#x42; &quot;hi&quot;"),
+            "A B &quot;hi&quot;"
+        );
+        assert_eq!(
+            toc_text("<script>alert(1)</script>"),
+            "&lt;script&gt;alert(1)&lt;/script&gt;"
+        );
+        assert_eq!(
+            toc_text("The <code>&lt;code&gt;</code> element"),
+            "The <code>&lt;code&gt;</code> element"
+        );
+        assert_eq!(
+            toc_text("Using &lt;code&gt; in text"),
+            "Using &lt;code&gt; in text"
+        );
+        assert_eq!(
+            toc_text("<code>&lt;/code&gt;</code>"),
+            "<code>&lt;/code&gt;</code>"
+        );
+        assert_eq!(toc_text("<code>x"), "&lt;code&gt;x");
     }
 
     #[test]

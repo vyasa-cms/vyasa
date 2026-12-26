@@ -438,3 +438,31 @@ export function isEmptyDoc(doc: PMNode): boolean {
     (only.content ?? []).length === 0
   );
 }
+
+/** The top-level blocks the assistant is asked about, as the post saves them. */
+export interface BlockSpan {
+  start: number;
+  /** 0 for a caret: the place new text goes. */
+  len: number;
+}
+
+/**
+ * Where a selection from top-level node `from` to node `to` stands among the
+ * saved blocks. A caret (`empty`) is the place after its block, or before it
+ * when that block is an empty paragraph.
+ */
+export function blockSpan(doc: PMNode, from: number, to: number, empty: boolean): BlockSpan {
+  const nodes = doc.content ?? [];
+  const total = isEmptyDoc(doc) ? 0 : docToBlocks(doc).length;
+  const before = (index: number) =>
+    Math.min(total, nodes.slice(0, index).filter((n) => nodeToBlock(n) !== null).length);
+  if (empty) {
+    // A cursor in the gap between two nodes ends before it starts.
+    if (to < from) return { start: before(from), len: 0 };
+    const node = nodes[from];
+    const blank = node?.type === "paragraph" && (node.content ?? []).length === 0;
+    return { start: before(blank ? from : from + 1), len: 0 };
+  }
+  const start = before(from);
+  return { start, len: before(to + 1) - start };
+}

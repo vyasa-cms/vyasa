@@ -19,6 +19,8 @@ pub mod embed_preview;
 pub mod export;
 pub mod forms;
 pub mod freshness;
+pub mod import_cleanup;
+pub mod import_source;
 pub mod language;
 pub mod link_suggest;
 pub mod locks;
@@ -184,6 +186,10 @@ fn post_routes() -> Guarded {
         .at("/posts/{id}/revisions/{rid}/restore", |r| {
             r.post(Cap(EditPosts), posts::restore_revision)
         })
+        .at("/posts/{id}/import-source", |r| {
+            r.get(Cap(EditPosts), import_source::get)
+                .delete(Cap(EditPosts), import_source::delete)
+        })
         .at("/posts/{id}/autosave", |r| {
             r.put(Cap(EditPosts), posts::autosave)
         })
@@ -196,11 +202,17 @@ fn post_routes() -> Guarded {
         .at("/posts/{id}/assistant/writing", |r| {
             r.post(Cap(EditPosts), assistant::writing)
         })
+        .at("/posts/{id}/assistant/seo", |r| {
+            r.post(Cap(EditPosts), assistant::seo)
+        })
         .at("/posts/{id}/assistant/requests/{request_id}", |r| {
             r.get(Cap(EditPosts), assistant::request)
         })
         .at("/posts/{id}/freshness", |r| {
             r.post(Cap(EditPosts), freshness::run)
+        })
+        .at("/posts/{id}/import-cleanup", |r| {
+            r.post(Cap(EditPosts), import_cleanup::run)
         })
         .at("/posts/{id}/language", |r| {
             r.get(Authenticated, language::get)

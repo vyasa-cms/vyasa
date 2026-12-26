@@ -154,6 +154,7 @@ unless the setting `ask_site` is on and the caller has `edit_posts`.
 | PUT | /posts/{id} | edit_posts |
 | GET | /posts/{id}/assistant | edit_posts |
 | GET | /posts/{id}/assistant/requests/{request_id} | edit_posts |
+| POST | /posts/{id}/assistant/seo | edit_posts |
 | POST | /posts/{id}/assistant/writing | edit_posts |
 | GET | /posts/{id}/audio | view_admin |
 | POST | /posts/{id}/autofill | edit_posts |
@@ -166,6 +167,9 @@ unless the setting `ask_site` is on and the caller has `edit_posts`.
 | POST | /posts/{id}/duplicate | edit_posts |
 | POST | /posts/{id}/embed | edit_posts |
 | POST | /posts/{id}/freshness | edit_posts |
+| POST | /posts/{id}/import-cleanup | edit_posts |
+| DELETE | /posts/{id}/import-source | edit_posts |
+| GET | /posts/{id}/import-source | edit_posts |
 | GET | /posts/{id}/language | authenticated |
 | PUT | /posts/{id}/language | edit_posts |
 | GET | /posts/{id}/link-check | edit_posts |

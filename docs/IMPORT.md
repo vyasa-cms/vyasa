@@ -79,6 +79,31 @@ counted as skipped. Without `--media-url` no media is fetched.
 - Elements nested more than 128 deep are read as their text. A post the editor would not save again (for example,
   text containing `javascript:`) is imported and reported with a warning.
 
+### The original HTML is kept
+
+Each imported post and page keeps the HTML it was converted from, with the converter's warnings for it.
+The two are saved together with the entry: if the source cannot be saved, neither is the entry, and the next run
+tries it again.
+`GET /api/v1/posts/{id}/import-source` reads them and `DELETE /api/v1/posts/{id}/import-source` removes them once the
+entry has been cleaned up; whoever may edit the entry may do both. The HTML is the old site's markup as it was,
+scripts included, so show it as text, never as a page. It is kept until it is removed or the entry is deleted for
+good, and it is in database backups like the rest of the content. A dry run keeps nothing, and posts imported by an
+earlier release have none.
+
+### Cleaning up an imported post
+
+Off by default; turn it on with `VYASA_CMS_IMPORT_CLEANUP=true`. `POST /api/v1/posts/{id}/import-cleanup` asks the
+site's text model what in an imported entry needs repair: a bold line that is really a heading, a typed list, loose
+code and old shortcodes it knows. Vyasa makes those repairs itself, so the model does not rewrite the text. It also
+points links at the old site to the imported entry (only addresses the import recorded; none is guessed, and a
+link to an entry that is not published stays and is reported), writes a
+missing excerpt, and fills empty `alt` texts from the media library, the caption or the file name. An excerpt or
+`alt` with a number, name or address the post does not have is dropped and reported.
+
+The result is one proposal under **Proposals**; the entry changes only when you accept it. The answer also lists
+what is left for you to check. A run sends the entry's blocks, the old HTML (cut at 60,000 characters) and the
+import warnings to the model provider you configured, and is billed by that provider.
+
 ### Dry runs, warnings and re-runs
 
 `--dry-run` reads the source and prints how many users, posts, terms, comments and media items would be imported,
