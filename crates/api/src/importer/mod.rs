@@ -6,6 +6,7 @@
 //! idempotent re-runs, and downloads media attachments with bounded
 //! concurrency.
 
+mod addresses;
 pub mod html_to_blocks;
 pub mod media;
 pub mod pg_source;
@@ -219,6 +220,7 @@ pub async fn run<S: wp::WpSource>(
     // ---- posts (+ pages), newest last so parents pre-exist ----
     let author_fallback = first_admin_id(dest).await?;
     let mut post_map: HashMap<i64, i64> = HashMap::new();
+    let mut addresses: HashMap<i64, Vec<String>> = source.addresses().await?.into_iter().collect();
     for wp in source.posts().await? {
         let key = import_meta_key("post", wp.id);
         if let Some(existing) = dest_pool.find_id_by_import_key(&key).await? {
@@ -230,7 +232,7 @@ pub async fn run<S: wp::WpSource>(
         }
         let (doc, warnings) = html_to_blocks::convert(&wp.content_html);
         if !warnings.is_empty() && !opts.dry_run {
-            for w in warnings {
+            for w in &warnings {
                 report
                     .warnings
                     .push(format!("post {} ({}): {w}", wp.id, wp.slug));
@@ -268,30 +270,36 @@ pub async fn run<S: wp::WpSource>(
             }
         }
         match dest_pool
-            .insert(&vyasa_db::repo::NewPost {
-                id: vyasa_common::next_id_i64(),
-                layout: None,
-                post_type: ptype,
-                status: if published {
-                    vyasa_db::content_models::PostStatus::Published
-                } else {
-                    vyasa_db::content_models::PostStatus::Draft
+            .insert_imported(
+                &vyasa_db::repo::NewPost {
+                    id: vyasa_common::next_id_i64(),
+                    layout: None,
+                    post_type: ptype,
+                    status: if published {
+                        vyasa_db::content_models::PostStatus::Published
+                    } else {
+                        vyasa_db::content_models::PostStatus::Draft
+                    },
+                    slug: wp.slug.clone(),
+                    title: wp.title.clone(),
+                    content: serde_json::to_value(&doc).unwrap_or_default(),
+                    excerpt: Some(wp.excerpt.clone()),
+                    author_id: author,
+                    parent_id: None,
+                    meta,
+                    // WordPress's own publish date; the import time only when
+                    // the copy has none.
+                    published_at: published
+                        .then(|| wp.published_at.unwrap_or_else(chrono::Utc::now)),
+                    scheduled_for: None,
+                    password_hash: None,
+                    position: 0,
+                    path_prefix: None,
                 },
-                slug: wp.slug.clone(),
-                title: wp.title.clone(),
-                content: serde_json::to_value(&doc).unwrap_or_default(),
-                excerpt: Some(wp.excerpt.clone()),
-                author_id: author,
-                parent_id: None,
-                meta,
-                // WordPress's own publish date; the import time only when
-                // the copy has none.
-                published_at: published.then(|| wp.published_at.unwrap_or_else(chrono::Utc::now)),
-                scheduled_for: None,
-                password_hash: None,
-                position: 0,
-                path_prefix: None,
-            })
+                &wp.content_html,
+                &warnings,
+                &addresses.remove(&wp.id).unwrap_or_default(),
+            )
             .await
         {
             Ok(row) => {
@@ -542,6 +550,41 @@ mod wp_import_tests {
     }
 
     #[tokio::test]
+    async fn a_post_that_converted_with_warnings_keeps_them_with_its_source() {
+        let db = TestDb::new().await;
+        let pool = db.pool().clone();
+        sqlx::query(
+            "INSERT INTO users (id, email, username, display_name, role, email_verified_at)
+             VALUES (83_101, 'a@example.com', 'a', 'A', 'admin', now())",
+        )
+        .execute(&pool)
+        .await
+        .expect("admin");
+        let mut source = fixture();
+        source.posts[1].content_html = "<p>Body</p><script>old()</script>".into();
+
+        run(&source, &pool, &opts(true)).await.expect("dry run");
+        let kept: i64 = sqlx::query_scalar("SELECT count(*) FROM imported_sources")
+            .fetch_one(&pool)
+            .await
+            .expect("count");
+        assert_eq!(kept, 0, "a dry run keeps nothing");
+
+        run(&source, &pool, &opts(false)).await.expect("import");
+
+        let (html, warnings): (String, serde_json::Value) = sqlx::query_as(
+            "SELECT s.html, s.warnings FROM imported_sources s JOIN posts p ON p.id = s.post_id
+             WHERE p.slug = 'about-page'",
+        )
+        .fetch_one(&pool)
+        .await
+        .expect("source");
+        assert_eq!(html, source.posts[1].content_html);
+        assert!(warnings[0].as_str().is_some(), "{warnings}");
+        pool.close().await;
+    }
+
+    #[tokio::test]
     async fn wp_import_counts_blocks_and_idempotency() {
         let db = TestDb::new().await;
         let pool = db.pool().clone();
@@ -608,6 +651,20 @@ mod wp_import_tests {
         let para_s = para.to_string();
         assert!(para_s.contains("<strong>bold</strong>"), "{para_s}");
         assert!(para_s.contains("https://example.com"), "{para_s}");
+
+        // The HTML each post was converted from is kept beside it.
+        let kept: Vec<(String, String)> = sqlx::query_as(
+            "SELECT p.slug, s.html FROM imported_sources s JOIN posts p ON p.id = s.post_id
+             ORDER BY p.slug",
+        )
+        .fetch_all(&pool)
+        .await
+        .expect("sources");
+        assert_eq!(
+            kept,
+            [("about-page", 1), ("wp-hello", 0)]
+                .map(|(slug, i)| (slug.to_owned(), source.posts[i].content_html.clone()))
+        );
 
         // Re-run is idempotent.
         let rerun = run(&source, &pool, &opts(false)).await.expect("rerun");
@@ -881,6 +938,21 @@ mod wp_import_tests {
             published_at,
             Some(chrono::Utc.with_ymd_and_hms(2024, 5, 4, 10, 30, 0).unwrap())
         );
+        let kept = vyasa_db::repo::imported_sources::ImportedSourcesRepo::new(pool.clone());
+        assert_eq!(
+            kept.addresses_of(post_id).await.expect("addresses"),
+            [
+                "https://old.example.com/2024/05/hello-world/",
+                "https://old.example.com/?p=3"
+            ]
+        );
+        let about = "https://old.example.com/about/".to_owned();
+        let found = kept
+            .posts_at(&[about.clone(), "https://old.example.com/about".into()])
+            .await
+            .expect("lookup");
+        assert_eq!(found.len(), 1, "exact addresses only: {found:?}");
+        assert_eq!(found[0].0, about);
         let draft_slug: String = sqlx::query_scalar(
             "SELECT slug FROM posts WHERE title = 'A draft' AND status = 'draft'",
         )

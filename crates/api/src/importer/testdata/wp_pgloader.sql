@@ -15,6 +15,9 @@ CREATE TABLE wp_posts (
     guid text NOT NULL, menu_order bigint NOT NULL, post_type text NOT NULL,
     post_mime_type text NOT NULL, comment_count bigint NOT NULL
 );
+CREATE TABLE wp_options (
+    option_id numeric PRIMARY KEY, option_name text NOT NULL, option_value text NOT NULL
+);
 CREATE TABLE wp_postmeta (
     meta_id numeric PRIMARY KEY, post_id numeric NOT NULL, meta_key text, meta_value text
 );
@@ -56,6 +59,10 @@ INSERT INTO wp_posts VALUES
     (20, 7, '2024-05-04 12:00:00+02', '2024-05-04 10:00:00+00', '', 'photo', '', 'inherit', 'open',
      'photo', NULL, 3, 'https://old.example.com/wp-content/uploads/2024/05/photo.jpg', 0,
      'attachment', 'image/jpeg', 0);
+
+INSERT INTO wp_options VALUES
+    (1, 'home', 'https://old.example.com'),
+    (2, 'permalink_structure', '/%year%/%monthnum%/%postname%/');
 
 INSERT INTO wp_postmeta VALUES
     (1, 20, '_wp_attached_file', '2024/05/photo.jpg'),

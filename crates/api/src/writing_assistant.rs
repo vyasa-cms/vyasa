@@ -13,6 +13,7 @@ use vyasa_core::block::{Block, BlockDocument, SCHEMA_VERSION};
 use vyasa_core::proposal::{ProposalService, Propose, Target, TaskKind};
 use vyasa_core::user::{can, Capability};
 use vyasa_db::content_models::PostRow;
+use vyasa_db::models::UserRow;
 use vyasa_db::repo::content_proposals::post_base;
 use vyasa_db::repo::{AssistantRequestRow, AssistantRequestsRepo, NewAssistantRequest};
 
@@ -25,7 +26,7 @@ pub const JOB_KIND: &str = "ai_writing";
 const SUMMARY_CHARS: usize = 500;
 /// The longest a run may take. It is shorter than the time after which a
 /// running request is taken for abandoned, so two runs never overlap.
-const RUN_LIMIT: Duration = Duration::from_mins(20);
+pub(crate) const RUN_LIMIT: Duration = Duration::from_mins(20);
 /// What a person reads when the post changed under a queued request.
 const MOVED: &str = "the post changed after you asked; ask again";
 
@@ -147,12 +148,13 @@ pub async fn run(state: &AppState, request_id: i64) -> Result<(), AppError> {
     }
 }
 
-/// The right to edit the post can be withdrawn while a request waits.
-async fn still_may_edit(
+/// The right to edit the post can be withdrawn while a request waits. Returns
+/// the asker as they are now.
+pub(crate) async fn still_may_edit(
     state: &AppState,
     post: &PostRow,
     asked_by: Option<i64>,
-) -> Result<(), AppError> {
+) -> Result<UserRow, AppError> {
     let refused = || AppError::forbidden("you can no longer edit this post");
     let user = state.users.get(asked_by.ok_or_else(refused)?).await?;
     let own = post.author_id == user.id;
@@ -160,7 +162,7 @@ async fn still_may_edit(
         && can(&user, Capability::EditPosts)
         && (own || can(&user, Capability::EditOthers))
     {
-        Ok(())
+        Ok(user)
     } else {
         Err(refused())
     }

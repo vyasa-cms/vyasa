@@ -611,6 +611,22 @@ export function previewFailure(status: number, text: string): ApiError {
 
 const BASE = "";
 
+export type WritingKind = "draft" | "rewrite" | "shorten" | "expand" | "continue" | "fix";
+
+export interface WritingAsk {
+  kind: WritingKind;
+  text: string;
+  span: { start: number; len: number };
+  read_hash: string;
+}
+
+export interface AssistantRequest {
+  id: number | string;
+  status: "queued" | "running" | "done" | "failed";
+  proposal_id: number | string | null;
+  note: string | null;
+}
+
 async function request<T>(
   path: string,
   init?: RequestInit,
@@ -1543,6 +1559,20 @@ export const api = {
   },
   discardAdminPlan(id: string): Promise<void> {
     return request(`/api/v1/admin-plans/${id}/discard`, { method: "POST" });
+  },
+
+  /* -------------------------------------------------------- assistant */
+  assistantState(postId: string): Promise<{ read_hash: string }> {
+    return request(`/api/v1/posts/${postId}/assistant`);
+  },
+  askWriting(postId: string, body: WritingAsk): Promise<{ id: number | string }> {
+    return request(`/api/v1/posts/${postId}/assistant/writing`, { method: "POST", body: JSON.stringify(body) });
+  },
+  askSearchRepairs(postId: string, readHash: string): Promise<{ id: number | string }> {
+    return request(`/api/v1/posts/${postId}/assistant/seo`, { method: "POST", body: JSON.stringify({ read_hash: readHash }) });
+  },
+  assistantRequest(postId: string, requestId: number | string): Promise<AssistantRequest> {
+    return request(`/api/v1/posts/${postId}/assistant/requests/${requestId}`);
   },
 
   /* -------------------------------------------------------- patterns */
