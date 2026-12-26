@@ -222,7 +222,7 @@ dependencies = [
  "serde_urlencoded",
  "static_assertions_next",
  "tempfile",
- "thiserror 2.0.22",
+ "thiserror 2.0.24",
  "tracing",
  "tracing-futures",
 ]
@@ -258,7 +258,7 @@ dependencies = [
  "quote",
  "strum",
  "syn 2.0.119",
- "thiserror 2.0.22",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
@@ -840,7 +840,7 @@ version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0fa961b519f0b462e3a3b4a34b64d119eeaca1d59af726fe450bbba07a9fc0a1"
 dependencies = [
- "thiserror 2.0.22",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
@@ -2107,7 +2107,7 @@ dependencies = [
  "pest_derive",
  "serde",
  "serde_json",
- "thiserror 2.0.22",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
@@ -2684,7 +2684,7 @@ dependencies = [
  "jni-sys",
  "log",
  "simd_cesu8",
- "thiserror 2.0.22",
+ "thiserror 2.0.24",
  "walkdir",
  "windows-link 0.2.1",
 ]
@@ -3735,7 +3735,7 @@ dependencies = [
  "rustc-hash",
  "rustls",
  "socket2",
- "thiserror 2.0.22",
+ "thiserror 2.0.24",
  "tokio",
  "tracing",
  "web-time",
@@ -3758,7 +3758,7 @@ dependencies = [
  "rustls",
  "rustls-pki-types",
  "slab",
- "thiserror 2.0.22",
+ "thiserror 2.0.24",
  "tinyvec",
  "tracing",
  "web-time",
@@ -3926,7 +3926,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "60dc65c0ff1a7ae1294b0c67b9f14baf70b644404010370171787bfac1038fc0"
 dependencies = [
  "libredox",
- "thiserror 2.0.22",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
@@ -4235,7 +4235,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.3",
- "thiserror 2.0.22",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
@@ -4251,7 +4251,7 @@ dependencies = [
  "sarathi-tools",
  "serde",
  "serde_json",
- "thiserror 2.0.22",
+ "thiserror 2.0.24",
  "tokio",
 ]
 
@@ -4266,7 +4266,7 @@ dependencies = [
  "sarathi-provider",
  "serde",
  "serde_json",
- "thiserror 2.0.22",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
@@ -4278,7 +4278,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.3",
- "thiserror 2.0.22",
+ "thiserror 2.0.24",
  "tokio",
  "uuid",
 ]
@@ -4290,7 +4290,7 @@ source = "git+https://github.com/KrishivAI/sarathi?rev=672cde18a4633db0e3c0c1e31
 dependencies = [
  "serde",
  "serde_json",
- "thiserror 2.0.22",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
@@ -4306,7 +4306,7 @@ dependencies = [
  "sarathi-protocol",
  "serde",
  "serde_json",
- "thiserror 2.0.22",
+ "thiserror 2.0.24",
  "tokio",
 ]
 
@@ -4317,7 +4317,7 @@ source = "git+https://github.com/KrishivAI/sarathi?rev=672cde18a4633db0e3c0c1e31
 dependencies = [
  "sarathi-protocol",
  "serde_json",
- "thiserror 2.0.22",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
@@ -4692,7 +4692,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.3",
  "smallvec",
- "thiserror 2.0.22",
+ "thiserror 2.0.24",
  "tokio",
  "tokio-stream",
  "tracing",
@@ -4734,7 +4734,7 @@ dependencies = [
  "sqlx-postgres",
  "sqlx-sqlite",
  "syn 2.0.119",
- "thiserror 2.0.22",
+ "thiserror 2.0.24",
  "tokio",
  "url",
 ]
@@ -4762,7 +4762,7 @@ dependencies = [
  "sha1 0.11.0",
  "sha2 0.11.3",
  "sqlx-core",
- "thiserror 2.0.22",
+ "thiserror 2.0.24",
  "tracing",
 ]
 
@@ -4797,7 +4797,7 @@ dependencies = [
  "smallvec",
  "sqlx-core",
  "stringprep",
- "thiserror 2.0.22",
+ "thiserror 2.0.24",
  "tracing",
  "whoami",
 ]
@@ -4822,7 +4822,7 @@ dependencies = [
  "percent-encoding",
  "serde",
  "sqlx-core",
- "thiserror 2.0.22",
+ "thiserror 2.0.24",
  "tracing",
  "url",
 ]
@@ -4965,7 +4965,7 @@ dependencies = [
  "serde",
  "serde_derive",
  "serde_json",
- "thiserror 2.0.22",
+ "thiserror 2.0.24",
  "walkdir",
  "yaml-rust",
 ]
@@ -5044,7 +5044,7 @@ dependencies = [
  "tantivy-stacker",
  "tantivy-tokenizer-api",
  "tempfile",
- "thiserror 2.0.22",
+ "thiserror 2.0.24",
  "time",
  "typetag",
  "unwrap-infallible",
@@ -5237,11 +5237,11 @@ dependencies = [
 
 [[package]]
 name = "thiserror"
-version = "2.0.22"
+version = "2.0.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7b7327c14fbbaded77b23f1429185cf047428534ba6ca9f748e5cc2dcafc32ba"
+checksum = "c21300cb2a837045128c2d4c73955e9e85128ad08d789c1b41c24ee1b116d8d6"
 dependencies = [
- "thiserror-impl 2.0.22",
+ "thiserror-impl 2.0.24",
 ]
 
 [[package]]
@@ -5257,9 +5257,9 @@ dependencies = [
 
 [[package]]
 name = "thiserror-impl"
-version = "2.0.22"
+version = "2.0.24"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b986a5e7f7af45e778b1dfb9aa98546d812c3bb6b7250d58fefc5014e90b8e7b"
+checksum = "a34eeede7ab47a68da2c8682932c532f95f05d48040854615b1abea0beb3f2a1"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -5643,7 +5643,7 @@ dependencies = [
  "log",
  "rand 0.9.5",
  "sha1 0.10.7",
- "thiserror 2.0.22",
+ "thiserror 2.0.24",
 ]
 
 [[package]]
@@ -6010,7 +6010,7 @@ dependencies = [
  "criterion",
  "deunicode",
  "serde",
- "thiserror 2.0.22",
+ "thiserror 2.0.24",
  "tracing",
  "tracing-subscriber",
 ]
@@ -6174,7 +6174,7 @@ dependencies = [
  "serde_path_to_error",
  "syntect",
  "tera 1.20.1",
- "thiserror 2.0.22",
+ "thiserror 2.0.24",
  "tokio",
  "toml",
  "vyasa-core",
@@ -6736,7 +6736,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7e4a23bdca23f90a8668e326d20935071dec95275fbaf381ecc6d2a158ac3d76"
 dependencies = [
  "bitflags",
- "thiserror 2.0.22",
+ "thiserror 2.0.24",
  "tracing",
  "wasmtime",
  "wasmtime-environ",
