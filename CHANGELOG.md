@@ -23,6 +23,8 @@ follows [semantic versioning](https://semver.org) as described in
 - Social assistant (behind the same `VYASA_CMS_ASSISTANT` flag): "Announcement texts" in the editor's sidebar, and `POST /api/v1/posts/{id}/assistant/social`, draft the texts that announce a post, for X, LinkedIn, the newsletter and a social card. Every number, version and name in them has to be in the post or in what you asked, and a text that fails a check is left out with the reason. "Use" puts a text in the editor's form, which you then save; the others are there to copy. Nothing is sent. The site needs its address set (`site_url`).
 - `ai-eval replay DIR` replays recorded writing, SEO, answer-engine, audit, docs sync and analytics briefs offline.
 - Newsletter: an entry can carry its own email subject (up to 60 characters), preview line (110) and summary (1,200), written in the editor's Newsletter section after the first save and stored in `meta` (`newsletter_subject`, `newsletter_preview`, `newsletter_summary`). Each one left empty falls back as before: the subject to the site name and title, the summary to the excerpt, and no preview line. An entry's meta is public with the entry, and so are these texts.
+- `ai-eval replay DIR` also replays recorded answer-engine briefs.
+- `ai-eval freshness FILE` runs a set of freshness briefs through the site's own rules, with no model, and reports the outdated values found, the guard breaches and the unsourced values listed.
 - `ai-eval --task seo` runs the SEO briefs through the code the site runs, and reports guard
   breaches and the clean briefs apart.
 
