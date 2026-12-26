@@ -670,3 +670,154 @@ async fn two_admins_suspending_each_other_leave_exactly_one() {
         users.set_suspended(b, false).await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn parent_rename_and_move_emit_single_listing_changed_and_child_prior_paths() {
+    use vyasa_core::post::hierarchy;
+
+    let ctx = setup().await;
+    let author = user(&ctx.pool, Role::Author).await;
+    let ty = PostType::register("guide-pi-events").unwrap();
+    PostType::set_traits("guide-pi-events", true, None).unwrap();
+
+    let mut parent_in = new_post(author, "Guides", Some("guides-v1".into()));
+    parent_in.post_type = ty;
+    parent_in.status = PostStatus::Published;
+    let parent = ctx.posts.create(parent_in).await.unwrap();
+
+    let mut section_b_in = new_post(author, "Ref", Some("ref".into()));
+    section_b_in.post_type = ty;
+    section_b_in.status = PostStatus::Published;
+    let section_b = ctx.posts.create(section_b_in).await.unwrap();
+
+    let mut children = Vec::new();
+    for i in 1..=3 {
+        let mut child_in = new_post(author, &format!("Child {i}"), Some(format!("c{i}")));
+        child_in.post_type = ty;
+        child_in.status = PostStatus::Published;
+        child_in.parent_id = Some(parent.id);
+        child_in.position = Some(i * 10);
+        children.push(ctx.posts.create(child_in).await.unwrap());
+    }
+    let watched: std::collections::HashSet<i64> = std::iter::once(parent.id)
+        .chain(children.iter().map(|c| c.id))
+        .collect();
+
+    // 1. `update` renaming parent emits 1 `listing_changed: true` (parent) +
+    //    3 `listing_changed: false` descendant events with prior public paths.
+    let mut rx = events::subscribe();
+    ctx.posts
+        .update(
+            parent.id,
+            UpdatePost {
+                slug: Some("guides-v2".into()),
+                ..UpdatePost::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let mut update_events = Vec::new();
+    while let Ok(ev) = rx.try_recv() {
+        if let Event::Updated(u) = ev {
+            if watched.contains(&u.post_id) {
+                update_events.push(u);
+            }
+        }
+    }
+    assert_eq!(update_events.len(), 4, "{update_events:?}");
+    assert_eq!(update_events[0].post_id, parent.id);
+    assert!(update_events[0].listing_changed);
+    assert_eq!(
+        update_events[0].prior_public_path.as_deref(),
+        Some("guides-v1")
+    );
+    assert_eq!(
+        update_events.iter().filter(|u| u.listing_changed).count(),
+        1
+    );
+    for (idx, child) in children.iter().enumerate() {
+        let ev = update_events
+            .iter()
+            .find(|u| u.post_id == child.id)
+            .expect("child event");
+        assert!(
+            !ev.listing_changed,
+            "descendant must have listing_changed=false"
+        );
+        assert!(ev.was_public);
+        assert_eq!(
+            ev.prior_public_path.as_deref(),
+            Some(format!("guides-v1/c{}", idx + 1).as_str())
+        );
+    }
+
+    // 2. `move_entries` moving a draft parent with published children emits
+    //    `listing_changed: true` on the first touched published entry (first),
+    //    and `listing_changed: false` on the remaining touched entries.
+    let mut draft_root_in = new_post(author, "Draft Root", Some("draft-root".into()));
+    draft_root_in.post_type = ty;
+    draft_root_in.status = PostStatus::Draft;
+    let draft_root = ctx.posts.create(draft_root_in).await.unwrap();
+    let mut draft_kids = Vec::new();
+    for i in 1..=3 {
+        let mut kid_in = new_post(author, &format!("Kid {i}"), Some(format!("dk{i}")));
+        kid_in.post_type = ty;
+        kid_in.status = PostStatus::Published;
+        kid_in.parent_id = Some(draft_root.id);
+        kid_in.position = Some(i * 10);
+        draft_kids.push(ctx.posts.create(kid_in).await.unwrap());
+    }
+    let watched_move: std::collections::HashSet<i64> = std::iter::once(draft_root.id)
+        .chain(draft_kids.iter().map(|c| c.id))
+        .collect();
+    while rx.try_recv().is_ok() {}
+
+    ctx.posts
+        .move_entries(
+            ty,
+            &[hierarchy::Move {
+                id: draft_root.id,
+                parent_id: Some(section_b.id),
+                position: 0,
+            }],
+        )
+        .await
+        .unwrap();
+
+    let mut move_events = Vec::new();
+    while let Ok(ev) = rx.try_recv() {
+        if let Event::Updated(u) = ev {
+            if watched_move.contains(&u.post_id) {
+                move_events.push(u);
+            }
+        }
+    }
+    assert_eq!(move_events.len(), 4, "{move_events:?}");
+    assert!(
+        move_events[0].was_public && move_events[0].listing_changed,
+        "first emitted move event must be the first published touched entry with listing_changed=true: {move_events:?}"
+    );
+    assert_eq!(
+        move_events.iter().filter(|u| u.listing_changed).count(),
+        1,
+        "{move_events:?}"
+    );
+    let draft_ev = move_events
+        .iter()
+        .find(|u| u.post_id == draft_root.id)
+        .expect("draft parent move event");
+    assert!(!draft_ev.listing_changed);
+    assert!(!draft_ev.was_public);
+    for (idx, kid) in draft_kids.iter().enumerate() {
+        let ev = move_events
+            .iter()
+            .find(|u| u.post_id == kid.id)
+            .expect("kid move event");
+        assert!(ev.was_public);
+        assert_eq!(
+            ev.prior_public_path.as_deref(),
+            Some(format!("draft-root/dk{}", idx + 1).as_str())
+        );
+    }
+}

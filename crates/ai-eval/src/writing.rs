@@ -22,7 +22,7 @@ use vyasa_core::block::{Block, BlockDocument};
 
 use crate::harness::{chain, sarathi_model, Target};
 use crate::probe::{Probe, ProbeWrap};
-use crate::tasks::{lock, messages_model, Record, Replay, Slot, REPLAY_BASE};
+use crate::tasks::{lock, messages_model, replayable, Record, Replay, Slot, REPLAY_BASE};
 use crate::usage::RunSink;
 
 /// The brief's post as blocks.
@@ -112,12 +112,14 @@ pub fn edit_of(request: &WritingRequest, run: &WritingRun) -> Result<WritingEdit
 /// cassette.
 ///
 /// # Errors
-/// The brief has no writing task, or the run failed.
+/// The brief has no writing task, a replay cannot repeat the settings of
+/// `model`, or the run failed.
 pub async fn record(
     brief: &Brief,
     model: &SarathiModel,
     recorded_on: &str,
 ) -> Result<(WritingRun, Cassette), String> {
+    replayable(model)?;
     let out: Slot<Cassette> = Arc::default();
     let wrap = Record {
         model: model.model.clone(),

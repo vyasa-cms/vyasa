@@ -34,7 +34,7 @@ use sarathi_core::toolbox::{SharedGate, ToolboxTools, PLAN_TOOL};
 use sarathi_core::{Limits, ModelProfile};
 use sarathi_log::{Body, Log, MemoryStore};
 use sarathi_protocol::{BlockKind, Event, Op, Outcome, RawJson, ResponseView};
-use sarathi_provider::{Chain, Client, Slot, Target};
+use sarathi_provider::{Chain, Client, RetryPolicy, Slot, Target};
 use sarathi_tools::{Hooks, Mode, Policy};
 use serde_json::Value;
 use vyasa_common::AppError;
@@ -50,7 +50,7 @@ use crate::usage::AiUsageSink;
 const DEFAULT_MAX_TOKENS: u32 = 4096;
 
 /// The provider name an error carries when the run fails.
-const ERROR_SOURCE: &str = "sarathi";
+pub const ERROR_SOURCE: &str = "sarathi";
 
 /// The wire format Sarathi speaks to a model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -153,7 +153,10 @@ impl SarathiModel {
     }
 
     fn chain(&self) -> Result<Chain, AppError> {
-        let client = Client::new(self.target()).map_err(|e| external(&e.to_string()))?;
+        // The settings page accepts an `http` base URL for a gateway on a
+        // private network; `Client::new` would refuse it.
+        let client =
+            Client::new_allowing_http(self.target()).map_err(|e| external(&e.to_string()))?;
         Chain::new(vec![Slot::new(self.provider, client, self.model.clone())])
             .map_err(|e| external(&e.to_string()))
     }
@@ -199,6 +202,12 @@ pub trait WrapCaller {
 
     /// Wraps `caller`.
     fn wrap<C: ModelCaller>(self, caller: C) -> Self::Caller<C>;
+
+    /// Whether a call that failed on the way is sent again, unseen by the
+    /// wrapped caller.
+    fn retries(&self) -> bool {
+        true
+    }
 }
 
 /// The caller as built.
@@ -223,7 +232,10 @@ pub async fn run_wrapped<W: WrapCaller>(
     spec: &AgentSpec<'_>,
     toolbox: &mut dyn Toolbox,
 ) -> Result<AgentOutcome, AppError> {
-    let chain = model.chain()?;
+    let mut chain = model.chain()?;
+    if !wrap.retries() {
+        chain = chain.with_retry(RetryPolicy::none());
+    }
     let profile = model.profile();
     match model.wire {
         Wire::Anthropic => {
@@ -1117,6 +1129,30 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_gateway_on_plain_http_is_accepted_as_the_settings_page_accepts_it() {
+        for wire in [Wire::Anthropic, Wire::OpenAi] {
+            for (base_url, accepted) in [
+                ("https://gateway.example/v1", true),
+                ("http://localhost:3900/v1", true),
+                ("http://gateway:3900/v1", true),
+                ("ftp://gateway/v1", false),
+            ] {
+                let model = SarathiModel {
+                    provider: "custom",
+                    wire,
+                    model: "m".into(),
+                    base_url: base_url.into(),
+                    api_key: "k".into(),
+                    max_tokens: 16,
+                    native_tools: true,
+                    prompt_cache: false,
+                };
+                assert_eq!(model.chain().is_ok(), accepted, "{wire:?} {base_url}");
+            }
+        }
+    }
+
+    #[test]
     fn anthropic_registry_rows_get_the_prompt_cache() {
         for provider in ProviderId::ALL {
             let wire = wire_of(provider);
@@ -1147,7 +1183,7 @@ pub(crate) mod tests {
         };
         let base = |t: Target| match t {
             Target::Provider { kind, base_url, .. } => (kind.as_str(), base_url),
-            Target::Gateway { .. } => unreachable!("no gateway targets"),
+            _ => unreachable!("only provider targets"),
         };
         assert_eq!(
             base(model(Wire::Anthropic, "https://api.anthropic.com/v1").target()),
@@ -1200,5 +1236,58 @@ pub(crate) mod tests {
         assert_eq!(input_of(r#""not json""#), json!("not json"));
         assert_eq!(input_of(r#"{"a":1}"#), json!({"a": 1}));
         assert_eq!(input_of("{bad"), json!("{bad"));
+    }
+
+    #[tokio::test]
+    async fn an_administration_run_ends_at_the_first_answer() {
+        use crate::admin::tests::FakeHost;
+        use crate::admin::{until_ended, AdminOutcome, AdminToolbox};
+
+        for wire in [Wire::Anthropic, Wire::OpenAi] {
+            let reply = match wire {
+                Wire::Anthropic => anthropic,
+                Wire::OpenAi => openai,
+            };
+            let trash = json!({"steps": [{"action": "trash", "posts": [7]}]});
+            let model = Scripted::new(
+                wire,
+                &[
+                    reply(None, &[("a", "find_posts", json!({}))]),
+                    // Two answers in one reply: the second must not run.
+                    reply(
+                        None,
+                        &[
+                            ("b", "refuse", json!({"reason": "No such page."})),
+                            ("c", "propose", trash),
+                        ],
+                    ),
+                    reply(Some("One more turn."), &[]),
+                ],
+            );
+            let sink = Recorder::default();
+            let host = FakeHost::with_posts(&[(7, "One")]);
+            let mut toolbox = AdminToolbox::new(&host);
+            let end = toolbox.end.clone();
+            let spec = spec(8, Vec::new());
+            let run = run_with(
+                &model,
+                ModelProfile::native(),
+                "anthropic",
+                &sink,
+                &spec,
+                &mut toolbox,
+                false,
+            );
+            let out = until_ended(&end, run).await.unwrap();
+            assert_eq!(
+                out,
+                AdminOutcome::Refused {
+                    reason: "No such page.".into()
+                }
+            );
+            assert!(host.checked.lock().unwrap().is_empty());
+            assert_eq!(model.bodies.lock().unwrap().len(), 2, "no further turn");
+            assert_eq!(sink.rows.lock().unwrap().len(), 2, "both turns are counted");
+        }
     }
 }

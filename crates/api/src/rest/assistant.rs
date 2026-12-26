@@ -18,6 +18,7 @@ use vyasa_db::repo::AssistantRequestsRepo;
 use crate::error::{ApiError, ApiErrorBody, ApiResult};
 use crate::middleware::Principal;
 use crate::policy;
+use crate::seo_assistant::{self, SeoInput};
 use crate::state::AppState;
 use crate::writing_assistant::{self, WritingInput};
 
@@ -26,6 +27,16 @@ use crate::writing_assistant::{self, WritingInput};
 pub struct AssistantPostResponse {
     /// Fingerprint of the post as it is now; send it back with a request.
     pub read_hash: String,
+}
+
+/// The shape of [`Span`] in the API description.
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code, reason = "only described, never built")]
+pub struct WritingSpan {
+    /// Index of the first top-level block.
+    start: usize,
+    /// How many blocks.
+    len: usize,
 }
 
 /// A request for an edit.
@@ -39,10 +50,21 @@ pub struct WritingAskRequest {
     pub text: String,
     /// The top-level blocks it applies to; length 0 for `draft` and
     /// `continue`.
-    #[schema(value_type = Object)]
+    #[schema(value_type = WritingSpan)]
     pub span: Span,
     /// The post's fingerprint when you read it.
     pub read_hash: String,
+}
+
+/// A request for search repairs.
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SeoAskRequest {
+    /// The post's fingerprint when you read it.
+    pub read_hash: String,
+    /// Anything to keep in mind (up to 2000 characters).
+    #[serde(default)]
+    pub text: Option<String>,
 }
 
 /// The request that was queued.
@@ -76,6 +98,7 @@ async fn askable(state: &AppState, principal: &Principal, id: i64) -> ApiResult<
 #[utoipa::path(
     get,
     path = "/api/v1/posts/{id}/assistant",
+    operation_id = "assistant_post",
     tag = "assistant",
     security(("session_cookie" = []), ("api_key" = [])),
     params(("id" = i64, Path, description = "Post id")),
@@ -129,6 +152,36 @@ pub async fn writing(
     };
     let id =
         writing_assistant::ask(&state, &post, input, &body.read_hash, principal.user().id).await?;
+    Ok((StatusCode::ACCEPTED, Json(AssistantQueuedResponse { id })))
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/v1/posts/{id}/assistant/seo",
+    tag = "assistant",
+    security(("session_cookie" = []), ("api_key" = [])),
+    params(("id" = i64, Path, description = "Post id")),
+    request_body = SeoAskRequest,
+    responses(
+        (status = 202, body = AssistantQueuedResponse),
+        (status = 403, body = ApiErrorBody),
+        (status = 404, body = ApiErrorBody),
+        (status = 400, body = ApiErrorBody),
+        (status = 409, body = ApiErrorBody),
+        (status = 422, body = ApiErrorBody),
+    )
+)]
+/// Asks for search repairs to a post: titles, descriptions and links.
+pub async fn seo(
+    State(state): State<AppState>,
+    principal: Principal,
+    Path(id): Path<i64>,
+    Json(body): Json<SeoAskRequest>,
+) -> ApiResult<(StatusCode, Json<AssistantQueuedResponse>)> {
+    let post = askable(&state, &principal, id).await?;
+    crate::rest::posts::refuse_managed(&state, &[id]).await?;
+    let input = SeoInput::new(body.text);
+    let id = seo_assistant::ask(&state, &post, input, &body.read_hash, principal.user().id).await?;
     Ok((StatusCode::ACCEPTED, Json(AssistantQueuedResponse { id })))
 }
 

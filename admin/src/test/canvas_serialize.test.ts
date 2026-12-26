@@ -1,8 +1,10 @@
 import { describe, expect, it } from "vitest";
 import {
+  blockSpan,
   blocksToDoc,
   docToBlocks,
   isEmptyDoc,
+  type PMNode,
 } from "@/components/editor/canvas/serialize";
 import {
   htmlToInline,
@@ -224,5 +226,35 @@ describe("wire-format tolerance", () => {
       { kind: "paragraph", attrs: { text: "Secret draft" } },
     ]);
     expect(docToBlocks(blocksToDoc(blocks))).toEqual(blocks);
+  });
+});
+
+describe("blockSpan", () => {
+  const para = (text: string) => ({
+    type: "paragraph",
+    content: text === "" ? [] : [{ type: "text", text }],
+  });
+  const doc = (...content: PMNode[]) => ({ type: "doc", content });
+
+  it("covers the selected top-level blocks", () => {
+    const d = doc(para("a"), para("b"), para("c"));
+    expect(blockSpan(d, 1, 2, false)).toEqual({ start: 1, len: 2 });
+  });
+
+  it("puts a caret after its block, and in an empty paragraph before it", () => {
+    const d = doc(para("a"), para(""), para("c"));
+    expect(blockSpan(d, 0, 0, true)).toEqual({ start: 1, len: 0 });
+    expect(blockSpan(d, 1, 1, true)).toEqual({ start: 1, len: 0 });
+  });
+
+  it("puts a gap cursor before the node after it", () => {
+    const d = doc(para("a"), para("b"), para("c"));
+    expect(blockSpan(d, 1, 0, true)).toEqual({ start: 1, len: 0 });
+  });
+
+  it("stays inside the saved post past its last block", () => {
+    expect(blockSpan(doc(para("")), 0, 0, true)).toEqual({ start: 0, len: 0 });
+    expect(blockSpan(doc(para("a"), para("")), 1, 1, true)).toEqual({ start: 1, len: 0 });
+    expect(blockSpan(doc(para("a"), para("")), 0, 1, false)).toEqual({ start: 0, len: 1 });
   });
 });

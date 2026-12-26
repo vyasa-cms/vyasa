@@ -347,6 +347,24 @@ impl PluginSurface {
         self.inner.read().await.layouts.get(slug).cloned()
     }
 
+    /// Custom type slugs that currently have a plugin-supplied default layout.
+    pub async fn type_layout_slugs(&self) -> Vec<String> {
+        self.inner.read().await.layouts.keys().cloned().collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn insert_type_layout_for_test(
+        &self,
+        slug: &str,
+        tree: Vec<vyasa_themes::Section>,
+    ) {
+        self.inner
+            .write()
+            .await
+            .layouts
+            .insert(slug.to_owned(), tree);
+    }
+
     /// Every designer section enabled plugins declare.
     pub async fn sections(&self) -> Vec<SectionDecl> {
         let inner = self.inner.read().await;

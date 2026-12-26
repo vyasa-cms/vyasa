@@ -50,4 +50,15 @@ async fn recorded_calls_read_back_and_count() {
             .unwrap(),
         1
     );
+    let images = logs
+        .purpose_spend_since("image-generate", since)
+        .await
+        .unwrap();
+    assert!((images - 0.5).abs() < 1e-9, "{images}");
+    let later = chrono::Utc::now() + chrono::Duration::hours(1);
+    let none = logs
+        .purpose_spend_since("image-generate", later)
+        .await
+        .unwrap();
+    assert!(none.abs() < 1e-9, "{none}");
 }

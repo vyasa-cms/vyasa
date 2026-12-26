@@ -133,6 +133,13 @@ const UNPROVEN: [StatusCode; 4] = [
 /// A declaration stricter than its handler is not visible to the matrix
 /// on any route.
 const BLIND_ROUTES: &[(&str, &str)] = &[
+    // The site assistant is off in the matrix (404). Read 2026-12-25: `ask`
+    // asks for a session and one of the declared capabilities, `accept` for
+    // a session, and all but `ask` find only the caller's own plans.
+    ("/admin-plans", "POST"),
+    ("/admin-plans/{id}", "GET"),
+    ("/admin-plans/{id}/accept", "POST"),
+    ("/admin-plans/{id}/discard", "POST"),
     ("/ai/assist/{kind}", "POST"),
     ("/ai/backfill", "POST"),
     ("/ai/generate", "POST"),
@@ -149,6 +156,11 @@ const BLIND_ROUTES: &[(&str, &str)] = &[
     ("/ai/providers/{provider}/test", "POST"),
     ("/api-keys", "POST"),
     ("/api-keys/{id}", "DELETE"),
+    // Declared public, and stricter on purpose: 404 while `ask_site` is
+    // off (as in the matrix), and while it is on, 404 to a caller without
+    // `edit_posts`. The route never answers 401; its 403 is about the
+    // page's origin. tests/ask_site.rs covers both.
+    ("/ask", "POST"),
     ("/audience/submissions/{id}", "DELETE"),
     ("/audience/subscribers/{id}", "DELETE"),
     ("/auth/login", "POST"),
@@ -244,6 +256,7 @@ const BLIND_ROUTES: &[(&str, &str)] = &[
     // `post_for_edit` once the flag is on, over the route's `edit_posts`.
     ("/posts/{id}/assistant", "GET"),
     ("/posts/{id}/assistant/requests/{request_id}", "GET"),
+    ("/posts/{id}/assistant/seo", "POST"),
     ("/posts/{id}/assistant/writing", "POST"),
     ("/posts/{id}/audio", "GET"),
     ("/posts/{id}/autofill", "POST"),
@@ -255,6 +268,12 @@ const BLIND_ROUTES: &[(&str, &str)] = &[
     ("/posts/{id}/detach", "POST"),
     ("/posts/{id}/duplicate", "POST"),
     ("/posts/{id}/embed", "POST"),
+    // Content freshness is off in the matrix (404) too.
+    ("/posts/{id}/freshness", "POST"),
+    // Import cleanup is off in the matrix (404) too.
+    ("/posts/{id}/import-cleanup", "POST"),
+    ("/posts/{id}/import-source", "DELETE"),
+    ("/posts/{id}/import-source", "GET"),
     ("/posts/{id}/language", "GET"),
     ("/posts/{id}/language", "PUT"),
     ("/posts/{id}/link-check", "GET"),
@@ -290,6 +309,7 @@ const BLIND_ROUTES: &[(&str, &str)] = &[
     ("/setup/mail/test", "POST"),
     ("/setup/site", "POST"),
     ("/setup/verify-url", "GET"),
+    ("/social-cards/draft", "POST"),
     ("/terms", "POST"),
     ("/terms/merge", "POST"),
     ("/terms/{id}", "GET"),
@@ -600,6 +620,8 @@ fn render_access_table(rules: &[RouteRule]) -> String {
          (`UPDATE_ROUTE_ACCESS=1` rewrites it). Do not edit by hand.\n\n\
          The `ANY /plugin/…` row is the one route registered outside `authz::Guarded`: a\n\
          plugin's own route, public, decided by the plugin.\n\n\
+         `POST /ask` is public in the table and stricter in its handler: it answers 404\n\
+         unless the setting `ask_site` is on and the caller has `edit_posts`.\n\n\
          | Method | Path | Access |\n|---|---|---|\n",
     );
     for (path, method, access) in rows {

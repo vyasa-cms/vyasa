@@ -134,6 +134,30 @@ describe("post editor saves", () => {
     );
   });
 
+  it("lets the assistant ask only about what the post itself holds", async () => {
+    const user = userEvent.setup();
+    const state = vi.spyOn(api, "assistantState").mockResolvedValue({ read_hash: "h" });
+    vi.spyOn(api, "updatePost").mockResolvedValue({
+      ...post,
+      title: "Hello one",
+      updated_at: "2026-09-02T00:00:00Z",
+    } as never);
+    mount();
+    const titleField = await screen.findByPlaceholderText("Post title");
+    await waitFor(() => expect(titleField).toHaveValue("Hello"));
+    // The assistant's cards are in the sidebar.
+    await user.click(screen.getAllByRole("button", { name: "Show settings" })[0]!);
+    await screen.findByText(/Switch to the visual editor/);
+    await user.type(titleField, " one");
+    await waitFor(() => expect(vi.mocked(api.autosave)).toHaveBeenCalled(), { timeout: 4000 });
+    // Autosaved, but the post still holds the old text.
+    expect(screen.getAllByText(/Save the post first/).length).toBeGreaterThan(0);
+    const asked = state.mock.calls.length;
+    await user.click(screen.getAllByRole("button", { name: "Save draft" })[0]!);
+    await waitFor(() => expect(screen.queryByText(/Save the post first/)).not.toBeInTheDocument());
+    await waitFor(() => expect(state.mock.calls.length).toBeGreaterThan(asked));
+  });
+
   it("keeps the author's text as an autosave before reloading theirs after a conflict", async () => {
     const user = userEvent.setup();
     vi.spyOn(api, "updatePost").mockRejectedValue(
