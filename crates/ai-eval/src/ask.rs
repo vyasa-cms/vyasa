@@ -13,7 +13,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -408,8 +407,6 @@ pub struct AskArm {
     pub slot: String,
     /// Where each run's output is saved for a person to read.
     pub artifacts: PathBuf,
-    /// Counts the runs whose document could not be written.
-    pub unsaved: Arc<AtomicUsize>,
 }
 
 fn millis(time: Duration) -> u64 {
@@ -533,18 +530,45 @@ impl AskArm {
         Ok(runtime.block_on(ask(&question.text, &pages, Some(models), rungs)))
     }
 
-    /// Writes what the run produced. A write that fails is reported and counted
-    /// in `unsaved`, and does not lose a run that was paid for.
+    /// Writes what the run produced. A write that fails is reported and does
+    /// not lose a run that was paid for; [`check_saved`] finds it afterwards.
     fn save(&self, brief: &Brief, run: u32, document: &serde_json::Value) {
-        let dir = self.artifacts.join(format!("{}.{}", self.name, self.slot));
-        let path = dir.join(format!("{}-{run}.json", brief.id));
-        let written = std::fs::create_dir_all(&dir)
+        let path = artifact(&self.artifacts, &self.name, &self.slot, &brief.id, run);
+        let written = path
+            .parent()
+            .map_or(Ok(()), std::fs::create_dir_all)
             .and_then(|()| std::fs::write(&path, format!("{document:#}\n")));
         if let Err(e) = written {
             eprintln!("could not save {}: {e}", path.display());
-            self.unsaved.fetch_add(1, Ordering::Relaxed);
         }
     }
+}
+
+/// Where the output of one run is saved.
+fn artifact(root: &Path, arm: &str, slot: &str, brief: &str, run: u32) -> PathBuf {
+    root.join(format!("{arm}.{slot}"))
+        .join(format!("{brief}-{run}.json"))
+}
+
+/// Fails when a run, given as arm, slot, brief and number, has no saved output.
+///
+/// This reads the disk, so it also finds a run that an earlier, resumed
+/// invocation could not save.
+pub fn check_saved<'a>(
+    artifacts: &Path,
+    runs: impl IntoIterator<Item = (&'a str, &'a str, &'a str, u32)>,
+) -> Result<(), String> {
+    let missing = runs
+        .into_iter()
+        .filter(|&(arm, slot, brief, run)| !artifact(artifacts, arm, slot, brief, run).is_file())
+        .count();
+    if missing > 0 {
+        return Err(format!(
+            "{missing} runs have no saved answer under {}; the table above does not count them",
+            artifacts.display()
+        ));
+    }
+    Ok(())
 }
 
 /// The part of a saved run [`table`] reads.

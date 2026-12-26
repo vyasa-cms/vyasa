@@ -127,7 +127,6 @@ fn arm(url: &str, strong: Option<&str>, artifacts: &Path) -> AskArm {
         strong: strong.map(|url| target("strong", url)),
         slot: "ladder".into(),
         artifacts: artifacts.to_path_buf(),
-        unsaved: Default::default(),
     }
 }
 
@@ -388,7 +387,7 @@ fn a_run_whose_cost_is_unknown_fails() {
 }
 
 #[test]
-fn a_run_that_cannot_be_saved_is_kept_and_counted() {
+fn a_run_that_cannot_be_saved_is_kept_and_fails_the_check() {
     let brief = brief("tune-one-01");
     // A file where the directory should be: every write under it fails.
     let artifacts = scratch("unsaved").join("file");
@@ -396,7 +395,10 @@ fn a_run_that_cannot_be_saved_is_kept_and_counted() {
     let (url, _) = stub(vec![call(1, "not_found", json!({}))]);
     let arm = arm(&url, None, &artifacts);
     arm.run(&brief, "cheap", 1).unwrap();
-    assert_eq!(arm.unsaved.load(std::sync::atomic::Ordering::Relaxed), 1);
+    // The check reads the disk, so a later invocation finds it too.
+    let runs = [(arm.name.as_str(), arm.slot.as_str(), brief.id.as_str(), 1)];
+    let error = vyasa_ai_eval::ask::check_saved(&artifacts, runs).unwrap_err();
+    assert!(error.starts_with("1 runs have no saved answer"), "{error}");
 }
 
 #[test]

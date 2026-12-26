@@ -3,13 +3,13 @@
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use sarathi_eval::ask::{AskCheck, AskScore};
 use sarathi_eval::brief::{parse_brief_set, Brief};
 use sarathi_eval::config::{RunConfig, SlotConfig};
 use sarathi_eval::measure::{CostTolerance, Judging};
+use sarathi_eval::metrics::RunRecord;
 use sarathi_eval::pass::{Pass, PassKind, Summary};
 use sarathi_eval::runner::{
     Acceptance, AcceptanceVerdict, Harness as EvalHarness, HarnessError, HarnessOutput,
@@ -552,7 +552,6 @@ fn build_arms(
     summary: &Summary,
     pass: &str,
     env: &dyn Fn(&str) -> Option<String>,
-    unsaved: &Arc<AtomicUsize>,
     scores: &seo::Scores,
 ) -> Result<Vec<BuiltArm>, String> {
     let target_of = |name: &str| target_of(options, config, env, name);
@@ -636,7 +635,6 @@ fn build_arms(
                         strong: strong.as_ref().map(|(_, t)| t.clone()),
                         slot: slot.slot.clone(),
                         artifacts: artifacts.clone(),
-                        unsaved: Arc::clone(unsaved),
                     })
                 }
             };
@@ -655,18 +653,15 @@ fn print_ask(
     dir: &Path,
     briefs: &[Brief],
     config: &RunConfig,
-    unsaved: &AtomicUsize,
+    records: &[RunRecord],
     out: &mut dyn Write,
 ) -> Result<(), String> {
     let ends = ask::table(dir, briefs, &config.price_table())?;
     writeln!(out, "\n{ends}").map_err(|e| e.to_string())?;
-    let unsaved = unsaved.load(Ordering::Relaxed);
-    if unsaved > 0 {
-        return Err(format!(
-            "{unsaved} runs could not be saved under {}; the table above does not count them",
-            dir.display()
-        ));
-    }
+    let runs = records
+        .iter()
+        .map(|r| (r.arm.as_str(), r.slot.as_str(), r.brief.as_str(), r.run));
+    ask::check_saved(dir, runs)?;
     Ok(())
 }
 
@@ -775,17 +770,8 @@ pub fn execute(
         .map_err(io)?;
         return Ok(());
     }
-    let unsaved = Arc::default();
     let scores = seo::Scores::default();
-    let arms = build_arms(
-        options,
-        &config,
-        pass.summary(),
-        &pass_name,
-        env,
-        &unsaved,
-        &scores,
-    )?;
+    let arms = build_arms(options, &config, pass.summary(), &pass_name, env, &scores)?;
     let unbuilt = Unbuilt;
     let dir = pass.summary().dir.join(&options.date);
     let (run, _report) = pass
@@ -808,7 +794,7 @@ pub fn execute(
             &options.artifacts.join(&pass_name),
             &briefs,
             &config,
-            &unsaved,
+            &run.records,
             out,
         )?;
     }
