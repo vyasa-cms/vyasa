@@ -25,6 +25,10 @@ const FEWEST_RUNS: usize = 8;
 /// Share of the shorter page's runs, in percent, from which two pages are
 /// near copies.
 const COPY_PERCENT: usize = 70;
+/// Pages that can hold a run before it is boilerplate and is left out of the
+/// comparison: without this, a footer on every page compares every page with
+/// every other.
+const COMMON: usize = 20;
 /// Link texts that say nothing about where a link leads.
 const VAGUE: [&str; 4] = ["here", "click here", "read more", "this"];
 
@@ -162,6 +166,18 @@ pub enum Detail {
 }
 
 impl Detail {
+    /// Every rule's name.
+    pub const KINDS: [&'static str; 8] = [
+        "broken_link",
+        "orphan",
+        "missing_alt",
+        "skipped_heading",
+        "table_without_header",
+        "vague_link",
+        "contrast",
+        "duplicate",
+    ];
+
     /// The rule's name, as serialized.
     #[must_use]
     pub const fn kind(&self) -> &'static str {
@@ -224,7 +240,7 @@ pub fn audit(site: &Site) -> Vec<Finding> {
             .filter(|page| !linked.contains(&page.id))
             .map(|page| Finding::at(page.id, &[], Detail::Orphan {})),
     );
-    copies(&site.pages, &words, &mut out);
+    copies(&site.pages, words, &mut out);
     out.extend(site.colours.iter().filter_map(contrast));
     out
 }
@@ -346,7 +362,16 @@ fn runs(text: &str) -> Vec<u64> {
 }
 
 /// Compares only pages that share a run, found through an index of runs.
-fn copies(pages: &[Page], words: &[Vec<u64>], out: &mut Vec<Finding>) {
+/// Runs held by more than [`COMMON`] pages count for neither side.
+fn copies(pages: &[Page], mut words: Vec<Vec<u64>>, out: &mut Vec<Finding>) {
+    let mut held: HashMap<u64, usize> = HashMap::new();
+    for run in words.iter().flatten() {
+        *held.entry(*run).or_default() += 1;
+    }
+    for runs in &mut words {
+        runs.retain(|run| held[run] <= COMMON);
+    }
+    drop(held);
     let mut holders: HashMap<u64, Vec<usize>> = HashMap::new();
     let mut shared = vec![0_usize; pages.len()];
     for (index, runs) in words.iter().enumerate() {
@@ -473,8 +498,14 @@ impl<'a> Addresses<'a> {
         let entry = match segments.as_slice() {
             _ if file => false,
             ["post", _] => true,
-            // A page's address is one segment that no route has taken.
-            [slug] => !slug.is_empty() && !RESERVED_TYPE_SLUGS.contains(slug) && *slug != "docs",
+            // A page's address is one segment that no route has taken. A
+            // custom type's base is its archive.
+            [slug] => {
+                !slug.is_empty()
+                    && !RESERVED_TYPE_SLUGS.contains(slug)
+                    && *slug != "docs"
+                    && !self.shapes.types.iter().any(|base| base == slug)
+            }
             [first, ..] => {
                 self.shapes.types.iter().any(|base| base == first)
                     || (!RESERVED_TYPE_SLUGS.contains(first)

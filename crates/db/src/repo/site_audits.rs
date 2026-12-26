@@ -12,6 +12,8 @@ const COLUMNS: &str =
 
 /// Audits kept; older ones go when one finishes.
 const KEPT: i64 = 10;
+/// Findings stored by one statement.
+const BATCH: usize = 1000;
 /// Minutes after which a started run counts as cut off. The job that runs it
 /// ends itself well before this.
 const STALE_MINUTES: i32 = 15;
@@ -230,23 +232,39 @@ impl SiteAuditsRepo {
         if done.rows_affected() == 0 {
             return Ok(());
         }
-        for finding in findings {
+        for chunk in findings.chunks(BATCH) {
             // A page deleted since it was read takes no finding.
             sqlx::query(
                 "INSERT INTO site_audit_findings
                      (id, audit_id, kind, post_id, other_post_id, block, detail, read_hash)
-                 SELECT $1, $2, $3, $4, $5, $6, $7, $8
-                 WHERE ($4::bigint IS NULL OR EXISTS (SELECT 1 FROM posts WHERE id = $4))
-                   AND ($5::bigint IS NULL OR EXISTS (SELECT 1 FROM posts WHERE id = $5))",
+                 SELECT f.id, $1, f.kind, f.post_id, f.other_post_id, f.block, f.detail,
+                        f.read_hash
+                 FROM UNNEST($2::bigint[], $3::text[], $4::bigint[], $5::bigint[],
+                             $6::jsonb[], $7::jsonb[], $8::text[])
+                     AS f(id, kind, post_id, other_post_id, block, detail, read_hash)
+                 WHERE (f.post_id IS NULL
+                        OR EXISTS (SELECT 1 FROM posts WHERE id = f.post_id))
+                   AND (f.other_post_id IS NULL
+                        OR EXISTS (SELECT 1 FROM posts WHERE id = f.other_post_id))",
             )
-            .bind(vyasa_common::next_id_i64())
             .bind(id)
-            .bind(finding.kind)
-            .bind(finding.post_id)
-            .bind(finding.other_post_id)
-            .bind(&finding.block)
-            .bind(&finding.detail)
-            .bind(&finding.read_hash)
+            .bind(
+                chunk
+                    .iter()
+                    .map(|_| vyasa_common::next_id_i64())
+                    .collect::<Vec<_>>(),
+            )
+            .bind(chunk.iter().map(|f| f.kind).collect::<Vec<_>>())
+            .bind(chunk.iter().map(|f| f.post_id).collect::<Vec<_>>())
+            .bind(chunk.iter().map(|f| f.other_post_id).collect::<Vec<_>>())
+            .bind(chunk.iter().map(|f| f.block.clone()).collect::<Vec<_>>())
+            .bind(chunk.iter().map(|f| f.detail.clone()).collect::<Vec<_>>())
+            .bind(
+                chunk
+                    .iter()
+                    .map(|f| f.read_hash.as_deref())
+                    .collect::<Vec<_>>(),
+            )
             .execute(&mut *tx)
             .await
             .map_err(failed)?;

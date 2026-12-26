@@ -215,6 +215,10 @@ async fn a_link_to_a_draft_is_broken() {
     assert_eq!(findings.len(), 1, "{findings:?}");
     assert_eq!(findings[0]["post_id"], source.id.to_string());
     assert_eq!(findings[0]["stale"], false);
+    let id = report["id"].as_str().unwrap();
+    let unknown = format!("{AUDITS}/{id}/findings?kind=broken_links");
+    let (status, value) = site.send("GET", &unknown, None);
+    assert_eq!(status, 400, "{value}");
     assert_eq!(report["counts"]["broken_link"], 1, "{report}");
 
     // The page changed since it was read.

@@ -117,6 +117,7 @@ fn an_address_the_audit_cannot_decide_is_not_reported() {
         "mailto:a@example.org",
         "https://elsewhere.test/gone",
         "//elsewhere.test/gone",
+        "/recipes",
     ] {
         assert_eq!(linking(&to(address)), Vec::<&str>::new(), "{address}");
     }
@@ -207,6 +208,18 @@ fn a_sentence_shared_with_a_short_page_is_no_copy() {
     let long = format!("{line} and then a long tail of other words that only this one has");
     let pages = vec![page(1, "/a", &says(line)), page(2, "/b", &says(&long))];
     assert_eq!(audit(&site(pages)), Vec::new());
+}
+
+#[test]
+fn words_on_many_pages_are_no_copy() {
+    let line = "every page of this site ends with the same long note about delivery and returns";
+    let pages = |count: i64| {
+        (1..=count)
+            .map(|id| page(id, &format!("/p{id}"), &says(line)))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(audit(&site(pages(20))).len(), 190);
+    assert_eq!(audit(&site(pages(21))), Vec::new());
 }
 
 #[test]

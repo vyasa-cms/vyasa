@@ -5,7 +5,6 @@
 //! is wrong. It changes nothing. A report covers every author's pages, so
 //! it needs `edit_others_posts` and a signed-in person, not an API key.
 
-use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap};
 
 use axum::extract::{Path, Query, State};
@@ -15,9 +14,10 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use vyasa_ai::audit::rules::Detail;
 use vyasa_common::AppError;
 use vyasa_db::repo::content_proposals::post_base;
-use vyasa_db::repo::{SiteAuditRow, SiteAuditsRepo};
+use vyasa_db::repo::{PostsRepo, SiteAuditRow, SiteAuditsRepo};
 
 use crate::error::{ApiError, ApiErrorBody, ApiResult};
 use crate::middleware::CurrentUser;
@@ -230,6 +230,11 @@ pub async fn findings(
 ) -> ApiResult<Json<SiteAuditFindingsResponse>> {
     let repo = repo(&state)?;
     let audit = repo.get(id).await?;
+    if let Some(kind) = query.kind.as_deref() {
+        if !Detail::KINDS.contains(&kind) {
+            return Err(AppError::validation(format!("no rule is called {kind}")).into());
+        }
+    }
     let limit = query.limit.unwrap_or(PAGE).clamp(1, MOST);
     let rows = repo
         .findings(id, query.kind.as_deref(), query.post_id, query.after, limit)
@@ -238,32 +243,29 @@ pub async fn findings(
     let next = rows.last().filter(|_| full).map(|row| row.id.to_string());
     // When the audit began reading; nothing is found before that.
     let read_from = audit.started_at.unwrap_or(audit.created_at);
-    // Fingerprint of each page named here, as it is now.
-    let mut hashes: HashMap<i64, Option<String>> = HashMap::new();
+    // The pages named here, as they are now.
+    let named: Vec<i64> = rows
+        .iter()
+        .flat_map(|row| [row.post_id, row.other_post_id])
+        .flatten()
+        .collect();
+    let now: HashMap<i64, _> = PostsRepo::new(state.pool.clone())
+        .get_many(&named)
+        .await?
+        .into_iter()
+        .map(|found| (found.id, (post_base(&found), found.updated_at)))
+        .collect();
     let mut findings = Vec::with_capacity(rows.len());
     for row in rows {
-        let mut outdated = match row.post_id {
-            None => false,
-            Some(post) => {
-                let found = match hashes.entry(post) {
-                    Entry::Occupied(known) => known.into_mut(),
-                    Entry::Vacant(slot) => slot.insert(match state.posts.get(post).await {
-                        Ok(found) => Some(post_base(&found)),
-                        Err(AppError::NotFound { .. }) => None,
-                        Err(err) => return Err(err.into()),
-                    }),
-                };
-                found != &row.read_hash
-            }
-        };
+        let changed = row
+            .post_id
+            .is_some_and(|post| now.get(&post).map(|(hash, _)| hash) != row.read_hash.as_ref());
         // The other page of a pair has no fingerprint: its edit time does.
-        if let Some(other) = row.other_post_id.filter(|_| !outdated) {
-            outdated = match state.posts.get(other).await {
-                Ok(found) => found.updated_at > read_from,
-                Err(AppError::NotFound { .. }) => true,
-                Err(err) => return Err(err.into()),
-            };
-        }
+        let outdated = changed
+            || row.other_post_id.is_some_and(|other| {
+                now.get(&other)
+                    .is_none_or(|(_, updated)| *updated > read_from)
+            });
         findings.push(SiteAuditFinding {
             id: row.id.to_string(),
             kind: row.kind,
