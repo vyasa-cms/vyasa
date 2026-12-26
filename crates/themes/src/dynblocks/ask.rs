@@ -9,13 +9,19 @@ use super::sections::{esc, inline, only, text};
 use super::{BlockPayload, Builtin, ResolveContext};
 use crate::layout::MapSettings;
 
-const SETTINGS: &[&str] = &["heading", "placeholder", "button_label"];
+/// Each setting and the most characters it takes, as the schema declares.
+const LIMITS: &[(&str, usize)] = &[("heading", 200), ("placeholder", 100), ("button_label", 40)];
 
 fn check(s: &MapSettings) -> Vec<String> {
-    let mut errors = only(s, SETTINGS);
-    for key in SETTINGS {
-        if s.get(key).is_some_and(|v| !v.is_string()) {
-            errors.push(format!("{key} must be text"));
+    let keys: Vec<&str> = LIMITS.iter().map(|(key, _)| *key).collect();
+    let mut errors = only(s, &keys);
+    for (key, max) in LIMITS {
+        match s.get(key).map(|v| v.as_str()) {
+            Some(None) => errors.push(format!("{key} must be text")),
+            Some(Some(v)) if v.chars().count() > *max => {
+                errors.push(format!("{key} is longer than {max} characters"));
+            }
+            _ => {}
         }
     }
     errors
@@ -112,5 +118,11 @@ mod tests {
         assert!(check(&settings(json!({"heading": "Ask"}))).is_empty());
         assert_eq!(check(&settings(json!({"heading": 3}))).len(), 1);
         assert_eq!(check(&settings(json!({"titel": "Ask"}))).len(), 1);
+        for (key, max) in LIMITS {
+            let at = settings(json!({*key: "é".repeat(*max)}));
+            assert!(check(&at).is_empty(), "{key}");
+            let over = settings(json!({*key: "é".repeat(max + 1)}));
+            assert_eq!(check(&over).len(), 1, "{key}");
+        }
     }
 }

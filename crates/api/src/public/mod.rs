@@ -121,16 +121,17 @@ pub fn router(state: &AppState) -> Router<AppState> {
             get(crate::registry::host::package),
         )
         .fallback(axum::routing::any(errors::themed_fallback))
-        // Inside the redirect layer, so that it covers the 404 page too.
-        .layer(axum::middleware::from_fn_with_state(
-            state.clone(),
-            asker::know_the_asker,
-        ))
         // A 404 from any public route — including `/post/{slug}`, whose
         // handler answers before the fallback ever runs — is answered
         // with the redirect written when that address changed.
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             errors::redirect_on_not_found,
+        ))
+        // Outside the redirect layer, which renders the 404 page and a post
+        // at its custom permalink itself.
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            asker::know_the_asker,
         ))
 }
