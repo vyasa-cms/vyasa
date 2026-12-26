@@ -184,9 +184,9 @@ fn accounts(state: &AppState) -> AgentAccounts {
 ///
 /// 403 without the capability.
 #[utoipa::path(
-    get, path = "/api/v1/agents",
+    get, operation_id = "list_agents", path = "/api/v1/agents",
     tag = "agents",
-    security(("session_cookie" = [])),
+    security(("session_cookie" = []), ("api_key" = [])),
     responses(
         (status = 200, description = "The agents", body = [AgentResponse]),
         (status = 403, description = "Missing manage_users", body = ApiErrorBody),
@@ -203,9 +203,9 @@ pub async fn list(State(state): State<AppState>) -> ApiResult<Json<Vec<AgentResp
 ///
 /// 403 without the capability, 404 when there is no such agent.
 #[utoipa::path(
-    get, path = "/api/v1/agents/{id}",
+    get, operation_id = "get_agent", path = "/api/v1/agents/{id}",
     tag = "agents",
-    security(("session_cookie" = [])),
+    security(("session_cookie" = []), ("api_key" = [])),
     params(("id" = String, Path, description = "User id")),
     responses(
         (status = 200, description = "The agent", body = AgentResponse),

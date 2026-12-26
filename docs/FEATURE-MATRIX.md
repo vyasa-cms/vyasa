@@ -20,6 +20,8 @@ that the feature is unfinished in a vague way.
 | Search scopes | done | `type` and `term` on REST, GraphQL and `/search`, applied inside the query |
 | Managed entries | done | `put-entry` for plugins that sync an outside source: idempotent, read-only in the editor until detached |
 | Proposals (0.4.10) | partial | A suggested change to an entry, term or option that a person accepts or rejects (with a reason) on the admin page **Proposals** or over `/api/v1/proposals`; needs the same rights as the direct write; accepting is refused when the target changed since. The writing assistant and the content freshness and import cleanup routes create them; anything else does over the API |
+| Writing assistant (0.4.10) | partial | With `VYASA_CMS_ASSISTANT` on, `POST /api/v1/posts/{id}/assistant/writing` asks a text model to draft, rewrite, shorten, expand, continue or fix blocks of a post and stores the answer as a proposal; no admin screen yet |
+| Plain-language admin (0.4.10) | partial | With `VYASA_CMS_ASSISTANT` on, `POST /api/v1/admin-plans` turns a request such as "pin the sports day post" into a preview; nothing changes before its owner accepts it, and an API key can neither ask nor accept; no admin screen yet |
 | Content freshness (0.4.10) | partial | With `VYASA_CMS_FRESHNESS` on, `POST /api/v1/posts/{id}/freshness` checks a post against the facts in the `facts_sheet` option and turns outdated values into a proposal; no admin screen yet |
 | Import cleanup | partial | With `VYASA_CMS_IMPORT_CLEANUP` on, `POST /api/v1/posts/{id}/import-cleanup` turns an imported entry's repairs into a proposal; no admin screen yet |
 | Watched feeds (0.4.10) | partial | RSS/Atom/JSON feeds, arXiv queries and GitHub releases, stored as suggestions; no supported way to add a source yet — `docs/OPERATIONS.md` |
@@ -32,7 +34,7 @@ that the feature is unfinished in a vague way.
 | Feature | Status | Notes |
 |---|---|---|
 | Themes | done | Tokens + layout + sandboxed Tera + `.vytheme` packages |
-| Starter themes | done | blog, portfolio, docs, storefront-lite |
+| Starter themes | done | blog, portfolio, docs, storefront-lite, technology; community (in the repository, installed by hand) |
 | Render cache | done | Purged by domain events; hit rate on `/metrics` |
 | Feeds | done | RSS and Atom, from the configured site identity |
 | Sitemap & robots | done | Absolute URLs from `site_url`, falling back to the request origin |

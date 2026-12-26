@@ -14,7 +14,7 @@ use vyasa_core::agents::{
 };
 use vyasa_core::events;
 use vyasa_core::user::Capability;
-use vyasa_db::content_models::{PostRow, PostStatus};
+use vyasa_db::content_models::{CommentStatus, PostRow, PostStatus};
 use vyasa_db::repo::agent_actions::AgentActionListRow;
 
 use super::agents::LogQuery;
@@ -90,9 +90,9 @@ fn actions(state: &AppState) -> AgentActions {
 ///
 /// 401 or 403 without `edit_posts`.
 #[utoipa::path(
-    get, path = "/api/v1/agent-actions",
+    get, operation_id = "list_agent_actions", path = "/api/v1/agent-actions",
     tag = "agents",
-    security(("session_cookie" = [])),
+    security(("session_cookie" = []), ("api_key" = [])),
     params(LogQuery),
     responses(
         (status = 200, description = "The actions", body = [AgentActionResponse]),
@@ -181,6 +181,20 @@ async fn after_undo(state: &AppState, by: i64, before: PostRow) -> ApiResult<()>
     Ok(())
 }
 
+/// Announces a comment an undo made public again, as moderation does.
+async fn comment_restored(state: &AppState, id: i64) -> ApiResult<()> {
+    let comment = state.comments.get(id).await?;
+    if comment.status == CommentStatus::Approved {
+        events::emit_comment_approved(comment.id, comment.post_id);
+        crate::plugin_hooks::emit(
+            state,
+            crate::plugin_hooks::events::COMMENT_APPROVED,
+            serde_json::json!({ "comment_id": comment.id, "post_id": comment.post_id }),
+        );
+    }
+    Ok(())
+}
+
 /// `POST /api/v1/agent-actions/{id}/undo` — put back what the action
 /// changed, under the rights the same change needs by hand.
 ///
@@ -189,9 +203,9 @@ async fn after_undo(state: &AppState, by: i64, before: PostRow) -> ApiResult<()>
 /// 403 without those rights, 404 for an unknown action, 409 when it can no
 /// longer be undone.
 #[utoipa::path(
-    post, path = "/api/v1/agent-actions/{id}/undo",
+    post, operation_id = "undo_agent_action", path = "/api/v1/agent-actions/{id}/undo",
     tag = "agents",
-    security(("session_cookie" = [])),
+    security(("session_cookie" = []), ("api_key" = [])),
     params(("id" = String, Path, description = "Action id")),
     responses(
         (status = 200, description = "Undone", body = AgentActionResponse),
@@ -222,13 +236,24 @@ pub async fn undo(
     if let Undo::Refused(why) = actions.undo(id, by, &ip).await? {
         return Err(refusal(why).into());
     }
+    let kind = row.action.item_kind.as_str();
     match post {
-        Some(before) if row.action.item_kind == Post::KIND => {
+        Some(before) if kind == Post::KIND => {
             after_undo(&state, by, before).await?;
         }
-        _ if row.action.item_kind == Comment::KIND => {
-            super::comments::purge_entry_pages(&state).await;
+        // The post itself is unchanged; its indexed terms and pages are not.
+        Some(before) if kind == PostTerms::KIND => {
+            let was_public = before.status == PostStatus::Published;
+            let path =
+                was_public.then(|| before.path.clone().unwrap_or_else(|| before.slug.clone()));
+            events::emit_updated(before.id, was_public, path);
         }
+        _ if kind == Comment::KIND => {
+            super::comments::purge_entry_pages(&state).await;
+            comment_restored(&state, row.action.item_id).await?;
+        }
+        // Term names show on the pages of the entries that carry them.
+        _ if kind == Term::KIND => super::comments::purge_entry_pages(&state).await,
         _ => {}
     }
     Ok(Json(actions.get(id).await?.into()))

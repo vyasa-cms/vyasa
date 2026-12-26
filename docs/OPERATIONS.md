@@ -153,12 +153,20 @@ their time runs out.
 
 - A change to an entry purges its page, the front page, `/feed.xml`,
   `/atom.xml`, the neighbours and related entries that link to it, and its
-  social cards. Other listing pages (archives, a documentation sidebar) can
+  social cards. When its address changes, the old address is purged too.
+- When a change affects public listings (an entry is published, or a public
+  one is edited, trashed, restored or deleted), other public entries whose
+  layout holds a Latest posts or Collection block are purged as well, whether
+  the block is in the entry's own layout or in the theme template it uses.
+- Plain archives and a documentation sidebar are not followed, so they can
   stay old until their time runs out.
-- When an entry's address changes, only the new address is purged. The old
-  one can keep serving the cached page until its time runs out, so purge it
-  by hand in Cloudflare after a rename or a move.
-- These purge everything: a change to an option or a menu, a permanent
+- Later pages of a listing inside the front page or an entry (`?page=2`) are
+  not kept by the CDN.
+- A change that affects listings purges everything when more than 250 entries
+  hold such a block, or when the theme's archive or search template has one.
+  With documentation bundles on, a block in the theme's page template does the
+  same.
+- These always purge everything: a change to an option or a menu, a permanent
   delete, a content type becoming public or private, gaining or losing its
   archive, or being switched between hierarchical and flat, and switching or
   rolling back a documentation version

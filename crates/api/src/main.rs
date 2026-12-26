@@ -82,6 +82,7 @@ mod rest;
 mod search_indexer;
 mod seed;
 mod seo;
+mod seo_assistant;
 mod setup;
 mod signing;
 mod social_card;

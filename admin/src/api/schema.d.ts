@@ -100,7 +100,7 @@ export interface paths {
          *
          *     401 or 403 without `edit_posts`.
          */
-        get: operations["list"];
+        get: operations["list_agent_actions"];
         put?: never;
         post?: never;
         delete?: never;
@@ -126,7 +126,7 @@ export interface paths {
          *     403 without those rights, 404 for an unknown action, 409 when it can no
          *     longer be undone.
          */
-        post: operations["undo"];
+        post: operations["undo_agent_action"];
         delete?: never;
         options?: never;
         head?: never;
@@ -146,7 +146,7 @@ export interface paths {
          *
          *     403 without the capability.
          */
-        get: operations["list"];
+        get: operations["list_agents"];
         put?: never;
         /**
          * `POST /api/v1/agents` — create an agent, switched off (manage_users).
@@ -174,7 +174,7 @@ export interface paths {
          *
          *     403 without the capability, 404 when there is no such agent.
          */
-        get: operations["get"];
+        get: operations["get_agent"];
         /**
          * `PUT /api/v1/agents/{id}` — replace an agent's fields (manage_users).
          * @description # Errors
@@ -2226,7 +2226,7 @@ export interface paths {
             cookie?: never;
         };
         /** The fingerprint a request about this post must carry. */
-        get: operations["post"];
+        get: operations["assistant_post"];
         put?: never;
         post?: never;
         delete?: never;
@@ -2246,6 +2246,23 @@ export interface paths {
         get: operations["request"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/posts/{id}/assistant/seo": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Asks for search repairs to a post: titles, descriptions and links. */
+        post: operations["seo"];
         delete?: never;
         options?: never;
         head?: never;
@@ -6775,6 +6792,13 @@ export interface components {
             /** @description Title. */
             title: string;
         };
+        /** @description A request for search repairs. */
+        SeoAskRequest: {
+            /** @description The post's fingerprint when you read it. */
+            read_hash: string;
+            /** @description Anything to keep in mind (up to 2000 characters). */
+            text?: string | null;
+        };
         /** @description What the sidebar shows about an entry's place on the site. */
         SeoSignals: {
             /**
@@ -7503,9 +7527,16 @@ export interface components {
              * @description The top-level blocks it applies to; length 0 for `draft` and
              *     `continue`.
              */
-            span: Record<string, never>;
+            span: components["schemas"]["WritingSpan"];
             /** @description What you want, in your own words (1 to 2000 characters). */
             text: string;
+        };
+        /** @description The shape of [`Span`] in the API description. */
+        WritingSpan: {
+            /** @description How many blocks. */
+            len: number;
+            /** @description Index of the first top-level block. */
+            start: number;
         };
     };
     responses: never;
@@ -7712,7 +7743,7 @@ export interface operations {
             };
         };
     };
-    list: {
+    list_agent_actions: {
         parameters: {
             query?: {
                 /** @description Page number (1-based). */
@@ -7746,7 +7777,7 @@ export interface operations {
             };
         };
     };
-    undo: {
+    undo_agent_action: {
         parameters: {
             query?: never;
             header?: never;
@@ -7796,7 +7827,7 @@ export interface operations {
             };
         };
     };
-    list: {
+    list_agents: {
         parameters: {
             query?: never;
             header?: never;
@@ -7867,7 +7898,7 @@ export interface operations {
             };
         };
     };
-    get: {
+    get_agent: {
         parameters: {
             query?: never;
             header?: never;
@@ -12111,7 +12142,7 @@ export interface operations {
             };
         };
     };
-    post: {
+    assistant_post: {
         parameters: {
             query?: never;
             header?: never;
@@ -12180,6 +12211,72 @@ export interface operations {
                 };
             };
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+        };
+    };
+    seo: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Post id */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SeoAskRequest"];
+            };
+        };
+        responses: {
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AssistantQueuedResponse"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            422: {
                 headers: {
                     [name: string]: unknown;
                 };
