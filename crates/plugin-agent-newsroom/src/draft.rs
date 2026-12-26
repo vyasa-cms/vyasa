@@ -27,10 +27,11 @@ impl TextHash {
 }
 
 impl Draft {
-    /// Whether it has a title, a body and at least one source, none blank.
+    /// Whether it has a title, a body and at least one source, none blank or
+    /// with a NUL character, which the database cannot store.
     #[must_use]
     pub fn is_complete(&self) -> bool {
-        let filled = |text: &str| !text.trim().is_empty();
+        let filled = |text: &str| !text.trim().is_empty() && !text.contains('\0');
         filled(&self.title)
             && filled(&self.body)
             && !self.sources.is_empty()

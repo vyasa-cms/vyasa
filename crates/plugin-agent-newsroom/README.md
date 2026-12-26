@@ -2,8 +2,8 @@
 
 Rules for a team of AI agents that drafts posts, checks them and proposes them to a person.
 
-**State: skeleton.** Nothing in Vyasa uses this crate yet. It calls no model, starts no job, has no route and no
-table, and publishes nothing. `manifest.toml` is not loaded either. All agents are off by default.
+**State: skeleton.** Nothing in Vyasa uses this crate yet. It calls no model, runs no job, has no route
+and publishes nothing. `manifest.toml` is not loaded either. All agents are off by default.
 
 | Module | Holds |
 |---|---|
@@ -11,6 +11,7 @@ table, and publishes nothing. `manifest.toml` is not loaded either. All agents a
 | `settings` | switches and limits, with safe defaults |
 | `draft` | a draft and the hash of its exact text |
 | `handoff` | the steps from assignment to release, as a state machine without I/O |
+| `store` | saved assignments and agent runs, one transaction per step |
 
 ## Rules the state machine keeps
 
@@ -22,9 +23,11 @@ table, and publishes nothing. `manifest.toml` is not loaded either. All agents a
 - A failed check allows a limited number of revisions. Then the assignment stops.
 - Each step names its round, so a repeated job cannot hand in a second draft.
 - Model spending is reserved before a call and has a limit per post.
+- A run is known by assignment, step and round. A repeated job starts no second one; a failed run may start again, 3 times in all.
+- When an assignment stops, a job that tells a person is queued with it, unless somebody turned it down.
 - At most 3 posts a day and 3 revisions, whatever the stored settings say.
 
 ## Not here yet
 
-Storage (SQL belongs in `vyasa-db`), the job that runs an agent, the agents' accounts and action log, the admin pages, and
+The job that runs an agent, the worker for the `newsroom_notice` job (it sends the notice), the agents' accounts and action log, the admin pages, and
 the rules that recognise a topic for a person. This crate only takes the answer of such a check (`TopicCheck`).
