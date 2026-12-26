@@ -2,7 +2,8 @@
 //! `VYASA_CMS_ASSISTANT`: with it off every route here answers `404`.
 //!
 //! Asking needs the right to edit the post. The answer is a proposal in the
-//! review queue; nothing here writes to the post.
+//! review queue, or drafts kept with the request; nothing here writes to the
+//! post.
 
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -20,6 +21,7 @@ use crate::error::{ApiError, ApiErrorBody, ApiResult};
 use crate::middleware::Principal;
 use crate::policy;
 use crate::seo_assistant::{self, SeoInput};
+use crate::social_assistant::{self, SocialInput};
 use crate::state::AppState;
 use crate::writing_assistant::{self, WritingInput};
 
@@ -79,6 +81,17 @@ pub struct AeoAskRequest {
     pub text: Option<String>,
 }
 
+/// A request for the texts that announce a post.
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SocialAskRequest {
+    /// The post's fingerprint when you read it.
+    pub read_hash: String,
+    /// Anything to keep in mind (up to 2000 characters).
+    #[serde(default)]
+    pub text: Option<String>,
+}
+
 /// The request that was queued.
 #[derive(Debug, Serialize, utoipa::ToSchema)]
 pub struct AssistantQueuedResponse {
@@ -99,7 +112,10 @@ pub struct AssistantRequestResponse {
     pub note: Option<String>,
     /// What an answer-engine run wrote: `answer`, `questions` and
     /// `entry_text`, each with the numbers of the blocks it comes from
-    /// (counted from 1), and `left`, the parts not written and why.
+    /// (counted from 1), and `left`, the parts not written and why. What a
+    /// social run wrote: `drafts` (a text that was left out is empty), `left`
+    /// (each text left out, by its place in `drafts`, and why) and `address`,
+    /// the post's address in the texts.
     #[schema(value_type = Option<Object>)]
     pub result: Option<serde_json::Value>,
 }
@@ -229,6 +245,40 @@ pub async fn aeo(
     crate::rest::posts::refuse_managed(&state, &[id]).await?;
     let input = AeoInput { text: body.text };
     let id = aeo_assistant::ask(&state, &post, input, &body.read_hash, principal.user().id).await?;
+    Ok((StatusCode::ACCEPTED, Json(AssistantQueuedResponse { id })))
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/v1/posts/{id}/assistant/social",
+    tag = "assistant",
+    security(("session_cookie" = []), ("api_key" = [])),
+    params(("id" = i64, Path, description = "Post id")),
+    request_body = SocialAskRequest,
+    responses(
+        (status = 202, body = AssistantQueuedResponse),
+        (status = 400, body = ApiErrorBody),
+        (status = 403, body = ApiErrorBody),
+        (status = 404, body = ApiErrorBody),
+        (status = 409, body = ApiErrorBody),
+        (status = 422, body = ApiErrorBody),
+    )
+)]
+/// Asks for drafts of the texts that announce a post: for X, for LinkedIn,
+/// for the newsletter and for a social card. The post is not changed and
+/// nothing is sent.
+pub async fn social(
+    State(state): State<AppState>,
+    principal: Principal,
+    Path(id): Path<i64>,
+    Json(body): Json<SocialAskRequest>,
+) -> ApiResult<(StatusCode, Json<AssistantQueuedResponse>)> {
+    // A post kept in step with an outside source is allowed: only drafts are
+    // made.
+    let post = askable(&state, &principal, id).await?;
+    let input = SocialInput { text: body.text };
+    let id =
+        social_assistant::ask(&state, &post, input, &body.read_hash, principal.user().id).await?;
     Ok((StatusCode::ACCEPTED, Json(AssistantQueuedResponse { id })))
 }
 

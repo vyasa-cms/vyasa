@@ -22,6 +22,7 @@ pub const KINDS: &[&str] = &[
     crate::writing_assistant::JOB_KIND,
     crate::seo_assistant::JOB_KIND,
     crate::aeo_assistant::JOB_KIND,
+    crate::social_assistant::JOB_KIND,
     crate::admin_plan::job::JOB_KIND,
 ];
 
@@ -105,6 +106,9 @@ impl AiJobs {
             }
             crate::aeo_assistant::JOB_KIND => {
                 crate::aeo_assistant::run(state, id("request_id")?).await
+            }
+            crate::social_assistant::JOB_KIND => {
+                crate::social_assistant::run(state, id("request_id")?).await
             }
             crate::admin_plan::job::JOB_KIND => {
                 crate::admin_plan::job::run(state, id("request_id")?).await

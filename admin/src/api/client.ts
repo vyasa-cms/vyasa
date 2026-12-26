@@ -132,6 +132,18 @@ export interface AnswerEngineResult {
   left: string[];
 }
 
+/** The texts a social run wrote. One it left out is empty and named in `left`. */
+export interface SocialResult {
+  drafts: {
+    x: string;
+    linkedin: string;
+    newsletter: { subject: string; preview: string; summary: string };
+    card: { title: string; label: string };
+  };
+  left: { part: string; why: string }[];
+  /** The address the texts carry. */
+  address: string;
+}
 export type ProposalResponse = IdAsString<components["schemas"]["ProposalResponse"]>;
 export type ProposalDetail = Omit<components["schemas"]["ProposalDetail"], "proposal"> & {
   proposal: ProposalResponse;
@@ -633,13 +645,13 @@ export interface WritingAsk {
 }
 
 /** Where a request to the post's assistant stands. */
-export interface AssistantRequest {
+export interface AssistantRequest<Result = AnswerEngineResult> {
   id: number | string;
   status: "queued" | "running" | "done" | "failed";
   proposal_id: number | string | null;
   note: string | null;
-  /** Set for an answer-engine request. */
-  result?: AnswerEngineResult | null;
+  /** Set for a run that returns its own result, such as answer engines or social texts. */
+  result?: Result | null;
 }
 
 async function request<T>(
@@ -1553,6 +1565,10 @@ export const api = {
   askAnswerEngines(postId: string, body: { read_hash: string; text?: string }): Promise<{ id: string }> {
     return request(`/api/v1/posts/${postId}/assistant/aeo`, { method: "POST", body: JSON.stringify(body) });
   },
+  /** Drafts the texts that announce the post. The post is not written. */
+  askSocial(postId: string, body: { read_hash: string; text?: string }): Promise<{ id: string }> {
+    return request(`/api/v1/posts/${postId}/assistant/social`, { method: "POST", body: JSON.stringify(body) });
+  },
 
   /* -------------------------------------------------------- proposals */
   listProposals(query: { status: string; before?: string }): Promise<ProposalList> {
@@ -1578,7 +1594,7 @@ export const api = {
   askSearchRepairs(postId: string, readHash: string): Promise<{ id: number | string }> {
     return request(`/api/v1/posts/${postId}/assistant/seo`, { method: "POST", body: JSON.stringify({ read_hash: readHash }) });
   },
-  assistantRequest(postId: string, requestId: number | string): Promise<AssistantRequest> {
+  assistantRequest<Result = AnswerEngineResult>(postId: string, requestId: number | string): Promise<AssistantRequest<Result>> {
     return request(`/api/v1/posts/${postId}/assistant/requests/${requestId}`);
   },
 

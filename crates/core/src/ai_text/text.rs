@@ -4,7 +4,7 @@ use crate::block::Block;
 
 /// All text of a block and its children: prose, titles, captions, code and
 /// table cells, one piece per line.
-pub(super) fn block_text(block: &Block) -> String {
+pub(crate) fn block_text(block: &Block) -> String {
     let mut out = String::new();
     collect(block, &mut out);
     out
@@ -44,7 +44,7 @@ fn push(text: &str, out: &mut String) {
 }
 
 /// Inline HTML as plain text. A `<` that opens no tag stays.
-pub(super) fn plain(html: &str) -> String {
+pub(crate) fn plain(html: &str) -> String {
     let mut out = String::with_capacity(html.len());
     let mut rest = html;
     while let Some(at) = rest.find('<') {
@@ -79,7 +79,7 @@ pub(super) fn plain(html: &str) -> String {
 }
 
 /// Whether stored inline HTML holds a tag.
-pub(super) fn has_markup(html: &str) -> bool {
+pub(crate) fn has_markup(html: &str) -> bool {
     // Only a `<` with a `>` after it can open a tag.
     html.rfind('>').is_some_and(|last| {
         html[..last]

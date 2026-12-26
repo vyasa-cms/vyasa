@@ -2117,6 +2117,27 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/posts/{id}/assistant/social": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Asks for drafts of the texts that announce a post: for X, for LinkedIn,
+         *     for the newsletter and for a social card. The post is not changed and
+         *     nothing is sent.
+         */
+        post: operations["social"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/posts/{id}/assistant/writing": {
         parameters: {
             query?: never;
@@ -4650,7 +4671,10 @@ export interface components {
             /**
              * @description What an answer-engine run wrote: `answer`, `questions` and
              *     `entry_text`, each with the numbers of the blocks it comes from
-             *     (counted from 1), and `left`, the parts not written and why.
+             *     (counted from 1), and `left`, the parts not written and why. What a
+             *     social run wrote: `drafts` (a text that was left out is empty), `left`
+             *     (each text left out, by its place in `drafts`, and why) and `address`,
+             *     the post's address in the texts.
              */
             result?: Record<string, never> | null;
             /** @description `queued`, `running`, `done` or `failed`. */
@@ -6607,6 +6631,13 @@ export interface components {
             site_url_local: boolean;
             /** @description The address answers and it is this server. */
             site_url_verified: boolean;
+        };
+        /** @description A request for the texts that announce a post. */
+        SocialAskRequest: {
+            /** @description The post's fingerprint when you read it. */
+            read_hash: string;
+            /** @description Anything to keep in mind (up to 2000 characters). */
+            text?: string | null;
         };
         /** @description The text of a card to draw. */
         SocialCardDraft: {
@@ -11685,6 +11716,72 @@ export interface operations {
         requestBody: {
             content: {
                 "application/json": components["schemas"]["SeoAskRequest"];
+            };
+        };
+        responses: {
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AssistantQueuedResponse"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+        };
+    };
+    social: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Post id */
+                id: number;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SocialAskRequest"];
             };
         };
         responses: {

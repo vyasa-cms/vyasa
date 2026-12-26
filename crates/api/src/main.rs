@@ -86,6 +86,7 @@ mod seo;
 mod seo_assistant;
 mod setup;
 mod signing;
+mod social_assistant;
 mod social_card;
 mod state;
 mod theme_assets;

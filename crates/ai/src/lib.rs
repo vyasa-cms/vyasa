@@ -22,6 +22,7 @@ pub mod provider;
 pub mod runner;
 pub mod seo;
 pub mod site_check;
+pub mod social;
 pub mod theme_studio;
 pub mod usage;
 pub mod writing;
