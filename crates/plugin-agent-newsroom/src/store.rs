@@ -381,6 +381,18 @@ fn needs_notice(assignment: &Assignment) -> bool {
     matches!(assignment.state(), State::Stopped(why) if why != StopReason::Rejected)
 }
 
+/// The stored name of a stop reason. A new one also belongs in
+/// `vyasa_db::repo::STOP_REASONS`, so that the notice can explain it.
+fn stored_reason(why: StopReason) -> &'static str {
+    match why {
+        StopReason::Topic => "topic",
+        StopReason::FactCheck => "fact-check",
+        StopReason::Cost => "cost",
+        StopReason::Rejected => "rejected",
+        StopReason::AgentFailed => "agent-failed",
+    }
+}
+
 fn to_write(a: &Assignment) -> Result<AssignmentWrite, StoreError> {
     let (state, stop_reason) = match a.state() {
         State::Assigned => ("assigned", None),
@@ -388,16 +400,7 @@ fn to_write(a: &Assignment) -> Result<AssignmentWrite, StoreError> {
         State::Checked => ("checked", None),
         State::Proposed => ("proposed", None),
         State::Released => ("released", None),
-        State::Stopped(why) => (
-            "stopped",
-            Some(match why {
-                StopReason::Topic => "topic",
-                StopReason::FactCheck => "fact-check",
-                StopReason::Cost => "cost",
-                StopReason::Rejected => "rejected",
-                StopReason::AgentFailed => "agent-failed",
-            }),
-        ),
+        State::Stopped(why) => ("stopped", Some(stored_reason(why))),
     };
     let hash = |h: &TextHash| h.as_str().to_owned();
     Ok(AssignmentWrite {
@@ -423,4 +426,22 @@ fn db_round(round: u32) -> i32 {
 
 fn db_micros(micros: u64) -> i64 {
     i64::try_from(micros).unwrap_or(i64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{stored_reason, StopReason};
+
+    #[test]
+    fn the_stored_stop_reasons_are_the_listed_ones() {
+        let stored = [
+            StopReason::Topic,
+            StopReason::FactCheck,
+            StopReason::Cost,
+            StopReason::Rejected,
+            StopReason::AgentFailed,
+        ]
+        .map(stored_reason);
+        assert_eq!(stored, vyasa_db::repo::STOP_REASONS);
+    }
 }

@@ -24,10 +24,10 @@ and publishes nothing. `manifest.toml` is not loaded either. All agents are off 
 - Each step names its round, so a repeated job cannot hand in a second draft.
 - Model spending is reserved before a call and has a limit per post.
 - A run is known by assignment, step and round. A repeated job starts no second one; a failed run may start again, 3 times in all.
-- When an assignment stops, a job that tells a person is queued with it, unless somebody turned it down.
+- When an assignment stops, a `newsroom_notice` job is queued with it, unless somebody turned it down. Its worker (`crates/jobs`) mails every active administrator with a confirmed address. Without an SMTP relay the mail is only logged, as all mail is.
 - At most 3 posts a day and 3 revisions, whatever the stored settings say.
 
 ## Not here yet
 
-The job that runs an agent, the worker for the `newsroom_notice` job (it sends the notice), the agents' accounts and action log, the admin pages, and
+The job that runs an agent, the agents' accounts and action log, the admin pages, and
 the rules that recognise a topic for a person. This crate only takes the answer of such a check (`TopicCheck`).

@@ -63,6 +63,7 @@ pub use media::{MediaFilter, MediaRepo, MediaStats, NewMedia};
 pub use menus::{MenuItemPatch, MenuItemRow, MenuRow, MenusRepo, NewMenuItem};
 pub use newsroom_assignments::{
     AssignmentRow, AssignmentWrite, LockedAssignment, NewsroomAssignmentsRepo, RunRow, NOTICE_JOB,
+    STOP_REASONS,
 };
 pub use newsroom_feeds::{
     FeedSourceRow, FeedSuggestionRow, NewFeedSource, NewFeedSuggestion, NewsroomFeedsRepo,

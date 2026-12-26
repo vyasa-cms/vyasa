@@ -122,6 +122,9 @@ async fn dispatch(
         "webhook_deliver" => crate::workers::webhooks::handle(pool, job.payload.clone()).await,
         "send_email" => crate::workers::email::handle(smtp, job.payload.clone()).await,
         "indexnow_ping" => crate::workers::indexnow::handle(job.payload.clone()).await,
+        vyasa_db::repo::NOTICE_JOB => {
+            crate::workers::newsroom_notice::handle(pool, job.payload.clone()).await
+        }
         "publish_due" => {
             // Direct publish without queue recursion.
             let n = crate::publisher::publish_due_once(pool)

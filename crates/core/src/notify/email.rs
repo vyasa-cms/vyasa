@@ -28,7 +28,7 @@ pub struct RenderedEmail {
 }
 
 /// Every template the system can send, embedded at compile time.
-const TEMPLATES: [(&str, &str); 12] = [
+const TEMPLATES: [(&str, &str); 13] = [
     (
         "password_reset",
         include_str!("templates/password_reset.tera"),
@@ -80,6 +80,11 @@ const TEMPLATES: [(&str, &str); 12] = [
         include_str!("templates/registration_existing.tera"),
     ),
     ("password_set", include_str!("templates/password_set.tera")),
+    // The agent newsroom gave up on a post and a person should know.
+    (
+        "newsroom_stopped",
+        include_str!("templates/newsroom_stopped.tera"),
+    ),
 ];
 
 fn templates() -> &'static Tera {
@@ -149,18 +154,47 @@ impl EmailService {
         template: &str,
         ctx: &serde_json::Value,
     ) -> Result<i64, AppError> {
-        let email = render_template(template, ctx)?;
         let id = vyasa_common::next_id_i64();
+        self.insert(&[id], &[to], template, ctx).await?;
+        Ok(id)
+    }
+
+    /// Renders `template` once and queues it for every address in `to`:
+    /// for all of them or, on an error, for none. Everyone gets the same
+    /// text, so the template must not name the reader. An empty list
+    /// queues nothing.
+    ///
+    /// # Errors
+    /// As [`EmailService::queue`].
+    pub async fn queue_all(
+        &self,
+        to: &[&str],
+        template: &str,
+        ctx: &serde_json::Value,
+    ) -> Result<(), AppError> {
+        let ids: Vec<i64> = to.iter().map(|_| vyasa_common::next_id_i64()).collect();
+        self.insert(&ids, to, template, ctx).await
+    }
+
+    async fn insert(
+        &self,
+        ids: &[i64],
+        to: &[&str],
+        template: &str,
+        ctx: &serde_json::Value,
+    ) -> Result<(), AppError> {
+        let email = render_template(template, ctx)?;
         // Inserted directly rather than through `vyasa_jobs::queue` because
         // `core` sits below `jobs` in the dependency order; the media
         // service enqueues the same way.
         sqlx::query(
             "INSERT INTO jobs (id, kind, payload, run_at, status) \
-             VALUES ($1, 'send_email', $2, now(), 'queued')",
+             SELECT m.id, 'send_email', $3 || jsonb_build_object('to', m.addr), now(), 'queued' \
+             FROM UNNEST($1::bigint[], $2::text[]) AS m(id, addr)",
         )
-        .bind(id)
+        .bind(ids)
+        .bind(to)
         .bind(serde_json::json!({
-            "to": to,
             "subject": email.subject,
             "body": email.body,
             "template": template,
@@ -168,13 +202,75 @@ impl EmailService {
         .execute(&self.pool)
         .await
         .map_err(|e| AppError::db(format!("queue email failed: {e}")))?;
-        Ok(id)
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{render_template, TEMPLATES};
+    use super::{render_template, EmailService, TEMPLATES};
+    use serde_json::{json, Value};
+    use vyasa_testkit::TestDb;
+
+    async fn payloads(db: &TestDb) -> Vec<Value> {
+        sqlx::query_scalar(
+            "SELECT payload FROM jobs WHERE kind = 'send_email' ORDER BY payload->>'to'",
+        )
+        .fetch_all(db.pool())
+        .await
+        .expect("jobs")
+    }
+
+    #[tokio::test]
+    async fn a_queued_mail_has_its_address_text_and_template() {
+        let db = TestDb::new().await;
+        let ctx = json!({ "site": "Vyasa", "name": "Ada", "url": "https://x.test/r/1" });
+        let id = EmailService::new(db.pool().clone())
+            .queue("ada@example.com", "password_reset", &ctx)
+            .await
+            .expect("queued");
+        let mail = render_template("password_reset", &ctx).expect("renders");
+        assert_eq!(
+            payloads(&db).await,
+            [json!({
+                "to": "ada@example.com", "subject": mail.subject, "body": mail.body,
+                "template": "password_reset",
+            })]
+        );
+        let stored: i64 = sqlx::query_scalar("SELECT id FROM jobs WHERE kind = 'send_email'")
+            .fetch_one(db.pool())
+            .await
+            .expect("job");
+        assert_eq!(stored, id);
+    }
+
+    #[tokio::test]
+    async fn a_list_is_queued_whole_or_not_at_all() {
+        let db = TestDb::new().await;
+        sqlx::query("ALTER TABLE jobs ADD CHECK (payload->>'to' <> 'refused@example.com')")
+            .execute(db.pool())
+            .await
+            .expect("check added");
+        let mail = EmailService::new(db.pool().clone());
+        let ctx = json!({ "site": "V", "topic": "T", "reason": "R", "next": "N", "cost": "0.00" });
+        let send = |to: &'static [&'static str]| mail.queue_all(to, "newsroom_stopped", &ctx);
+
+        send(&[]).await.expect("nothing to queue");
+        assert!(send(&["ada@example.com", "refused@example.com"])
+            .await
+            .is_err());
+        assert!(payloads(&db).await.is_empty());
+
+        send(&["ada@example.com", "bea@example.com"])
+            .await
+            .expect("queued");
+        let to: Vec<_> = payloads(&db)
+            .await
+            .iter()
+            .map(|p| p["to"].clone())
+            .collect();
+        assert_eq!(to, ["ada@example.com", "bea@example.com"]);
+    }
 
     #[test]
     fn subject_is_the_first_line_and_is_not_in_the_body() {
@@ -298,6 +394,7 @@ mod tests {
             "password_cleared": true,
             "sign_in_url": "https://x.test/admin/login",
             "forgot_url": "https://x.test/admin/forgot",
+            "topic": "A topic", "reason": "A reason.", "cost": "0.12", "next": "Do this.",
         });
         for (name, _) in TEMPLATES {
             let out = render_template(name, &ctx).expect("template renders");
