@@ -1245,6 +1245,13 @@ pub async fn batch(
                     AppError::Forbidden { .. } => AppError::forbidden("not yours to change"),
                     other => other,
                 })?;
+            // Trash and restore stay open, as they do for a single entry.
+            if matches!(
+                body.action.as_str(),
+                "publish" | "draft" | "add_terms" | "pin" | "unpin"
+            ) {
+                refuse_managed(&state, &[*id]).await?;
+            }
             match body.action.as_str() {
                 "publish" => {
                     principal.ensure(Capability::PublishPosts)?;

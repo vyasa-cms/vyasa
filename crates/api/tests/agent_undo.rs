@@ -239,6 +239,31 @@ async fn a_synced_entry_keeps_its_terms() {
     let message = refused.into_string().unwrap();
     assert!(message.contains("synced"), "{message}");
 
+    // Nor in a batch, which reports the refusal against the entry.
+    for action in ["draft", "add_terms"] {
+        let body: serde_json::Value = ureq::post(&format!("{base}/api/v1/posts/batch"))
+            .set("cookie", &admin)
+            .send_json(serde_json::json!({ "ids": [10], "action": action, "term_ids": [20] }))
+            .unwrap()
+            .into_json()
+            .unwrap();
+        assert!(body["failed"].to_string().contains("synced"), "{body}");
+    }
+
+    // Nor over GraphQL.
+    for query in [
+        "mutation { publishPost(id: 10) { id } }",
+        r#"mutation { updatePost(id: 10, input: { title: "x" }) { id } }"#,
+    ] {
+        let body: serde_json::Value = ureq::post(&format!("{base}/api/graphql"))
+            .set("cookie", &admin)
+            .send_json(serde_json::json!({ "query": query }))
+            .unwrap()
+            .into_json()
+            .unwrap();
+        assert!(body["errors"].to_string().contains("synced"), "{body}");
+    }
+
     let kept: i64 =
         sqlx::query_scalar("SELECT count(*) FROM term_relationships WHERE post_id = 10")
             .fetch_one(db.pool())
