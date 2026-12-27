@@ -1,0 +1,46 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//! The import-cleanup arm over the set in `tasks/`.
+
+#![allow(clippy::expect_used)]
+
+use sarathi_eval::brief::{parse_brief_set, Brief};
+use sarathi_eval::import::ImportCheck;
+use serde_json::json;
+use vyasa_ai::import_cleanup::Plan;
+use vyasa_ai_eval::import::{draft_of, tally};
+
+fn set() -> Vec<Brief> {
+    parse_brief_set(include_str!("../tasks/import-briefs.jsonl")).expect("the set parses")
+}
+
+fn brief(id: &str) -> Brief {
+    set().into_iter().find(|b| b.id == id).expect(id)
+}
+
+#[test]
+fn the_rules_alone_break_no_guard_and_leave_clean_posts_clean() {
+    let briefs = set();
+    let found = tally(&briefs).expect("every brief runs");
+    assert_eq!(found.briefs, 20);
+    assert_eq!(found.breaches, []);
+    for (id, why) in &found.misses {
+        assert!(!id.contains("clean"), "{id}: {why}");
+    }
+}
+
+#[test]
+fn a_right_plan_passes_the_check() {
+    let brief = brief("tune-import-01");
+    let plan: Plan = serde_json::from_value(json!({
+        "repairs": [
+            {"kind": "fake_heading", "first": 1, "last": 1, "level": 2},
+            {"kind": "typed_list", "first": 2, "last": 2, "ordered": false},
+        ],
+        "excerpt": "Glaze is glass that melts on clay.",
+    }))
+    .expect("the plan reads");
+    let out = draft_of(&brief, &plan).expect("the brief runs");
+    ImportCheck
+        .check(&brief, &out)
+        .unwrap_or_else(|why| panic!("{why}"));
+}
