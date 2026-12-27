@@ -136,6 +136,7 @@ const BLIND_ROUTES: &[(&str, &str)] = &[
     // The site assistant is off in the matrix (404). Read 2026-12-25: `ask`
     // asks for a session and one of the declared capabilities, `accept` for
     // a session, and all but `ask` find only the caller's own plans.
+    ("/admin-plans", "GET"),
     ("/admin-plans", "POST"),
     ("/admin-plans/{id}", "GET"),
     ("/admin-plans/{id}/accept", "POST"),

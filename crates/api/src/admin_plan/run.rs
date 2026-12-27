@@ -209,6 +209,17 @@ pub async fn view(state: &AppState, principal: &Principal, id: i64) -> ApiResult
     Ok(view_of(row)?)
 }
 
+/// The newest plan of `principal`, if they ever asked for one.
+///
+/// # Errors
+/// When it cannot be read.
+pub async fn latest(state: &AppState, principal: &Principal) -> ApiResult<Option<View>> {
+    let row = AdminPlansRepo::new(state.pool.clone())
+        .latest(principal.user().id)
+        .await?;
+    Ok(row.map(view_of).transpose()?)
+}
+
 /// Puts the plan `id` of `principal` aside, so it can no longer be accepted.
 ///
 /// # Errors
@@ -222,16 +233,26 @@ pub async fn discard(state: &AppState, principal: &Principal, id: i64) -> ApiRes
     Err(not_ready(&repo, id, owner).await?.into())
 }
 
+/// Refuses an API key. A plan is made with every right of the person who
+/// asked, so a key with fewer rights must neither run it nor read it.
+///
+/// # Errors
+/// `Forbidden` for an API key.
+pub fn ensure_session(principal: &Principal) -> ApiResult<()> {
+    if matches!(principal, Principal::Session(_)) {
+        return Ok(());
+    }
+    Err(AppError::forbidden("an API key cannot use this assistant").into())
+}
+
 /// Accepts the plan `id` of `principal` and starts its run, which goes on
 /// when the caller goes away. The handle ends with the run.
 ///
 /// # Errors
-/// `Forbidden` for an API key: only a signed-in person can accept.
+/// `Forbidden` as in [`ensure_session`].
 /// `NotFound` as in [`view`]; `Conflict` when it is not waiting any more.
 pub async fn accept(state: &AppState, principal: &Principal, id: i64) -> ApiResult<JoinHandle<()>> {
-    if !matches!(principal, Principal::Session(_)) {
-        return Err(AppError::forbidden("an API key cannot accept a plan").into());
-    }
+    ensure_session(principal)?;
     let state = state.clone();
     let principal = principal.clone();
     // The claim is in a task of its own too. A caller that goes away between

@@ -11,6 +11,7 @@ unless the setting `ask_site` is on and the caller has `edit_posts`.
 
 | Method | Path | Access |
 |---|---|---|
+| GET | /admin-plans | edit_posts or publish_posts or manage_categories or moderate_comments |
 | POST | /admin-plans | edit_posts or publish_posts or manage_categories or moderate_comments |
 | GET | /admin-plans/{id} | edit_posts or publish_posts or manage_categories or moderate_comments |
 | POST | /admin-plans/{id}/accept | edit_posts or publish_posts or manage_categories or moderate_comments |
