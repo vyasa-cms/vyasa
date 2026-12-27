@@ -137,6 +137,17 @@ describe("settings page", () => {
     );
   });
 
+  it("says when today's spend cannot be read, and reads it again on retry", async () => {
+    const user = userEvent.setup();
+    mocked.getOptions.mockResolvedValue({ ask_site: "editors", ask_site_day_cap_usd: 2 } as never);
+    mocked.aiUsage.mockRejectedValueOnce(new Error("no answer"));
+    mocked.aiUsage.mockResolvedValue({ total_usd: 0, by_purpose: {}, ask_site_today_usd: 0 });
+    mount();
+    expect(await screen.findByText("Today's spend could not be read")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: /retry|try again/i }));
+    expect(await screen.findByTestId("ask-site-spend")).toHaveTextContent("$0.0000 of $2.00.");
+  });
+
   it("shows the official sources read-only", async () => {
     mocked.getOptions.mockResolvedValue({} as never);
     mocked.registrySources.mockResolvedValue({

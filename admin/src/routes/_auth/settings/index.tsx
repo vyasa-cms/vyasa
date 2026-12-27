@@ -839,8 +839,27 @@ export function SettingsPage() {
 
 /** What "Ask this site" has cost since midnight UTC, next to the saved cap. */
 function AskSpend({ cap }: { cap: unknown }) {
-  const usage = useQuery({ queryKey: ["ai-usage"], queryFn: () => api.aiUsage(), retry: false });
-  if (!usage.data) return null;
+  const usage = useQuery({
+    queryKey: ["ai-usage"],
+    queryFn: () => api.aiUsage(),
+    retry: false,
+    // The server's day starts again at midnight UTC, on a page left open too.
+    refetchInterval: () => 86_400_000 - (Date.now() % 86_400_000) + 1_000,
+    refetchIntervalInBackground: true,
+  });
+  if (usage.isError) {
+    return (
+      <div className="mt-1">
+        <ErrorNote
+          title="Today's spend could not be read"
+          error={usage.error}
+          onRetry={() => void usage.refetch()}
+        />
+      </div>
+    );
+  }
+  if (!usage.data)
+    return <p className="mt-1 text-xs text-muted-foreground">Reading today's spend…</p>;
   const spent = usage.data.ask_site_today_usd;
   const limit = typeof cap === "number" ? cap : 1;
   return (
