@@ -338,8 +338,10 @@ async fn an_audit_is_taken_up_once() {
     let repo = SiteAuditsRepo::new(site.db.pool().clone());
     let id = repo.start(None).await.unwrap().unwrap().id;
 
+    assert!(repo.is_waiting(id).await.unwrap());
     assert!(repo.take_up(id).await.unwrap());
     assert!(!repo.take_up(id).await.unwrap());
+    assert!(!repo.is_waiting(id).await.unwrap());
     assert_eq!(repo.get(id).await.unwrap().status, "running");
 }
 

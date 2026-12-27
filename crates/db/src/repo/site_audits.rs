@@ -133,6 +133,21 @@ impl SiteAuditsRepo {
             .map_err(|err| AppError::db(format!("redirect list failed: {err}")))
     }
 
+    /// Whether a running audit has not been taken up yet.
+    ///
+    /// # Errors
+    /// Returns [`AppError::Db`] on database failure.
+    pub async fn is_waiting(&self, id: i64) -> Result<bool, AppError> {
+        sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM site_audits
+             WHERE id = $1 AND status = 'running' AND started_at IS NULL)",
+        )
+        .bind(id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|err| AppError::db(format!("audit lookup failed: {err}")))
+    }
+
     /// Takes a running audit up: `false` when it is no longer running or was
     /// taken up before.
     ///

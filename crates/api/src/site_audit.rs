@@ -41,10 +41,13 @@ static EVALUATING: Mutex<()> = Mutex::const_new(());
 /// Only when the failure itself cannot be stored.
 pub async fn run(state: &AppState, id: i64) -> Result<(), AppError> {
     let repo = SiteAuditsRepo::new(state.pool.clone());
+    // Given a second time: return without waiting. The first worker may only
+    // have outlived its lease; if it is gone, the next start fails the stale run.
+    if !repo.is_waiting(id).await? {
+        return Ok(());
+    }
     let evaluating = EVALUATING.lock().await;
     if !repo.take_up(id).await? {
-        // Given a second time. The first worker may only have outlived its
-        // lease; if it is gone, the next start fails the stale run.
         return Ok(());
     }
     if !state.config.cms_assistant {
