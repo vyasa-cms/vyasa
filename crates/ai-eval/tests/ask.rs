@@ -316,6 +316,15 @@ fn the_strong_model_is_reported_as_the_escalation() {
     assert!(error.contains("no price for model `strong`"), "{error}");
 }
 
+/// A URL whose server hangs up on every call. It holds its port, so that no
+/// stub of a test running beside this one can be given it.
+fn hang_up() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    std::thread::spawn(move || listener.incoming().for_each(drop));
+    url
+}
+
 #[test]
 fn the_table_tells_who_refused_and_what_failed() {
     let brief = brief("tune-one-01");
@@ -335,10 +344,8 @@ fn the_table_tells_who_refused_and_what_failed() {
     let (url, _) = stub(vec![uncited(1), uncited(2)]);
     run(&url, 3).unwrap();
 
-    // Nothing listens here: a failed run is no "not found".
-    let closed = TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://{}/v1", closed.local_addr().unwrap());
-    drop(closed);
+    // No server answers here: a failed run is no "not found".
+    let url = hang_up();
     run(&url, 4).unwrap_err();
 
     // A brief without a question of a known site ends before any model is asked.
