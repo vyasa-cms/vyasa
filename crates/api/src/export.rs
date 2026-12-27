@@ -863,6 +863,17 @@ pub async fn import(
             .collect();
         crate::rest::options::order_option_batch(&mut entries);
         for (k, v) in entries {
+            if k == "registration_allow_admin" {
+                let role = archive.site.get("registration_default_role");
+                if let Err(e) = state
+                    .options_service
+                    .check_registration_opt_in(v.as_bool() == Some(true), role)
+                    .await
+                {
+                    report.warnings.push(format!("option {k}: {e}"));
+                    continue;
+                }
+            }
             match state.options_service.put(k, v.clone()).await {
                 Ok(()) => report.options += 1,
                 Err(e) => report.warnings.push(format!("option {k}: {e}")),

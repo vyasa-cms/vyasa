@@ -758,6 +758,55 @@ impl OptionsService {
             .unwrap_or(false))
     }
 
+    /// Guards a save that turns `registration_allow_admin` on. A default role
+    /// that was stored while the switch was off, and that can open the admin
+    /// screens, must not start applying unasked: the same save has to name it.
+    /// Every writer of the switch calls this before writing it.
+    ///
+    /// `opting_in` is the submitted switch; `default_role` is the role the
+    /// same save submits, if any.
+    ///
+    /// # Errors
+    /// [`AppError::Validation`] when the stored role needs the switch and the
+    /// save does not name a role, or the named role is refused; repository
+    /// errors.
+    pub async fn check_registration_opt_in(
+        &self,
+        opting_in: bool,
+        default_role: Option<&serde_json::Value>,
+    ) -> Result<(), AppError> {
+        const ROLE: &str = "registration_default_role";
+        if !opting_in || self.registration_allow_admin().await? {
+            return Ok(());
+        }
+        if let Some(role) = default_role {
+            return self
+                .validate_with_lookups_for_registration(ROLE, role, Some(true))
+                .await;
+        }
+        let stored = serde_json::Value::from(self.registration_default_role().await?);
+        match self
+            .validate_with_lookups_for_registration(ROLE, &stored, Some(false))
+            .await
+        {
+            Err(AppError::Validation { .. }) => {}
+            other => return other,
+        }
+        match self
+            .validate_with_lookups_for_registration(ROLE, &stored, Some(true))
+            .await
+        {
+            Ok(()) => Err(AppError::validation(format!(
+                "the saved default role `{}` can open the admin screens; \
+                 set registration_default_role in the same save to confirm it or choose another",
+                stored.as_str().unwrap_or_default()
+            ))),
+            // Refused either way, so the switch cannot activate it.
+            Err(AppError::Validation { .. }) => Ok(()),
+            Err(other) => Err(other),
+        }
+    }
+
     /// The role name stored for self-registered accounts (default
     /// `subscriber`). This is what was saved, not what will be used:
     /// registration checks it again when an account is created.

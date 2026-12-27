@@ -51,6 +51,12 @@ pub async fn put(
 ) -> ApiResult<StatusCode> {
     crate::policy::demo_options(&state, [key.as_str()])?;
     crate::policy::option_write(&principal, [key.as_str()])?;
+    if key == "registration_allow_admin" {
+        state
+            .options_service
+            .check_registration_opt_in(value.as_bool() == Some(true), None)
+            .await?;
+    }
     state.options_service.put(&key, value).await?;
     after_write(&state, &principal, &key);
     Ok(StatusCode::NO_CONTENT)
@@ -128,6 +134,14 @@ pub async fn put_many(
             .validate_with_lookups_for_registration(key, value, allow_admin_override)
             .await?;
     }
+
+    state
+        .options_service
+        .check_registration_opt_in(
+            allow_admin_override == Some(true),
+            body.get("registration_default_role"),
+        )
+        .await?;
 
     let keys: Vec<String> = body.keys().cloned().collect();
     let mut entries: Vec<(String, Value)> = body.into_iter().collect();

@@ -1399,3 +1399,25 @@ async fn a_password_cleared_after_the_check_is_not_kept() {
     ));
     pool_close(ctx).await;
 }
+
+#[tokio::test]
+async fn opting_in_is_refused_while_the_stored_default_role_is_an_admin_one() {
+    let ctx = setup().await;
+    role(&ctx, "member", &["view_admin"]).await;
+    for (key, value) in [
+        ("registration_allow_admin", json!(true)),
+        ("registration_default_role", json!("member")),
+        ("registration_allow_admin", json!(false)),
+    ] {
+        ctx.options.put(key, value).await.expect("put");
+    }
+    assert!(ctx
+        .options
+        .check_registration_opt_in(true, None)
+        .await
+        .is_err());
+    ctx.options
+        .check_registration_opt_in(true, Some(&json!("subscriber")))
+        .await
+        .expect("harmless role");
+}
