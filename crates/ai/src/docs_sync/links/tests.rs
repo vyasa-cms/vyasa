@@ -226,7 +226,7 @@ fn a_button_whose_page_is_gone_is_for_a_person() {
 }
 
 #[test]
-fn a_page_path_is_percent_encoded_and_a_redirect_target_is_not() {
+fn a_page_path_is_percent_encoded_and_an_entries_redirect_target_is_not() {
     let pages = [("setup#linux", "Install", "Run the installer.")];
     assert_eq!(
         check(
@@ -235,14 +235,55 @@ fn a_page_path_is_percent_encoded_and_a_redirect_target_is_not() {
         ),
         Some(moved("/docs/engine/1/setup%23linux"))
     );
-    let mut after = new("/docs/engine/2");
+    let mut after = new("/docs");
     after
         .redirects
         .push(("tune".to_owned(), "install#limits".to_owned()));
+    let changes = [Change {
+        before: version("/docs", &[("tune", "Tuning", "Set the limits.")]),
+        after: Some(version("/docs", &[])),
+    }];
+    assert_eq!(judge(&changes, &[], "/docs/tune"), Some(Broken::Gone));
+    after.pages.retain(|page| page.path != "tune");
+    assert!(still_opens([&after], [], &[], "/docs/tune"));
+}
+
+#[test]
+fn a_bundle_redirect_target_is_a_page_name_whatever_is_in_it() {
+    let pages = [("install%20guide#x?", "Guide", "The guide.")];
+    let redirect = ("old".to_owned(), "install%20guide#x?".to_owned());
+    let mut before = version("/docs/engine/1", &pages);
+    before.redirects.push(redirect.clone());
+    let changes = [Change {
+        before: before.clone(),
+        after: Some(version("/docs/engine/1", &[])),
+    }];
     assert_eq!(
-        check(Some(after), "/docs/engine/1/tune"),
-        Some(moved("/docs/engine/2/install#limits"))
+        judge(&changes, &[], "/docs/engine/1/old"),
+        Some(Broken::Gone)
     );
+    // The new version has another address, and the same redirect.
+    let changes = [Change {
+        before,
+        after: Some(Version {
+            base: "/docs/engine/2".to_owned(),
+            ..changes[0].before.clone()
+        }),
+    }];
+    assert_eq!(
+        judge(&changes, &[], "/docs/engine/1/old"),
+        Some(moved("/docs/engine/2/install%2520guide%23x%3F"))
+    );
+}
+
+#[test]
+fn an_address_another_version_serves_or_may_serve_is_not_broken() {
+    let bundle = old();
+    let href = "/docs/engine/1/flags";
+    assert!(still_opens([&bundle], [], &[], href));
+    assert!(still_opens([], ["/docs/engine/1"], &[], href));
+    assert!(!still_opens([&new("/docs/engine/1")], [], &[], href));
+    assert!(!still_opens([], ["/docs/engine/2"], &[], href));
 }
 
 #[test]

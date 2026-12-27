@@ -348,6 +348,21 @@ async fn a_replaced_bundle_reports_its_broken_links_once() {
 }
 
 #[tokio::test]
+async fn a_removed_redirect_over_a_page_a_bundle_serves_breaks_nothing() {
+    let site = linked_site().await;
+    site.sql(&format!(
+        "INSERT INTO redirects (from_path, to_path) VALUES ('{INSTALL}', '/about')"
+    ))
+    .await;
+    let kept = site.sync().await;
+    assert!(site.found(&kept).is_empty(), "{kept}");
+    site.sql("DELETE FROM redirects").await;
+    let removed = site.sync().await;
+    assert_eq!(removed["changes"], 1, "{removed}");
+    assert!(site.found(&removed).is_empty(), "{removed}");
+}
+
+#[tokio::test]
 async fn a_first_run_compares_with_the_bundle_a_channel_served_before() {
     let site = Site::start(true).await;
     site.activate("1-0", true, &BEFORE, &[]).await;

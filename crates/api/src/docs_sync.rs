@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 
 use vyasa_ai::docs_sync::links::{
-    findings, words, Broken, Change, DocPage, Finding, Holder, Version,
+    findings, still_opens, words, Broken, Change, DocPage, Finding, Holder, Version,
 };
 use vyasa_common::AppError;
 use vyasa_core::docs_bundles::cache::{Cache, Lookup};
@@ -86,6 +86,14 @@ struct Served {
     latest: HashMap<String, String>,
 }
 
+impl Served {
+    /// Whether `href` still opens somewhere, or may: see [`still_opens`].
+    fn opens(&self, hosts: &[String], href: &str) -> bool {
+        let unread = self.unread.iter().map(String::as_str);
+        still_opens(self.versions.values(), unread, hosts, href)
+    }
+}
+
 async fn sync(state: &AppState, repo: &DocsSyncsRepo, id: i64) -> Result<(), AppError> {
     let started = Instant::now();
     let now = Utc::now();
@@ -146,6 +154,9 @@ async fn sync(state: &AppState, repo: &DocsSyncsRepo, id: i64) -> Result<(), App
             entries += documents.len();
             let read = documents.iter().map(|(id, document)| (*id, document));
             for finding in findings(&compared.changes, &hosts, read, [], now) {
+                if served.opens(&hosts, &finding.href) {
+                    continue;
+                }
                 found.push(row(finding, &hashes)?);
             }
             if last {
@@ -158,6 +169,9 @@ async fn sync(state: &AppState, repo: &DocsSyncsRepo, id: i64) -> Result<(), App
         }
         let menu = items.iter().map(|item| (item.id, item.url.as_str()));
         for finding in findings(&compared.changes, &hosts, [], menu, now) {
+            if served.opens(&hosts, &finding.href) {
+                continue;
+            }
             found.push(row(finding, &HashMap::new())?);
         }
     }

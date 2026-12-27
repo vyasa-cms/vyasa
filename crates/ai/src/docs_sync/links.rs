@@ -180,6 +180,28 @@ pub fn judge(changes: &[Change], hosts: &[String], href: &str) -> Option<Broken>
     )
 }
 
+/// Whether `href` must not be reported: one of the `served` versions still
+/// opens it, or it lies below an `unknown` address, one that could not be
+/// read. An address of one version may also be served by another: a bundle's
+/// page by a redirect of the entries' docs, and the other way round.
+#[must_use]
+pub fn still_opens<'a>(
+    served: impl IntoIterator<Item = &'a Version>,
+    unknown: impl IntoIterator<Item = &'a str>,
+    hosts: &[String],
+    href: &str,
+) -> bool {
+    let Some(asked) = own_path(hosts, href) else {
+        return false;
+    };
+    served
+        .into_iter()
+        .any(|version| under(&asked, &key(&version.base)).is_some_and(|path| opens(version, path)))
+        || unknown
+            .into_iter()
+            .any(|base| under(&asked, &key(base)).is_some())
+}
+
 /// The rest of `path` under `base`, empty for `base` itself.
 fn under<'a>(path: &'a str, base: &str) -> Option<&'a str> {
     let rest = path.strip_prefix(base.trim_end_matches('/'))?;
@@ -243,11 +265,14 @@ fn follow<'a>(version: &'a Version, mut path: &'a str) -> Option<End<'a>> {
         if outside(to) {
             return Some(End::Outside);
         }
-        path = to
-            .split(['#', '?'])
-            .next()
-            .unwrap_or_default()
-            .trim_matches('/');
+        // The entries' targets are addresses; a bundle's are page paths, in
+        // which `#` and `?` are part of the name.
+        path = if version.base == ENTRIES_BASE {
+            to.split(['#', '?']).next().unwrap_or_default()
+        } else {
+            to
+        }
+        .trim_matches('/');
     }
     None
 }
@@ -257,8 +282,8 @@ fn opens(version: &Version, path: &str) -> bool {
 }
 
 /// What in `after` is clearly the old `path` of `before`, as it is written
-/// after the version's address: a page's path percent-encoded, or a redirect's
-/// target as `after` has it.
+/// after the version's address: a page's path or a bundle's redirect target
+/// percent-encoded, another redirect target as `after` has it.
 fn successor(before: &Version, after: &Version, path: &str) -> Option<String> {
     // Reached only when the address stopped opening, so the same path or a
     // redirect in `after` means the version has another address now.
@@ -267,7 +292,12 @@ fn successor(before: &Version, after: &Version, path: &str) -> Option<String> {
     }
     let kept = after.redirects.iter().find(|(from, _)| from == path);
     if let Some((_, to)) = kept.filter(|_| opens(after, path)) {
-        return Some(to.clone());
+        // A bundle's page path is encoded as the public route encodes it.
+        return Some(if after.base == ENTRIES_BASE || outside(to) {
+            to.clone()
+        } else {
+            encoded_path(to)
+        });
     }
     // An old address of the old version stands for the page it led to.
     let Some(End::Page(path)) = follow(before, path) else {
