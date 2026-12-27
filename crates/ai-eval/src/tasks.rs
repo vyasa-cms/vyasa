@@ -1,4 +1,4 @@
-//! The five assistant task kinds: one run makes one proposal, never a
+//! The six assistant task kinds: one run makes one proposal, never a
 //! write. A run is recorded to a `sarathi-eval` cassette and replayed
 //! from it with no provider call; a replay sends the same request bytes or
 //! fails.
@@ -83,6 +83,7 @@ fn role(kind: TaskKind) -> &'static str {
     match kind {
         TaskKind::Writing => "You are a site's writing assistant. Improve the text as asked, keeping its meaning.",
         TaskKind::Seo => "You are a site's search assistant. Propose search titles and descriptions that say what the page says.",
+        TaskKind::Aeo => "You prepare a site's pages for answer engines. Write only what the page itself says.",
         TaskKind::Audit => "You are a site's content auditor. Find the fault asked about and propose the smallest change that fixes it.",
         TaskKind::DocsSync => "You keep a documentation page in step with its source. Change only what the source changed.",
         TaskKind::Analytics => "You turn a site's analytics into one change. Name the figures you acted on in the summary.",

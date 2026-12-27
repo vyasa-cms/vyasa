@@ -29,9 +29,9 @@ describe("inline html", () => {
   });
 
   it("normalises the tag aliases the allowlist also accepts", () => {
-    expect(inlineToHtml(htmlToInline("<b>b</b> <i>i</i> <del>d</del> <ins>i</ins>"))).toBe(
-      "<strong>b</strong> <em>i</em> <s>d</s> <u>i</u>",
-    );
+    expect(
+      inlineToHtml(htmlToInline("<b>b</b> <i>i</i> <del>d</del> <ins>i</ins>")),
+    ).toBe("<strong>b</strong> <em>i</em> <s>d</s> <u>i</u>");
   });
 
   it("escapes text that would otherwise be markup", () => {
@@ -53,7 +53,9 @@ describe("inline html", () => {
 
   it("drops tags outside the allowlist but keeps their text", () => {
     // <span> and <font> are not in the allowlist; their text must survive.
-    const nodes = htmlToInline('keep <span class="x">this</span> <font>text</font>');
+    const nodes = htmlToInline(
+      'keep <span class="x">this</span> <font>text</font>',
+    );
     expect(inlineToText(nodes)).toBe("keep this text");
     expect(inlineToHtml(nodes)).toBe("keep this text");
   });
@@ -61,7 +63,7 @@ describe("inline html", () => {
   it("handles nested marks without losing either", () => {
     const html = '<a href="/x"><strong>bold link</strong></a>';
     const back = inlineToHtml(htmlToInline(html));
-    expect(back).toContain("<a href=\"/x\">");
+    expect(back).toContain('<a href="/x">');
     expect(back).toContain("<strong>");
     expect(inlineToText(htmlToInline(back))).toBe("bold link");
   });
@@ -101,7 +103,12 @@ describe("document round-trip", () => {
 
   it("edits images natively and keeps attributes it does not model", () => {
     const blocks: Block[] = [
-      b("image", { url: "/api/v1/media/3/raw", alt: "A", caption: "Cap <em>x</em>", width: 400 }),
+      b("image", {
+        url: "/api/v1/media/3/raw",
+        alt: "A",
+        caption: "Cap <em>x</em>",
+        width: 400,
+      }),
     ];
     const doc = blocksToDoc(blocks);
     expect(doc.content?.[0]?.type).toBe("vyImage");
@@ -125,7 +132,10 @@ describe("document round-trip", () => {
     const blocks: Block[] = [
       b("table", {
         header: ["Name", "Note"],
-        rows: [["a", "<em>rich</em>"], ["b", ""]],
+        rows: [
+          ["a", "<em>rich</em>"],
+          ["b", ""],
+        ],
         caption: "Two rows",
         align: "center",
       }),
@@ -139,8 +149,13 @@ describe("document round-trip", () => {
   });
 
   it("pads ragged table rows to the widest row", () => {
-    const back = docToBlocks(blocksToDoc([b("table", { rows: [["a"], ["b", "c"]] })]));
-    expect(back[0]?.attrs["rows"]).toEqual([["a", ""], ["b", "c"]]);
+    const back = docToBlocks(
+      blocksToDoc([b("table", { rows: [["a"], ["b", "c"]] })]),
+    );
+    expect(back[0]?.attrs["rows"]).toEqual([
+      ["a", ""],
+      ["b", "c"],
+    ]);
   });
 
   it("never loses a block it cannot edit natively", () => {
@@ -174,19 +189,25 @@ describe("document round-trip", () => {
       [7, 6],
       [4, 4],
     ] as const) {
-      const back = docToBlocks(blocksToDoc([b("heading", { level: given, text: "H" })]));
+      const back = docToBlocks(
+        blocksToDoc([b("heading", { level: given, text: "H" })]),
+      );
       expect(back[0]?.attrs["level"]).toBe(expected);
     }
   });
 
   it("writes a null language for plain code, never the string 'plain'", () => {
-    const back = docToBlocks(blocksToDoc([b("code", { language: "plain", code: "x" })]));
+    const back = docToBlocks(
+      blocksToDoc([b("code", { language: "plain", code: "x" })]),
+    );
     expect(back[0]?.attrs["language"]).toBeNull();
   });
 
   it("treats a lone empty paragraph as an empty document", () => {
     expect(isEmptyDoc(blocksToDoc([]))).toBe(true);
-    expect(isEmptyDoc(blocksToDoc([b("paragraph", { text: "x" })]))).toBe(false);
+    expect(isEmptyDoc(blocksToDoc([b("paragraph", { text: "x" })]))).toBe(
+      false,
+    );
   });
 
   it("survives a second round trip unchanged", () => {
@@ -208,7 +229,11 @@ describe("wire-format tolerance", () => {
   it("fills in children the server left out", () => {
     const fromServer = [
       { kind: "paragraph", attrs: { text: "Secret draft" } },
-      { kind: "group", attrs: {}, children: [{ kind: "paragraph", attrs: {} }] },
+      {
+        kind: "group",
+        attrs: {},
+        children: [{ kind: "paragraph", attrs: {} }],
+      },
     ];
     const blocks = normalizeBlocks(fromServer);
     expect(blocks[0]?.children).toEqual([]);
@@ -225,6 +250,19 @@ describe("wire-format tolerance", () => {
     const blocks = normalizeBlocks([
       { kind: "paragraph", attrs: { text: "Secret draft" } },
     ]);
+    expect(docToBlocks(blocksToDoc(blocks))).toEqual(blocks);
+  });
+});
+
+describe("the FAQ group", () => {
+  it("keeps its role through the canvas, so its questions stay in the page's FAQ data", () => {
+    const blocks = [
+      b("group", { role: "faq" }, [
+        b("details", { summary: "How often do I feed it?" }, [
+          b("paragraph", { text: "Once a day." }),
+        ]),
+      ]),
+    ];
     expect(docToBlocks(blocksToDoc(blocks))).toEqual(blocks);
   });
 });
@@ -254,7 +292,13 @@ describe("blockSpan", () => {
 
   it("stays inside the saved post past its last block", () => {
     expect(blockSpan(doc(para("")), 0, 0, true)).toEqual({ start: 0, len: 0 });
-    expect(blockSpan(doc(para("a"), para("")), 1, 1, true)).toEqual({ start: 1, len: 0 });
-    expect(blockSpan(doc(para("a"), para("")), 0, 1, false)).toEqual({ start: 0, len: 1 });
+    expect(blockSpan(doc(para("a"), para("")), 1, 1, true)).toEqual({
+      start: 1,
+      len: 0,
+    });
+    expect(blockSpan(doc(para("a"), para("")), 0, 1, false)).toEqual({
+      start: 0,
+      len: 1,
+    });
   });
 });

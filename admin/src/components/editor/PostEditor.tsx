@@ -143,6 +143,7 @@ const EMPTY_CHROME: ChromeValue = {
   og_title: "",
   og_description: "",
   og_image: "",
+  llms_text: "",
   schema_type: "",
   product_price: "",
   product_currency: "",
@@ -674,6 +675,7 @@ export function PostEditor({ mode }: { mode: Mode }) {
       og_title: str(meta["og_title"]),
       og_description: str(meta["og_description"]),
       og_image: str(meta["og_image"]),
+      llms_text: str(meta["llms_text"]),
       schema_type: str(meta["schema_type"]),
       product_price: str(meta["product_price"]),
       product_currency: str(meta["product_currency"]),
@@ -785,6 +787,7 @@ export function PostEditor({ mode }: { mode: Mode }) {
       ["og_title", c.og_title],
       ["og_description", c.og_description],
       ["og_image", c.og_image],
+      ["llms_text", c.llms_text],
       ["schema_type", c.schema_type],
       ["product_price", c.product_price],
       ["product_currency", c.product_currency],
@@ -2044,6 +2047,7 @@ export function PostEditor({ mode }: { mode: Mode }) {
                     postId={postId}
                     isLive={isLive}
                     path={publicPath}
+                    unsaved={dirty}
                   />
                 </div>
               ) : null}

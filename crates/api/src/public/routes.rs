@@ -1386,6 +1386,7 @@ pub(super) async fn render_single(
         let (newer, older, related) = reading_on(state_ref, &site, &post).await;
         let page_ctx = PageContext {
             title: post.title.clone(),
+            faq: crate::seo::faq_pairs(&post),
             post_title: Some(post.title.clone()),
             author: author.clone(),
             date: Some(site.date(published)),

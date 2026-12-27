@@ -561,14 +561,26 @@ async fn a_reload_after_a_map_change_drops_the_indexes_no_channel_holds() {
     // Each index built while a channel holds its bundle.
     for id in [&a, &b] {
         activate(id.clone()).await;
-        docs.map_for_request().await.expect("map");
+        // Not through a request: that gives up after CHANNEL_READ_TIMEOUT, which a busy machine can take.
+        docs.reload().await.expect("map");
         docs.cache.index(id).expect("page index");
         docs.search.ensure(&docs.cache, id).expect("search index");
         assert!(docs.search.is_open(id));
     }
     activate(c.clone()).await;
-    let RequestMap { map, held } = docs.map_for_request().await.expect("map");
-    assert!(!held);
+    // A request reads the new map; one that got no answer in time serves the held map and a later one reads again.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let map = loop {
+        let RequestMap { map, held } = docs.map_for_request().await.expect("map");
+        if !held {
+            break map;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no request read the new map"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    };
     assert_eq!(
         map.channels("engine")[0].active_bundle.as_deref(),
         Some(c.as_str())

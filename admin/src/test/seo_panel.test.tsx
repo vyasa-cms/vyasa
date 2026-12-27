@@ -22,7 +22,7 @@ const chrome = {
   status: "published", type: "post", password: "", sticky: false, lang: "", translation_of: "", translations: [], scheduled_for: "", parent_id: "", position: "", term_ids: [],
   featured_media_id: "", featured_media_url: "", featured_blurhash: "", featured_focal: "",
   seo_keyphrase: "sourdough starter", seo_canonical: "", seo_noindex: false, seo_nofollow: false,
-  og_title: "", og_description: "", og_image: "", schema_type: "", product_price: "", product_currency: "",
+  og_title: "", og_description: "", og_image: "", llms_text: "", schema_type: "", product_price: "", product_currency: "",
 };
 
 describe("seo panel", () => {
@@ -48,5 +48,21 @@ describe("seo panel", () => {
     expect(await screen.findByTestId("keyphrase-rivals")).toHaveTextContent("Rival post");
     await user.click(screen.getByRole("button", { name: /^Links/ }));
     expect(await screen.findByTestId("inbound-links")).toHaveTextContent("orphan");
+  });
+
+  it("edits the entry's text for llms.txt", async () => {
+    const user = userEvent.setup();
+    const onChange = vi.fn();
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={client}>
+        <SeoPanel chrome={{ ...chrome, llms_text: "Feed it daily" }} onChange={onChange} title="Care" blocks={[]} postId="1" isLive={false} path="/post/care" />
+      </QueryClientProvider>,
+    );
+    await user.click(screen.getByRole("button", { name: /AI answer engines/ }));
+    const field = screen.getByLabelText("Text for llms.txt");
+    expect(field).toHaveValue("Feed it daily");
+    await user.type(field, ".");
+    expect(onChange).toHaveBeenLastCalledWith({ llms_text: "Feed it daily." });
   });
 });
