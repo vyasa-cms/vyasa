@@ -872,8 +872,15 @@ fn render_table(attrs: &serde_json::Value) -> Result<String, RenderError> {
                 .collect();
             format!("<thead><tr>{}</tr></thead>", ths.join(""))
         });
+    // A table that only places things side by side is no table to a screen
+    // reader.
+    let role = if attrs.get("layout") == Some(&serde_json::Value::Bool(true)) {
+        " role=\"presentation\""
+    } else {
+        ""
+    };
     Ok(format!(
-        "<figure class=\"vy-table\"><table>{}{body}</table><figcaption>{}</figcaption></figure>",
+        "<figure class=\"vy-table\"><table{role}>{}{body}</table><figcaption>{}</figcaption></figure>",
         header,
         inline_text(attrs, "caption")
     ))

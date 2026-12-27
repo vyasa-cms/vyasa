@@ -55,7 +55,7 @@ fn push(text: &str, out: &mut String) {
 }
 
 /// Inline HTML as plain text. A `<` that opens no tag stays.
-pub(super) fn plain(html: &str) -> String {
+pub(crate) fn plain(html: &str) -> String {
     let mut out = String::with_capacity(html.len());
     let mut rest = html;
     while let Some(at) = rest.find('<') {
@@ -79,7 +79,7 @@ pub(super) fn plain(html: &str) -> String {
 }
 
 /// Decodes the character references of tag-free HTML, each one once.
-fn decode(text: &str) -> String {
+pub(crate) fn decode(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(at) = rest.find('&') {
@@ -95,7 +95,7 @@ fn decode(text: &str) -> String {
 
 /// The character that the reference at the start of `text` stands for, and
 /// the length of the reference.
-fn reference(text: &str) -> Option<(char, usize)> {
+pub(crate) fn reference(text: &str) -> Option<(char, usize)> {
     let end = text.bytes().take(12).position(|b| b == b';')?;
     let c = match &text[1..end] {
         "lt" => '<',
@@ -119,7 +119,7 @@ fn reference(text: &str) -> Option<(char, usize)> {
 }
 
 /// Whether stored inline HTML holds a tag.
-pub(super) fn has_markup(html: &str) -> bool {
+pub(crate) fn has_markup(html: &str) -> bool {
     // Only a `<` with a `>` after it can open a tag.
     html.rfind('>').is_some_and(|last| {
         html[..last]

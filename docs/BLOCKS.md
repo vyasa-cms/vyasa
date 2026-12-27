@@ -49,7 +49,7 @@ without them.
 | `list` | `ordered` bool (default false) | one child per item, each with `text` inline. A `list` child is a nested list and renders inside the item before it. |
 | `quote` | `text` inline, `citation` inline (visible attribution), `cite` URL (the HTML `cite` attribute) | — |
 | `code` | `code` **(required)** plain text, `language` identifier or null | — |
-| `table` | `rows` **(required)** `string[][]` of inline cells, `header` `string[]` of inline cells (omit for no header row), `caption` inline | — |
+| `table` | `rows` **(required)** `string[][]` of inline cells, `header` `string[]` of inline cells (omit for no header row), `caption` inline, `layout` `true` (only without a header row) | — |
 
 ### Media
 
@@ -59,13 +59,21 @@ which is how the library serves files: `/api/v1/media/{id}/raw`) or a numeric
 
 | kind | attrs | children |
 |---|---|---|
-| `image` | `url`/`mediaId`, `alt`, `caption` inline | — |
+| `image` | `url`/`mediaId`, `alt`, `caption` inline, `decorative` `true` (only without `alt`) | — |
 | `gallery` | `caption` inline | `image` blocks only |
 | `video` | `url`/`mediaId`, `caption` inline | — |
 | `audio` | `url`/`mediaId`, `caption` inline | — |
 | `file` | `url`/`mediaId`, `caption` inline — the link text; falls back to the file name, then "Download" | — |
 | `cover` | `url`/`mediaId`, `text` inline (overlay) | any |
-| `media_text` | `url`/`mediaId`, `alt`, `text` inline | any |
+| `media_text` | `url`/`mediaId`, `alt`, `text` inline, `decorative` `true` (only without `alt`) | any |
+
+An image without `alt` and a table without `header` are usually unfinished
+work, and the accessibility checks report them. Two marks say that the author
+meant it: `decorative: true` for a picture that adds nothing to the text, and
+`layout: true` for a table that only arranges content. A mark is `true` or left
+out, and a block with the mark and the field it speaks for is refused. A
+`layout` table is rendered with `role="presentation"`, so a screen reader reads
+its cells as plain text. A decorative image keeps its empty `alt`.
 
 ### Layout
 

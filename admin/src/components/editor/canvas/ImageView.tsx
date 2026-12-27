@@ -6,6 +6,7 @@ import { notify } from "@/components/ui/toast";
 import { MediaPicker } from "../MediaPicker";
 import { mediaUrl } from "../blocks";
 import { replaceImage } from "./upload";
+import { altForFile, isDecorative, libraryIdOf, withAlt, withDecorative } from "../marks";
 import { useAiAvailable } from "../useAiAvailable";
 import { cn } from "@/lib/utils";
 
@@ -29,6 +30,44 @@ export function ImageView({
   const alt = typeof node.attrs["alt"] === "string" ? node.attrs["alt"] : "";
   const pending = typeof node.attrs["pending"] === "string" ? node.attrs["pending"] : null;
   const src = url !== "" ? url : pending;
+  const extra = (node.attrs["extra"] ?? {}) as Record<string, unknown>;
+  const decorative = isDecorative(extra);
+  const libraryId = libraryIdOf(url);
+
+  // The marks live beside alt in the saved block, but in `extra` on the node.
+  const update = (next: Record<string, unknown>) => {
+    const { alt: nextAlt, ...nextExtra } = next;
+    updateAttributes({ alt: nextAlt, extra: nextExtra });
+  };
+  const picture = { ...extra, alt };
+  const needsAlt = alt === "" && !decorative;
+
+  // What the picture is by the time a request answers.
+  const latest = React.useRef({ url, picture });
+  latest.current = { url, picture };
+  const [describing, setDescribing] = React.useState(false);
+
+  /** Fills the alt text: the library's own first, the vision model's if it has none. */
+  const describe = async () => {
+    if (libraryId === null || describing) return;
+    setDescribing(true);
+    try {
+      const saved = (await api.getMedia(libraryId)).alt ?? "";
+      const text = saved.trim() !== "" ? saved : ((await api.generateAltText(libraryId)).alt ?? "");
+      if (text.trim() === "") {
+        notify.info("No alt text came back", "Describe the image yourself.");
+        return;
+      }
+      const now = latest.current;
+      // The author got there first, or put another file in its place.
+      if (now.url !== url || now.picture.alt.trim() !== "" || isDecorative(now.picture)) return;
+      update(withAlt(now.picture, text));
+    } catch (e) {
+      notify.error("Couldn't write alt text", e);
+    } finally {
+      setDescribing(false);
+    }
+  };
 
   const [tool, setTool] = React.useState<Tool>(null);
   const [linkDraft, setLinkDraft] = React.useState("");
@@ -41,7 +80,7 @@ export function ImageView({
     setGenerating(true);
     try {
       const media = await api.generateImage(prompt.trim());
-      updateAttributes({ url: mediaUrl(media.id), pending: null, alt: alt !== "" ? alt : (media.alt ?? "") });
+      updateAttributes({ url: mediaUrl(media.id), pending: null, alt: altForFile(latest.current.picture, media.alt) });
       setTool(null);
       notify.success("Image generated", "It's in your media library too.");
     } catch (e) {
@@ -99,13 +138,13 @@ export function ImageView({
           {selected ? (
             <div className="vy-image-tools" role="toolbar" aria-label="Image tools">
               <ToolButton
-                label={alt === "" ? "Add alt text" : "Alt text"}
-                emphasis={alt === ""}
+                label={needsAlt ? "Add alt text" : "Alt text"}
+                emphasis={needsAlt}
                 onMouseDown={keep}
                 onClick={() => setTool(tool === "alt" ? null : "alt")}
               >
                 <Type className="h-3.5 w-3.5" aria-hidden="true" />
-                {alt === "" ? "Add alt text" : "Alt"}
+                {needsAlt ? "Add alt text" : "Alt"}
               </ToolButton>
               <ToolButton label="Replace with an upload" onMouseDown={keep} onClick={() => fileRef.current?.click()}>
                 <Replace className="h-3.5 w-3.5" aria-hidden="true" />
@@ -176,7 +215,7 @@ export function ImageView({
             id={`alt-${node.attrs["uploadId"] ?? "img"}`}
             autoFocus
             value={alt}
-            onChange={(e) => updateAttributes({ alt: e.target.value })}
+            onChange={(e) => update(withAlt(extra, e.target.value))}
             onKeyDown={(e) => {
               if (e.key === "Enter" || e.key === "Escape") {
                 e.preventDefault();
@@ -187,9 +226,25 @@ export function ImageView({
             placeholder="Describe the image for people who can't see it"
             className="mt-1 h-8 w-full rounded-md border border-input bg-background px-2 text-sm focus-visible:outline-hidden focus-visible:ring-1 focus-visible:ring-ring"
           />
-          <p className="mt-1 text-[11px] text-muted-foreground">
-            Leave it empty only if the image is purely decorative.
-          </p>
+          <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1">
+            <label className="inline-flex items-center gap-1.5 text-xs">
+              <input
+                type="checkbox"
+                checked={decorative}
+                onChange={(e) => update(withDecorative(picture, e.target.checked))}
+              />
+              Decorative
+            </label>
+            <span className="text-[11px] text-muted-foreground">
+              Adds nothing to the text, so a screen reader skips it.
+            </span>
+            {ai.vision && libraryId !== null && needsAlt ? (
+              <ToolButton label="Write alt text for me" onClick={() => void describe()}>
+                <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
+                {describing ? "Writing…" : "Write it for me"}
+              </ToolButton>
+            ) : null}
+          </div>
         </div>
       ) : null}
 
@@ -198,7 +253,7 @@ export function ImageView({
           <MediaPicker
             accept="image"
             onPick={(m) => {
-              updateAttributes({ url: mediaUrl(m.id), pending: null, alt: alt !== "" ? alt : (m.alt ?? "") });
+              updateAttributes({ url: mediaUrl(m.id), pending: null, alt: altForFile(picture, m.alt) });
               setTool(null);
             }}
           />

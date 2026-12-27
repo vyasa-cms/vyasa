@@ -183,6 +183,16 @@ fn contains_any(haystack: &str, needles: &[&str]) -> Vec<String> {
 }
 
 #[test]
+fn a_layout_table_is_read_as_plain_text() {
+    let rows = serde_json::json!([["Left", "Right"]]);
+    let html = |attrs| render_blocks(&[block(BlockKind::Table, attrs)]).expect("renders");
+    let marked = html(serde_json::json!({"rows": rows, "layout": true}));
+    assert!(marked.contains(r#"role="presentation""#), "{marked}");
+    let plain = html(serde_json::json!({"rows": rows}));
+    assert!(!plain.contains("role="), "{plain}");
+}
+
+#[test]
 fn xss_battery_is_neutralized() {
     const PAYLOADS: &[&str] = &[
         "<script>alert(1)</script>",

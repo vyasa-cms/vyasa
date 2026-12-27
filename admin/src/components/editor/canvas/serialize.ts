@@ -15,6 +15,7 @@
  */
 import type { Block, BlockKind } from "../blocks";
 import { CONTAINER_KINDS, isPluginContainer } from "./extensions";
+import { withAlt, withLayout } from "../marks";
 import { htmlToInline, inlineToHtml, type InlineNode } from "./inline";
 
 export interface PMNode {
@@ -279,13 +280,14 @@ function tableToBlock(node: PMNode): Block | null {
     (row.content ?? []).length > 0 &&
     (row.content ?? []).every((cell) => cell.type === "tableHeader");
 
-  const attrs: Record<string, unknown> = {
+  let attrs: Record<string, unknown> = {
     ...((node.attrs?.["extra"] as Record<string, unknown> | undefined) ?? {}),
   };
   const first = rowNodes[0];
   let body = rowNodes;
   if (first !== undefined && isHeaderRow(first)) {
-    attrs["header"] = cellsOf(first);
+    // A header row can also arrive by paste or undo, past the toolbar.
+    attrs = { ...withLayout(attrs, false), header: cellsOf(first) };
     body = rowNodes.slice(1);
   }
   attrs["rows"] = body.map(cellsOf);
@@ -351,9 +353,11 @@ export function nodeToBlock(node: PMNode): Block | null {
       return {
         kind: "image",
         attrs: {
-          ...((node.attrs?.["extra"] as Record<string, unknown> | undefined) ?? {}),
+          ...withAlt(
+            (node.attrs?.["extra"] as Record<string, unknown> | undefined) ?? {},
+            typeof alt === "string" ? alt : "",
+          ),
           url,
-          alt: typeof alt === "string" ? alt : "",
           caption: inlineOf(node),
         },
         children: [],

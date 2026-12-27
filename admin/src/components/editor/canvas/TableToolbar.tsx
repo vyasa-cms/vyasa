@@ -9,6 +9,7 @@ import {
   Columns3,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
+import { isLayoutTable, withLayout } from "../marks";
 
 /**
  * Table controls, shown beneath the canvas while the caret is inside a
@@ -21,6 +22,8 @@ export function TableToolbar({ editor }: { editor: Editor }) {
     selector: ({ editor: e }) => ({
       active: e.isActive("table"),
       caption: String(e.getAttributes("table")["caption"] ?? ""),
+      extra: (e.getAttributes("table")["extra"] ?? {}) as Record<string, unknown>,
+      hasHeader: hasHeaderRow(e),
     }),
   });
   if (!state.active) return null;
@@ -62,10 +65,26 @@ export function TableToolbar({ editor }: { editor: Editor }) {
         </Btn>
       </Group>
       <Divider />
-      <Btn label="Toggle header row" onClick={run((c) => c.toggleHeaderRow())}>
+      <Btn label="Toggle header row" onClick={run((c) =>
+          c.toggleHeaderRow().updateAttributes("table", { extra: withLayout(state.extra, false) }),
+        )}
+      >
         <Heading1 className="h-3.5 w-3.5" aria-hidden="true" />
         Header row
       </Btn>
+      {state.hasHeader ? null : (
+        <Btn
+          label="Layout only: a screen reader reads the cells as plain text"
+          pressed={isLayoutTable(state.extra)}
+          onClick={run((c) =>
+            c.updateAttributes("table", {
+              extra: withLayout(state.extra, !isLayoutTable(state.extra)),
+            }),
+          )}
+        >
+          Layout only
+        </Btn>
+      )}
       <input
         value={state.caption}
         onChange={(e) => editor.chain().updateAttributes("table", { caption: e.target.value }).run()}
@@ -79,6 +98,23 @@ export function TableToolbar({ editor }: { editor: Editor }) {
       </Btn>
     </div>
   );
+}
+
+/** Whether the table around the caret starts with a row of header cells. */
+function hasHeaderRow(editor: Editor): boolean {
+  const { $from } = editor.state.selection;
+  for (let depth = $from.depth; depth > 0; depth -= 1) {
+    const node = $from.node(depth);
+    if (node.type.name !== "table") continue;
+    const first = node.firstChild;
+    if (first === null || first.childCount === 0) return false;
+    let every = true;
+    first.forEach((cell) => {
+      if (cell.type.name !== "tableHeader") every = false;
+    });
+    return every;
+  }
+  return false;
 }
 
 function Group({ label, children }: { label: string; children: React.ReactNode }) {
@@ -96,11 +132,13 @@ function Divider() {
 function Btn({
   label,
   destructive,
+  pressed,
   onClick,
   children,
 }: {
   label: string;
   destructive?: boolean;
+  pressed?: boolean;
   onClick: () => void;
   children: React.ReactNode;
 }) {
@@ -109,13 +147,16 @@ function Btn({
       type="button"
       aria-label={label}
       title={label}
+      aria-pressed={pressed}
       onMouseDown={(e) => e.preventDefault()}
       onClick={onClick}
       className={cn(
         "inline-flex h-7 items-center gap-1 rounded-md px-1.5 text-xs transition-colors",
         destructive === true
           ? "text-muted-foreground hover:bg-destructive-subtle hover:text-destructive"
-          : "text-muted-foreground hover:bg-accent hover:text-foreground",
+          : pressed === true
+            ? "bg-accent text-foreground"
+            : "text-muted-foreground hover:bg-accent hover:text-foreground",
       )}
     >
       {children}
