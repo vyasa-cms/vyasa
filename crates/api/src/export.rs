@@ -855,6 +855,9 @@ pub async fn import(
     let posts_repo = vyasa_db::repo::PostsRepo::new(pool.clone());
     let comments_repo = vyasa_db::repo::CommentsRepo::new(pool.clone());
 
+    // Roles go first: the registration options are checked against them.
+    import_roles(state, archive, importer, &mut report).await;
+
     if options_too {
         let mut entries: Vec<(&String, &serde_json::Value)> = archive
             .site
@@ -880,8 +883,6 @@ pub async fn import(
             }
         }
     }
-
-    import_roles(state, archive, importer, &mut report).await;
 
     // Users by email; new ones arrive passwordless and get an invitation
     // when an administrator sends one.

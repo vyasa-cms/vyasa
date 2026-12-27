@@ -756,7 +756,9 @@ export function SettingsPage() {
                         </Field>
                         {adminFallbackActive ? (
                           <p className="mt-1 text-xs text-warning" data-testid="registration-admin-fallback">
-                            {defaultRoleMeta?.name ?? effectiveDefaultRole} can open the admin screens, so with admin access off new accounts will become Subscribers.
+                            {defaultRoleMeta?.name ?? effectiveDefaultRole} can open the admin screens, {values.registration_default_role === saved.registration_default_role
+                              ? "so with admin access off new accounts will become Subscribers."
+                              : "so to save, choose a role that cannot, or turn admin access on."}
                           </p>
                         ) : null}
                         {k.key === "social_cards" && (socialCards.data?.unknown_post_types?.length ?? 0) > 0 ? (

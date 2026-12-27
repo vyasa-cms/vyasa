@@ -234,9 +234,12 @@ Public self-registration (phase 98) is **off by default**
   a default is refused; a site whose saved default role can open the
   admin screens (`author`, `contributor`, or a custom role with
   `view_admin`), or one later widened, deleted or forced into storage,
-  falls back to `subscriber` for new accounts unless
-  `registration_allow_admin` is turned on to keep it (site health
-  warns), and the Settings select offers only eligible roles.
+  falls back to `subscriber` for new accounts (site health warns).
+  Turning `registration_allow_admin` on keeps the saved role only when
+  it still exists and `view_admin` was all that barred it; a deleted
+  role, or one holding any of the other capabilities listed above
+  (`manage_users`, for one), still falls back. The Settings select offers only eligible
+  roles.
 - **Registration switches need a full administrator** —
   `registration_enabled`, `registration_default_role`, and
   `registration_allow_admin` are on `FULL_ADMINISTRATOR_OPTION_KEYS`

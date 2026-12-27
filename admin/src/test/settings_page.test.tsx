@@ -318,6 +318,23 @@ describe("membership section", () => {
     await user.click(adminToggle);
     expect(screen.getByTestId("registration-admin-fallback")).toHaveTextContent("Subscribers");
   });
+
+  it("says an edited admin role cannot be saved with admin access off", async () => {
+    const user = userEvent.setup();
+    mocked.getOptions.mockResolvedValue({
+      registration_enabled: true,
+      registration_allow_admin: true,
+      registration_default_role: "subscriber",
+    } as never);
+    mocked.myCaps.mockResolvedValue([...ALL_CAPS]);
+    mocked.listRoles.mockResolvedValue(ROLES as never);
+    mount();
+    const select = await screen.findByLabelText("Default role for new accounts");
+    await screen.findByRole("option", { name: /drafter/i });
+    await user.selectOptions(select, "drafter");
+    await user.click(screen.getByLabelText("Allow new accounts to open the admin"));
+    expect(screen.getByTestId("registration-admin-fallback")).toHaveTextContent("to save");
+  });
 });
 
 
