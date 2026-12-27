@@ -6,6 +6,7 @@
 
 pub mod admin;
 pub mod agent;
+pub mod agent_run;
 pub mod anthropic;
 pub mod ask;
 pub mod assist;
