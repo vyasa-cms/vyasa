@@ -12,6 +12,16 @@ use std::sync::{Mutex, PoisonError};
 /// A question and its answer, as plain text.
 pub type QuestionAnswer = (String, String);
 
+/// Where `page` first prints `html` outside an HTML comment: a section a
+/// theme comments out is not on the page.
+fn printed_at(page: &str, html: &str) -> Option<usize> {
+    page.match_indices(html).map(|(at, _)| at).find(|&at| {
+        page[..at]
+            .rfind("<!--")
+            .is_none_or(|open| page[open + 4..at].contains("-->"))
+    })
+}
+
 /// Questions reported by the FAQ sections of one page render.
 ///
 /// Each entry keeps the section's HTML, because a section can resolve and
@@ -42,7 +52,7 @@ impl FaqCollector {
         let sections = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         let mut found: Vec<(usize, &[QuestionAnswer])> = sections
             .iter()
-            .filter_map(|(html, pairs)| Some((page.find(html.as_str())?, pairs.as_slice())))
+            .filter_map(|(html, pairs)| Some((printed_at(page, html)?, pairs.as_slice())))
             .collect();
         found.sort_by_key(|(at, _)| *at);
         found
@@ -180,6 +190,15 @@ mod tests {
         let script = page_schema(&[], &sections, "<i>early</i><i>late</i>").expect("script");
         assert_eq!(questions(&script), [qa("A?", "a"), qa("B?", "b")]);
         assert!(page_schema(&[], &sections, "<p>none</p>").is_none());
+    }
+
+    #[test]
+    fn a_commented_out_section_is_not_on_the_page() {
+        let sections = FaqCollector::new();
+        sections.add("<i>s</i>", vec![qa("Q?", "A.")]);
+        assert!(page_schema(&[], &sections, "<!--<i>s</i>-->").is_none());
+        let script = page_schema(&[], &sections, "<!--<i>s</i>--><i>s</i>").expect("script");
+        assert_eq!(questions(&script), [qa("Q?", "A.")]);
     }
 
     #[test]

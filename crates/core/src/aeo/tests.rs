@@ -166,6 +166,10 @@ fn a_changed_word_fails_the_insert_check() {
         check_meta(&json!({}), &json!({"new": 1})),
         Err(Problem::MetaChanged("new".into()))
     );
+    assert_eq!(
+        check_meta(&json!({}), &json!(null)),
+        Err(Problem::MetaNotObject)
+    );
 }
 
 #[test]

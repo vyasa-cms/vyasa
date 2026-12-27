@@ -4,14 +4,22 @@ use crate::block::Block;
 
 /// All text of a block and its children: prose, titles, captions, code and
 /// table cells, one piece per line.
-pub(super) fn block_text(block: &Block) -> String {
+pub fn block_text(block: &Block) -> String {
     let mut out = String::new();
     collect(block, &mut out);
     out
 }
 
 fn collect(block: &Block, out: &mut String) {
-    for key in ["title", "summary", "text", "definition", "label", "caption"] {
+    for key in [
+        "title",
+        "summary",
+        "text",
+        "definition",
+        "label",
+        "caption",
+        "citation",
+    ] {
         if let Some(html) = block.attrs.get(key).and_then(serde_json::Value::as_str) {
             push(&plain(html), out);
         }
@@ -19,8 +27,10 @@ fn collect(block: &Block, out: &mut String) {
     if let Some(code) = block.attrs.get("code").and_then(serde_json::Value::as_str) {
         push(code, out);
     }
-    if let Some(rows) = block.attrs.get("rows") {
-        cells(rows, out);
+    for key in ["header", "rows"] {
+        if let Some(value) = block.attrs.get(key) {
+            cells(value, out);
+        }
     }
     for child in &block.children {
         collect(child, out);
@@ -64,18 +74,47 @@ pub(super) fn plain(html: &str) -> String {
         rest = &rest[end + 1..];
     }
     out.push_str(rest);
-    // `&amp;` last, or `&amp;lt;` would come out as a tag.
-    [
-        ("&lt;", "<"),
-        ("&gt;", ">"),
-        ("&quot;", "\""),
-        ("&#39;", "'"),
-        ("&#x27;", "'"),
-        ("&nbsp;", "\u{a0}"),
-        ("&amp;", "&"),
-    ]
-    .iter()
-    .fold(out, |text, (entity, c)| text.replace(entity, c))
+    decode(&out)
+}
+
+/// Decodes the character references of tag-free HTML, each one once.
+fn decode(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find('&') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        let (c, len) = reference(rest).unwrap_or(('&', 1));
+        out.push(c);
+        rest = &rest[len..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The character that the reference at the start of `text` stands for, and
+/// the length of the reference.
+fn reference(text: &str) -> Option<(char, usize)> {
+    let end = text.bytes().take(12).position(|b| b == b';')?;
+    let c = match &text[1..end] {
+        "lt" => '<',
+        "gt" => '>',
+        "quot" => '"',
+        "apos" => '\'',
+        "nbsp" => ' ',
+        "amp" => '&',
+        name => {
+            let number = name.strip_prefix('#')?;
+            let (digits, radix) = number
+                .strip_prefix(['x', 'X'])
+                .map_or((number, 10), |hex| (hex, 16));
+            if digits.starts_with('+') {
+                return None;
+            }
+            char::from_u32(u32::from_str_radix(digits, radix).ok()?)?
+        }
+    };
+    Some((c, end + 1))
 }
 
 /// Whether stored inline HTML holds a tag.
@@ -108,6 +147,10 @@ mod tests {
         assert!(!has_markup("1 < 2 and a &lt;b&gt;"));
         assert_eq!(plain("a<BR/>b</p>é<é>"), "a bé<é>");
         assert!(!has_markup("a > b <c"));
+        assert_eq!(
+            plain("&#52;&#x32;&#X2014; &#38;lt; &#+4; &x; &"),
+            "42\u{2014} &lt; &#+4; &x; &"
+        );
     }
 
     #[test]
@@ -125,11 +168,17 @@ mod tests {
         group.children = vec![
             Block::new(
                 BlockKind::Table,
-                serde_json::json!({"rows": [["Speed", 42], ["<b>Fast</b>"]], "caption": "Cap"}),
+                serde_json::json!({
+                    "header": ["Name"], "rows": [["Speed", 42], ["<b>Fast</b>"]], "caption": "Cap"
+                }),
             ),
             Block::new(BlockKind::Code, serde_json::json!({"code": "a < b"})),
+            Block::new(BlockKind::Quote, serde_json::json!({"citation": "Ada"})),
             Block::new(BlockKind::Separator, serde_json::json!({})),
         ];
-        assert_eq!(block_text(&group), "Cap\nSpeed\n42\nFast\na < b\n");
+        assert_eq!(
+            block_text(&group),
+            "Cap\nName\nSpeed\n42\nFast\na < b\nAda\n"
+        );
     }
 }
