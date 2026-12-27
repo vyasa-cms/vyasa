@@ -21,12 +21,14 @@ follows [semantic versioning](https://semver.org) as described in
 - Search repair assistant (API only, behind the same `VYASA_CMS_ASSISTANT` flag): ask it to repair a post's search title, search description and internal links. The answer is a proposal to review. It keeps the words of the post as they are (the proposal can change image `alt` texts and heading levels), links only to posts a signed-out reader can open (checked again when you accept), and refuses a title or description that is too long or already used.
 - Answer-engine assistant (behind the same `VYASA_CMS_ASSISTANT` flag; button in the SEO panel, "AI answer engines"): it writes the parts of an entry that answer engines quote and that are missing: a direct answer at the top, questions with answers, and the line for `llms.txt`. Every text names the blocks it comes from, and the panel shows them beside it. The answer is one proposal, accepted or rejected as a whole. When the entry does not answer its own title, you get the reason and no proposal. Entries in languages written without spaces are not supported yet.
 - `ai-eval replay DIR` also replays recorded answer-engine briefs.
+- `ai-eval import FILE` scores the import-cleanup set with no model: the guard breaches and missed repairs of a brief left as imported.
 - `ai-eval freshness FILE` runs a set of freshness briefs through the site's own rules, with no model, and reports the outdated values found, the guard breaches and the unsourced values listed.
 - `ai-eval --task seo` runs the SEO briefs through the code the site runs, and reports guard
   breaches and the clean briefs apart.
 
 ### Changed
 - A page has at most one `FAQPage` in its structured data. The entry's questions and the questions of the FAQ sections on the page go into it together; before, each FAQ section wrote its own next to the entry's.
+- Import cleanup asks for an excerpt of at most 160 characters (was 300).
 - The minimum supported Rust version is 1.98 (was 1.97): wasmtime 52, which runs plugins, needs it. The pinned toolchain stays 1.99.
 - Updated dependencies: wasmtime and wasmtime-wasi 52, tokio 1.55, zip 9.10, zstd 0.14.6, the admin's npm packages and the Cloudflare deploy's wrangler.
 - Search: the words of HTML blocks are now searchable (an entry is indexed again when it is next saved).
