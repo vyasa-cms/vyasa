@@ -34,8 +34,9 @@ code), shortcode (blocks first to last that are one old shortcode). List nothing
 nothing needs repair.\n\
 - excerpt: one or two plain sentences of at most 160 characters taken from what the post says. Add no number, name \
 or address it does not have. Empty if the post has an excerpt.\n\
-- alts: for listed images only, a short description from the caption, file name and \
-surrounding text. Leave an image out when nothing says what it shows.";
+- alts: one entry for every listed image, in the order listed, with a short description \
+from the caption, file name and surrounding text. When nothing says what an image \
+shows, give its entry an empty alt.";
 
 /// What the model is asked to answer.
 #[derive(Debug, Default, Deserialize, schemars::JsonSchema)]

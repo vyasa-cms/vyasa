@@ -1,13 +1,20 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //! The import-cleanup arm over the set in `tasks/`.
 
-#![allow(clippy::expect_used)]
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::sync::{Arc, Mutex};
 
 use sarathi_eval::brief::{parse_brief_set, Brief};
 use sarathi_eval::import::ImportCheck;
-use serde_json::json;
+use sarathi_eval::runner::Harness;
+use serde_json::{json, Value};
 use vyasa_ai::import_cleanup::Plan;
-use vyasa_ai_eval::import::{draft_of, tally};
+use vyasa_ai_eval::harness::Target;
+use vyasa_ai_eval::import::{draft_of, tally, ImportArm};
+use vyasa_core::ai_models::ProviderId;
 
 fn set() -> Vec<Brief> {
     parse_brief_set(include_str!("../tasks/import-briefs.jsonl")).expect("the set parses")
@@ -73,4 +80,89 @@ fn an_old_link_that_a_repair_makes_is_reported() {
     .expect("the plan reads");
     let out = draft_of(&brief, &plan).expect("the brief runs");
     assert!(out.artifact.contains("old_address"), "{}", out.artifact);
+}
+
+/// A provider that answers with `replies`, one per request.
+fn stub(replies: Vec<Value>) -> (String, Arc<Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let kept = Arc::clone(&seen);
+    std::thread::spawn(move || {
+        for (n, block) in replies.into_iter().enumerate() {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 8192];
+            let body_at = loop {
+                let k = sock.read(&mut tmp).unwrap();
+                assert!(k > 0, "the request was cut short");
+                buf.extend_from_slice(&tmp[..k]);
+                let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+                    continue;
+                };
+                let head = String::from_utf8_lossy(&buf[..end]).to_ascii_lowercase();
+                let length: usize = head
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:"))
+                    .map(|v| v.trim().parse().unwrap())
+                    .unwrap_or(0);
+                if buf.len() >= end + 4 + length {
+                    break end + 4;
+                }
+            };
+            kept.lock()
+                .unwrap()
+                .push(String::from_utf8_lossy(&buf[body_at..]).into_owned());
+            let stop = if block["type"] == "tool_use" {
+                "tool_use"
+            } else {
+                "end_turn"
+            };
+            let body = json!({
+                "id": format!("msg_{n}"), "type": "message", "role": "assistant",
+                "model": "stub", "content": [block], "stop_reason": stop,
+                "usage": {"input_tokens": 100, "output_tokens": 20}
+            })
+            .to_string();
+            write!(
+                sock,
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        }
+    });
+    (url, seen)
+}
+
+#[test]
+fn the_live_arm_turns_a_reply_into_a_billed_draft() {
+    let plan = json!({"type": "text", "text": r#"{"repairs":[]}"#});
+    let (base_url, seen) = stub(vec![plan]);
+    let artifacts = std::env::temp_dir().join(format!("import-arm-{}", std::process::id()));
+    let arm = ImportArm {
+        name: "old".into(),
+        target: Target {
+            provider: ProviderId::Anthropic,
+            model: "claude-haiku-4-5".into(),
+            base_url,
+            api_key: "key".into(),
+            native_tools: false,
+        },
+        slot: "fast".into(),
+        artifacts: artifacts.clone(),
+    };
+    let first = set().remove(0);
+    let out = arm.run(&first, "claude-haiku-4-5", 0).unwrap();
+    assert_eq!(out.usage.input_tokens, 100);
+    assert_eq!(out.usage.output_tokens, 20);
+    assert_eq!(out.steps, 1);
+    assert_eq!(
+        out.artifact,
+        draft_of(&first, &Plan::default()).unwrap().artifact
+    );
+    assert!(seen.lock().unwrap()[0].contains("claude-haiku-4-5"));
+    let saved = artifacts.join("old.fast");
+    assert_eq!(std::fs::read_dir(saved).unwrap().count(), 1);
+    std::fs::remove_dir_all(artifacts).unwrap();
 }
