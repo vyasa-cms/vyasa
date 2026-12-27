@@ -171,6 +171,24 @@ function Thumb({ kind }: { kind: string }) {
         {bars([[45, 13, 6, 10]])}
       </>
     ),
+    "ask-site": (
+      <>
+        <rect
+          x="6"
+          y="6"
+          width="36"
+          height="10"
+          rx="2"
+          className="fill-none stroke-current"
+          strokeWidth="1.5"
+        />
+        {bars([
+          [45, 6, 6, 10],
+          [6, 21, 45, 3],
+          [6, 27, 32, 3],
+        ])}
+      </>
+    ),
     menu: bars([
       [4, 15, 10, 4],
       [17, 15, 10, 4],

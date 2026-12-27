@@ -67,9 +67,6 @@ pub fn login_cookie(base: &str, email: &str, password: &str) -> String {
 /// Installs and activates a minimal theme (built-in templates, one layout block per template) as the admin signed in
 /// with `cookie`; public pages answer `503` until a theme is active.
 pub fn install_and_activate_theme(base: &str, cookie: &str) {
-    use std::io::Write as _;
-    let manifest = "name = \"commontest\"\nversion = 1\nauthor = \"t\"\nrequired_api = 1\n";
-    let tokens = r##"{"version":1,"colors":{"primary":{"light":"#123456"}}}"##;
     let layout = r#"{
       "index":[{"id":"posts","kind":"latest-posts"}],
       "single":[{"id":"body","kind":"post-content"}],
@@ -77,6 +74,14 @@ pub fn install_and_activate_theme(base: &str, cookie: &str) {
       "page":[{"id":"body","kind":"post-content"}],
       "search":[{"id":"find","kind":"search-box"}],
       "not-found":[{"id":"nf","kind":"content"}]}"#;
+    install_and_activate_layout(base, cookie, layout);
+}
+
+/// Like [`install_and_activate_theme`], with `layout` as the theme's `layout.json`.
+pub fn install_and_activate_layout(base: &str, cookie: &str, layout: &str) {
+    use std::io::Write as _;
+    let manifest = "name = \"commontest\"\nversion = 1\nauthor = \"t\"\nrequired_api = 1\n";
+    let tokens = r##"{"version":1,"colors":{"primary":{"light":"#123456"}}}"##;
     let mut zip = std::io::Cursor::new(Vec::new());
     {
         let mut w = zip::ZipWriter::new(&mut zip);

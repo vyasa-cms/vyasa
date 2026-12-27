@@ -167,6 +167,13 @@ impl EntrySort {
 /// the themes crate pulling a runtime; return types are owned/clonable so
 /// plugin wrappers can post-process freely.
 pub trait ContentQueries: Send + Sync {
+    /// Whether the person this page is made for may ask the site a question.
+    /// A page made after a yes differs from the one others get, so whoever
+    /// answers yes must keep that page out of shared caches.
+    fn may_ask(&self) -> bool {
+        false
+    }
+
     /// Published entries of one post type, for bound sections.
     ///
     /// `source` names a post type — built-in or plugin-registered. An

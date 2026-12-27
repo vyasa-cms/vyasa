@@ -66,7 +66,7 @@ const GROUPS: { label: string; kinds: string[] }[] = [
   },
   {
     label: "Navigation",
-    kinds: ["menu", "breadcrumbs", "docs-nav", "search-box", "categories-list", "tag-cloud", "archives"],
+    kinds: ["menu", "breadcrumbs", "docs-nav", "search-box", "ask-site", "categories-list", "tag-cloud", "archives"],
   },
 ];
 

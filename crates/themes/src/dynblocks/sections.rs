@@ -35,7 +35,7 @@ fn uint(s: &MapSettings, key: &str, lo: u64, hi: u64, default: u64) -> Result<u6
 }
 
 /// Reads a string setting, defaulting when absent.
-fn text(s: &MapSettings, key: &str) -> Option<String> {
+pub(super) fn text(s: &MapSettings, key: &str) -> Option<String> {
     s.get(key)
         .and_then(serde_json::Value::as_str)
         .map(str::to_owned)
@@ -43,7 +43,7 @@ fn text(s: &MapSettings, key: &str) -> Option<String> {
 
 /// Rejects settings the schema does not name, so a typo surfaces as an error
 /// rather than silently doing nothing.
-fn only(s: &MapSettings, allowed: &[&str]) -> Vec<String> {
+pub(super) fn only(s: &MapSettings, allowed: &[&str]) -> Vec<String> {
     s.iter()
         .filter(|(k, _)| !allowed.contains(k))
         .map(|(k, _)| {
@@ -270,7 +270,7 @@ fn safe_url(url: &str) -> bool {
 
 /// Escapes text for HTML. Sections render their own markup, so every author
 /// string goes through here before reaching the page.
-fn esc(raw: &str) -> String {
+pub(super) fn esc(raw: &str) -> String {
     raw.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
@@ -701,7 +701,9 @@ pub(crate) fn kind_category(kind: &str) -> &'static str {
         "band" | "columns" | "grid" | "group" => "structure",
         "code-tabs" | "execution-flow" | "status-cards" | "hero" | "feature-grid"
         | "stats-band" | "cta-band" | "faq" | "logo-wall" | "signup-form" => "marketing",
-        "menu" | "breadcrumbs" | "docs-nav" | "pagination" | "search-box" => "navigation",
+        "menu" | "breadcrumbs" | "docs-nav" | "pagination" | "search-box" | "ask-site" => {
+            "navigation"
+        }
         "image" | "video" => "media",
         _ => "content",
     }
@@ -720,6 +722,9 @@ pub(crate) fn kind_sample(kind: &str) -> serde_json::Value {
         }
         "status-cards" => {
             json!({"heading":"Feature maturity","items":[{"title":"Core runtime","status":"available","body":"Ready to use."},{"title":"Distributed execution","status":"preview","body":"Evaluate with your workload."}]})
+        }
+        "ask-site" => {
+            json!({"heading":"Ask this site","placeholder":"What would you like to know?"})
         }
         "hero" => serde_json::json!({
             "eyebrow": "New",
@@ -818,6 +823,7 @@ pub(crate) fn section_kinds() -> Vec<Builtin> {
     let mut all = containers();
     all.extend(marketing());
     all.extend(super::product::kinds());
+    all.extend(super::ask::kinds());
     all.extend(marketing_more());
     all.extend(media_kinds());
     all.push(Builtin {

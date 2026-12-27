@@ -5,6 +5,7 @@
 //! `/tag/{slug}` with `/page/{n}` suffixes for pagination. All public GETs
 //! go through the render cache (phase 23) and emit strong ETags.
 
+pub mod asker;
 pub mod cacheable;
 pub mod comment_form;
 pub mod docs_bundles;
@@ -126,5 +127,11 @@ pub fn router(state: &AppState) -> Router<AppState> {
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             errors::redirect_on_not_found,
+        ))
+        // Outside the redirect layer, which renders the 404 page and a post
+        // at its custom permalink itself.
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            asker::know_the_asker,
         ))
 }
