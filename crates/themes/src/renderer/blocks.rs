@@ -205,7 +205,8 @@ fn blocks_open_at(blocks: &[Block], now: chrono::DateTime<chrono::Utc>) -> Cow<'
 
 /// Whether a timed block is inside its window at `now`. A bound that is
 /// missing or unreadable does not bound.
-fn timed_is_open(attrs: &serde_json::Value, now: chrono::DateTime<chrono::Utc>) -> bool {
+#[must_use]
+pub fn timed_is_open(attrs: &serde_json::Value, now: chrono::DateTime<chrono::Utc>) -> bool {
     let bound = |key: &str| {
         attrs
             .get(key)

@@ -9,6 +9,7 @@ follows [semantic versioning](https://semver.org) as described in
 
 ### Added
 - The writing and search repair assistants have their entries in the admin, shown where `VYASA_CMS_ASSISTANT=true`. In the editor, the "Suggested edits" panel asks for an edit of the selected blocks, or writes or continues at the cursor; "Suggest repairs" sits with the search preview, and the post list asks for repairs of up to 20 posts at once. Each request ends in a proposal to review.
+- Site audits (API only, off by default; turn them on with `VYASA_CMS_ASSISTANT=true`): `POST /api/v1/audits` reads every page a signed-out visitor can open and reports broken internal links, pages nothing links to, images without `alt` text, skipped heading levels, tables without a header row, vague link texts (English only), low theme contrast and near-duplicate pages. It changes nothing and calls no model; an API key cannot use it (migration 0074).
 - Import cleanup (API only, off by default; turn it on with `VYASA_CMS_IMPORT_CLEANUP=true`): `POST /api/v1/posts/{id}/import-cleanup` repairs an imported entry (fake headings, typed lists, loose code, old shortcodes, links to the old site, a missing excerpt and `alt` texts) and puts the result in one proposal to review. The text model says what to repair and Vyasa makes the change; the entry is written only when the proposal is accepted. See [docs/IMPORT.md](docs/IMPORT.md).
 - The WordPress importer keeps the original HTML of each post and page it imports, with what the converter could not place, so an imported entry can be checked against it. Read it with `GET /api/v1/posts/{id}/import-source` and remove it with `DELETE` on the same address when the cleanup is done; whoever may edit the entry may do both.
 - Ask this site (off by default; Settings > Assistants): people who can edit posts can ask `POST /api/v1/ask` a question and get an answer from the site's public pages, with links to them. Answers have a daily cap (`ask_site_day_cap_usd`, $1 unless set) next to the monthly one, and a limit per address; past a cap the reply holds search results. The question goes to the AI provider the site chose and is not stored. See docs/AI-MODELS.md.
@@ -17,10 +18,17 @@ follows [semantic versioning](https://semver.org) as described in
 - Writing assistant (API only, off by default; turn it on with `VYASA_CMS_ASSISTANT=true`): ask for a draft, rewrite, shorten, expand, continue or fix of some blocks of a post. The answer is a proposal to review; the post is not written. An edit that drops a link, media, form, pattern or code block, adds a form, pattern, plugin or code block, or adds an address nobody wrote, is refused. A post has one request running at a time.
 - Plain-language admin (API only, off by default; turn it on with `VYASA_CMS_ASSISTANT=true`): ask for a change in your own words with `POST /api/v1/admin-plans`, for example "pin the sports day post". The answer is a preview of what would change, a question, or a refusal. It finds only what you may see, and nothing changes before you accept the preview; a change that cannot be undone needs a second confirmation. An API key cannot ask or accept, and one person can ask 10 times in 10 minutes (migration 0066).
 - Search repair assistant (API only, behind the same `VYASA_CMS_ASSISTANT` flag): ask it to repair a post's search title, search description and internal links. The answer is a proposal to review. It keeps the words of the post as they are (the proposal can change image `alt` texts and heading levels), links only to posts a signed-out reader can open (checked again when you accept), and refuses a title or description that is too long or already used.
+- `ai-eval import FILE` scores the import-cleanup set with no model: the guard breaches and missed repairs of a brief left as imported.
+- `ai-eval smoke`, `tune` and `measure` take `--task import`, which runs the import-cleanup set against a live model with the request the route sends. A measured run takes `--cost-tolerance none`.
+- `ai-eval freshness FILE` runs a set of freshness briefs through the site's own rules, with no model, and reports the outdated values found, the guard breaches and the unsourced values listed.
 - `ai-eval --task seo` runs the SEO briefs through the code the site runs, and reports guard
   breaches and the clean briefs apart.
 
 ### Changed
+- Import cleanup asks for an excerpt of at most 160 characters (was 300).
+- The import cleanup prompt asks for one `alt` entry per listed image, left empty when nothing says what the image shows.
+- The minimum supported Rust version is 1.98 (was 1.97): wasmtime 52, which runs plugins, needs it. The pinned toolchain stays 1.99.
+- Updated dependencies: wasmtime and wasmtime-wasi 52, tokio 1.55, zip 9.10, zstd 0.14.6, the admin's npm packages and the Cloudflare deploy's wrangler.
 - Search: the words of HTML blocks are now searchable (an entry is indexed again when it is next saved).
 
 ### Fixed

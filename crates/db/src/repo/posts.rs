@@ -492,6 +492,29 @@ impl PostsRepo {
         .map_err(|err| AppError::db(format!("listing composed candidates failed: {err}")))
     }
 
+    /// Returns at most `limit` published entries, protected ones included,
+    /// with an id above `after_id`, in id order. Unlike an offset, this skips
+    /// no entry when another one is removed between two batches.
+    ///
+    /// # Errors
+    /// Returns [`AppError::Db`] on database failure.
+    pub async fn published_after(
+        &self,
+        after_id: i64,
+        limit: i64,
+    ) -> Result<Vec<PostRow>, AppError> {
+        sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT {POST_COLUMNS} FROM posts
+             WHERE status = 'published' AND id > $1
+             ORDER BY id LIMIT $2"
+        )))
+        .bind(after_id)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|err| AppError::db(format!("post list failed: {err}")))
+    }
+
     /// Opens a read-only `REPEATABLE READ` transaction so multi-page reads
     /// observe one consistent snapshot without rows shifting between queries.
     ///

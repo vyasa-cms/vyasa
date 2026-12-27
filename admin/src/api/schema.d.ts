@@ -482,6 +482,79 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/audits": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The last audits, newest first. */
+        get: operations["site_audit_list"];
+        put?: never;
+        /**
+         * Start an audit of the whole site.
+         * @description Answers `202` at once; read the report with `GET /api/v1/audits/{id}`.
+         *     One audit runs at a time.
+         */
+        post: operations["start"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/audits/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** One audit and how many findings it has of each kind. */
+        get: operations["site_audit_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/audits/{id}/cancel": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Stop a running audit. It keeps no findings. */
+        post: operations["cancel"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/audits/{id}/findings": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** What an audit found. */
+        get: operations["findings"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/auth/login": {
         parameters: {
             query?: never;
@@ -6556,6 +6629,88 @@ export interface components {
             /** @description The step to resume at. */
             step?: string | null;
         };
+        /** @description One thing that is wrong. */
+        SiteAuditFinding: {
+            /** @description Where the block is: its index, then the index inside it, and so on. */
+            block: number[];
+            /**
+             * @description What is wrong. Texts in it are plain text written by people: do not
+             *     show them as HTML.
+             */
+            detail: {
+                [key: string]: unknown;
+            };
+            /** @description Its id. */
+            id: string;
+            /**
+             * @description The rule: `broken_link`, `orphan`, `missing_alt`,
+             *     `skipped_heading`, `table_without_header`, `vague_link`, `contrast`
+             *     or `duplicate`.
+             */
+            kind: string;
+            /** @description The other page of a duplicate pair. */
+            other_post_id?: string | null;
+            /** @description The page. Missing for a finding about the theme. */
+            post_id?: string | null;
+            /** @description The page changed or went away since the audit read it. */
+            stale: boolean;
+        };
+        /** @description Findings, in the order found. */
+        SiteAuditFindingsResponse: {
+            /** @description This page of findings. */
+            findings: components["schemas"]["SiteAuditFinding"][];
+            /** @description Pass as `after` for the next page. Missing on the last one. */
+            next?: string | null;
+        };
+        /** @description The audit that was queued. */
+        SiteAuditQueuedResponse: {
+            /** @description Ask for the report with this id. */
+            id: string;
+        };
+        /** @description An audit with what it found. */
+        SiteAuditResponse: components["schemas"]["SiteAuditSummary"] & {
+            /** @description Findings per kind. */
+            counts: {
+                [key: string]: number;
+            };
+            /** @description What the report does not cover for this site. */
+            limits: string[];
+            /**
+             * Format: int64
+             * @description Published entries with a broken link to another site, from the
+             *     nightly link check. The audit itself does not follow such links.
+             */
+            posts_with_broken_outbound_links: number;
+        };
+        /** @description One audit. */
+        SiteAuditSummary: {
+            /**
+             * Format: date-time
+             * @description When it was asked for.
+             */
+            created_at: string;
+            /**
+             * Format: date-time
+             * @description When it ended.
+             */
+            finished_at?: string | null;
+            /** @description Its id. */
+            id: string;
+            /** @description Why it failed, or what a finished one did not check. */
+            note?: string | null;
+            /**
+             * Format: int32
+             * @description Pages audited.
+             */
+            pages: number;
+            /**
+             * Format: int32
+             * @description Entries left out: behind a password, or with content that cannot be read.
+             */
+            skipped: number;
+            /** @description `running`, `done`, `failed` or `cancelled`. */
+            status: string;
+        };
         /** @description Step 2. */
         SiteInput: {
             date_format?: string | null;
@@ -8130,6 +8285,214 @@ export interface operations {
             };
             /** @description Forbidden */
             403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+        };
+    };
+    site_audit_list: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SiteAuditSummary"][];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+        };
+    };
+    start: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SiteAuditQueuedResponse"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+        };
+    };
+    site_audit_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The audit's id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SiteAuditResponse"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+        };
+    };
+    cancel: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The audit's id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Cancelled */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+        };
+    };
+    findings: {
+        parameters: {
+            query?: {
+                /** @description Only this rule. */
+                kind?: string | null;
+                /** @description Only this page. */
+                post_id?: string | null;
+                /** @description Findings after this id. */
+                after?: string | null;
+                /** @description How many, at most 500 (100 if not given). */
+                limit?: number | null;
+            };
+            header?: never;
+            path: {
+                /** @description The audit's id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SiteAuditFindingsResponse"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            404: {
                 headers: {
                     [name: string]: unknown;
                 };
