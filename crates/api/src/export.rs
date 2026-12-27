@@ -211,10 +211,16 @@ pub async fn build(state: &AppState, site_url: &str) -> Result<Archive, AppError
         if PRIVATE_OPTIONS.contains(key) {
             continue;
         }
-        if let Ok(v) = state.options.get(key).await {
-            if !v.is_null() {
-                site.insert((*key).to_owned(), v);
-            }
+        // No agent cap means agents may spend nothing, so an import over a
+        // site that has one must be told.
+        let keep_null = *key == "agents_daily_cost_cap_usd";
+        let value = match state.options.get(key).await {
+            Ok(v) => v,
+            Err(AppError::NotFound { .. }) if keep_null => serde_json::Value::Null,
+            Err(_) => continue,
+        };
+        if keep_null || !value.is_null() {
+            site.insert((*key).to_owned(), value);
         }
     }
 

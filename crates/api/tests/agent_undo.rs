@@ -1,0 +1,174 @@
+// SPDX-License-Identifier: Apache-2.0
+//! A person reads what agents did and takes it back, under the rights the
+//! same change would need by hand.
+#![allow(clippy::expect_used, clippy::unwrap_used, clippy::too_many_lines)]
+
+mod common;
+
+use serde_json::Value;
+use vyasa_common::AppError;
+use vyasa_core::agents::{Action, AgentActions, Post, Term, Tx, Write};
+use vyasa_db::models::Role;
+use vyasa_testkit::{TestDb, TestServer};
+
+fn call(base: &str, cookie: Option<&str>, method: &str, path: &str) -> (u16, Value) {
+    let mut request = ureq::request(method, &format!("{base}/api/v1{path}"));
+    if let Some(cookie) = cookie {
+        request = request.set("cookie", cookie);
+    }
+    let response = match request.call() {
+        Ok(r) | Err(ureq::Error::Status(_, r)) => r,
+        Err(ureq::Error::Transport(e)) => panic!("transport {e}"),
+    };
+    (
+        response.status(),
+        response.into_json().unwrap_or(Value::Null),
+    )
+}
+
+fn sql(id: i64, statement: String) -> impl for<'t> FnOnce(&'t mut Tx) -> Write<'t> + Send {
+    move |tx| {
+        Box::pin(async move {
+            sqlx::query(sqlx::AssertSqlSafe(statement))
+                .execute(&mut **tx)
+                .await
+                .map_err(|e| AppError::db(e.to_string()))?;
+            Ok(id)
+        })
+    }
+}
+
+fn action(key: &'static str) -> Action<'static> {
+    Action {
+        agent_user_id: 2,
+        run_id: 7,
+        tool: "content.edit",
+        call_key: key,
+    }
+}
+
+#[tokio::test]
+async fn a_person_reads_and_undoes_what_an_agent_did() {
+    let db = TestDb::new().await;
+    let admin = common::seed_user(db.pool(), Role::Admin).await;
+    let contributor = common::seed_user(db.pool(), Role::Contributor).await;
+    let subscriber = common::seed_user(db.pool(), Role::Subscriber).await;
+    let server = TestServer::start(common::BIN, &db);
+    let base = server.base().to_owned();
+
+    for statement in [
+        "INSERT INTO users (id, username, email, password_hash, display_name, role, account_kind)
+         VALUES (2, 'scout', 'scout@agents.invalid', 'x', 'Scout', 'editor', 'agent')"
+            .to_owned(),
+        format!(
+            "INSERT INTO agent_accounts (user_id, responsible_user_id, enabled) VALUES (2, {}, true)",
+            admin.id
+        ),
+        "INSERT INTO agent_runs (id, agent_user_id) VALUES (7, 2)".to_owned(),
+        format!(
+            "INSERT INTO posts (id, type, status, slug, title, content, author_id, excerpt)
+             VALUES (10, 'post', 'draft', 'one', 'One', '[]', {0}, ''),
+                    (11, 'post', 'published', 'two', 'Two', '[]', {1}, '')",
+            admin.id, contributor.id
+        ),
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(statement))
+            .execute(db.pool())
+            .await
+            .unwrap();
+    }
+
+    let actions = AgentActions::new(db.pool().clone());
+    let retitled = actions
+        .apply::<Post, _>(
+            action("a"),
+            Some(10),
+            sql(10, "UPDATE posts SET title = 'One!' WHERE id = 10".into()),
+        )
+        .await
+        .unwrap();
+    let trashed = actions
+        .apply::<Post, _>(
+            action("b"),
+            Some(11),
+            sql(11, "UPDATE posts SET status = 'trash' WHERE id = 11".into()),
+        )
+        .await
+        .unwrap();
+    let term = actions
+        .apply::<Term, _>(
+            action("c"),
+            None,
+            sql(
+                20,
+                "INSERT INTO terms (id, taxonomy, slug, name) VALUES (20, 'tag', 'new', 'New')"
+                    .into(),
+            ),
+        )
+        .await
+        .unwrap();
+
+    let admin = common::login_cookie(&base, &admin.email, &admin.password);
+    let contributor = common::login_cookie(&base, &contributor.email, &contributor.password);
+    let subscriber = common::login_cookie(&base, &subscriber.email, &subscriber.password);
+
+    let (status, _) = call(&base, None, "GET", "/agent-actions");
+    assert_eq!(status, 401);
+    let (status, _) = call(&base, Some(&subscriber), "GET", "/agent-actions");
+    assert_eq!(status, 403);
+
+    // Newest first, without the item's earlier text.
+    let (status, list) = call(&base, Some(&admin), "GET", "/agent-actions");
+    assert_eq!(status, 200, "{list}");
+    let ids: Vec<&str> = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        ids,
+        [term.id, trashed.id, retitled.id].map(|id| id.to_string())
+    );
+    assert_eq!(list[2]["agent_name"], "Scout");
+    assert_eq!(list[2]["item_id"], "10");
+    assert_eq!(list[2]["undoable"], true);
+    assert!(list[2].get("before").is_none());
+
+    // A contributor is not shown the term, or what was done to others' posts.
+    let (status, list) = call(&base, Some(&contributor), "GET", "/agent-actions");
+    assert_eq!(status, 200, "{list}");
+    assert_eq!(list.as_array().unwrap().len(), 1, "{list}");
+    assert_eq!(list[0]["id"], trashed.id.to_string());
+
+    let undo = |id: i64| format!("/agent-actions/{id}/undo");
+    // Another's entry, then a term: neither is theirs to change.
+    let (status, _) = call(&base, Some(&contributor), "POST", &undo(retitled.id));
+    assert_eq!(status, 403);
+    let (status, _) = call(&base, Some(&contributor), "POST", &undo(term.id));
+    assert_eq!(status, 403);
+    // Their own entry, but taking it back would publish.
+    let (status, _) = call(&base, Some(&contributor), "POST", &undo(trashed.id));
+    assert_eq!(status, 403);
+
+    for id in [retitled.id, trashed.id, term.id] {
+        let (status, body) = call(&base, Some(&admin), "POST", &undo(id));
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(body["undoable"], false);
+        assert!(body["undone_at"].is_string());
+    }
+    let restored: (String, String, i64) = sqlx::query_as(
+        "SELECT (SELECT title FROM posts WHERE id = 10), \
+                (SELECT status FROM posts WHERE id = 11), \
+                (SELECT count(*) FROM terms WHERE id = 20)",
+    )
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(restored, ("One".into(), "published".into(), 0));
+
+    let (status, body) = call(&base, Some(&admin), "POST", &undo(retitled.id));
+    assert_eq!(status, 409, "{body}");
+    let (status, _) = call(&base, Some(&admin), "POST", &undo(999));
+    assert_eq!(status, 404);
+}

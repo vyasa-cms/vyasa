@@ -2,6 +2,8 @@
 
 use std::hash::BuildHasher;
 
+pub use vyasa_core::agents::cache_multipliers;
+
 use super::provider::{compute_cost, Usage};
 
 /// Where usage rows land. Implemented over the ai_logs repository in api;
@@ -76,19 +78,6 @@ pub struct Billed {
     pub cache_written: u32,
     /// The part of `prompt` read from the provider's prompt cache.
     pub cache_read: u32,
-}
-
-/// What `provider` charges for a cache write and a cache read, as a
-/// multiple of its input price: Anthropic's 5-minute cache is 1.25x to
-/// write and 0.1x to read. Other providers' cached-input discounts differ
-/// by model and are not in the cost table, so their cache tokens stay at
-/// the full input price: a row may overstate their bill, never understate.
-#[must_use]
-pub fn cache_multipliers(provider: &str) -> (f64, f64) {
-    match provider {
-        "anthropic" => (1.25, 0.1),
-        _ => (1.0, 1.0),
-    }
 }
 
 /// USD cost of one billed reply against `table`, pricing the tokens the

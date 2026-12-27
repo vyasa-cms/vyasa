@@ -171,6 +171,12 @@ pub async fn update(
             )));
         }
     }
+    // An agent receives no mail, so its address is not somebody's inbox.
+    if target.is_agent() && email.is_some_and(|e| !e.eq_ignore_ascii_case(&target.email)) {
+        return Err(ApiError(AppError::validation(
+            "an agent account's email address cannot be changed",
+        )));
+    }
     let username = body.username.as_deref().map(str::trim);
     if let Some(u) = username {
         if u.is_empty()

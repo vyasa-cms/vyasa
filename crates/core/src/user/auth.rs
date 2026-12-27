@@ -74,6 +74,10 @@ impl AuthService {
                     return Err(AppError::auth(INVALID_CREDENTIALS));
                 }
                 password::verify_password(password_attempt, &hash)?;
+                // An agent account never signs in, whatever its row holds.
+                if user.is_agent() {
+                    return Err(AppError::auth(INVALID_CREDENTIALS));
+                }
                 if user.suspended_at.is_some() {
                     return Err(AppError::auth(
                         "this account is suspended; ask an administrator",
@@ -122,7 +126,7 @@ impl AuthService {
         //
         // Nor has an account whose address is unconfirmed: sign-in never
         // gives it a session, and one that exists anyway is not honoured.
-        if user.suspended_at.is_some() || user.email_verified_at.is_none() {
+        if user.is_agent() || user.suspended_at.is_some() || user.email_verified_at.is_none() {
             return Err(AppError::auth("session expired or invalid"));
         }
         Ok(AuthSession {

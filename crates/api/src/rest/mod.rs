@@ -1,6 +1,8 @@
 //! REST routes.
 
 pub mod admin_plan;
+pub mod agent_actions;
+pub mod agents;
 pub mod ai;
 pub mod ai_assist;
 pub mod ai_features;
@@ -759,6 +761,7 @@ fn content_type_routes() -> Guarded {
 
 fn guarded() -> Guarded {
     Guarded::new()
+        .merge(agent_routes())
         .merge(auth_routes())
         .merge(user_routes())
         .merge(post_routes())
@@ -774,6 +777,29 @@ fn guarded() -> Guarded {
         .merge(content_type_routes())
         .merge(docs_routes())
         .merge(proposal_routes())
+}
+
+/// Agent accounts, and what anyone may read of one.
+fn agent_routes() -> Guarded {
+    let manage = Access::Cap(Capability::ManageUsers);
+    Guarded::new()
+        .at("/agents", |r| {
+            r.get(manage, agents::list).post(manage, agents::create)
+        })
+        .at("/agents/{id}", |r| {
+            r.get(manage, agents::get).put(manage, agents::update)
+        })
+        .at("/agents/{id}/switch", |r| r.put(manage, agents::switch))
+        .at("/agents/{id}/profile", |r| {
+            r.get(Access::Public, agents::profile)
+        })
+        .at("/agents/{id}/log", |r| r.get(Access::Public, agents::log))
+        .at("/agent-actions", |r| {
+            r.get(Access::Cap(Capability::EditPosts), agent_actions::list)
+        })
+        .at("/agent-actions/{id}/undo", |r| {
+            r.post(Access::Cap(Capability::EditPosts), agent_actions::undo)
+        })
 }
 
 /// The review queue. The handlers also require the rights of a direct

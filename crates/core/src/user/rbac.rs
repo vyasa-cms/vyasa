@@ -163,8 +163,22 @@ pub fn effective_caps(user: &UserRow) -> Vec<Capability> {
             }
         }
     }
+    // Last, so no role or per-user override can give these to software.
+    if user.is_agent() {
+        caps.retain(|c| !NEVER_FOR_AGENTS.contains(c));
+    }
     caps
 }
+
+/// What no agent account holds: the admin area, users, and everything that
+/// changes how the site itself behaves (options, themes, plugins).
+pub const NEVER_FOR_AGENTS: [Capability; 5] = [
+    Capability::ViewAdmin,
+    Capability::ManageUsers,
+    Capability::ManageOptions,
+    Capability::ManageThemes,
+    Capability::ManagePlugins,
+];
 
 /// Whether `user` holds `cap`.
 #[must_use]
@@ -254,6 +268,7 @@ mod tests {
             custom_role_name: None,
             custom_role_caps: None,
             email_verified_at: Some(chrono::Utc::now()),
+            account_kind: "person".into(),
         }
     }
 

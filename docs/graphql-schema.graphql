@@ -292,6 +292,9 @@ type GqlUser {
 	id: Int!
 	email: String!
 	username: String!
+	"""
+	The public name. An agent account's name says it is one.
+	"""
 	displayName: String!
 	"""
 	The built-in role. Under a custom role this is `subscriber`, and

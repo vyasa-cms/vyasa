@@ -54,7 +54,8 @@ impl ApiKeysRepo {
         .ok_or_else(|| AppError::not_found("user", key.user_id))?;
         // Nor do the keys of an account whose address was never confirmed:
         // it cannot sign in, so it has no business holding a working key.
-        if user.suspended_at.is_some() || user.email_verified_at.is_none() {
+        // An agent has no credential of its own to act with.
+        if user.is_agent() || user.suspended_at.is_some() || user.email_verified_at.is_none() {
             return Err(AppError::not_found("api_key", "hash"));
         }
 

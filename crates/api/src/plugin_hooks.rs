@@ -426,6 +426,7 @@ mod tests {
             last_login_at: None,
             suspended_at: None,
             email_verified_at: Some(chrono::Utc::now()),
+            account_kind: "person".into(),
         }
     }
 

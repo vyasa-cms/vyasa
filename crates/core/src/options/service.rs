@@ -24,6 +24,9 @@ pub const SITE_OPTION_KEYS: &[&str] = &[
     "posts_per_page",
     "edge_cache_seconds",
     "ai_month_cap_usd",
+    // Agent accounts: what all of them may spend in a day, and the off switch.
+    "agents_daily_cost_cap_usd",
+    "agents_global_paused",
     "comment_moderation",
     "custom_css",
     // Durable context for the assistants: who the site is for and how it
@@ -101,8 +104,9 @@ pub const STORAGE_OPTION_KEYS: &[&str] = &[
 /// Options that decide where the site's mail goes and which address its
 /// links carry. Whoever writes one can take the site over (a
 /// password-reset link sent through their relay, or to their address), so
-/// the API asks for more than `manage_options` to write them. Where
-/// upgrades and packages come from is compiled into the binary.
+/// the API asks for more than `manage_options` to write them. So do the
+/// settings that govern agent accounts. Where upgrades and packages come
+/// from is compiled into the binary.
 pub const FULL_ADMINISTRATOR_OPTION_KEYS: &[&str] = &[
     // The absolute address in password-reset and invitation links.
     "site_url",
@@ -116,6 +120,10 @@ pub const FULL_ADMINISTRATOR_OPTION_KEYS: &[&str] = &[
     // Whether strangers may make accounts, and what those accounts may do.
     "registration_enabled",
     "registration_default_role",
+    // The switch that stops every agent account, and their spending cap:
+    // the accounts themselves take `manage_users`.
+    "agents_global_paused",
+    "agents_daily_cost_cap_usd",
 ];
 
 /// Boolean AI feature switches (the screening mode is a string).
@@ -480,6 +488,22 @@ pub fn brand_kit_prompt_of(value: Option<&serde_json::Value>) -> String {
     out
 }
 
+fn agent_option(key: &str, value: &serde_json::Value) -> Result<(), AppError> {
+    match key {
+        "agents_daily_cost_cap_usd"
+            if !value.is_null() && !value.as_f64().is_some_and(|n| n >= 0.0) =>
+        {
+            Err(AppError::validation(
+                "agents_daily_cost_cap_usd must be a non-negative number; with null, agents may spend nothing",
+            ))
+        }
+        "agents_global_paused" if !value.is_boolean() => Err(AppError::validation(
+            "agents_global_paused must be true or false",
+        )),
+        _ => Ok(()),
+    }
+}
+
 /// The options of the public "Ask this site" route.
 fn ask_site_option(key: &str, value: &serde_json::Value) -> Result<(), AppError> {
     match key {
@@ -609,6 +633,7 @@ impl OptionsService {
                     ));
                 }
             }
+            k if k.starts_with("agents_") => return agent_option(k, value),
             "edge_cache_seconds" => {
                 let n = value.as_u64().unwrap_or(0);
                 // A day is the practical ceiling: past that, a purge that

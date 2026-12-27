@@ -201,10 +201,23 @@ impl TermsRepo {
             .begin()
             .await
             .map_err(|err| AppError::db(format!("tx begin failed: {err}")))?;
+        // The term and its new parent in one id-ordered statement, before
+        // anything else locks either.
+        let parent_id = parent.flatten();
+        if parent_id.is_some() {
+            lock_hierarchy(&mut tx).await?;
+        }
+        if parent_id.is_some() || guard.is_some() {
+            sqlx::query("SELECT id FROM terms WHERE id = ANY($1) ORDER BY id FOR UPDATE")
+                .bind([id, parent_id.unwrap_or(id)].as_slice())
+                .execute(&mut *tx)
+                .await
+                .map_err(|err| AppError::db(format!("term lock failed: {err}")))?;
+        }
         if let Some(guard) = guard {
             content_proposals::claim(&mut tx, guard).await?;
             let current: TermRow = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-                "SELECT {TERM_COLUMNS} FROM terms WHERE id = $1 FOR UPDATE"
+                "SELECT {TERM_COLUMNS} FROM terms WHERE id = $1"
             )))
             .bind(id)
             .fetch_optional(&mut *tx)
@@ -217,11 +230,6 @@ impl TermsRepo {
         }
         if let Some(parent_id) = parent {
             if let Some(pid) = parent_id {
-                sqlx::query("SELECT id FROM terms WHERE id = ANY($1) FOR UPDATE")
-                    .bind([id, pid].as_slice())
-                    .execute(&mut *tx)
-                    .await
-                    .map_err(|err| AppError::db(format!("term lock failed: {err}")))?;
                 if pid == id || ancestors_of(&mut *tx, pid).await?.contains(&id) {
                     return Err(AppError::validation("term parent would create a cycle"));
                 }
@@ -274,17 +282,37 @@ impl TermsRepo {
             .begin()
             .await
             .map_err(|err| AppError::db(format!("tx begin failed: {err}")))?;
-        if let Some(target) = reassign_to {
-            // Children are handed to the target below. When the target
-            // sits under this term, that hands the target's own ancestors
-            // to it as children: a cycle. Checked inside the transaction,
-            // with the chain locked, so a concurrent reparent cannot slip
-            // one in between the check and the write.
-            sqlx::query("SELECT id FROM terms WHERE id = ANY($1) FOR UPDATE")
-                .bind([id, target].as_slice())
+        // A merge moves children, so its cycle check needs the tree to hold.
+        if reassign_to.is_some() {
+            lock_hierarchy(&mut tx).await?;
+        }
+        // Held to the end, so a reader of a post's terms waits for this.
+        // The children are written too, so they join the one id-ordered
+        // lock. NO KEY lets a writer of those terms still take its key
+        // share: the writer holds rows that are written below.
+        let both = [id, reassign_to.unwrap_or(id)];
+        sqlx::query(
+            "SELECT id FROM terms WHERE id = ANY($1) OR parent_id = $2 \
+             ORDER BY id FOR NO KEY UPDATE",
+        )
+        .bind(both.as_slice())
+        .bind(id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|err| AppError::db(format!("term lock failed: {err}")))?;
+        // A merge keeps writers out of the two terms, or an assignment made
+        // meanwhile would be lost.
+        if reassign_to.is_some() {
+            sqlx::query("SELECT id FROM terms WHERE id = ANY($1) ORDER BY id FOR UPDATE")
+                .bind(both.as_slice())
                 .execute(&mut *tx)
                 .await
                 .map_err(|err| AppError::db(format!("term lock failed: {err}")))?;
+        }
+        if let Some(target) = reassign_to {
+            // Children are handed to the target below. When the target
+            // sits under this term, that hands the target's own ancestors
+            // to it as children: a cycle. Checked inside the transaction.
             if target == id || ancestors_of(&mut *tx, target).await?.contains(&id) {
                 return Err(AppError::validation(
                     "cannot move a term's posts and children into itself or one of its descendants",
@@ -382,6 +410,7 @@ impl TermsRepo {
             .begin()
             .await
             .map_err(|err| AppError::db(format!("begin change post terms failed: {err}")))?;
+        lock_post(&mut tx, post_id).await?;
         sqlx::query("DELETE FROM term_relationships WHERE post_id = $1 AND term_id = ANY($2)")
             .bind(post_id)
             .bind(remove)
@@ -390,7 +419,7 @@ impl TermsRepo {
             .map_err(|err| AppError::db(format!("remove post terms failed: {err}")))?;
         sqlx::query(
             "INSERT INTO term_relationships (post_id, term_id)
-             SELECT $1, t FROM UNNEST($2::bigint[]) AS t
+             SELECT $1, t FROM UNNEST($2::bigint[]) AS t ORDER BY t
              ON CONFLICT DO NOTHING",
         )
         .bind(post_id)
@@ -519,6 +548,20 @@ impl TermsRepo {
 /// How deep a term hierarchy is walked before giving up.
 pub const MAX_TERM_DEPTH: i32 = 100;
 
+/// Makes writers that check for a cycle take turns until they commit: row
+/// locks do not stop two of them closing a loop through different terms.
+/// Taken before any term is locked.
+///
+/// # Errors
+/// Returns [`AppError::Db`] on database failure.
+pub(crate) async fn lock_hierarchy(conn: &mut sqlx::PgConnection) -> Result<(), AppError> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('vyasa.term_hierarchy', 0))")
+        .execute(conn)
+        .await
+        .map_err(|err| AppError::db(format!("term tree lock failed: {err}")))?;
+    Ok(())
+}
+
 async fn ancestors_of<'e, E>(executor: E, id: i64) -> Result<Vec<i64>, AppError>
 where
     E: sqlx::PgExecutor<'e>,
@@ -542,6 +585,17 @@ where
     .map_err(|err| AppError::db(format!("ancestors query failed: {err}")))
 }
 
+/// Every writer of a post's terms takes this first, so an agent undo cannot
+/// read them while one is half done.
+async fn lock_post(conn: &mut sqlx::PgConnection, post_id: i64) -> Result<(), AppError> {
+    sqlx::query("SELECT id FROM posts WHERE id = $1 FOR NO KEY UPDATE")
+        .bind(post_id)
+        .execute(conn)
+        .await
+        .map_err(|err| AppError::db(format!("lock post for terms failed: {err}")))?;
+    Ok(())
+}
+
 /// Replaces a post's term assignments inside the caller's transaction.
 ///
 /// # Errors
@@ -553,14 +607,16 @@ pub(crate) async fn replace_post_terms(
     post_id: i64,
     term_ids: &[i64],
 ) -> Result<(), AppError> {
+    lock_post(conn, post_id).await?;
     sqlx::query("DELETE FROM term_relationships WHERE post_id = $1")
         .bind(post_id)
         .execute(&mut *conn)
         .await
         .map_err(|err| AppError::db(format!("clear post terms failed: {err}")))?;
+    // In id order, as a term delete locks: the key checks take each term.
     sqlx::query(
         "INSERT INTO term_relationships (post_id, term_id)
-         SELECT $1, t FROM UNNEST($2::bigint[]) AS t
+         SELECT $1, t FROM UNNEST($2::bigint[]) AS t ORDER BY t
          ON CONFLICT DO NOTHING",
     )
     .bind(post_id)

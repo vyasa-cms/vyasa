@@ -233,7 +233,7 @@ pub async fn admin_list(
 }
 
 /// Drops cached entry pages so a moderation decision is visible at once.
-async fn purge_entry_pages(state: &AppState) {
+pub(crate) async fn purge_entry_pages(state: &AppState) {
     let Some(cache) = &state.render_cache else {
         return;
     };
