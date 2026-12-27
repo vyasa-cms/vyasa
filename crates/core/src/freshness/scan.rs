@@ -25,8 +25,9 @@ pub(super) enum Found {
 }
 
 /// Words that make a sentence tell of the past.
-const HISTORY: [&str; 13] = [
+const HISTORY: [&str; 14] = [
     "added",
+    "began",
     "since",
     "introduced",
     "was",

@@ -7,7 +7,7 @@ exclude = ["crates/docs-build"]
 version = "0.4.10"
 edition = "2021"
 license = "MIT OR Apache-2.0"
-rust-version = "1.97"
+rust-version = "1.98"
 repository = "https://github.com/vyasa-cms/vyasa"
 homepage = "https://vyasa.site"
 
