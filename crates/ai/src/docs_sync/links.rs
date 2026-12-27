@@ -3,10 +3,11 @@
 //! Only a link that opened before the change and does not open after it is
 //! reported. A link that was already broken is the site audit's finding.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use vyasa_core::docs_bundles::chrome::encoded_path;
 use vyasa_core::BlockDocument;
 
 use crate::audit::links::{links, pieces, read, visit, Piece};
@@ -209,18 +210,38 @@ fn address(base: &str, path: &str) -> String {
 /// Redirects followed before an address counts as not opening.
 const HOPS: usize = 5;
 
-fn opens(version: &Version, path: &str) -> bool {
-    let mut path = path;
-    for _ in 0..HOPS {
-        if path.is_empty() || version.pages.iter().any(|page| page.path == path) {
-            return true;
+/// The address of the entries' own docs; a bundle's is below it.
+const ENTRIES_BASE: &str = "/docs";
+
+/// Where an address of a version ends up.
+enum End<'a> {
+    /// A page of the version.
+    Page(&'a str),
+    /// An address outside it.
+    Outside,
+}
+
+/// Whether `path` is a page. A bundle's front page is one only when the bundle
+/// has it; the entries' front page is the site's, and stands while any entry
+/// does.
+fn is_page(version: &Version, path: &str) -> bool {
+    (path.is_empty() && version.base == ENTRIES_BASE && !version.pages.is_empty())
+        || version.pages.iter().any(|page| page.path == path)
+}
+
+/// Follows the redirects from `path`; `None` when it leads nowhere.
+fn follow<'a>(version: &'a Version, mut path: &'a str) -> Option<End<'a>> {
+    for hop in 0..=HOPS {
+        if is_page(version, path) {
+            return Some(End::Page(path));
+        }
+        if hop == HOPS {
+            break;
         }
         // A redirect is only as good as where it leads.
-        let Some((_, to)) = version.redirects.iter().find(|(from, _)| from == path) else {
-            return false;
-        };
+        let (_, to) = version.redirects.iter().find(|(from, _)| from == path)?;
         if outside(to) {
-            return true;
+            return Some(End::Outside);
         }
         path = to
             .split(['#', '?'])
@@ -228,32 +249,32 @@ fn opens(version: &Version, path: &str) -> bool {
             .unwrap_or_default()
             .trim_matches('/');
     }
-    false
+    None
 }
 
-/// The path in `after` that is clearly the old `path` of `before`.
+fn opens(version: &Version, path: &str) -> bool {
+    follow(version, path).is_some()
+}
+
+/// What in `after` is clearly the old `path` of `before`, as it is written
+/// after the version's address: a page's path percent-encoded, or a redirect's
+/// target as `after` has it.
 fn successor(before: &Version, after: &Version, path: &str) -> Option<String> {
     // Reached only when the address stopped opening, so the same path or a
     // redirect in `after` means the version has another address now.
-    if path.is_empty() || after.pages.iter().any(|page| page.path == path) {
-        return Some(path.to_owned());
+    if is_page(after, path) {
+        return Some(encoded_path(path));
     }
-    let redirects: BTreeMap<&str, &str> = after
-        .redirects
-        .iter()
-        .map(|(from, to)| (from.as_str(), to.as_str()))
-        .collect();
-    if let Some(to) = redirects.get(path).filter(|_| opens(after, path)) {
-        return Some((*to).to_owned());
+    let kept = after.redirects.iter().find(|(from, _)| from == path);
+    if let Some((_, to)) = kept.filter(|_| opens(after, path)) {
+        return Some(to.clone());
     }
     // An old address of the old version stands for the page it led to.
-    let path = before
-        .redirects
-        .iter()
-        .find(|(from, _)| from == path)
-        .map_or(path, |(_, to)| to.as_str());
-    if after.pages.iter().any(|page| page.path == path) {
-        return Some(path.to_owned());
+    let Some(End::Page(path)) = follow(before, path) else {
+        return None;
+    };
+    if is_page(after, path) {
+        return Some(encoded_path(path));
     }
     let old = before.pages.iter().find(|page| page.path == path)?;
     let was: BTreeSet<&str> = before.pages.iter().map(|page| page.path.as_str()).collect();
@@ -271,7 +292,7 @@ fn successor(before: &Version, after: &Version, path: &str) -> Option<String> {
                 .filter(|page| !is.contains(page.path.as_str()) && same(page))
                 .count()
                 == 1;
-        alone.then(|| found.path.clone())
+        alone.then(|| encoded_path(&found.path))
     };
     only(&|page| !old.text.trim().is_empty() && page.text == old.text)
         .or_else(|| only(&|page| !old.title.trim().is_empty() && page.title == old.title))

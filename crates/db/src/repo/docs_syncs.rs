@@ -12,6 +12,10 @@ const COLUMNS: &str =
 
 /// Runs kept; older ones go when one finishes.
 const KEPT: i64 = 10;
+/// Drops ended runs beyond the newest `$1`; a running one stays.
+const PRUNE: &str = "DELETE FROM docs_syncs
+     WHERE status <> 'running'
+       AND id NOT IN (SELECT id FROM docs_syncs ORDER BY id DESC LIMIT $1)";
 /// Findings stored by one statement.
 const BATCH: usize = 1000;
 /// Minutes after which a started run counts as cut off. The job that runs it
@@ -122,6 +126,7 @@ impl DocsSyncsRepo {
         .execute(&self.pool)
         .await
         .map_err(|err| AppError::db(format!("docs sync cleanup failed: {err}")))?;
+        self.prune().await?;
         sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "INSERT INTO docs_syncs (id, created_by) VALUES ($1, $2)
              ON CONFLICT ((true)) WHERE status = 'running' DO NOTHING
@@ -180,7 +185,7 @@ impl DocsSyncsRepo {
         .execute(&self.pool)
         .await
         .map_err(|err| AppError::db(format!("docs sync update failed: {err}")))?;
-        Ok(())
+        self.prune().await
     }
 
     /// Cancels a running run: `false` when it had already ended.
@@ -196,7 +201,18 @@ impl DocsSyncsRepo {
         .execute(&self.pool)
         .await
         .map_err(|err| AppError::db(format!("docs sync cancel failed: {err}")))?;
+        self.prune().await?;
         Ok(done.rows_affected() == 1)
+    }
+
+    /// Drops the ended runs older than the last [`KEPT`] runs.
+    async fn prune(&self) -> Result<(), AppError> {
+        sqlx::query(PRUNE)
+            .bind(KEPT)
+            .execute(&self.pool)
+            .await
+            .map_err(|err| AppError::db(format!("docs sync retention failed: {err}")))?;
+        Ok(())
     }
 
     /// Every docs version as the last good run saw it, as `(base, version)`.
@@ -313,15 +329,11 @@ impl DocsSyncsRepo {
             .execute(&mut *tx)
             .await
             .map_err(failed)?;
-        sqlx::query(
-            "DELETE FROM docs_syncs
-             WHERE status <> 'running'
-               AND id NOT IN (SELECT id FROM docs_syncs ORDER BY id DESC LIMIT $1)",
-        )
-        .bind(KEPT)
-        .execute(&mut *tx)
-        .await
-        .map_err(failed)?;
+        sqlx::query(PRUNE)
+            .bind(KEPT)
+            .execute(&mut *tx)
+            .await
+            .map_err(failed)?;
         tx.commit().await.map_err(failed)
     }
 

@@ -23,6 +23,7 @@ fn old() -> Version {
     version(
         "/docs/engine/1",
         &[
+            ("", "Engine", "The engine."),
             ("install", "Install", "Run the installer."),
             ("tune", "Tuning", "Set the limits."),
             ("flags", "Flags", "Every flag."),
@@ -35,6 +36,7 @@ fn new(base: &str) -> Version {
     version(
         base,
         &[
+            ("", "Engine", "The engine."),
             ("install", "Install", "Run the new installer."),
             ("tuning", "Performance", "Set the limits."),
         ],
@@ -221,4 +223,58 @@ fn a_button_whose_page_is_gone_is_for_a_person() {
     let flags: Vec<_> = found.iter().map(|finding| finding.flag).collect();
     // A moved button only gets a new address.
     assert_eq!(flags, [true, false], "{found:?}");
+}
+
+#[test]
+fn a_page_path_is_percent_encoded_and_a_redirect_target_is_not() {
+    let pages = [("setup#linux", "Install", "Run the installer.")];
+    assert_eq!(
+        check(
+            Some(version("/docs/engine/1", &pages)),
+            "/docs/engine/1/install"
+        ),
+        Some(moved("/docs/engine/1/setup%23linux"))
+    );
+    let mut after = new("/docs/engine/2");
+    after
+        .redirects
+        .push(("tune".to_owned(), "install#limits".to_owned()));
+    assert_eq!(
+        check(Some(after), "/docs/engine/1/tune"),
+        Some(moved("/docs/engine/2/install#limits"))
+    );
+}
+
+#[test]
+fn a_chain_of_five_redirects_opens_and_leads_to_its_page() {
+    let mut before = old();
+    for (from, to) in [
+        ("a", "b"),
+        ("b", "c"),
+        ("c", "d"),
+        ("d", "e"),
+        ("e", "install"),
+    ] {
+        before.redirects.push((from.to_owned(), to.to_owned()));
+    }
+    let changes = [Change {
+        before,
+        after: Some(new("/docs/engine/1")),
+    }];
+    assert_eq!(
+        judge(&changes, &[], "/docs/engine/1/a"),
+        Some(moved("/docs/engine/1/install"))
+    );
+}
+
+#[test]
+fn a_front_page_a_bundle_no_longer_has_is_gone() {
+    let rootless = [("install", "Install", "Run the installer.")];
+    for base in ["/docs/engine/1", "/docs/engine/2"] {
+        assert_eq!(
+            check(Some(version(base, &rootless)), "/docs/engine/1"),
+            Some(Broken::Gone),
+            "{base}"
+        );
+    }
 }

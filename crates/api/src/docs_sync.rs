@@ -161,6 +161,10 @@ async fn sync(state: &AppState, repo: &DocsSyncsRepo, id: i64) -> Result<(), App
             found.push(row(finding, &HashMap::new())?);
         }
     }
+    // The last entries and the menus may have run past the limit.
+    if stopped(repo, id, started).await? {
+        return Ok(());
+    }
     let changes = i32::try_from(compared.changes.len()).unwrap_or(i32::MAX);
     let entries = i32::try_from(entries).unwrap_or(i32::MAX);
     let note = if unreadable {
@@ -282,8 +286,8 @@ fn product(base: &str) -> Option<&str> {
     rest.split_once('/').map(|(product, _)| product)
 }
 
-/// The docs plugin's published entries as one version at `/docs`, or `None`
-/// without any. Its older versions are pages below it. A password-protected
+/// The docs plugin's published entries and the redirects below `/docs` as one
+/// version, or `None` without either. Its older versions are pages below it. A password-protected
 /// page still opens, so it is a page, without its words.
 async fn plugin_version(
     state: &AppState,
@@ -330,9 +334,6 @@ async fn plugin_version(
             break;
         }
     }
-    if pages.is_empty() {
-        return Ok(None);
-    }
     pages.sort_by(|a, b| a.path.cmp(&b.path));
     let mut redirects: Vec<(String, String)> = SiteAuditsRepo::new(state.pool.clone())
         .redirects()
@@ -340,6 +341,10 @@ async fn plugin_version(
         .into_iter()
         .filter_map(|(from, to)| Some((below(&from)?, below(&to).unwrap_or(to))))
         .collect();
+    // With no entry left, a redirect still opens its old address.
+    if pages.is_empty() && redirects.is_empty() {
+        return Ok(None);
+    }
     redirects.sort();
     Ok(Some(Version {
         base: PLUGIN_BASE.to_owned(),

@@ -222,7 +222,7 @@ pub async fn get(
         (status = 200, body = DocsSyncFindingsResponse),
         (status = 403, body = ApiErrorBody),
         (status = 404, body = ApiErrorBody),
-        (status = 422, body = ApiErrorBody)))]
+        (status = 400, body = ApiErrorBody)))]
 pub async fn findings(
     State(state): State<AppState>,
     _current: CurrentUser,
@@ -237,11 +237,15 @@ pub async fn findings(
         }
     }
     let limit = query.limit.unwrap_or(PAGE).clamp(1, MOST);
-    let rows = repo
-        .findings(id, query.kind.as_deref(), query.post_id, query.after, limit)
+    // One row more than asked for says whether another page follows.
+    let kind = query.kind.as_deref();
+    let mut rows = repo
+        .findings(id, kind, query.post_id, query.after, limit + 1)
         .await?;
-    let full = i64::try_from(rows.len()).is_ok_and(|len| len == limit);
-    let next = rows.last().filter(|_| full).map(|row| row.id.to_string());
+    let asked = usize::try_from(limit).unwrap_or(usize::MAX);
+    let more = rows.len() > asked;
+    rows.truncate(asked);
+    let next = rows.last().filter(|_| more).map(|row| row.id.to_string());
     // The entries and menu items named here, as they are now.
     let named: Vec<i64> = rows.iter().filter_map(|row| row.post_id).collect();
     let as_read: HashMap<i64, String> = PostsRepo::new(state.pool.clone())
