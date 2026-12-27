@@ -301,7 +301,13 @@ pub async fn accept(
     }
     // The run goes on by itself; its progress is in the plan.
     drop(run::accept(&state, &principal, id).await?);
-    let started = run::view(&state, &principal, id).await?;
+    // Not read again: a short run may have ended by now, and the screen
+    // forgets what it loaded only for a run it has seen running.
+    let started = run::View {
+        status: "running".into(),
+        reason: None,
+        ..shown
+    };
     Ok((StatusCode::ACCEPTED, Json(started.into())))
 }
 

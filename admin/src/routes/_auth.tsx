@@ -48,7 +48,7 @@ import { ConfirmProvider } from "@/components/ui/dialog";
 import { Toaster } from "@/components/ui/toast";
 import { ThemeToggle, ThemeCycleButton } from "@/components/ui/theme-toggle";
 import { Mark } from "@/components/ui/logo";
-import { api, type UserResponse } from "@/api/client";
+import { api, ApiError, type UserResponse } from "@/api/client";
 import { LATEST_PLAN } from "@/lib/admin-plans";
 import { useForgetAfterRun } from "@/lib/use-admin-plan-run";
 import { cn } from "@/lib/utils";
@@ -304,7 +304,8 @@ function AuthLayout() {
     queryKey: LATEST_PLAN,
     queryFn: () => api.latestAdminPlan(),
     staleTime: 60_000,
-    retry: false,
+    // The 404 of an assistant that is off is an answer; other failures pass.
+    retry: (failures, error) => !(error instanceof ApiError && error.status === 404) && failures < 3,
     enabled: canAskPlans,
     refetchInterval: (query) => (query.state.data?.latest?.status === "running" ? 2000 : false),
   });

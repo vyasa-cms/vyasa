@@ -4,7 +4,7 @@ import type { AdminPlan } from "@/api/client";
 
 /** A run changes posts and comments, so what was loaded before it is old. */
 export function forgetChangedContent(queryClient: QueryClient) {
-  for (const key of ["post", "terms"]) queryClient.removeQueries({ queryKey: [key] });
+  for (const key of ["post", "post-terms", "terms"]) queryClient.removeQueries({ queryKey: [key] });
   for (const key of ["posts", "post-tree", "comments"]) void queryClient.invalidateQueries({ queryKey: [key] });
 }
 

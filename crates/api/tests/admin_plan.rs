@@ -204,6 +204,7 @@ impl Site {
     fn accepted(&self, plan: &Value, body: Value) -> Value {
         let (status, view) = self.accept(&self.admin, plan, body);
         assert_eq!(status, 202, "{view}");
+        assert_eq!(view["status"], "running", "{view}");
         self.wait(&self.admin, plan["id"].as_str().unwrap(), &["running"])
     }
 
