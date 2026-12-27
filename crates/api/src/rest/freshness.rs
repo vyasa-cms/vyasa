@@ -22,9 +22,6 @@ use crate::middleware::Principal;
 use crate::policy;
 use crate::state::AppState;
 
-/// The most changes one run proposes; the rest are listed to check.
-const MAX_EDITS: usize = 500;
-
 /// The longest summary a proposal keeps.
 const MAX_SUMMARY: usize = 2000;
 
@@ -105,22 +102,15 @@ struct Checked {
 }
 
 fn check_content(mut content: BlockDocument, facts: &[Fact], today: NaiveDate) -> Checked {
-    let mut report = freshness::find(&content.blocks, facts, today);
-    let over = report.edits.split_off(report.edits.len().min(MAX_EDITS));
-    let mut skipped = freshness::apply(&mut content.blocks, &report.edits);
-    let edits = report
-        .edits
-        .iter()
-        .filter(|edit| !skipped.contains(edit))
-        .map(|edit| cited(edit, facts))
-        .collect();
-    skipped.extend(&over);
+    let report = freshness::correct(&mut content.blocks, facts, today, freshness::MAX_EDITS);
+    let edits = report.edits.iter().map(|edit| cited(edit, facts)).collect();
     let check = report
         .check
         .into_iter()
-        .map(|c| (c.block, c.words))
-        .chain(skipped.iter().map(|e| (e.block.clone(), e.find.clone())))
-        .map(|(block, words)| FreshnessCheck { block, words })
+        .map(|c| FreshnessCheck {
+            block: c.block,
+            words: c.words,
+        })
         .collect();
     Checked {
         facts: facts.len(),
