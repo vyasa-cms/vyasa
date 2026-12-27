@@ -818,6 +818,19 @@ export function PostEditor({ mode }: { mode: Mode }) {
     return next;
   };
 
+  const saveNewMeta = async (id: string, c: ChromeValue): Promise<boolean> => {
+    const meta = metaForSave(c);
+    if (!Object.values(meta).some((v) => v !== "" && v !== false && v != null))
+      return true;
+    try {
+      await api.updatePost(id, { meta });
+      return true;
+    } catch (e) {
+      notify.error("Couldn't save the SEO fields", e);
+      return false;
+    }
+  };
+
   /**
    * Everything one save sends and, on success, marks as saved — taken at
    * the moment the save starts. TanStack v5 hands a pending mutation the
@@ -918,8 +931,8 @@ export function PostEditor({ mode }: { mode: Mode }) {
   };
 
   const saveNew = useMutation({
-    mutationFn: ({ status, title, doc, chrome, layout, fields }: SaveVars) =>
-      api.createPost({
+    mutationFn: async ({ status, title, doc, chrome, layout, fields }: SaveVars) => {
+      const post = await api.createPost({
         title: title || "Untitled",
         content: doc,
         status,
@@ -936,7 +949,10 @@ export function PostEditor({ mode }: { mode: Mode }) {
         ...(hierarchical ? positionForSave(chrome) : {}),
         layout: chrome.type === "page" ? layout : undefined,
         ...(Object.keys(definedOnly(fields)).length > 0 ? { fields: definedOnly(fields) } : {}),
-      }),
+      });
+      const metaSaved = await saveNewMeta(String(post.id), chrome);
+      return { ...post, metaSaved };
+    },
     onSuccess: (p, sent) => {
       fieldsSaved(p, sent);
       const id = String(p.id);
@@ -948,7 +964,7 @@ export function PostEditor({ mode }: { mode: Mode }) {
       const savedLayout = sent.chrome.type === "page" ? asSections(p.layout) : sent.layout;
       if (sent.chrome.type === "page") setLayout(savedLayout);
       const { excerpt: _e, ...restChrome } = sent.chrome;
-      setSavedChrome(JSON.stringify({ ...restChrome, layout: savedLayout }));
+      if (p.metaSaved) setSavedChrome(JSON.stringify({ ...restChrome, layout: savedLayout }));
       setSavedAt(new Date());
       setLiveStatus(p.status);
       setLiveContent(sent.content);
@@ -1218,13 +1234,13 @@ export function PostEditor({ mode }: { mode: Mode }) {
           status: "draft",
           type: chrome.type || "post",
         })
-        .then((p) => {
+        .then(async (p) => {
           const id = String(p.id);
           createdRef.current = id;
           hydratedFor.current = id;
           setPostId(id);
           setSavedContent(sent);
-          setSavedChrome(chromeSnapshot);
+          if (await saveNewMeta(id, chrome)) setSavedChrome(chromeSnapshot);
           setSavedAt(new Date());
           setPostUpdatedAt(new Date().toISOString());
           setLiveStatus("draft");

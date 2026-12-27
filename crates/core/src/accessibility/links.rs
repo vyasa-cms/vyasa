@@ -4,7 +4,7 @@ use std::ops::Range;
 
 use serde_json::Value;
 
-use crate::aeo::text::{decode, plain, ENTITIES};
+use crate::aeo::text::{decode, plain, reference};
 use crate::block::{Block, BlockKind};
 use crate::docs_bundles::chrome::escape;
 
@@ -340,11 +340,11 @@ fn find_in_text(html: &str, wanted: &[char]) -> Vec<Range<usize>> {
     let mut at = 0;
     while let Some(c) = html[at..].chars().next() {
         let rest = &html[at..];
-        let entity = ENTITIES.iter().find(|(name, _)| rest.starts_with(name));
-        let (c, len) = match entity {
-            Some((name, decoded)) => (decoded.chars().next().unwrap_or(c), name.len()),
-            None => (c, c.len_utf8()),
-        };
+        let (c, len) = rest
+            .starts_with('&')
+            .then(|| reference(rest))
+            .flatten()
+            .unwrap_or((c, c.len_utf8()));
         text.push((same_space(c), at..at + len));
         at += len;
     }
