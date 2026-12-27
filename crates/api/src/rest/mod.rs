@@ -21,6 +21,7 @@ pub mod forms;
 pub mod freshness;
 pub mod import_cleanup;
 pub mod import_source;
+pub mod insights;
 pub mod language;
 pub mod link_suggest;
 pub mod locks;
@@ -949,6 +950,11 @@ fn ai_routes() -> Guarded {
         .at("/analytics/summary", |r| {
             r.get(Cap(EditOthers), analytics::summary)
         })
+        .at("/insights", |r| {
+            r.get(Cap(EditOthers), insights::list)
+                .post(Cap(EditOthers), insights::make)
+        })
+        .at("/insights/{id}", |r| r.get(Cap(EditOthers), insights::read))
         .at("/audience/submissions", |r| {
             r.get(Cap(EditOthers), audience::submissions)
         })

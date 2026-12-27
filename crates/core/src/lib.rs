@@ -13,6 +13,7 @@ pub mod events;
 pub mod freshness;
 pub mod health;
 pub mod import_cleanup;
+pub mod insights;
 pub mod media;
 pub mod menu;
 pub mod notify;

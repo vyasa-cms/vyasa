@@ -209,6 +209,11 @@ const BLIND_ROUTES: &[(&str, &str)] = &[
     ("/forms/{id}/submissions", "GET"),
     ("/forms/{id}/submissions.csv", "GET"),
     ("/import", "POST"),
+    // The traffic notes are off in the matrix (404). Read 2026-12-25: the
+    // route guard asks for `edit_others`, and the handlers ask for nothing more.
+    ("/insights", "GET"),
+    ("/insights", "POST"),
+    ("/insights/{id}", "GET"),
     ("/mail/settings", "PUT"),
     ("/mail/test", "POST"),
     ("/media", "POST"),

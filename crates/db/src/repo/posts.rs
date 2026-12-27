@@ -441,6 +441,25 @@ impl PostsRepo {
         self.list_visible(filter, true, None).await
     }
 
+    /// Every post and page a signed-out reader can open, with what a
+    /// permalink is built from.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`AppError::Db`] on database failure.
+    pub async fn open_posts_and_pages(&self) -> Result<Vec<ListingCandidateRow>, AppError> {
+        sqlx::query_as(
+            "SELECT id, type AS post_type, slug, parent_id, path, layout,
+                    published_at, created_at
+             FROM posts
+             WHERE status = 'published' AND password_hash IS NULL
+               AND type IN ('post', 'page')",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| AppError::db(format!("open posts and pages: {e}")))
+    }
+
     /// Lists lightweight projections of public, unprotected entries that can
     /// render listing blocks (`latest-posts`, `collection`):
     /// - any non-block entry with a non-empty stored `layout`,

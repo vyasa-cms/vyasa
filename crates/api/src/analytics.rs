@@ -67,9 +67,12 @@ fn referrer_host(referer: Option<&str>, own_host: &str) -> String {
         .strip_prefix("https://")
         .or_else(|| r.strip_prefix("http://"))
         .unwrap_or("")
-        .split(['/', ':', '?'])
+        .split(['/', '?', '#'])
         .next()
         .unwrap_or("");
+    // A host is one name however it is written, and userinfo is not part of it.
+    let host = host.rsplit('@').next().unwrap_or("");
+    let host = host.split(':').next().unwrap_or("").to_ascii_lowercase();
     if host.is_empty() || host.eq_ignore_ascii_case(own_host) {
         String::new()
     } else {
@@ -165,6 +168,10 @@ mod tests {
         assert_eq!(
             referrer_host(Some("https://blog.example/post/a"), "blog.example"),
             ""
+        );
+        assert_eq!(
+            referrer_host(Some("https://a:b@Other.EXAMPLE:8443#x"), "blog.example"),
+            "other.example"
         );
         assert_eq!(referrer_host(None, "blog.example"), "");
         assert_eq!(referrer_host(Some("garbage"), "x"), "");

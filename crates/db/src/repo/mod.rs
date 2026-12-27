@@ -15,6 +15,7 @@ pub mod content_proposals;
 pub mod content_types;
 pub mod docs_bundles;
 pub mod imported_sources;
+pub mod insight_notes;
 pub mod managed;
 pub mod media;
 pub mod menus;
@@ -42,7 +43,7 @@ pub use ai_logs::AiLogRepo;
 pub use ai_models::{AiModelRow, AiModelUpdate, AiModelsRepo, AiProviderRow, NewAiModel};
 pub use api_keys::ApiKeysRepo;
 pub use assistant_requests::{AssistantRequestRow, AssistantRequestsRepo, NewAssistantRequest};
-pub use audience::{AudienceRepo, FormSubmissionRow, SubscriberRow, ViewRow};
+pub use audience::{AudienceRepo, FormSubmissionRow, SubscriberRow, ViewRow, ViewWindow};
 pub use audit::{AuditRepo, AuditRow};
 pub use comments::{CommentsRepo, NewComment};
 pub use content_fields::{ContentFieldRow, ContentFieldUpdate, ContentFieldsRepo, NewContentField};
@@ -57,6 +58,7 @@ pub use docs_bundles::{
     ImportLock, NewDocsBundle,
 };
 pub use imported_sources::{ImportedSourceRow, ImportedSourcesRepo};
+pub use insight_notes::{InsightNoteRow, InsightNotesRepo};
 pub use managed::{ManagedInfoRow, ManagedKeyLock, ManagedPostSnapshot, ManagedRepo, ManagedRow};
 pub use media::{MediaFilter, MediaRepo, MediaStats, NewMedia};
 pub use menus::{MenuItemPatch, MenuItemRow, MenuRow, MenusRepo, NewMenuItem};

@@ -77,6 +77,8 @@ pub const SITE_OPTION_KEYS: &[&str] = &[
     // A generated Open Graph card per entry, when the active theme declares
     // a card layout; off by default.
     "social_cards",
+    // The weekly note on the site's own traffic; off by default.
+    "analytics_insights",
     // What content freshness compares posts with (see `freshness`).
     crate::freshness::SHEET_OPTION,
 ];
@@ -644,20 +646,19 @@ impl OptionsService {
             }
             "ask_site" | "ask_site_day_cap_usd" => return ask_site_option(key, value),
             k if k.starts_with("registration_") => return registration_option(k, value),
-            "footer_credit" | "discourage_indexing" | "ai_ladder" if !value.is_boolean() => {
+            "footer_credit"
+            | "discourage_indexing"
+            | "ai_ladder"
+            | "social_cards"
+            | "analytics_insights"
+            | "newsletter_enabled"
+                if !value.is_boolean() =>
+            {
                 return Err(AppError::validation(format!("{key} must be true or false")));
             }
             "color_scheme" if !matches!(value.as_str(), Some("system" | "light" | "dark")) => {
                 return Err(AppError::validation(
                     "color_scheme must be \"system\", \"light\" or \"dark\"",
-                ));
-            }
-            "social_cards" if !value.is_boolean() => {
-                return Err(AppError::validation("social_cards must be true or false"));
-            }
-            "newsletter_enabled" if !value.is_boolean() => {
-                return Err(AppError::validation(
-                    "newsletter_enabled must be true or false",
                 ));
             }
             k if AI_BOOL_OPTIONS.contains(&k) && !value.is_boolean() => {
@@ -869,6 +870,18 @@ impl OptionsService {
     pub async fn social_cards(&self) -> Result<bool, AppError> {
         Ok(self
             .raw("social_cards")
+            .await?
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false))
+    }
+
+    /// Whether the site makes a weekly note on its own traffic (default off).
+    ///
+    /// # Errors
+    /// Propagates repository errors.
+    pub async fn analytics_insights(&self) -> Result<bool, AppError> {
+        Ok(self
+            .raw("analytics_insights")
             .await?
             .and_then(|v| v.as_bool())
             .unwrap_or(false))
