@@ -84,6 +84,11 @@ fn an_old_link_that_a_repair_makes_is_reported() {
 
 /// A provider that answers with `replies`, one per request.
 fn stub(replies: Vec<Value>) -> (String, Arc<Mutex<Vec<String>>>) {
+    stub_billing(replies, 100, 20)
+}
+
+/// As [`stub`], with the usage every reply reports.
+fn stub_billing(replies: Vec<Value>, input: u64, output: u64) -> (String, Arc<Mutex<Vec<String>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/v1", listener.local_addr().unwrap());
     let seen = Arc::new(Mutex::new(Vec::new()));
@@ -120,7 +125,7 @@ fn stub(replies: Vec<Value>) -> (String, Arc<Mutex<Vec<String>>>) {
             let body = json!({
                 "id": format!("msg_{n}"), "type": "message", "role": "assistant",
                 "model": "stub", "content": [block], "stop_reason": stop,
-                "usage": {"input_tokens": 100, "output_tokens": 20}
+                "usage": {"input_tokens": input, "output_tokens": output}
             })
             .to_string();
             write!(
@@ -134,12 +139,8 @@ fn stub(replies: Vec<Value>) -> (String, Arc<Mutex<Vec<String>>>) {
     (url, seen)
 }
 
-#[test]
-fn the_live_arm_turns_a_reply_into_a_billed_draft() {
-    let plan = json!({"type": "text", "text": r#"{"repairs":[]}"#});
-    let (base_url, seen) = stub(vec![plan]);
-    let artifacts = std::env::temp_dir().join(format!("import-arm-{}", std::process::id()));
-    let arm = ImportArm {
+fn arm(base_url: String, artifacts: &std::path::Path) -> ImportArm {
+    ImportArm {
         name: "old".into(),
         target: Target {
             provider: ProviderId::Anthropic,
@@ -149,8 +150,24 @@ fn the_live_arm_turns_a_reply_into_a_billed_draft() {
             native_tools: false,
         },
         slot: "fast".into(),
-        artifacts: artifacts.clone(),
-    };
+        artifacts: artifacts.to_path_buf(),
+    }
+}
+
+/// The one output `arm` saved under `artifacts`.
+fn saved_run(artifacts: &std::path::Path) -> Value {
+    let mut files = std::fs::read_dir(artifacts.join("old.fast")).unwrap();
+    let path = files.next().unwrap().unwrap().path();
+    assert!(files.next().is_none());
+    serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+}
+
+#[test]
+fn the_live_arm_turns_a_reply_into_a_billed_draft() {
+    let plan = json!({"type": "text", "text": r#"{"repairs":[]}"#});
+    let (base_url, seen) = stub(vec![plan]);
+    let artifacts = std::env::temp_dir().join(format!("import-arm-{}", std::process::id()));
+    let arm = arm(base_url, &artifacts);
     let first = set().remove(0);
     let out = arm.run(&first, "claude-haiku-4-5", 0).unwrap();
     assert_eq!(out.usage.input_tokens, 100);
@@ -161,7 +178,34 @@ fn the_live_arm_turns_a_reply_into_a_billed_draft() {
         draft_of(&first, &Plan::default()).unwrap().artifact
     );
     assert!(seen.lock().unwrap()[0].contains("claude-haiku-4-5"));
-    let saved = artifacts.join("old.fast");
-    assert_eq!(std::fs::read_dir(saved).unwrap().count(), 1);
+    assert!(saved_run(&artifacts)["error"].is_null());
+    std::fs::remove_dir_all(artifacts).unwrap();
+}
+
+#[test]
+fn a_reply_with_no_usage_fails_the_run() {
+    let plan = json!({"type": "text", "text": r#"{"repairs":[]}"#});
+    let (base_url, _) = stub_billing(vec![plan], 0, 0);
+    let artifacts = std::env::temp_dir().join(format!("import-unbilled-{}", std::process::id()));
+    let failed = arm(base_url, &artifacts)
+        .run(&set().remove(0), "claude-haiku-4-5", 0)
+        .unwrap_err();
+    assert!(failed.message.contains("no usage"), "{}", failed.message);
+    assert_eq!(failed.partial.steps, 1);
+    assert!(saved_run(&artifacts)["error"].is_string());
+    std::fs::remove_dir_all(artifacts).unwrap();
+}
+
+#[test]
+fn a_run_with_no_plan_keeps_what_it_spent() {
+    let prose = json!({"type": "text", "text": "I cannot do that."});
+    let (base_url, _) = stub(vec![prose; 4]);
+    let artifacts = std::env::temp_dir().join(format!("import-no-plan-{}", std::process::id()));
+    let failed = arm(base_url, &artifacts)
+        .run(&set().remove(0), "claude-haiku-4-5", 0)
+        .unwrap_err();
+    assert!(failed.partial.usage.input_tokens >= 100);
+    assert!(failed.partial.artifact.is_empty());
+    assert!(saved_run(&artifacts)["error"].is_string());
     std::fs::remove_dir_all(artifacts).unwrap();
 }
