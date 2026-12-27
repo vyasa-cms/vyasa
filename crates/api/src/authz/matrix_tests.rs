@@ -163,6 +163,13 @@ const BLIND_ROUTES: &[(&str, &str)] = &[
     ("/ask", "POST"),
     ("/audience/submissions/{id}", "DELETE"),
     ("/audience/subscribers/{id}", "DELETE"),
+    // The site assistant is off in the matrix (404). Read 2026-12-26: no
+    // handler asks for more than the route declares.
+    ("/audits", "GET"),
+    ("/audits", "POST"),
+    ("/audits/{id}", "GET"),
+    ("/audits/{id}/cancel", "POST"),
+    ("/audits/{id}/findings", "GET"),
     ("/auth/login", "POST"),
     ("/auth/mfa", "POST"),
     ("/auth/mfa/confirm", "POST"),

@@ -10,6 +10,7 @@ pub mod api_keys;
 pub mod ask;
 pub mod assistant;
 pub mod audience;
+pub mod audits;
 pub mod auth;
 pub mod comments;
 pub mod content_types;
@@ -291,6 +292,18 @@ fn admin_plan_routes() -> Guarded {
         .at("/admin-plans/{id}/discard", |r| {
             r.post(AnyOf(PLANNERS), admin_plan::discard)
         })
+}
+
+/// Audits of the whole site. A report covers every author's pages.
+fn audit_routes() -> Guarded {
+    let access = Access::Cap(Capability::EditOthers);
+    Guarded::new()
+        .at("/audits", |r| {
+            r.get(access, audits::list).post(access, audits::start)
+        })
+        .at("/audits/{id}", |r| r.get(access, audits::get))
+        .at("/audits/{id}/findings", |r| r.get(access, audits::findings))
+        .at("/audits/{id}/cancel", |r| r.post(access, audits::cancel))
 }
 
 /// Accounts: listing, creation, identity, role, suspension, links; and
@@ -765,6 +778,7 @@ fn guarded() -> Guarded {
         .merge(taxonomy_routes())
         .merge(ai_routes())
         .merge(admin_plan_routes())
+        .merge(audit_routes())
         .merge(site_routes())
         .merge(ops_routes())
         .merge(plugin_routes())
