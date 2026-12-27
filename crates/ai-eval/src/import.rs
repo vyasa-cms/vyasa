@@ -3,6 +3,12 @@
 //! Sarathi's `import` check. With an empty plan it is what the site's own
 //! rules do to an imported post, the baseline a model has to beat. It never
 //! reads a brief's answer key.
+//!
+//! A brief stands in for a site, so this differs from the route where the
+//! route asks the database: the old site is the host of a brief's addresses
+//! or, with none, of its first absolute link; every known new address counts
+//! as published; no image comes from the media library; and an image left
+//! without `alt` is reported as left, where the route says it in its notes.
 
 use std::collections::BTreeSet;
 use std::io::Write;
