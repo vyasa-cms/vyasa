@@ -145,9 +145,10 @@ export const CAPABILITIES: Record<string, CapabilityInfo> = {
       "forms and their submissions",
       "the audience lists — subscribers' and form submitters' details",
       "analytics",
+      "site audits",
       "emptying the media trash",
     ],
-    areas: ["analytics", "audience", "forms", "media"],
+    areas: ["analytics", "audience", "audits", "forms", "media"],
   },
   delete_posts: {
     label: "Delete content",

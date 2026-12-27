@@ -131,7 +131,8 @@ pub async fn chain(state: &AppState, kind: ModelKind) -> Result<FailoverProvider
 /// priced below the default one, as a chain of its own (no failover: a
 /// rung that fails goes up to the default model), with the registry row
 /// for a Sarathi run. `None` when the `ai_ladder` option is false, the
-/// registry cannot be read, or no model is cheaper.
+/// registry cannot be read, no model is cheaper, or the cheaper model's
+/// breaker is open.
 pub async fn cheap_rung(
     state: &AppState,
     kind: ModelKind,
@@ -165,6 +166,9 @@ pub async fn cheap_rung(
         state,
         &format!("{}/{}", model.provider.as_str(), model.row.model),
     );
+    if !breaker.allows() {
+        return None;
+    }
     let chain = FailoverProvider::new(vec![ModelSlot {
         slot: ProviderSlot { provider, breaker },
         model: model.row.model.clone(),
@@ -204,22 +208,37 @@ pub async fn first(
         })
 }
 
-/// The chain's primary model for a Sarathi run, or `None` when the
-/// registry has none for `kind` (the environment-key fallback has no row).
-/// Call it after [`chain`], which enforces the month cap.
+/// The model of a Sarathi run: the first of the chain whose breaker is not
+/// open, or `None` when there is none (the environment-key fallback has no
+/// row). Call it after [`chain`], which enforces the month cap.
 pub async fn sarathi_model(
     state: &AppState,
     kind: ModelKind,
 ) -> Option<vyasa_ai::harness::SarathiModel> {
     match state.ai_models.chain(kind).await {
         Ok(models) => models
-            .first()
-            .map(vyasa_ai::harness::SarathiModel::from_resolved),
+            .iter()
+            .map(|m| sarathi_on(state, m))
+            .find(|m| m.breaker.as_ref().is_none_or(CircuitBreaker::allows)),
         Err(e) => {
             tracing::warn!(error = %e, "the model registry could not be read for a Sarathi run");
             None
         }
     }
+}
+
+/// `model` as Sarathi calls it, recording on the same breaker the chain
+/// built by [`chain`] uses for it.
+pub fn sarathi_on(
+    state: &AppState,
+    model: &vyasa_core::ai_models::ResolvedModel,
+) -> vyasa_ai::harness::SarathiModel {
+    let mut sarathi = vyasa_ai::harness::SarathiModel::from_resolved(model);
+    sarathi.breaker = Some(breaker_for(
+        state,
+        &format!("{}/{}", model.provider.as_str(), model.row.model),
+    ));
+    sarathi
 }
 
 /// The usage sink: writes `ai_logs` rows priced from the registry's

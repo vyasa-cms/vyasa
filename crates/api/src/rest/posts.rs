@@ -466,7 +466,9 @@ pub async fn compose(
             prose: &prose,
             current: &current,
             message: body.message.trim(),
-            model: provider.primary_model(),
+            model: sarathi
+                .as_ref()
+                .map_or_else(|| provider.primary_model(), |m| m.model.as_str()),
         },
         &tokens,
     );

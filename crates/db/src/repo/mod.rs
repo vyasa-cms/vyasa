@@ -25,6 +25,7 @@ pub mod posts;
 pub mod revisions;
 pub mod roles;
 pub mod sessions;
+pub mod site_audits;
 pub mod terms;
 pub mod theme_drafts;
 pub mod themes;
@@ -72,6 +73,7 @@ pub use posts::{
 pub use revisions::{NewRevision, RevisionsRepo};
 pub use roles::{NewRole, RoleUpdate, RolesRepo};
 pub use sessions::SessionsRepo;
+pub use site_audits::{NewSiteAuditFinding, SiteAuditFindingRow, SiteAuditRow, SiteAuditsRepo};
 pub use terms::{NewTerm, TermUpdate, TermWithCount, TermsRepo};
 pub use theme_drafts::{
     DraftDocuments, ThemeDraftMessageRow, ThemeDraftRevisionRow, ThemeDraftRow, ThemeDraftsRepo,
