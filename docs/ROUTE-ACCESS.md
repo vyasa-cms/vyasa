@@ -32,6 +32,9 @@ unless the setting `ask_site` is on and the caller has `edit_posts`.
 | GET | /ai/providers/{provider}/catalog | manage_options |
 | POST | /ai/providers/{provider}/test | manage_options |
 | GET | /ai/usage | manage_options |
+| GET | /analytics/links | edit_others |
+| DELETE | /analytics/links/{name} | manage_options |
+| PUT | /analytics/links/{name} | manage_options |
 | GET | /analytics/summary | edit_others |
 | GET | /api-keys | authenticated |
 | POST | /api-keys | authenticated |

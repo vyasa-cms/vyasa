@@ -154,6 +154,7 @@ const BLIND_ROUTES: &[(&str, &str)] = &[
     ("/ai/providers/{provider}", "PUT"),
     ("/ai/providers/{provider}/catalog", "GET"),
     ("/ai/providers/{provider}/test", "POST"),
+    ("/analytics/links/{name}", "PUT"),
     ("/api-keys", "POST"),
     ("/api-keys/{id}", "DELETE"),
     // Declared public, and stricter on purpose: 404 while `ask_site` is

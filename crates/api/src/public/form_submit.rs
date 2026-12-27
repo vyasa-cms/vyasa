@@ -232,8 +232,17 @@ pub async fn submit(State(state): State<AppState>, headers: HeaderMap, body: Str
         }
         return (StatusCode::PAYLOAD_TOO_LARGE, "form too large").into_response();
     }
+    // A conversion is counted only for a visitor the analytics counts at all.
+    let counted = !crate::analytics::opted_out(&headers)
+        && !crate::analytics::is_bot(
+            headers
+                .get(header::USER_AGENT)
+                .and_then(|v| v.to_str().ok()),
+        );
     let site = site_title(&state).await;
-    handle(&state, &site, &body).await.answer(json, &site)
+    handle(&state, &site, &body, counted)
+        .await
+        .answer(json, &site)
 }
 
 /// The site's title for the page, or "this site".
@@ -249,7 +258,7 @@ async fn site_title(state: &AppState) -> String {
 }
 
 /// Checks and stores one submission.
-async fn handle(state: &AppState, site: &str, body: &str) -> Outcome {
+async fn handle(state: &AppState, site: &str, body: &str, counted: bool) -> Outcome {
     let fields = super::comment_form::parse_form(body);
     let get = |name: &str| {
         fields
@@ -270,7 +279,12 @@ async fn handle(state: &AppState, site: &str, body: &str) -> Outcome {
         if let Some(def) = crate::forms::by_slug(state, &form_slug).await {
             let path: String = get("path").chars().take(200).collect();
             return match crate::forms::accept(state, &def, &fields, &path).await {
-                Ok(msg) => Outcome::ok(&msg),
+                Ok(msg) => {
+                    if counted {
+                        convert(state, &def.slug);
+                    }
+                    Outcome::ok(&msg)
+                }
                 Err(Refusal::Field { key, message }) => Outcome::invalid(Some(&key), &message),
                 Err(Refusal::Store(err)) => {
                     tracing::warn!("form submission failed: {err}");
@@ -287,7 +301,7 @@ async fn handle(state: &AppState, site: &str, body: &str) -> Outcome {
     let name: String = get("name").chars().take(120).collect();
 
     if mode == "newsletter" {
-        return subscribe(state, site, &email).await;
+        return subscribe(state, site, &email, counted).await;
     }
     let form: String = {
         let f = get("form");
@@ -303,7 +317,12 @@ async fn handle(state: &AppState, site: &str, body: &str) -> Outcome {
         .add_submission_with(&form, &name, &email, &message, "", &extra_fields(&fields))
         .await
     {
-        Ok(_) => Outcome::ok("Thanks — your message has been received."),
+        Ok(_) => {
+            if counted {
+                convert(state, "contact");
+            }
+            Outcome::ok("Thanks — your message has been received.")
+        }
         Err(err) => {
             tracing::warn!("form submission failed: {err}");
             Outcome::server_error()
@@ -311,12 +330,26 @@ async fn handle(state: &AppState, site: &str, body: &str) -> Outcome {
     }
 }
 
+/// Counts one conversion (`newsletter`, or the form's name) in the audience counters. A lost count is not an error.
+fn convert(state: &AppState, name: &str) {
+    let audience = state.audience.clone();
+    let key = name.to_owned();
+    crate::analytics::spawn_bounded(async move {
+        if let Err(err) = audience
+            .count(vyasa_db::repo::audience::dim::CONVERSION, &key, "", 1)
+            .await
+        {
+            tracing::debug!("conversion not recorded: {err}");
+        }
+    });
+}
+
 /// Stores a pending subscriber and sends the confirm link. Without a
 /// configured site URL there is no clickable link to send, so the form
 /// says so instead of pretending.
 const NOT_SET_UP: &str = "Subscriptions aren't set up yet.";
 
-async fn subscribe(state: &AppState, site: &str, email: &str) -> Outcome {
+async fn subscribe(state: &AppState, site: &str, email: &str, counted: bool) -> Outcome {
     use rand::Rng as _;
     let Ok(base) = state.options_service.site_url().await else {
         return Outcome::refused(StatusCode::SERVICE_UNAVAILABLE, NOT_SET_UP);
@@ -349,6 +382,9 @@ async fn subscribe(state: &AppState, site: &str, email: &str) -> Outcome {
     match queued {
         Ok(_) => {
             state.publisher_notify.notify_one();
+            if counted {
+                convert(state, "newsletter");
+            }
             Outcome::ok("Check your inbox to confirm your subscription.")
         }
         Err(err) => {
