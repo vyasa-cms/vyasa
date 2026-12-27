@@ -855,10 +855,27 @@ pub async fn import(
     let posts_repo = vyasa_db::repo::PostsRepo::new(pool.clone());
     let comments_repo = vyasa_db::repo::CommentsRepo::new(pool.clone());
 
+    // Roles go first: the registration options are checked against them.
+    import_roles(state, archive, importer, &mut report).await;
+
     if options_too {
-        for (k, v) in &archive.site {
-            if PRIVATE_OPTIONS.contains(&k.as_str()) {
-                continue;
+        let mut entries: Vec<(&String, &serde_json::Value)> = archive
+            .site
+            .iter()
+            .filter(|(k, _)| !PRIVATE_OPTIONS.contains(&k.as_str()))
+            .collect();
+        crate::rest::options::order_option_batch(&mut entries);
+        for (k, v) in entries {
+            if k == "registration_allow_admin" {
+                let role = archive.site.get("registration_default_role");
+                if let Err(e) = state
+                    .options_service
+                    .check_registration_opt_in(v.as_bool() == Some(true), role)
+                    .await
+                {
+                    report.warnings.push(format!("option {k}: {e}"));
+                    continue;
+                }
             }
             match state.options_service.put(k, v.clone()).await {
                 Ok(()) => report.options += 1,
@@ -866,8 +883,6 @@ pub async fn import(
             }
         }
     }
-
-    import_roles(state, archive, importer, &mut report).await;
 
     // Users by email; new ones arrive passwordless and get an invitation
     // when an administrator sends one.

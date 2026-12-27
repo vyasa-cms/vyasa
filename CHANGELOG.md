@@ -7,6 +7,9 @@ follows [semantic versioning](https://semver.org) as described in
 
 ## [Unreleased]
 
+### Security
+- Self-registration & roles: Subscriber no longer has admin access (`view_admin`), while staff roles (`Contributor`, `Author`, `Editor`, `Administrator`) keep theirs. Every existing Subscriber account, including one an administrator created, now sees only its profile. A site whose saved default role can open the admin screens (`Author`, `Contributor`, or a custom role with `view_admin`) now creates Subscribers instead unless `registration_allow_admin` (default `false`) is turned on to keep that default role.
+
 ### Added
 - The writing and search repair assistants have their entries in the admin, shown where `VYASA_CMS_ASSISTANT=true`. In the editor, the "Suggested edits" panel asks for an edit of the selected blocks, or writes or continues at the cursor; "Suggest repairs" sits with the search preview, and the post list asks for repairs of up to 20 posts at once. Each request ends in a proposal to review.
 - Import cleanup (API only, off by default; turn it on with `VYASA_CMS_IMPORT_CLEANUP=true`): `POST /api/v1/posts/{id}/import-cleanup` repairs an imported entry (fake headings, typed lists, loose code, old shortcodes, links to the old site, a missing excerpt and `alt` texts) and puts the result in one proposal to review. The text model says what to repair and Vyasa makes the change; the entry is written only when the proposal is accepted. See [docs/IMPORT.md](docs/IMPORT.md).

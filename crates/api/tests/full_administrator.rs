@@ -136,6 +136,7 @@ fn sensitive_options() -> Vec<(&'static str, Value)> {
         // Phase 98: who may make their own account, and what they become.
         ("registration_enabled", json!(true)),
         ("registration_default_role", json!("subscriber")),
+        ("registration_allow_admin", json!(true)),
     ]
 }
 

@@ -32,7 +32,7 @@ const ADMIN_ROLE = { slug: "admin", name: "Administrator", description: "Everyth
 const EDITOR_ROLE = { slug: "editor", name: "Editor", description: "Publish and manage everyone's content.", capabilities: ["edit_posts", "publish_posts", "edit_others", "delete_posts", "manage_categories", "moderate_comments", "upload_media", "view_admin"], built_in: true, users: 0 };
 const AUTHOR_ROLE = { slug: "author", name: "Author", description: "Write and publish their own posts.", capabilities: ["edit_posts", "publish_posts", "upload_media", "view_admin"], built_in: true, users: 0 };
 const CONTRIBUTOR_ROLE = { slug: "contributor", name: "Contributor", description: "Write drafts an editor publishes.", capabilities: ["edit_posts", "view_admin"], built_in: true, users: 0 };
-const SUBSCRIBER_ROLE = { slug: "subscriber", name: "Subscriber", description: "Read and comment only.", capabilities: ["view_admin"], built_in: true, users: 0 };
+const SUBSCRIBER_ROLE = { slug: "subscriber", name: "Subscriber", description: "Signs in and keeps a profile.", capabilities: [], built_in: true, users: 0 };
 const BUILT_IN_ROLES = [ADMIN_ROLE, EDITOR_ROLE, AUTHOR_ROLE, CONTRIBUTOR_ROLE, SUBSCRIBER_ROLE];
 const DRAFTER = { slug: "drafter", name: "Drafter", description: "Writes and uploads only.", capabilities: ["edit_posts", "upload_media"], built_in: false, users: 3 };
 
