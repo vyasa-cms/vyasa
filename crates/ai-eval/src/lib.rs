@@ -31,6 +31,7 @@ pub mod ask;
 pub mod cli;
 pub mod freshness;
 pub mod harness;
+pub mod import;
 pub mod probe;
 pub mod seo;
 pub mod site;
