@@ -67,6 +67,52 @@ afterEach(() => {
   localStorage.clear();
 });
 
+describe("newsletter texts", () => {
+  it("loads them, saves them in meta and drops an emptied one", async () => {
+    const user = userEvent.setup();
+    vi.mocked(api.getPost).mockResolvedValue({
+      ...structuredClone(post),
+      meta: { kept: "yes", newsletter_subject: "Old subject", newsletter_preview: "Old preview" },
+    } as never);
+    const update = vi.spyOn(api, "updatePost").mockResolvedValue({ ...post, updated_at: "2026-09-02T00:00:00Z" } as never);
+    mount();
+    await user.click(await screen.findByRole("button", { name: "Show settings" }));
+    await user.click(await screen.findByRole("button", { name: /^Newsletter/ }));
+    const subject = await screen.findByLabelText("Subject");
+    await waitFor(() => expect(subject).toHaveValue("Old subject"));
+    // The limit counts characters as the server does: an emoji is one, not two.
+    await user.clear(subject);
+    await user.click(subject);
+    await user.paste("a".repeat(59) + "😀x");
+    expect(subject).toHaveValue("a".repeat(59) + "😀");
+    await user.clear(subject);
+    await user.click(subject);
+    await user.paste("New subject");
+    await user.clear(screen.getByLabelText("Preview line"));
+    await user.click(screen.getByLabelText("Email summary"));
+    await user.paste("One.\nTwo.");
+    await user.click(screen.getAllByRole("button", { name: "Save draft" })[0]!);
+    await waitFor(() => expect(update).toHaveBeenCalledTimes(1));
+    expect(update.mock.calls[0]?.[1]?.meta).toEqual({
+      kept: "yes",
+      newsletter_subject: "New subject",
+      newsletter_summary: "One.\nTwo.",
+      // These two are always sent, empty or not.
+      seo_title: "",
+      seo_description: "",
+    });
+    await user.click(screen.getByLabelText("Preview line"));
+    await user.paste("New preview");
+    await user.click(screen.getAllByRole("button", { name: "Save draft" })[0]!);
+    await waitFor(() => expect(update).toHaveBeenCalledTimes(2));
+    expect(update.mock.calls[1]?.[1]?.meta).toMatchObject({
+      newsletter_subject: "New subject",
+      newsletter_preview: "New preview",
+      newsletter_summary: "One.\nTwo.",
+    });
+  });
+});
+
 describe("post editor saves", () => {
   it("marks only what a save sent as saved, not text typed while it was in flight", async () => {
     const user = userEvent.setup();
