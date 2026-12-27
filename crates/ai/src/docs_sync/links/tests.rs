@@ -1,0 +1,176 @@
+#![allow(clippy::unwrap_used)]
+
+use serde_json::json;
+
+use super::*;
+
+fn version(base: &str, pages: &[(&str, &str, &str)]) -> Version {
+    Version {
+        base: base.to_owned(),
+        pages: pages
+            .iter()
+            .map(|(path, title, text)| DocPage {
+                path: (*path).to_owned(),
+                title: (*title).to_owned(),
+                text: (*text).to_owned(),
+            })
+            .collect(),
+        redirects: Vec::new(),
+    }
+}
+
+fn old() -> Version {
+    version(
+        "/docs/engine/1",
+        &[
+            ("install", "Install", "Run the installer."),
+            ("tune", "Tuning", "Set the limits."),
+            ("flags", "Flags", "Every flag."),
+        ],
+    )
+}
+
+/// `install` stays, `tune` is renamed with the same words, `flags` goes.
+fn new(base: &str) -> Version {
+    version(
+        base,
+        &[
+            ("install", "Install", "Run the new installer."),
+            ("tuning", "Performance", "Set the limits."),
+        ],
+    )
+}
+
+fn moved(to: &str) -> Broken {
+    Broken::Moved { to: to.to_owned() }
+}
+
+fn check(after: Option<Version>, href: &str) -> Option<Broken> {
+    let changes = [Change {
+        before: old(),
+        after,
+    }];
+    judge(&changes, &["example.org".to_owned()], href)
+}
+
+#[test]
+fn a_replaced_version_breaks_only_the_addresses_that_stopped_opening() {
+    let after = || Some(new("/docs/engine/1"));
+    assert_eq!(check(after(), "/docs/engine/1/install"), None);
+    assert_eq!(check(after(), "/docs/engine/1"), None);
+    assert_eq!(
+        check(after(), "https://example.org/docs/engine/1/tune/#limits"),
+        Some(moved("/docs/engine/1/tuning"))
+    );
+    assert_eq!(check(after(), "/docs/engine/1/flags"), Some(Broken::Gone));
+}
+
+#[test]
+fn a_link_that_was_never_open_or_is_not_ours_is_left_alone() {
+    let after = || Some(new("/docs/engine/1"));
+    for href in [
+        "/docs/engine/1/never",
+        "/docs/engine",
+        "/docs/engine/10/flags",
+        "/docs/engine/0/flags",
+        "https://elsewhere.org/docs/engine/1/flags",
+        "flags",
+        "#flags",
+    ] {
+        assert_eq!(check(after(), href), None, "{href}");
+    }
+}
+
+#[test]
+fn a_redirect_in_the_new_bundle_keeps_the_link() {
+    let mut after = new("/docs/engine/1");
+    after
+        .redirects
+        .push(("tune".to_owned(), "tuning".to_owned()));
+    assert_eq!(check(Some(after), "/docs/engine/1/tune"), None);
+}
+
+#[test]
+fn a_retired_version_moves_to_its_successor() {
+    let after = || Some(new("/docs/engine/2"));
+    assert_eq!(
+        check(after(), "/docs/engine/1"),
+        Some(moved("/docs/engine/2"))
+    );
+    assert_eq!(
+        check(after(), "/docs/engine/1/install"),
+        Some(moved("/docs/engine/2/install"))
+    );
+    assert_eq!(
+        check(after(), "/docs/engine/1/tune"),
+        Some(moved("/docs/engine/2/tuning"))
+    );
+    assert_eq!(check(after(), "/docs/engine/1/flags"), Some(Broken::Gone));
+    assert_eq!(check(None, "/docs/engine/1/install"), Some(Broken::Gone));
+}
+
+#[test]
+fn a_move_is_proposed_only_when_one_page_is_clearly_the_old_one() {
+    let after = version(
+        "/docs/engine/1",
+        &[
+            ("a", "Tuning", "Set the limits."),
+            ("b", "Tuning", "Set the limits."),
+        ],
+    );
+    assert_eq!(
+        check(Some(after), "/docs/engine/1/tune"),
+        Some(Broken::Gone)
+    );
+}
+
+#[test]
+fn a_renamed_page_with_new_words_is_found_by_its_title() {
+    let after = version("/docs/engine/1", &[("tuning", "Tuning", "Other words.")]);
+    assert_eq!(
+        check(Some(after), "/docs/engine/1/tune"),
+        Some(moved("/docs/engine/1/tuning"))
+    );
+}
+
+#[test]
+fn entries_and_menus_are_both_read() {
+    let document = BlockDocument::from_json(json!({"schema_version": 1, "blocks": [{
+        "kind": "paragraph",
+        "attrs": {"text": "<a href=\"/docs/engine/1/flags\">flags</a>"}
+    }]}))
+    .unwrap();
+    let changes = [Change {
+        before: old(),
+        after: Some(new("/docs/engine/1")),
+    }];
+    let found = findings(
+        &changes,
+        &[],
+        [(7, &document)],
+        [(3, "/docs/engine/1/tune"), (4, "/about")],
+        Utc::now(),
+    );
+    assert_eq!(
+        found,
+        [
+            Finding {
+                holder: Holder::Entry {
+                    id: 7,
+                    block: vec![0]
+                },
+                href: "/docs/engine/1/flags".to_owned(),
+                text: "flags".to_owned(),
+                broken: Broken::Gone,
+            },
+            Finding {
+                holder: Holder::Menu { item: 3 },
+                href: "/docs/engine/1/tune".to_owned(),
+                text: String::new(),
+                broken: Broken::Moved {
+                    to: "/docs/engine/1/tuning".to_owned()
+                },
+            },
+        ]
+    );
+}

@@ -1,0 +1,227 @@
+//! Links into a docs version that a change has broken. No model is used.
+//!
+//! Only a link that opened before the change and does not open after it is
+//! reported. A link that was already broken is the site audit's finding.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use chrono::{DateTime, Utc};
+use vyasa_core::BlockDocument;
+
+use crate::audit::links::links;
+use crate::audit::rules::{key, own_path};
+
+/// One page of a docs version.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DocPage {
+    /// Path under the version's address; empty for its front page.
+    pub path: String,
+    /// The page's title.
+    pub title: String,
+    /// The page's words.
+    pub text: String,
+}
+
+/// One version of a documentation set, as a site serves it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Version {
+    /// Address of the version, for example `/docs/engine/1.2`.
+    pub base: String,
+    /// Its pages.
+    pub pages: Vec<DocPage>,
+    /// Old paths that still open, each with the path it leads to.
+    pub redirects: Vec<(String, String)>,
+}
+
+/// A version that stopped being served as it was. A version added beside an
+/// older one that stays is not a change: no link stops working.
+#[derive(Debug, Clone)]
+pub struct Change {
+    /// The version as it was.
+    pub before: Version,
+    /// What took its place: new content at the same address, another
+    /// address, or nothing.
+    pub after: Option<Version>,
+}
+
+/// What became of the address a link asks for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Broken {
+    /// One page is clearly the old one, at this address.
+    Moved {
+        /// The new address.
+        to: String,
+    },
+    /// No page takes its place.
+    Gone,
+}
+
+/// Where a link stands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Holder {
+    /// In an entry.
+    Entry {
+        /// The entry's id.
+        id: i64,
+        /// The block that holds it, as child indexes from the top.
+        block: Vec<usize>,
+    },
+    /// In a menu item.
+    Menu {
+        /// The item's id.
+        item: i64,
+    },
+}
+
+/// One link the change broke.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Finding {
+    /// Where the link stands.
+    pub holder: Holder,
+    /// The address as written.
+    pub href: String,
+    /// The link's text; empty for a menu item.
+    pub text: String,
+    /// What became of the address.
+    pub broken: Broken,
+}
+
+/// The links `changes` broke, in `entries` (by id and content) and in
+/// `menu` (by item id and address). `hosts` are the site's own.
+#[must_use]
+pub fn findings<'a>(
+    changes: &[Change],
+    hosts: &[String],
+    entries: impl IntoIterator<Item = (i64, &'a BlockDocument)>,
+    menu: impl IntoIterator<Item = (i64, &'a str)>,
+    now: DateTime<Utc>,
+) -> Vec<Finding> {
+    let mut out = Vec::new();
+    for (id, document) in entries {
+        for link in links(document, now) {
+            if let Some(broken) = judge(changes, hosts, &link.href) {
+                out.push(Finding {
+                    holder: Holder::Entry {
+                        id,
+                        block: link.block,
+                    },
+                    href: link.href,
+                    text: link.text,
+                    broken,
+                });
+            }
+        }
+    }
+    for (item, url) in menu {
+        if let Some(broken) = judge(changes, hosts, url) {
+            out.push(Finding {
+                holder: Holder::Menu { item },
+                href: url.to_owned(),
+                text: String::new(),
+                broken,
+            });
+        }
+    }
+    out
+}
+
+/// What `changes` did to `href`, or `None` when it still opens, never did or
+/// is no address of a changed version.
+#[must_use]
+pub fn judge(changes: &[Change], hosts: &[String], href: &str) -> Option<Broken> {
+    let asked = own_path(hosts, href)?;
+    // The longest address wins: one version's may hold another's.
+    let (change, path) = changes
+        .iter()
+        .filter_map(|change| Some((change, under(&asked, &key(&change.before.base))?)))
+        .max_by_key(|(change, _)| change.before.base.len())?;
+    let before = &change.before;
+    if !opens(before, path) {
+        return None;
+    }
+    let Some(after) = &change.after else {
+        return Some(Broken::Gone);
+    };
+    if key(&after.base) == key(&before.base) && opens(after, path) {
+        return None;
+    }
+    Some(
+        successor(before, after, path).map_or(Broken::Gone, |found| Broken::Moved {
+            to: address(&after.base, &found),
+        }),
+    )
+}
+
+/// The rest of `path` under `base`, empty for `base` itself.
+fn under<'a>(path: &'a str, base: &str) -> Option<&'a str> {
+    let rest = path.strip_prefix(base.trim_end_matches('/'))?;
+    if rest.is_empty() {
+        Some("")
+    } else {
+        rest.strip_prefix('/')
+    }
+}
+
+fn address(base: &str, path: &str) -> String {
+    let base = base.trim_end_matches('/');
+    if path.is_empty() {
+        base.to_owned()
+    } else {
+        format!("{base}/{path}")
+    }
+}
+
+fn opens(version: &Version, path: &str) -> bool {
+    path.is_empty()
+        || version.pages.iter().any(|page| page.path == path)
+        || version.redirects.iter().any(|(from, _)| from == path)
+}
+
+/// The path in `after` that is clearly the old `path` of `before`.
+fn successor(before: &Version, after: &Version, path: &str) -> Option<String> {
+    // Reached only when the address stopped opening, so the same path or a
+    // redirect in `after` means the version has another address now.
+    if path.is_empty() || after.pages.iter().any(|page| page.path == path) {
+        return Some(path.to_owned());
+    }
+    let redirects: BTreeMap<&str, &str> = after
+        .redirects
+        .iter()
+        .map(|(from, to)| (from.as_str(), to.as_str()))
+        .collect();
+    if let Some(to) = redirects.get(path) {
+        return Some((*to).to_owned());
+    }
+    // An old address of the old version stands for the page it led to.
+    let path = before
+        .redirects
+        .iter()
+        .find(|(from, _)| from == path)
+        .map_or(path, |(_, to)| to.as_str());
+    if after.pages.iter().any(|page| page.path == path) {
+        return Some(path.to_owned());
+    }
+    let old = before.pages.iter().find(|page| page.path == path)?;
+    let was: BTreeSet<&str> = before.pages.iter().map(|page| page.path.as_str()).collect();
+    let is: BTreeSet<&str> = after.pages.iter().map(|page| page.path.as_str()).collect();
+    let only = |same: &dyn Fn(&DocPage) -> bool| {
+        let mut new = after
+            .pages
+            .iter()
+            .filter(|page| !was.contains(page.path.as_str()) && same(page));
+        let found = new.next()?;
+        let alone = new.next().is_none()
+            && before
+                .pages
+                .iter()
+                .filter(|page| !is.contains(page.path.as_str()) && same(page))
+                .count()
+                == 1;
+        alone.then(|| found.path.clone())
+    };
+    only(&|page| !old.text.trim().is_empty() && page.text == old.text)
+        .or_else(|| only(&|page| !old.title.trim().is_empty() && page.title == old.title))
+}
+
+#[cfg(test)]
+mod tests;
