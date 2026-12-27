@@ -104,8 +104,7 @@ fn stub(replies: Vec<Value>) -> (String, Arc<Mutex<Vec<String>>>) {
                 let length: usize = head
                     .lines()
                     .find_map(|l| l.strip_prefix("content-length:"))
-                    .map(|v| v.trim().parse().unwrap())
-                    .unwrap_or(0);
+                    .map_or(0, |v| v.trim().parse().unwrap());
                 if buf.len() >= end + 4 + length {
                     break end + 4;
                 }

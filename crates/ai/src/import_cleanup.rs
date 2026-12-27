@@ -248,6 +248,8 @@ fn write_alts(blocks: &mut [Block], alts: &[PlannedAlt], text: &str, notes: &mut
             .iter()
             .filter(|alt| alt.file == image.file)
             .nth(earlier)
+            // An empty text holds its image's place among those of its name.
+            .filter(|alt| !alt.alt.trim().is_empty())
             .ok_or("none was written")
             .and_then(|alt| set_alt(blocks, number, &alt.alt, text));
         if let Err(reason) = written {
@@ -310,6 +312,20 @@ mod tests {
         write_alts(&mut blocks, &alts, "The kiln", &mut notes);
         assert_eq!(blocks[0].attrs["alt"], "A kiln");
         assert!(blocks[1].attrs["alt"].is_null());
+        assert_eq!(notes, ["no alt text for kiln.jpg: none was written"]);
+    }
+
+    #[test]
+    fn an_empty_text_holds_its_image_s_place() {
+        let mut blocks = [image("/a/kiln.jpg"), image("/b/kiln.jpg")];
+        let alts = ["", "A kiln"].map(|alt| PlannedAlt {
+            file: String::from("kiln.jpg"),
+            alt: String::from(alt),
+        });
+        let mut notes = Vec::new();
+        write_alts(&mut blocks, &alts, "The kiln", &mut notes);
+        assert!(blocks[0].attrs["alt"].is_null());
+        assert_eq!(blocks[1].attrs["alt"], "A kiln");
         assert_eq!(notes, ["no alt text for kiln.jpg: none was written"]);
     }
 }

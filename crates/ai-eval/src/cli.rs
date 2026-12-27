@@ -572,6 +572,28 @@ fn print_scores(scores: &seo::Scores, out: &mut dyn Write) -> std::io::Result<()
     Ok(())
 }
 
+/// The import arm: the site has one harness for it, and no ladder.
+fn import_arm(
+    name: &str,
+    harness: vyasa_ai::harness::Harness,
+    target: &Target,
+    slot: &str,
+    ladder: bool,
+    artifacts: PathBuf,
+) -> Result<Box<dyn EvalHarness>, String> {
+    if harness != vyasa_ai::harness::Harness::Vyasa || ladder {
+        return Err(format!(
+            "harness `{name}` cannot clean up an import: `old`, on a slot with no ladder"
+        ));
+    }
+    Ok(Box::new(ImportArm {
+        name: name.to_owned(),
+        target: target.clone(),
+        slot: slot.to_owned(),
+        artifacts,
+    }))
+}
+
 /// The arms of the pass's slots, with their keys: everything that can be
 /// refused before money is spent.
 fn build_arms(
@@ -645,19 +667,14 @@ fn build_arms(
                     };
                     ladder(arm, &target, &slot.slot, strong.as_ref())
                 }
-                Task::Import => {
-                    if harness != vyasa_ai::harness::Harness::Vyasa || strong.is_some() {
-                        return Err(format!(
-                            "harness `{name}` cannot clean up an import: `old`, on a slot with no ladder"
-                        ));
-                    }
-                    Box::new(ImportArm {
-                        name: name.clone(),
-                        target: target.clone(),
-                        slot: slot.slot.clone(),
-                        artifacts: artifacts.clone(),
-                    })
-                }
+                Task::Import => import_arm(
+                    name,
+                    harness,
+                    &target,
+                    &slot.slot,
+                    strong.is_some(),
+                    artifacts,
+                )?,
                 Task::Ask => {
                     if harness == vyasa_ai::harness::Harness::Vyasa
                         || already_met
