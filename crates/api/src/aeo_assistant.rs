@@ -40,13 +40,15 @@ async fn request_for(
     input: AeoInput,
 ) -> Result<AeoRequest, AppError> {
     let site = state.options_service.site_identity().await?;
+    let content = BlockDocument::from_json(post.content.clone())?;
+    let has_faq = !crate::seo::faq_pairs(post, &content.blocks).is_empty();
     Ok(AeoRequest {
         site_name: site.title,
         site_description: site.tagline,
         title: post.title.clone(),
-        content: BlockDocument::from_json(post.content.clone())?,
+        content,
         meta: post.meta.clone(),
-        has_faq: !crate::seo::faq_pairs(post).is_empty(),
+        has_faq,
         request: input.text,
     })
 }

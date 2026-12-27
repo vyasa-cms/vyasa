@@ -14,6 +14,8 @@
 pub(crate) mod facts;
 pub(crate) mod text;
 
+pub use text::block_text;
+
 use std::collections::HashSet;
 use std::fmt;
 use std::ops::RangeInclusive;
@@ -65,6 +67,8 @@ pub enum Problem {
     PostChanged,
     /// A meta key other than [`ENTRY_TEXT`] differs.
     MetaChanged(String),
+    /// The proposed meta is not a JSON object.
+    MetaNotObject,
     /// A part is not built the way the host builds it.
     Shape(Part),
     /// The question group does not hold 3 to 5 questions.
@@ -99,6 +103,7 @@ impl fmt::Display for Problem {
             }
             Self::PostChanged => f.write_str("the post itself must stay exactly as it is"),
             Self::MetaChanged(key) => write!(f, "the meta key `{key}` must not change"),
+            Self::MetaNotObject => write!(f, "meta must be a JSON object"),
             Self::Shape(part) => write!(f, "{part} must be one paragraph of plain text"),
             Self::QuestionCount(n) => write!(
                 f,
@@ -278,11 +283,12 @@ pub fn inserted<'a>(
 /// Compares two meta objects, leaving out [`ENTRY_TEXT`].
 ///
 /// # Errors
+/// [`Problem::MetaNotObject`] when `changed` is not an object, else
 /// [`Problem::MetaChanged`] with the first key that differs.
 pub fn check_meta(base: &serde_json::Value, changed: &serde_json::Value) -> Result<(), Problem> {
     let empty = serde_json::Map::new();
     let base = base.as_object().unwrap_or(&empty);
-    let changed = changed.as_object().unwrap_or(&empty);
+    let changed = changed.as_object().ok_or(Problem::MetaNotObject)?;
     base.keys()
         .chain(changed.keys())
         .find(|key| *key != ENTRY_TEXT && base.get(*key) != changed.get(*key))

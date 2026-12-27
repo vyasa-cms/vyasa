@@ -502,23 +502,17 @@ pub fn structured_data(post: &PostRow, url: &str) -> Option<serde_json::Value> {
 /// group (a `group` with the role `faq`), and every details block when the
 /// author chose the FAQ schema type. A details block is otherwise only
 /// something to unfold. Blocks outside their time window are left out, as
-/// they are on the page.
+/// they are on the page. `blocks` is the entry's content as the page shows
+/// it, with patterns and other references already filled in.
 #[must_use]
-pub fn faq_pairs(post: &PostRow) -> Vec<(String, String)> {
-    let Ok(doc) = serde_json::from_value::<vyasa_core::BlockDocument>(post.content.clone()) else {
-        return Vec::new();
-    };
+pub fn faq_pairs(post: &PostRow, blocks: &[vyasa_core::block::Block]) -> Vec<(String, String)> {
     let whole_post = post
         .meta
         .get("schema_type")
         .and_then(serde_json::Value::as_str)
         == Some("faq");
     let mut out = Vec::new();
-    collect_faq(
-        &vyasa_themes::blocks_open_now(&doc.blocks),
-        whole_post,
-        &mut out,
-    );
+    collect_faq(&vyasa_themes::blocks_open_now(blocks), whole_post, &mut out);
     out
 }
 
@@ -545,11 +539,14 @@ fn collect_faq(blocks: &[vyasa_core::block::Block], in_faq: bool, out: &mut Vec<
     for b in blocks {
         if in_faq && b.kind == BlockKind::Details {
             let q = text(b.attrs.get("summary"));
+            // Every visible word below the question, however deeply nested.
             let a = b
                 .children
                 .iter()
-                .map(|c| text(c.attrs.get("text")))
-                .filter(|t| !t.is_empty())
+                .map(vyasa_core::aeo::block_text)
+                .collect::<Vec<_>>()
+                .join(" ")
+                .split_whitespace()
                 .collect::<Vec<_>>()
                 .join(" ");
             if !q.is_empty() && !a.is_empty() {
@@ -642,10 +639,7 @@ mod tests {
             ]}),
             serde_json::json!({"schema_type": "faq"}),
         );
-        assert_eq!(
-            faq_pairs(&faq),
-            [("Why?".to_owned(), "Because so.".to_owned())]
-        );
+        assert_eq!(pairs(&faq), [("Why?".to_owned(), "Because so.".to_owned())]);
         // The page writes the questions once; the head must not do it too.
         assert!(structured_data(&faq, "u").is_none());
 
@@ -672,7 +666,7 @@ mod tests {
             serde_json::json!({"schema_type": "faq"}),
         );
         assert!(structured_data(&empty, "u").is_none());
-        assert!(faq_pairs(&empty).is_empty());
+        assert!(pairs(&empty).is_empty());
         let plain = post(
             serde_json::json!({"schema_version": 1, "blocks": []}),
             serde_json::json!({}),
@@ -685,12 +679,18 @@ mod tests {
             {"kind": "paragraph", "attrs": {"text": a}}]})
     }
 
+    fn pairs(post: &PostRow) -> Vec<(String, String)> {
+        let doc: vyasa_core::BlockDocument = serde_json::from_value(post.content.clone())
+            .unwrap_or_else(|_| vyasa_core::BlockDocument::new(Vec::new()));
+        faq_pairs(post, &doc.blocks)
+    }
+
     fn asked(blocks: &serde_json::Value, meta: serde_json::Value) -> Vec<String> {
         let post = post(
             serde_json::json!({"schema_version": 1, "blocks": blocks}),
             meta,
         );
-        faq_pairs(&post).into_iter().map(|(q, _)| q).collect()
+        pairs(&post).into_iter().map(|(q, _)| q).collect()
     }
 
     #[test]
@@ -721,7 +721,26 @@ mod tests {
         let doc = structured_data(&post, "u").expect("howto");
         assert_eq!(doc["@type"], "HowTo");
         assert_eq!(doc["step"][0]["text"], "First");
-        assert_eq!(faq_pairs(&post), [("Why?".to_owned(), "So.".to_owned())]);
+        assert_eq!(pairs(&post), [("Why?".to_owned(), "So.".to_owned())]);
+    }
+
+    #[test]
+    fn a_faq_answer_keeps_words_nested_below_the_question() {
+        let para = |text: &str| serde_json::json!({"kind": "paragraph", "attrs": {"text": text}});
+        let post = post(
+            serde_json::json!({"schema_version": 1, "blocks": [
+                {"kind": "group", "attrs": {"role": "faq"}, "children": [
+                    {"kind": "details", "attrs": {"summary": "Why?"}, "children": [
+                        {"kind": "group", "attrs": {}, "children": [
+                            {"kind": "list", "attrs": {}, "children": [para("First.")]}]},
+                        para("Second.")]}]}
+            ]}),
+            serde_json::json!({}),
+        );
+        assert_eq!(
+            pairs(&post),
+            [("Why?".to_owned(), "First. Second.".to_owned())]
+        );
     }
 
     #[test]

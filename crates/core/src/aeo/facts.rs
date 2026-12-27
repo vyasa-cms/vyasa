@@ -66,7 +66,7 @@ fn is_fact(word: &str, starts_sentence: bool) -> bool {
 }
 
 fn tokens(text: &str) -> Vec<Token> {
-    let text = join_thousands(&text.replace('\u{2019}', "'"));
+    let text = join_thousands(&text.replace('\u{2019}', "'").replace('\u{2212}', "-"));
     let mut out = Vec::new();
     let mut starts_sentence = true;
     let mut code = false;
@@ -107,8 +107,14 @@ fn tokens(text: &str) -> Vec<Token> {
 /// A word without the punctuation around it and without a possessive `'s`.
 fn clean(word: &str) -> &str {
     let edge = |c: char| !c.is_alphanumeric();
-    let word = word.trim_matches(edge);
-    word.strip_suffix("'s").unwrap_or(word).trim_matches(edge)
+    let trimmed = word.trim_matches(edge);
+    let start = word.len() - word.trim_start_matches(edge).len();
+    // A minus belongs to its number: -12 is not 12.
+    let signed = trimmed.starts_with(char::is_numeric) && word[..start].ends_with('-');
+    let word = &word[start - usize::from(signed)..start + trimmed.len()];
+    word.strip_suffix("'s")
+        .unwrap_or(word)
+        .trim_end_matches(edge)
 }
 
 /// `3-day` is the number 3 and a word, but `GPT-4` and `2024-01-05` are one
@@ -177,6 +183,14 @@ fn join_thousands(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_minus_sign_is_part_of_its_number() {
+        assert_eq!(
+            facts("It fell to (-12), then \u{2212}5, after a 3-day wait."),
+            ["-12", "-5", "3"]
+        );
+    }
 
     #[test]
     fn numbers_versions_and_names_are_facts() {
