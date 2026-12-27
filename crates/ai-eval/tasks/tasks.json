@@ -5,6 +5,13 @@
   {"id": "seo", "kind": "seo", "target_kind": "post", "target": "2",
    "request": "Write a search title and a description for this page.",
    "document": {"title": "Pricing", "excerpt": "Three plans, billed monthly. The free plan covers one site.", "meta": {}}},
+  {"id": "aeo", "kind": "aeo", "target_kind": "post", "target": "5",
+   "request": "Write this page's line for llms.txt.",
+   "document": {"title": "Pricing", "excerpt": "Three plans for a hosted site, billed monthly. The free plan covers one site.", "meta": {}}},
+  {"id": "access", "kind": "access", "target_kind": "post", "target": "6",
+   "request": "The image has no alternative text. Describe it from its caption.",
+   "document": {"title": "How to bake a loaf of bread", "content": {"schema_version": 1, "blocks": [
+     {"kind": "image", "attrs": {"url": "/a/DSC_0042.jpg", "caption": "The loaf after an hour on the wire rack"}}]}}},
   {"id": "audit", "kind": "audit", "target_kind": "term", "target": "3",
    "request": "The category name is misspelt. Fix it.",
    "document": {"name": "Annoucements", "slug": "announcements", "meta": {}}},

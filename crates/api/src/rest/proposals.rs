@@ -32,7 +32,7 @@ pub struct ProposalResponse {
     pub target_id: Option<i64>,
     /// Option key.
     pub target_key: Option<String>,
-    /// `writing`, `seo`, `audit`, `docs_sync` or `analytics`.
+    /// `writing`, `seo`, `aeo`, `audit`, `docs_sync` or `analytics`.
     pub task_kind: String,
     /// What it changes, in words.
     pub summary: String,
@@ -91,7 +91,7 @@ pub struct CreateProposalRequest {
     pub target_id: Option<i64>,
     /// Option key.
     pub target_key: Option<String>,
-    /// `writing`, `seo`, `audit`, `docs_sync` or `analytics`.
+    /// `writing`, `seo`, `aeo`, `audit`, `docs_sync` or `analytics`.
     pub task_kind: String,
     /// What it changes, in words.
     pub summary: String,

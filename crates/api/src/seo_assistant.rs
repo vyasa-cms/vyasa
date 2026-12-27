@@ -86,14 +86,14 @@ fn blocks_of(post: &PostRow) -> Result<Vec<Block>, AppError> {
 }
 
 /// Whether a reader who is not signed in can open `post`.
-fn open_to_readers(post: &PostRow, types: &PublicTypes) -> bool {
+pub(crate) fn open_to_readers(post: &PostRow, types: &PublicTypes) -> bool {
     post.status == PostStatus::Published
         && post.password_hash.is_none()
         && types.opens(post.post_type)
 }
 
-/// Every post a search title must not repeat.
-async fn other_posts(state: &AppState, not: i64) -> Result<Vec<PostRow>, AppError> {
+/// Every post but one, without the trash and reusable blocks.
+pub(crate) async fn other_posts(state: &AppState, not: i64) -> Result<Vec<PostRow>, AppError> {
     const PAGE: u32 = 100;
     let mut all = Vec::new();
     let mut offset = 0;

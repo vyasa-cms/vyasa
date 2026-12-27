@@ -522,3 +522,27 @@ fn an_image_left_for_a_person_stays_a_fault() {
     assert_eq!(after, base);
     assert_eq!(problems, []);
 }
+
+#[test]
+fn a_fault_leads_to_its_link_and_its_rows() {
+    let page = doc(&json!([
+        {"kind": "table", "attrs": {"rows": [["<b>Day</b>", "Size"], ["Monday", "4 GB"]]}},
+        {"kind": "group", "children": [{"kind": "paragraph", "attrs": {
+            "text": "<a href=\"/a\">the guide</a> or <a href=\"/b\">Click <b>here</b></a>"
+        }}]}
+    ]));
+    let link = fault(Rule::VagueLink, &[1, 0], Some(1));
+    let wanted = LinkText {
+        words: "Click here".into(),
+        target: "/b".into(),
+    };
+    assert_eq!(faulty_link(&page, &link), Some(wanted));
+    let table = fault(Rule::TableWithoutHeader, &[0], None);
+    assert_eq!(faulty_link(&page, &table), None);
+    let block = faulty_block(&page, &table).unwrap();
+    assert_eq!(table_rows(block, 1), [["Day", "Size"]]);
+    assert_eq!(
+        faulty_block(&page, &fault(Rule::MissingAlt, &[7], None)),
+        None
+    );
+}

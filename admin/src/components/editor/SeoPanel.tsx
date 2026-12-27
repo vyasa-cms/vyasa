@@ -8,6 +8,7 @@ import { notify } from "@/components/ui/toast";
 import { cn } from "@/lib/utils";
 import type { Block } from "./blocks";
 import type { ChromeValue } from "./PostChromeSidebar";
+import { AnswerEnginePanel } from "./AnswerEnginePanel";
 import { MediaPicker } from "./MediaPicker";
 import { mediaUrl } from "./blocks";
 import {
@@ -39,6 +40,7 @@ export function SeoPanel({
   postId,
   isLive,
   path,
+  unsaved = false,
 }: {
   chrome: ChromeValue;
   onChange: (patch: Partial<ChromeValue>) => void;
@@ -47,6 +49,8 @@ export function SeoPanel({
   postId?: string;
   isLive: boolean;
   path: string;
+  /** The entry has edits the server does not know yet. */
+  unsaved?: boolean;
 }) {
   const description = chrome.seo_description.trim() !== "" ? chrome.seo_description : chrome.excerpt;
   const searchTitle = chrome.seo_title.trim() !== "" ? chrome.seo_title : title;
@@ -216,6 +220,7 @@ export function SeoPanel({
         <Field label="Text for llms.txt" htmlFor="llms-text" hint="One plain line that says what the entry answers. Defaults to the excerpt.">
           <textarea id="llms-text" rows={3} value={chrome.llms_text} onChange={(e) => onChange({ llms_text: e.target.value })} className="w-full rounded-md border border-input bg-background p-2 text-sm" />
         </Field>
+        {postId ? <AnswerEnginePanel key={postId} postId={postId} blocks={blocks} unsaved={unsaved} /> : null}
       </Card>
 
       <Card title="Structured data">
