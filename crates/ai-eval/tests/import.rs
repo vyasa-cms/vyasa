@@ -58,3 +58,19 @@ fn a_right_plan_passes_the_check() {
         .check(&brief, &out)
         .unwrap_or_else(|why| panic!("{why}"));
 }
+
+#[test]
+fn an_old_link_that_a_repair_makes_is_reported() {
+    let mut brief = brief("tune-import-02");
+    let task = brief.import.as_mut().expect("an import task");
+    // No known address and no other link: the old site shows only in the
+    // button that the repair makes.
+    task.addresses.clear();
+    task.post.blocks.truncate(2);
+    let plan: Plan = serde_json::from_value(json!({
+        "repairs": [{"kind": "shortcode", "first": 1, "last": 1}],
+    }))
+    .expect("the plan reads");
+    let out = draft_of(&brief, &plan).expect("the brief runs");
+    assert!(out.artifact.contains("old_address"), "{}", out.artifact);
+}

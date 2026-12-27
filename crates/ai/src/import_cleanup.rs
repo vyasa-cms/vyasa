@@ -233,12 +233,20 @@ pub fn finish(
 }
 
 /// Writes the model's `alt` texts that pass the checks, and says which images
-/// still have none.
+/// still have none. Images that share a file name take the texts for that name
+/// in order, and a text is used once.
 fn write_alts(blocks: &mut [Block], alts: &[PlannedAlt], text: &str, notes: &mut Vec<String>) {
-    for (number, image) in unnamed_images(blocks).iter().enumerate().rev() {
+    let images = unnamed_images(blocks);
+    // From the last: writing one takes it out of the numbering of those after it.
+    for (number, image) in images.iter().enumerate().rev() {
+        let earlier = images[..number]
+            .iter()
+            .filter(|other| other.file == image.file)
+            .count();
         let written = alts
             .iter()
-            .find(|alt| alt.file == image.file)
+            .filter(|alt| alt.file == image.file)
+            .nth(earlier)
             .ok_or("none was written")
             .and_then(|alt| set_alt(blocks, number, &alt.alt, text));
         if let Err(reason) = written {
@@ -272,4 +280,35 @@ fn excerpt(
         return None;
     }
     Some(written.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+    use vyasa_core::block::{Block, BlockKind};
+
+    use super::{write_alts, PlannedAlt};
+
+    fn image(src: &str) -> Block {
+        Block {
+            kind: BlockKind::Image,
+            plugin_kind: None,
+            attrs: json!({ "url": src }),
+            children: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_text_is_not_given_to_two_images_that_share_a_file_name() {
+        let mut blocks = [image("/a/kiln.jpg"), image("/b/kiln.jpg")];
+        let alts = [PlannedAlt {
+            file: String::from("kiln.jpg"),
+            alt: String::from("A kiln"),
+        }];
+        let mut notes = Vec::new();
+        write_alts(&mut blocks, &alts, "The kiln", &mut notes);
+        assert_eq!(blocks[0].attrs["alt"], "A kiln");
+        assert!(blocks[1].attrs["alt"].is_null());
+        assert_eq!(notes, ["no alt text for kiln.jpg: none was written"]);
+    }
 }

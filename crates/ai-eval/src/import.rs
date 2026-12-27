@@ -21,7 +21,7 @@ use sarathi_eval::runner::HarnessOutput;
 use serde_json::json;
 use vyasa_ai::import_cleanup::{finish, Plan};
 use vyasa_core::block::{Block, BlockDocument};
-use vyasa_core::import_cleanup::{links, unnamed_images, Addresses};
+use vyasa_core::import_cleanup::{apply, links, unnamed_images, Addresses};
 
 /// The scheme and host of an absolute web address.
 fn origin(address: &str) -> Option<String> {
@@ -105,12 +105,15 @@ pub fn draft_of(brief: &Brief, plan: &Plan) -> Result<HarnessOutput, String> {
     // Refused parts of the plan are dropped, as the site drops them.
     let mut notes = Vec::new();
     let repairs = plan.repairs(&mut notes);
+    // The repairs make links of their own (a button from a shortcode), so the
+    // old site is looked for in the repaired blocks, as the route does.
+    let repaired = apply(&document.blocks, &repairs, &Addresses::default()).blocks;
     let done = finish(
         &task.post.title,
         !task.post.excerpt.trim().is_empty(),
         &document.blocks,
         &repairs,
-        &addresses(task, &document.blocks),
+        &addresses(task, &repaired),
         plan,
         &mut notes,
     );
