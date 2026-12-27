@@ -45,7 +45,7 @@ pub fn links(doc: &BlockDocument, now: DateTime<Utc>) -> Vec<FoundLink> {
 
 /// Calls `see` for each block a reader gets at `now`, in reading order, with
 /// its path of indexes and how it is shown.
-pub(super) fn visit(
+pub(crate) fn visit(
     doc: &BlockDocument,
     now: DateTime<Utc>,
     see: &mut dyn FnMut(&Block, &[usize], Place),
@@ -55,7 +55,7 @@ pub(super) fn visit(
 
 /// How a block is shown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Place {
+pub(crate) enum Place {
     /// As its own kind.
     Own,
     /// Inside a list: its text as an item, whatever its kind but a list.
@@ -122,13 +122,13 @@ fn walk(
 
 /// Something a block shows: HTML as the reader gets it, or a link the block
 /// writes itself.
-pub(super) enum Piece {
+pub(crate) enum Piece {
     Html(String),
     Link { href: String, text: String },
 }
 
 /// What a block's own attributes show.
-pub(super) fn pieces(block: &Block, place: Place) -> Vec<Piece> {
+pub(crate) fn pieces(block: &Block, place: Place) -> Vec<Piece> {
     let attrs = &block.attrs;
     let string = |name: &str| attrs.get(name).and_then(Value::as_str);
     let mut out = Vec::new();
@@ -225,9 +225,9 @@ fn push(path: &[usize], href: &str, text: &str, out: &mut Vec<FoundLink>) {
 
 /// The words of some HTML and the links in it.
 #[derive(Default)]
-pub(super) struct Read {
+pub(crate) struct Read {
     /// The text outside tags.
-    pub(super) text: String,
+    pub(crate) text: String,
     /// Each link's address and the range of `text` it covers.
     pub(super) links: Vec<(String, usize, usize)>,
     open: Option<(String, usize)>,
@@ -241,7 +241,7 @@ pub(super) struct Read {
 
 /// Something in HTML with a rule of its own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Shape {
+pub(crate) enum Shape {
     /// A picture, and whether it has words to stand for it.
     Picture { named: bool },
     /// A heading of this level.
@@ -347,7 +347,7 @@ impl TokenSink for Sink {
 }
 
 /// Tokenizes HTML the sanitiser has already written out.
-pub(super) fn read(html: &str) -> Read {
+pub(crate) fn read(html: &str) -> Read {
     let input = BufferQueue::default();
     input.push_back(StrTendril::from_slice(html));
     let tokenizer = Tokenizer::new(Sink(RefCell::default()), TokenizerOpts::default());

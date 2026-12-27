@@ -97,6 +97,13 @@ impl Index {
         self.redirects.get(path).map(String::as_str)
     }
 
+    /// Every old path of this version with the path it leads to.
+    pub fn redirects(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.redirects
+            .iter()
+            .map(|(from, to)| (from.as_str(), to.as_str()))
+    }
+
     /// The version's top-level sections, in sidebar order.
     #[must_use]
     pub fn scopes(&self) -> &[Scope] {

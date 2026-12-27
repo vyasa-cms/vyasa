@@ -79,6 +79,11 @@ unless the setting `ask_site` is on and the caller has `edit_posts`.
 | PUT | /content-types/{slug}/fields/{key} | manage_options |
 | GET | /content-types/{slug}/orphans | manage_options |
 | POST | /content-types/{slug}/orphans/{key}/clean-up | manage_options |
+| GET | /docs-syncs | edit_others |
+| POST | /docs-syncs | edit_others |
+| GET | /docs-syncs/{id} | edit_others |
+| POST | /docs-syncs/{id}/cancel | edit_others |
+| GET | /docs-syncs/{id}/findings | edit_others |
 | POST | /docs/bundles | publish_docs |
 | POST | /docs/bundles/{bundle_id}/activate | publish_docs |
 | POST | /docs/bundles/{bundle_id}/check | publish_docs |

@@ -6,24 +6,25 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
 use vyasa_core::BlockDocument;
 
-use crate::audit::links::links;
+use crate::audit::links::{links, pieces, read, visit, Piece};
 use crate::audit::rules::{key, own_path};
 
 /// One page of a docs version.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DocPage {
     /// Path under the version's address; empty for its front page.
     pub path: String,
     /// The page's title.
     pub title: String,
-    /// The page's words.
+    /// The page's words, or a fingerprint of them: only compared for equality.
     pub text: String,
 }
 
 /// One version of a documentation set, as a site serves it.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Version {
     /// Address of the version, for example `/docs/engine/1.2`.
     pub base: String,
@@ -31,6 +32,27 @@ pub struct Version {
     pub pages: Vec<DocPage>,
     /// Old paths that still open, each with the path it leads to.
     pub redirects: Vec<(String, String)>,
+}
+
+/// The words of `document`, one space between them.
+#[must_use]
+pub fn words(document: &BlockDocument, now: DateTime<Utc>) -> String {
+    let mut text = String::new();
+    visit(document, now, &mut |block, _, place| {
+        for piece in pieces(block, place) {
+            let found = match piece {
+                Piece::Html(html) => read(&html).text,
+                Piece::Link { text, .. } => text,
+            };
+            for word in found.split_whitespace() {
+                if !text.is_empty() {
+                    text.push(' ');
+                }
+                text.push_str(word);
+            }
+        }
+    });
+    text
 }
 
 /// A version that stopped being served as it was. A version added beside an

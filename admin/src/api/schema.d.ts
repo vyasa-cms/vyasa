@@ -1089,6 +1089,80 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/docs-syncs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The last docs syncs, newest first. */
+        get: operations["docs_sync_list"];
+        put?: never;
+        /**
+         * Look for links that a changed docs version broke.
+         * @description Answers `202` at once; read the report with `GET /api/v1/docs-syncs/{id}`.
+         *     One docs sync runs at a time. The first one only notes what the docs hold,
+         *     unless a docs bundle channel still has its previous bundle to compare with.
+         */
+        post: operations["docs_sync_start"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/docs-syncs/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** One docs sync and how many findings it has of each kind. */
+        get: operations["docs_sync_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/docs-syncs/{id}/cancel": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Stop a running docs sync. It keeps no findings. */
+        post: operations["docs_sync_cancel"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/docs-syncs/{id}/findings": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** What a docs sync found. */
+        get: operations["docs_sync_findings"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/docs/bundles": {
         parameters: {
             query?: never;
@@ -5298,6 +5372,75 @@ export interface components {
          * @enum {string}
          */
         DeploymentMode: "standalone" | "systemd" | "docker" | "kubernetes";
+        /** @description One broken link. */
+        DocsSyncFinding: {
+            /** @description Where the block is: its index, then the index inside it, and so on. */
+            block: number[];
+            /** @description The address as written. Plain text written by people. */
+            href: string;
+            /** @description Its id. */
+            id: string;
+            /** @description `moved_link` or `gone_link`. */
+            kind: string;
+            /** @description The link's text; empty for a menu item. Plain text written by people. */
+            link_text: string;
+            /** @description The menu item that holds it. */
+            menu_item_id?: string | null;
+            /** @description The entry that holds the link. */
+            post_id?: string | null;
+            /** @description The entry or menu item changed or went away since it was read. */
+            stale: boolean;
+            /** @description Where the page is now. */
+            target?: string | null;
+        };
+        /** @description Findings, in the order found. */
+        DocsSyncFindingsResponse: {
+            /** @description This page of findings. */
+            findings: components["schemas"]["DocsSyncFinding"][];
+            /** @description Pass as `after` for the next page. Missing on the last one. */
+            next?: string | null;
+        };
+        /** @description The docs sync that was queued. */
+        DocsSyncQueuedResponse: {
+            /** @description Ask for the report with this id. */
+            id: string;
+        };
+        /** @description A docs sync with what it found. */
+        DocsSyncResponse: components["schemas"]["DocsSyncSummary"] & {
+            /** @description Findings per kind. */
+            counts: {
+                [key: string]: number;
+            };
+        };
+        /** @description One docs sync. */
+        DocsSyncSummary: {
+            /**
+             * Format: int32
+             * @description Docs versions found changed. With none, no entry is read.
+             */
+            changes: number;
+            /**
+             * Format: date-time
+             * @description When it was asked for.
+             */
+            created_at: string;
+            /**
+             * Format: int32
+             * @description Entries read.
+             */
+            entries: number;
+            /**
+             * Format: date-time
+             * @description When it ended.
+             */
+            finished_at?: string | null;
+            /** @description Its id. */
+            id: string;
+            /** @description Why it failed, or what a finished one did not check. */
+            note?: string | null;
+            /** @description `running`, `done`, `failed` or `cancelled`. */
+            status: string;
+        };
         /** @description Edit body; every field optional. */
         EditModelBody: {
             /** @description Enabled flag. */
@@ -9608,6 +9751,222 @@ export interface operations {
             };
             /** @description A field still defines the key */
             409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+        };
+    };
+    docs_sync_list: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DocsSyncSummary"][];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+        };
+    };
+    docs_sync_start: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DocsSyncQueuedResponse"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+        };
+    };
+    docs_sync_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The docs sync's id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DocsSyncResponse"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+        };
+    };
+    docs_sync_cancel: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description The docs sync's id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Cancelled */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+        };
+    };
+    docs_sync_findings: {
+        parameters: {
+            query?: {
+                /** @description Only this kind. */
+                kind?: string | null;
+                /** @description Only this entry. */
+                post_id?: string | null;
+                /** @description Findings after this id. */
+                after?: string | null;
+                /** @description How many, at most 500 (100 if not given). */
+                limit?: number | null;
+            };
+            header?: never;
+            path: {
+                /** @description The docs sync's id */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DocsSyncFindingsResponse"];
+                };
+            };
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiErrorBody"];
+                };
+            };
+            422: {
                 headers: {
                     [name: string]: unknown;
                 };
