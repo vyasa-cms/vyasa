@@ -316,6 +316,15 @@ fn the_strong_model_is_reported_as_the_escalation() {
     assert!(error.contains("no price for model `strong`"), "{error}");
 }
 
+/// A URL whose server hangs up on every call. It holds its port, so that no
+/// stub of a test running beside this one can be given it.
+fn hang_up() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    std::thread::spawn(move || listener.incoming().for_each(drop));
+    url
+}
+
 #[test]
 fn the_table_tells_who_refused_and_what_failed() {
     let brief = brief("tune-one-01");
@@ -335,21 +344,46 @@ fn the_table_tells_who_refused_and_what_failed() {
     let (url, _) = stub(vec![uncited(1), uncited(2)]);
     run(&url, 3).unwrap();
 
-    // Nothing listens here: a failed run is no "not found".
-    let closed = TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://{}/v1", closed.local_addr().unwrap());
-    drop(closed);
+    // No server answers here: a failed run is no "not found".
+    let url = hang_up();
     run(&url, 4).unwrap_err();
 
-    // One call, two and two; the failed run has no cost to tell.
+    // A brief without a question of a known site ends before any model is asked.
+    let mut unasked = brief.clone();
+    unasked.ask = None;
+    arm(&url, None, &artifacts)
+        .run(&unasked, "cheap", 5)
+        .unwrap_err();
+    let kept = saved(&artifacts, &brief.id, 5);
+    assert_eq!(kept["end"], "failed");
+    assert!(kept["error"].is_string() && kept.get("usage").is_none());
+
+    // One call, two and two; the failed runs have no cost to tell.
     let text = table(&artifacts, &briefs(), &prices()).unwrap();
     for row in [
-        "| new.ladder | answerable | 4 | 0 | 1 | 2 | 1 | 0.000233 | 0.000280 |",
+        "| new.ladder | answerable | 5 | 0 | 1 | 2 | 2 | 0.000233 | 0.000280 |",
         "| new.ladder | unanswerable | 0 | 0 | 0 | 0 | 0 | - | - |",
-        "| new.ladder | all | 4 | 0 | 1 | 2 | 1 | 0.000233 | 0.000280 |",
+        "| new.ladder | all | 5 | 0 | 1 | 2 | 2 | 0.000233 | 0.000280 |",
     ] {
         assert!(text.contains(row), "{text}");
     }
+}
+
+#[test]
+fn the_mean_cost_is_rounded_to_the_nearest_micro_dollar() {
+    let brief = brief("tune-one-01");
+    let artifacts = scratch("mean");
+    for (n, replies) in [
+        (1, vec![call(1, "not_found", json!({}))]),
+        (2, vec![call(1, "not_found", json!({}))]),
+        (3, vec![uncited(1), uncited(2)]),
+    ] {
+        let (url, _) = stub(replies);
+        arm(&url, None, &artifacts).run(&brief, "cheap", n).unwrap();
+    }
+    // 140, 140 and 280: 186.67.
+    let text = table(&artifacts, &briefs(), &prices()).unwrap();
+    assert!(text.contains("| 0.000187 | 0.000280 |"), "{text}");
 }
 
 #[test]
