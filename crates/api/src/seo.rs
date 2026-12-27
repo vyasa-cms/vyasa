@@ -449,13 +449,15 @@ pub fn structured_data(post: &PostRow, url: &str) -> Option<serde_json::Value> {
     };
     match kind {
         "howto" => {
-            let list = doc.blocks.iter().find(|b| {
+            // A closed timed block's steps are not on the page; an open one
+            // is only a wrapper round its list or its items.
+            let open = vyasa_themes::blocks_open_now(&doc.blocks);
+            let list = through_timed(&open).into_iter().find(|b| {
                 b.kind == vyasa_core::block::BlockKind::List
                     && b.attrs.get("ordered").and_then(serde_json::Value::as_bool) == Some(true)
             })?;
-            let steps: Vec<serde_json::Value> = list
-                .children
-                .iter()
+            let steps: Vec<serde_json::Value> = through_timed(&list.children)
+                .into_iter()
                 .map(|c| text(c.attrs.get("text")))
                 .filter(|t| !t.is_empty())
                 .enumerate()
@@ -517,6 +519,19 @@ pub fn faq_pairs(post: &PostRow) -> Vec<(String, String)> {
         whole_post,
         &mut out,
     );
+    out
+}
+
+/// `blocks`, with each timed wrapper replaced by what it holds.
+fn through_timed(blocks: &[vyasa_core::block::Block]) -> Vec<&vyasa_core::block::Block> {
+    let mut out = Vec::new();
+    for b in blocks {
+        if b.kind == vyasa_core::block::BlockKind::Timed {
+            out.extend(through_timed(&b.children));
+        } else {
+            out.push(b);
+        }
+    }
     out
 }
 
@@ -707,6 +722,31 @@ mod tests {
         assert_eq!(doc["@type"], "HowTo");
         assert_eq!(doc["step"][0]["text"], "First");
         assert_eq!(faq_pairs(&post), [("Why?".to_owned(), "So.".to_owned())]);
+    }
+
+    #[test]
+    fn a_how_to_step_in_a_timed_block_follows_its_window() {
+        let step = |text: &str| serde_json::json!({"kind": "paragraph", "attrs": {"text": text}});
+        let timed = |attrs: serde_json::Value, children: serde_json::Value| serde_json::json!({"kind": "timed", "attrs": attrs, "children": children});
+        let open = || serde_json::json!({"from": "2000-01-01T00:00:00Z"});
+        let list = serde_json::json!({"kind": "list", "attrs": {"ordered": true}, "children": [
+            step("First"),
+            timed(serde_json::json!({"until": "2000-01-01T00:00:00Z"}), serde_json::json!([step("Gone")])),
+            timed(serde_json::json!({"from": "2999-01-01T00:00:00Z"}), serde_json::json!([step("Later")])),
+            timed(open(), serde_json::json!([step("Now")])),
+        ]});
+        let post = post(
+            serde_json::json!({"schema_version": 1, "blocks": [timed(open(), serde_json::json!([list]))]}),
+            serde_json::json!({"schema_type": "howto"}),
+        );
+        let doc = structured_data(&post, "u").expect("howto");
+        let steps: Vec<&str> = doc["step"]
+            .as_array()
+            .expect("steps")
+            .iter()
+            .filter_map(|s| s["text"].as_str())
+            .collect();
+        assert_eq!(steps, ["First", "Now"]);
     }
 
     #[test]

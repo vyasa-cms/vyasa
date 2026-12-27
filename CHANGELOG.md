@@ -27,11 +27,14 @@ follows [semantic versioning](https://semver.org) as described in
 
 ### Changed
 - A page has at most one `FAQPage` in its structured data. The entry's questions and the questions of the FAQ sections on the page go into it together; before, each FAQ section wrote its own next to the entry's.
+- The minimum supported Rust version is 1.98 (was 1.97): wasmtime 52, which runs plugins, needs it. The pinned toolchain stays 1.99.
+- Updated dependencies: wasmtime and wasmtime-wasi 52, tokio 1.55, zip 9.10, zstd 0.14.6, the admin's npm packages and the Cloudflare deploy's wrangler.
 - Search: the words of HTML blocks are now searchable (an entry is indexed again when it is next saved).
 
 ### Fixed
 - Docs "On this page" table of contents: headings containing inline formatting (emphasis, strong text, strikethrough, or links), HTML entities, or inline code no longer show raw tags or double-escaped entities; inline formatting tags are stripped, entities are decoded once, only paired `<code>…</code>` spans render as code, and unpaired `<code>` or other tags stay plain text.
 - WordPress and HTML import: content the converter used to lose or change is kept (headings and rules inside lists and tables, stray text in nested lists, links on pictures that point to another host, a player's fallback links); what no block can hold stays as an HTML block. A picture in kept HTML whose address the site cannot show loses that address, and the import warns about it.
+- How-to structured data: the steps inside a Timed block are included while its window is open and left out once it has closed, as on the page.
 
 ## [0.4.10] - 2026-12-25
 

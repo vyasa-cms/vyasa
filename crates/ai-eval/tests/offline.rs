@@ -413,13 +413,18 @@ fn a_reply_without_usage_fails_the_run_instead_of_counting_it_free() {
     }
 }
 
+/// A URL whose server hangs up on every call. It holds its port, so that no
+/// stub of a test running beside this one can be given it.
+fn hang_up() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    std::thread::spawn(move || listener.incoming().for_each(drop));
+    url
+}
+
 #[test]
 fn a_failed_run_keeps_what_it_spent() {
-    // Nothing listens on the old arm's URL after the listener is dropped.
-    let url = {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        format!("http://{}/v1", listener.local_addr().unwrap())
-    };
+    let url = hang_up();
     let dir = scratch("down");
     for harness in [Harness::Vyasa, Harness::Sarathi] {
         let why = arm(harness, &url, &dir)
