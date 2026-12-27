@@ -191,7 +191,9 @@ fn a_reply_with_no_usage_fails_the_run() {
         .run(&set().remove(0), "claude-haiku-4-5", 0)
         .unwrap_err();
     assert!(failed.message.contains("no usage"), "{}", failed.message);
-    assert_eq!(failed.partial.steps, 1);
+    // A call that reports no tokens is not counted as a step.
+    assert_eq!(failed.partial.steps, 0);
+    assert_eq!(failed.partial.usage.input_tokens, 0);
     assert!(saved_run(&artifacts)["error"].is_string());
     std::fs::remove_dir_all(artifacts).unwrap();
 }
@@ -204,7 +206,8 @@ fn a_run_with_no_plan_keeps_what_it_spent() {
     let failed = arm(base_url, &artifacts)
         .run(&set().remove(0), "claude-haiku-4-5", 0)
         .unwrap_err();
-    assert!(failed.partial.usage.input_tokens >= 100);
+    assert_eq!(failed.partial.steps, 3);
+    assert_eq!(failed.partial.usage.input_tokens, 300);
     assert!(failed.partial.artifact.is_empty());
     assert!(saved_run(&artifacts)["error"].is_string());
     std::fs::remove_dir_all(artifacts).unwrap();
