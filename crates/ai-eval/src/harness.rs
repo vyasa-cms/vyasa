@@ -398,6 +398,7 @@ pub(crate) fn sarathi_model(t: &Target, prompt_cache: bool) -> SarathiModel {
         max_tokens: SARATHI_MAX_TOKENS,
         native_tools: t.native_tools,
         prompt_cache,
+        breaker: None,
     }
 }
 
