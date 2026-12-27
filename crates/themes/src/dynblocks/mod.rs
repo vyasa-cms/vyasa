@@ -6,6 +6,7 @@
 //! `resolve` signature real implementations will fill in during phases
 //! 25/26), per-kind settings validation, and the built-in kind registry.
 
+pub(crate) mod faq;
 mod product;
 pub mod queries;
 mod resolvers;
@@ -40,6 +41,9 @@ pub struct ResolveContext<'a> {
     /// Studio preview render: resolvers may emit editing markers
     /// (`data-vy-edit`). Never set on public renders — a test guards it.
     pub editor: bool,
+    /// Questions of the FAQ sections resolved so far, for the page's one
+    /// `FAQPage`.
+    pub(crate) faq: faq::FaqCollector,
 }
 
 impl<'a> ResolveContext<'a> {
@@ -53,6 +57,7 @@ impl<'a> ResolveContext<'a> {
             reply_to: None,
             page: 1,
             editor: false,
+            faq: faq::FaqCollector::new(),
         }
     }
 

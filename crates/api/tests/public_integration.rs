@@ -668,3 +668,58 @@ async fn a_crawler_gets_canonical_structured_data_and_a_cache_policy() {
         "the 304 carries the policy too"
     );
 }
+
+/// A page tells search engines its questions once, whatever marks them.
+#[tokio::test]
+async fn an_entry_with_a_faq_group_has_one_faq_page_beside_its_article() {
+    let db = TestDb::new().await;
+    let post_id = seed(db.pool()).await;
+    let server = TestServer::start(common::BIN, &db);
+    let base = server.base();
+    let cookie = login(base);
+    install_and_activate(base, &cookie);
+
+    // The schema type also asks for a FAQ, which used to be a second one.
+    for (meta, questions) in [
+        (serde_json::json!({}), vec!["Why?"]),
+        (
+            serde_json::json!({"schema_type": "faq"}),
+            vec!["Spoiler", "Why?"],
+        ),
+    ] {
+        // This skips the save that purges the page cache. The cache is keyed
+        // by `updated_at`, which a change of `meta` alone does not move.
+        sqlx::query(
+            "UPDATE posts SET content = $2, meta = $3, updated_at = clock_timestamp() WHERE id = $1",
+        )
+            .bind(post_id)
+            .bind(serde_json::json!({"schema_version": 1, "blocks": [
+                {"kind": "details", "attrs": {"summary": "Spoiler"}, "children": [
+                    {"kind": "paragraph", "attrs": {"text": "The butler."}}]},
+                {"kind": "group", "attrs": {"role": "faq"}, "children": [
+                    {"kind": "details", "attrs": {"summary": "Why?"}, "children": [
+                        {"kind": "paragraph", "attrs": {"text": "Because so."}}]}]}
+            ]}))
+            .bind(meta)
+            .execute(db.pool())
+            .await
+            .expect("faq group");
+        let page = get(base, "/post/first-entry");
+        let data: Vec<serde_json::Value> = page
+            .split("<script type=\"application/ld+json\">")
+            .skip(1)
+            .filter_map(|s| s.split("</script>").next())
+            .map(|s| serde_json::from_str(s).expect("valid JSON"))
+            .collect();
+        assert!(data.iter().any(|d| d["@type"] == "Article"), "{page}");
+        let faqs: Vec<_> = data.iter().filter(|d| d["@type"] == "FAQPage").collect();
+        assert_eq!(faqs.len(), 1, "{page}");
+        let asked: Vec<_> = faqs[0]["mainEntity"]
+            .as_array()
+            .expect("questions")
+            .iter()
+            .map(|q| q["name"].as_str().expect("a name"))
+            .collect();
+        assert_eq!(asked, questions);
+    }
+}

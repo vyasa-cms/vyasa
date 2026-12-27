@@ -47,6 +47,8 @@ export interface ChromeValue {
   og_title: string;
   og_description: string;
   og_image: string;
+  /** What `/llms.txt` says about the entry; empty uses the excerpt. */
+  llms_text: string;
   schema_type: string;
   product_price: string;
   product_currency: string;

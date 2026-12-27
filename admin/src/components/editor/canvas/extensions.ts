@@ -178,6 +178,7 @@ function containerHint(kind: string, attrs: unknown): string {
     const fmt = (v: unknown) => (typeof v === "string" && v !== "" ? new Date(v).toLocaleString() : "…");
     return `${fmt(a["from"])} → ${fmt(a["until"])}`;
   }
+  if (kind === "group" && a["role"] === "faq") return "FAQ";
   return "";
 }
 

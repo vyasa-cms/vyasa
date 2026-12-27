@@ -3,6 +3,7 @@
 //! Pure and testable; must not depend on HTTP or GraphQL layers.
 
 pub mod admin_plan;
+pub mod aeo;
 pub mod ai_models;
 pub mod antispam;
 pub mod block;
