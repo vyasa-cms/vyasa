@@ -61,14 +61,18 @@ impl CircuitBreaker {
     }
 
     /// Records a failure; opens the breaker once `threshold` consecutive
-    /// failures accumulate.
+    /// failures accumulate. A failed probe after the cooldown opens it for
+    /// another cooldown. A call that fails late, while the breaker is
+    /// open, does not extend the running cooldown.
     pub fn record_failure(&self) {
         let mut st = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         st.failures += 1;
-        if st.failures >= self.threshold && st.opened_at.is_none() {
+        if st.failures >= self.threshold
+            && st.opened_at.is_none_or(|at| at.elapsed() >= self.cooldown)
+        {
             st.opened_at = Some(Instant::now());
         }
     }
@@ -89,6 +93,27 @@ mod tests {
         assert!(!breaker.allows(), "open after 3 consecutive failures");
         std::thread::sleep(Duration::from_millis(25));
         assert!(breaker.allows(), "cooldown elapsed -> probe allowed");
+    }
+
+    #[test]
+    fn a_failed_probe_reopens() {
+        let breaker = CircuitBreaker::new(1, Duration::from_millis(200));
+        breaker.record_failure();
+        std::thread::sleep(Duration::from_millis(210));
+        assert!(breaker.allows(), "cooldown elapsed -> probe allowed");
+        breaker.record_failure();
+        assert!(!breaker.allows(), "the probe failed -> a new cooldown");
+    }
+
+    #[test]
+    fn a_late_failure_does_not_extend_the_cooldown() {
+        let breaker = CircuitBreaker::new(1, Duration::from_secs(60));
+        let opened_at = || breaker.state.lock().unwrap().opened_at;
+        breaker.record_failure();
+        let first = opened_at();
+        std::thread::sleep(Duration::from_millis(5));
+        breaker.record_failure();
+        assert_eq!(opened_at(), first, "the cooldown runs from the opening");
     }
 
     #[test]

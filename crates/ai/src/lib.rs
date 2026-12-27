@@ -16,6 +16,7 @@ pub mod circuit;
 pub mod docs_sync;
 pub mod failover;
 pub mod harness;
+pub mod import_cleanup;
 pub mod ladder;
 pub mod openai;
 pub mod page_designer;

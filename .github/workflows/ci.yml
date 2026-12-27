@@ -105,21 +105,21 @@ jobs:
   # The declared rust-version (Cargo.toml) must stay true: the workspace builds
   # on it, not only on the pinned toolchain. Lints are gated above on the pin;
   # this job only checks that every target compiles. The floor is set by
-  # wasmtime (plugins host), which needs 1.97.
+  # wasmtime (plugins host), which needs 1.98.
   msrv:
-    name: MSRV (1.97)
+    name: MSRV (1.98)
     needs: draft
     runs-on: ubuntu-latest
     env:
       RUSTFLAGS: ""
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@766a42937d994bd78bb4591385445c188ccb3f09 # 1.97
+      - uses: dtolnay/rust-toolchain@7b25afce168f9439cf99dd4cfba0408820bf4d63 # 1.98
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: msrv
-      # `+1.97` overrides rust-toolchain.toml, which would otherwise select the pin.
-      - run: cargo +1.97 check --workspace --all-targets --locked
+      # `+1.98` overrides rust-toolchain.toml, which would otherwise select the pin.
+      - run: cargo +1.98 check --workspace --all-targets --locked
 
   docs-plugin:
     name: vyasa-docs plugin
