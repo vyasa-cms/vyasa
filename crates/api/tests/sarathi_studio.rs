@@ -539,7 +539,7 @@ async fn the_default_rung_selects_again_after_the_cheap_rung_opens_a_breaker() {
     ))["id"]
         .as_i64()
         .unwrap();
-    // One run, and the models it called.
+    // One run: the models it called, and how it ended.
     let run = || {
         load(
             &script,
@@ -549,19 +549,20 @@ async fn the_default_rung_selects_again_after_the_cheap_rung_opens_a_breaker() {
                 answer(Some("The primary colour is red now."), &[]),
             ],
         );
-        ask(base, &admin, draft, "make the primary colour red");
-        bodies
+        let end = ask(base, &admin, draft, "make the primary colour red");
+        let models = bodies
             .lock()
             .unwrap()
             .drain(..)
             .map(|c| c["model"].as_str().unwrap_or_default().to_owned())
-            .collect::<Vec<_>>()
+            .collect::<Vec<_>>();
+        (models, end)
     };
 
     // The first model's breaker opens; runs move to the second.
     DOWN.lock().unwrap().push(FIRST);
     assert!(
-        (0..6).any(|_| run().iter().any(|m| m == CHEAP)),
+        (0..6).any(|_| run().0.iter().any(|m| m == CHEAP)),
         "runs never left the first model"
     );
 
@@ -581,12 +582,19 @@ async fn the_default_rung_selects_again_after_the_cheap_rung_opens_a_breaker() {
             < 300
     );
     let mut calls = Vec::new();
+    let mut end = None;
     for _ in 0..4 {
-        calls.extend(run());
+        let (models, outcome) = run();
+        calls.extend(models);
         if calls.iter().any(|m| m == LAST) {
+            end = Some(outcome);
             break;
         }
     }
+    let (status, reply) = end.unwrap_or_else(|| panic!("no run reached the last model: {calls:?}"));
+    assert_eq!(status, "ready", "{reply}");
+    assert_eq!(reply["text"], "The primary colour is red now.", "{reply}");
+    assert!(reply["proposal"].is_object(), "{reply}");
     let before: Vec<&String> = calls.iter().take_while(|m| *m != LAST).collect();
     assert_eq!(before, [CHEAP; 3 * 3], "{calls:?}");
 }
