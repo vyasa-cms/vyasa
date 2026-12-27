@@ -8,6 +8,7 @@ import { Chip, EmptyState, ErrorNote, Field, PageHeader, Panel, Skeleton } from 
 import {
   answered, countOf, groupPreview, isBusy, LATEST_PLAN, lengthOf, MAX_REQUEST, outcomes, type PlanLine, type ShownResult,
 } from "@/lib/admin-plans";
+import { forgetChangedContent } from "@/lib/use-admin-plan-run";
 import { cn } from "@/lib/utils";
 
 /** With more items than this the preview starts folded, one line per step. */
@@ -59,8 +60,7 @@ export function AdminPlansPage() {
   const finished = plan !== null && (plan.status === "done" || plan.status === "stopped") ? plan.id : null;
   React.useEffect(() => {
     if (finished === null) return;
-    for (const key of ["post", "terms"]) queryClient.removeQueries({ queryKey: [key] });
-    for (const key of ["posts", "post-tree", "comments"]) void queryClient.invalidateQueries({ queryKey: [key] });
+    forgetChangedContent(queryClient);
   }, [finished, queryClient]);
 
   const header = (
@@ -89,6 +89,8 @@ export function AdminPlansPage() {
   }
 
   const busy = isBusy(plan);
+  // The request was taken, but reading it back failed: `plan` is an older one.
+  const unseen = latest.isError && ask.isSuccess && plan !== null && plan.id !== ask.data.id;
   const asked = plan?.status === "question" ? plan : null;
   return (
     <div className="space-y-4 sm:space-y-5">
@@ -101,7 +103,7 @@ export function AdminPlansPage() {
             // A new plan starts with an empty box, a failed post keeps its text.
             key={plan?.id ?? "first"}
             asked={asked}
-            busy={busy || ask.isPending}
+            busy={busy || unseen || ask.isPending || accept.isPending || discard.isPending}
             error={ask.error}
             onAsk={(text) => {
               accept.reset();
@@ -109,12 +111,19 @@ export function AdminPlansPage() {
               ask.mutate(text);
             }}
           />
+          {unseen ? (
+            <ErrorNote
+              title="Your request was sent, but couldn't be loaded"
+              error={latest.error}
+              onRetry={() => void latest.refetch()}
+            />
+          ) : null}
           <p role="status" className="sr-only">{plan === null ? "" : statusText(plan)}</p>
-          {plan !== null && asked === null ? (
+          {plan !== null && asked === null && !unseen ? (
             <PlanView
               key={plan.id}
               plan={plan}
-              working={accept.isPending || discard.isPending}
+              working={accept.isPending || discard.isPending || ask.isPending}
               error={accept.error ?? discard.error}
               onAccept={(confirmPermanent) => accept.mutate({ id: plan.id, confirmPermanent })}
               onDiscard={() => discard.mutate(plan.id)}
@@ -134,7 +143,10 @@ function RequestForm({ asked, busy, error, onAsk }: {
   onAsk: (text: string) => void;
 }) {
   const [text, setText] = React.useState("");
-  const question = asked?.question ?? null;
+  // The question and the request before it count towards the limit, so a long request can leave
+  // no room to answer. The person can then drop the question and send a shorter request.
+  const [startOver, setStartOver] = React.useState(false);
+  const question = startOver ? null : (asked?.question ?? null);
   const full = asked !== null && question !== null ? answered(asked.request, question.question, text) : text.trim();
   const over = lengthOf(full) - MAX_REQUEST;
   return (
@@ -183,9 +195,23 @@ function RequestForm({ asked, busy, error, onAsk }: {
           />
         </Field>
         {error ? <ErrorNote title="Couldn't send your request" error={error} /> : null}
-        <Button type="submit" disabled={busy || text.trim() === "" || over > 0}>
-          {question === null ? "Show me the changes" : "Send answer"}
-        </Button>
+        <div className="flex flex-wrap gap-2">
+          <Button type="submit" disabled={busy || text.trim() === "" || over > 0}>
+            {question === null ? "Show me the changes" : "Send answer"}
+          </Button>
+          {question !== null && asked !== null ? (
+            <Button
+              type="button"
+              variant="outline"
+              onClick={() => {
+                setStartOver(true);
+                setText(asked.request);
+              }}
+            >
+              Start a new request
+            </Button>
+          ) : null}
+        </div>
       </form>
     </Panel>
   );

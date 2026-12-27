@@ -91,6 +91,28 @@ describe("asking for a change", () => {
     expect(screen.getByRole("button", { name: "Show me the changes" })).toBeDisabled();
   });
 
+  it("says a sent request could not be loaded and holds back the older plan", async () => {
+    const user = userEvent.setup();
+    mount(plan());
+    await user.type(await screen.findByLabelText("What should change?"), "pin it");
+    mocked.askAdminPlan.mockResolvedValue({ id: "8" });
+    mocked.latestAdminPlan.mockRejectedValue(new Error("offline"));
+    await user.click(screen.getByRole("button", { name: "Show me the changes" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Your request was sent, but couldn't be loaded");
+    expect(screen.queryByRole("button", { name: "Change 3 posts" })).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Show me the changes" })).toBeDisabled();
+  });
+
+  it("starts a new request instead of answering a question", async () => {
+    const user = userEvent.setup();
+    mount(plan({
+      status: "question", preview: [], results: [],
+      question: { question: "Which sports day?", readings: ["The one in May"] },
+    }));
+    await user.click(await screen.findByRole("button", { name: "Start a new request" }));
+    expect(screen.getByLabelText("What should change?")).toHaveValue("publish the drafts");
+  });
+
   it("answers a question with both texts", async () => {
     const user = userEvent.setup();
     mount(plan({

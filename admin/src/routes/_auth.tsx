@@ -50,6 +50,7 @@ import { ThemeToggle, ThemeCycleButton } from "@/components/ui/theme-toggle";
 import { Mark } from "@/components/ui/logo";
 import { api, type UserResponse } from "@/api/client";
 import { LATEST_PLAN } from "@/lib/admin-plans";
+import { useForgetAfterRun } from "@/lib/use-admin-plan-run";
 import { cn } from "@/lib/utils";
 import { DemoBanner } from "@/components/DemoNotice";
 import { safeRedirect, useSessionExpired } from "@/lib/session";
@@ -305,7 +306,9 @@ function AuthLayout() {
     staleTime: 60_000,
     retry: false,
     enabled: canAskPlans,
+    refetchInterval: (query) => (query.state.data?.latest?.status === "running" ? 2000 : false),
   });
+  useForgetAfterRun(adminPlans.data?.latest ?? null);
   const plansOn = canAskPlans && adminPlans.data !== undefined;
   const navGroups = React.useMemo(() => {
     const base = plansOn
