@@ -9,19 +9,30 @@
 //! or, with none, of its first absolute link; every known new address counts
 //! as published; no image comes from the media library; and an image left
 //! without `alt` is reported as left, where the route says it in its notes.
+//!
+//! [`ImportArm`] gets the plan from a model, with the request and the provider
+//! chain the route uses.
 
 use std::collections::BTreeSet;
 use std::io::Write;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Instant;
 
 use sarathi_eval::brief::{parse_brief_set, Brief, Split};
 use sarathi_eval::import::{
     Import, ImportCheck, ImportDraft, Left, LeftReason, IMPORT_DRAFT_VERSION,
 };
-use sarathi_eval::runner::HarnessOutput;
-use serde_json::json;
-use vyasa_ai::import_cleanup::{finish, Plan};
+use sarathi_eval::runner::{Harness as EvalHarness, HarnessError, HarnessOutput};
+use serde_json::{json, Value};
+use vyasa_ai::import_cleanup::{finish, prompt, spec, Input, Plan};
+use vyasa_ai::runner::run_structured;
 use vyasa_core::block::{Block, BlockDocument};
 use vyasa_core::import_cleanup::{apply, links, unnamed_images, Addresses};
+
+use crate::harness::{chain, Target};
+use crate::probe::Probe;
+use crate::usage::RunSink;
 
 /// The scheme and host of an absolute web address.
 fn origin(address: &str) -> Option<String> {
@@ -86,11 +97,8 @@ fn reported(blocks: &[Block], left: &[vyasa_core::import_cleanup::Left]) -> Vec<
     found
 }
 
-/// The artifact the site leaves for this brief when the model answers `plan`.
-///
-/// # Errors
-/// A brief with no import task, or a post Vyasa does not load.
-pub fn draft_of(brief: &Brief, plan: &Plan) -> Result<HarnessOutput, String> {
+/// The brief's import task, and its post as the site loads it.
+fn loaded(brief: &Brief) -> Result<(&Import, BlockDocument), String> {
     let fail = |e: String| format!("brief {}: {e}", brief.id);
     let task = brief
         .import
@@ -101,6 +109,33 @@ pub fn draft_of(brief: &Brief, plan: &Plan) -> Result<HarnessOutput, String> {
         "blocks": task.post.blocks,
     }))
     .map_err(|e| fail(e.to_string()))?;
+    Ok((task, document))
+}
+
+/// The user turn the route sends for this brief.
+///
+/// # Errors
+/// A brief with no import task, a post Vyasa does not load, or one too long
+/// to clean up in one run.
+pub fn request_of(brief: &Brief) -> Result<String, String> {
+    let (task, document) = loaded(brief)?;
+    prompt(&Input {
+        title: &task.post.title,
+        has_excerpt: !task.post.excerpt.trim().is_empty(),
+        blocks: &document.blocks,
+        old_source: &task.source,
+        warnings: json!(task.warnings),
+    })
+    .map_err(|e| format!("brief {}: {e}", brief.id))
+}
+
+/// The artifact the site leaves for this brief when the model answers `plan`.
+///
+/// # Errors
+/// A brief with no import task, or a post Vyasa does not load.
+pub fn draft_of(brief: &Brief, plan: &Plan) -> Result<HarnessOutput, String> {
+    let fail = |e: String| format!("brief {}: {e}", brief.id);
+    let (task, document) = loaded(brief)?;
 
     // Refused parts of the plan are dropped, as the site drops them.
     let mut notes = Vec::new();
@@ -144,6 +179,99 @@ pub fn draft_of(brief: &Brief, plan: &Plan) -> Result<HarnessOutput, String> {
         artifact: draft.to_artifact().map_err(|e| fail(e.to_string()))?,
         ..HarnessOutput::default()
     })
+}
+
+/// One slot's cleanup: one structured call on the site's provider chain,
+/// then what the site does with the plan.
+pub struct ImportArm {
+    /// The arm's name in the run configuration.
+    pub name: String,
+    /// The slot's model.
+    pub target: Target,
+    /// The slot's name, for the saved outputs.
+    pub slot: String,
+    /// Where each run's output is saved for a person to read.
+    pub artifacts: PathBuf,
+}
+
+impl ImportArm {
+    /// The plan the model answers `user` with, as the route asks for it.
+    fn ask(&self, user: String, sink: &RunSink, probe: &Arc<Probe>) -> Result<Plan, String> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| format!("runtime: {e}"))?;
+        runtime.block_on(async {
+            let provider = chain(&self.target, probe)?;
+            let spec = spec(self.target.model.clone(), user).map_err(|e| e.to_string())?;
+            run_structured(&provider, sink, &spec)
+                .await
+                .map_err(|e| e.to_string())
+        })
+    }
+
+    fn save(&self, brief: &Brief, run: u32, document: &Value) {
+        let dir = self.artifacts.join(format!("{}.{}", self.name, self.slot));
+        let path = dir.join(format!("{}-{run}.json", brief.id));
+        let written = std::fs::create_dir_all(&dir)
+            .and_then(|()| std::fs::write(&path, format!("{document:#}\n")));
+        if let Err(e) = written {
+            eprintln!("could not save {}: {e}", path.display());
+        }
+    }
+}
+
+impl EvalHarness for ImportArm {
+    fn run(&self, brief: &Brief, model: &str, run: u32) -> Result<HarnessOutput, HarnessError> {
+        if model != self.target.model {
+            return Err(HarnessError::new(format!(
+                "this arm runs `{}`, not `{model}`",
+                self.target.model
+            )));
+        }
+        let user = request_of(brief).map_err(HarnessError::new)?;
+        let sink = RunSink::default();
+        let probe = Probe::new(false);
+        let started = Instant::now();
+        let plan = self.ask(user, &sink, &probe);
+        let wall_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        // A run that was paid for is counted, whatever fails after it.
+        let done = plan.as_ref().ok().map(|plan| draft_of(brief, plan));
+        let mut out = match &done {
+            Some(Ok(out)) => out.clone(),
+            _ => HarnessOutput::default(),
+        };
+        out.usage = sink.usage();
+        out.steps = sink.calls();
+        out.wall_ms = wall_ms;
+        let failure = if probe.unread() {
+            Some("a model reply could not be read: the run's cost is unknown".to_owned())
+        } else if let Err(e) = &plan {
+            Some(e.clone())
+        } else if probe.unbilled() {
+            Some("a model reply carried no usage: the run's cost is unknown".to_owned())
+        } else {
+            done.and_then(Result::err)
+        };
+        self.save(
+            brief,
+            run,
+            &json!({
+                "brief": brief.id,
+                "model": model,
+                "run": run,
+                "error": failure,
+                "draft": serde_json::from_str::<Value>(&out.artifact).ok(),
+            }),
+        );
+        match failure {
+            Some(message) => {
+                out.artifact = String::new();
+                Err(HarnessError::after(message, out))
+            }
+            None => Ok(out),
+        }
+    }
 }
 
 /// How a run did over one split of a set.

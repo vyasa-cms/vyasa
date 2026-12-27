@@ -8,6 +8,7 @@ use std::sync::Arc;
 use sarathi_eval::ask::{AskCheck, AskScore};
 use sarathi_eval::brief::{parse_brief_set, Brief};
 use sarathi_eval::config::{RunConfig, SlotConfig};
+use sarathi_eval::import::ImportCheck;
 use sarathi_eval::measure::{CostTolerance, Judging};
 use sarathi_eval::metrics::RunRecord;
 use sarathi_eval::pass::{Pass, PassKind, Summary};
@@ -21,6 +22,7 @@ use vyasa_core::ai_models::ProviderId;
 
 use crate::ask::{self, AskArm};
 use crate::harness::{check_briefs, Arm, Target, HARNESSES};
+use crate::import::{self, ImportArm};
 use crate::seo::{self, SeoArm};
 use crate::writing::{self, WritingArm};
 
@@ -31,7 +33,8 @@ usage: ai-eval <smoke | tune ROUND | measure> --config FILE --briefs FILE
   --root DIR                 the pass records and reports; every record there counts towards the caps
   --artifacts DIR            each run's proposal and steps, outside --root
   --task T                   what the briefs ask for: theme (default), writing or seo (smoke and
-                             tune, harnesses old, new, new-cache), or ask (harnesses new, new-cache)
+                             tune, harnesses old, new, new-cache), ask (harnesses new, new-cache)
+                             or import (harness old; measure with --cost-tolerance none)
   --slot NAME                tune: the slot (default strong)
   --smoke-briefs ID,ID       smoke: the briefs to run (default plain-02,adv-03); for a set
                              that does not hold those ids
@@ -98,6 +101,8 @@ pub enum Task {
     Ask,
     /// The SEO assistant's repairs to a post.
     Seo,
+    /// The cleanup of an imported post.
+    Import,
 }
 
 /// A parsed command line.
@@ -214,12 +219,19 @@ fn task_of(flag: Option<&str>, command: &Command) -> Result<Task, String> {
         Some("writing") => Task::Writing,
         Some("ask") => Task::Ask,
         Some("seo") => Task::Seo,
+        Some("import") => Task::Import,
         Some(other) => {
             return Err(format!(
-                "unknown task `{other}`: `theme`, `writing`, `seo` or `ask`"
+                "unknown task `{other}`: `theme`, `writing`, `seo`, `ask` or `import`"
             ));
         }
     };
+    // The site has one harness for the cleanup, so there is no pair to judge.
+    if task == Task::Import
+        && matches!(command, Command::Measure { cost, .. } if *cost != Cost::Unjudged)
+    {
+        return Err("an import set is measured with --cost-tolerance none".into());
+    }
     // A measurement allows no guard breach, and the run record cannot
     // count them yet.
     if matches!(task, Task::Writing | Task::Seo) && matches!(command, Command::Measure { .. }) {
@@ -419,6 +431,22 @@ impl Acceptance for ExplainedSeo {
     }
 }
 
+/// The import check, saying why it refused a run.
+struct ExplainedImport(ImportCheck);
+
+impl Acceptance for ExplainedImport {
+    fn handles(&self, check: &str) -> bool {
+        self.0.handles(check)
+    }
+
+    fn verdict(&self, brief: &Brief, out: &HarnessOutput) -> AcceptanceVerdict {
+        match self.0.check(brief, out) {
+            Ok(()) => AcceptanceVerdict::Accepted,
+            Err(why) => refused(brief, &why, why.is_guard_breach()),
+        }
+    }
+}
+
 /// Stands where no arm was built; the factory below always finds one.
 struct Unbuilt;
 
@@ -544,6 +572,28 @@ fn print_scores(scores: &seo::Scores, out: &mut dyn Write) -> std::io::Result<()
     Ok(())
 }
 
+/// The import arm: the site has one harness for it, and no ladder.
+fn import_arm(
+    name: &str,
+    harness: vyasa_ai::harness::Harness,
+    target: &Target,
+    slot: &str,
+    ladder: bool,
+    artifacts: PathBuf,
+) -> Result<Box<dyn EvalHarness>, String> {
+    if harness != vyasa_ai::harness::Harness::Vyasa || ladder {
+        return Err(format!(
+            "harness `{name}` cannot clean up an import: `old`, on a slot with no ladder"
+        ));
+    }
+    Ok(Box::new(ImportArm {
+        name: name.to_owned(),
+        target: target.clone(),
+        slot: slot.to_owned(),
+        artifacts,
+    }))
+}
+
 /// The arms of the pass's slots, with their keys: everything that can be
 /// refused before money is spent.
 fn build_arms(
@@ -617,6 +667,14 @@ fn build_arms(
                     };
                     ladder(arm, &target, &slot.slot, strong.as_ref())
                 }
+                Task::Import => import_arm(
+                    name,
+                    harness,
+                    &target,
+                    &slot.slot,
+                    strong.is_some(),
+                    artifacts,
+                )?,
                 Task::Ask => {
                     if harness == vyasa_ai::harness::Harness::Vyasa
                         || already_met
@@ -684,6 +742,11 @@ fn check_set(task: Task, briefs: &[Brief]) -> Result<(), String> {
                 seo::request_of(brief)?;
             }
         }
+        Task::Import => {
+            for brief in briefs {
+                import::request_of(brief)?;
+            }
+        }
     }
     Ok(())
 }
@@ -741,11 +804,13 @@ pub fn execute(
     let writing_check = ExplainedWriting(WritingCheck);
     let ask_check = ExplainedAsk(AskCheck);
     let seo_check = ExplainedSeo(SeoCheck);
+    let import_check = ExplainedImport(ImportCheck);
     let check: &dyn Acceptance = match options.task {
         Task::Theme => &theme_check,
         Task::Writing => &writing_check,
         Task::Ask => &ask_check,
         Task::Seo => &seo_check,
+        Task::Import => &import_check,
     };
     let pass = Pass::prepare(&config, &briefs, kind, check, &options.root, &options.date)
         .map_err(|e| e.to_string())?;
@@ -812,6 +877,20 @@ mod tests {
         assert_eq!(provider_of("gpt-5-mini"), Ok(ProviderId::OpenAi));
         assert_eq!(provider_of("gemini-2.5-flash"), Ok(ProviderId::Gemini));
         assert!(provider_of("llama-3").is_err());
+    }
+
+    #[test]
+    fn an_import_set_is_measured_only_without_a_cost_judgment() {
+        let measure = |cost| Command::Measure {
+            cost,
+            old: "old",
+            new: "new",
+        };
+        assert!(task_of(Some("import"), &measure(Cost::Unjudged)).is_ok());
+        let why = task_of(Some("import"), &measure(Cost::OldSpread))
+            .err()
+            .unwrap();
+        assert!(why.contains("--cost-tolerance none"), "{why}");
     }
 
     #[test]

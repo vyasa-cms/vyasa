@@ -34,8 +34,9 @@ code), shortcode (blocks first to last that are one old shortcode). List nothing
 nothing needs repair.\n\
 - excerpt: one or two plain sentences of at most 160 characters taken from what the post says. Add no number, name \
 or address it does not have. Empty if the post has an excerpt.\n\
-- alts: for listed images only, a short description from the caption, file name and \
-surrounding text. Leave an image out when nothing says what it shows.";
+- alts: one entry for every listed image, in the order listed, with a short description \
+from the caption, file name and surrounding text. When nothing says what an image \
+shows, give its entry an empty alt.";
 
 /// What the model is asked to answer.
 #[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
@@ -247,6 +248,8 @@ fn write_alts(blocks: &mut [Block], alts: &[PlannedAlt], text: &str, notes: &mut
             .iter()
             .filter(|alt| alt.file == image.file)
             .nth(earlier)
+            // An empty text holds its image's place among those of its name.
+            .filter(|alt| !alt.alt.trim().is_empty())
             .ok_or("none was written")
             .and_then(|alt| set_alt(blocks, number, &alt.alt, text));
         if let Err(reason) = written {
@@ -309,6 +312,20 @@ mod tests {
         write_alts(&mut blocks, &alts, "The kiln", &mut notes);
         assert_eq!(blocks[0].attrs["alt"], "A kiln");
         assert!(blocks[1].attrs["alt"].is_null());
+        assert_eq!(notes, ["no alt text for kiln.jpg: none was written"]);
+    }
+
+    #[test]
+    fn an_empty_text_holds_its_image_s_place() {
+        let mut blocks = [image("/a/kiln.jpg"), image("/b/kiln.jpg")];
+        let alts = ["", "A kiln"].map(|alt| PlannedAlt {
+            file: String::from("kiln.jpg"),
+            alt: String::from(alt),
+        });
+        let mut notes = Vec::new();
+        write_alts(&mut blocks, &alts, "The kiln", &mut notes);
+        assert!(blocks[0].attrs["alt"].is_null());
+        assert_eq!(blocks[1].attrs["alt"], "A kiln");
         assert_eq!(notes, ["no alt text for kiln.jpg: none was written"]);
     }
 }
