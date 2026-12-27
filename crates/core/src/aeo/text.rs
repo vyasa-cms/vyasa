@@ -4,6 +4,7 @@ use crate::block::Block;
 
 /// All text of a block and its children: prose, titles, captions, code and
 /// table cells, one piece per line.
+#[must_use]
 pub fn block_text(block: &Block) -> String {
     let mut out = String::new();
     collect(block, &mut out);
