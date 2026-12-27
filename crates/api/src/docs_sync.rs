@@ -18,7 +18,6 @@ use vyasa_ai::docs_sync::links::{
 use vyasa_common::AppError;
 use vyasa_core::docs_bundles::cache::{Cache, Lookup};
 use vyasa_core::BlockDocument;
-use vyasa_db::content_models::PostType;
 use vyasa_db::repo::content_proposals::post_base;
 use vyasa_db::repo::{DocsSyncsRepo, ManagedRepo, NewDocsSyncFinding, PostsRepo, SiteAuditsRepo};
 
@@ -90,21 +89,17 @@ struct Served {
 async fn sync(state: &AppState, repo: &DocsSyncsRepo, id: i64) -> Result<(), AppError> {
     let started = Instant::now();
     let now = Utc::now();
-    let mut stored = BTreeMap::new();
-    for (base, version) in repo.versions().await? {
-        match serde_json::from_value::<Version>(version) {
-            Ok(version) => {
-                stored.insert(base, version);
-            }
-            Err(err) => tracing::warn!(base, "docs sync dropped a stored version: {err}"),
-        }
-    }
+    let (stored, unreadable) = last_seen(repo).await?;
     let mut served = Served::default();
-    let plugin = plugin_version(state, now).await?;
+    let plugin = plugin_version(state, repo, id, started, now).await?;
     if let Some(version) = plugin {
         served.versions.insert(version.base.clone(), version);
     }
     bundle_versions(state, &stored, &mut served).await?;
+    // Cancelled, or out of time: a part of the docs must not be compared.
+    if stopped(repo, id, started).await? {
+        return Ok(());
+    }
     let compared = compare(&stored, &served)?;
 
     let mut found = Vec::new();
@@ -116,15 +111,8 @@ async fn sync(state: &AppState, repo: &DocsSyncsRepo, id: i64) -> Result<(), App
         let managed = ManagedRepo::new(state.pool.clone());
         let mut after = 0;
         loop {
-            if repo.get(id).await?.status != "running" {
-                return Ok(()); // cancelled
-            }
-            // A part of the site is not a report: the change stays for the
-            // next run.
-            if started.elapsed() > READ_FOR {
-                return repo
-                    .fail(id, "the site is too large to read in one run")
-                    .await;
+            if stopped(repo, id, started).await? {
+                return Ok(());
             }
             let rows = posts.published_after(after, BATCH).await?;
             let last = i64::try_from(rows.len()).is_ok_and(|len| len < BATCH);
@@ -175,8 +163,56 @@ async fn sync(state: &AppState, repo: &DocsSyncsRepo, id: i64) -> Result<(), App
     }
     let changes = i32::try_from(compared.changes.len()).unwrap_or(i32::MAX);
     let entries = i32::try_from(entries).unwrap_or(i32::MAX);
-    repo.finish(id, changes, entries, &found, &compared.seen, &compared.gone)
-        .await
+    let note = if unreadable {
+        Some("some stored docs versions could not be read and were taken again")
+    } else if served.unread.is_empty() {
+        None
+    } else {
+        Some("some docs channels could not be read and were not compared")
+    };
+    repo.finish(
+        id,
+        changes,
+        entries,
+        &found,
+        &compared.seen,
+        &compared.gone,
+        note,
+    )
+    .await
+}
+
+/// The versions the last good run stored, and whether one could not be read.
+async fn last_seen(repo: &DocsSyncsRepo) -> Result<(BTreeMap<String, Version>, bool), AppError> {
+    let mut stored = BTreeMap::new();
+    let mut unreadable = false;
+    for (base, version) in repo.versions().await? {
+        match serde_json::from_value::<Version>(version) {
+            Ok(version) => {
+                stored.insert(base, version);
+            }
+            Err(err) => {
+                unreadable = true;
+                tracing::warn!(base, "docs sync dropped a stored version: {err}");
+            }
+        }
+    }
+    Ok((stored, unreadable))
+}
+
+/// Whether run `id` must end here: it was cancelled, or it has read for too
+/// long and is now failed. A part of the site is not a report: what changed
+/// stays for the next run.
+async fn stopped(repo: &DocsSyncsRepo, id: i64, started: Instant) -> Result<bool, AppError> {
+    if repo.get(id).await?.status != "running" {
+        return Ok(true);
+    }
+    if started.elapsed() > READ_FOR {
+        repo.fail(id, "the site is too large to read in one run")
+            .await?;
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 fn row(finding: Finding, hashes: &HashMap<i64, String>) -> Result<NewDocsSyncFinding, AppError> {
@@ -194,6 +230,7 @@ fn row(finding: Finding, hashes: &HashMap<i64, String>) -> Result<NewDocsSyncFin
         menu_item_id,
         block: serde_json::to_value(block)
             .map_err(|err| AppError::internal_msg(format!("docs finding: {err}")))?,
+        flag: finding.flag,
         href: finding.href,
         link_text: finding.text,
         target,
@@ -224,9 +261,12 @@ fn compare(stored: &BTreeMap<String, Version>, served: &Served) -> Result<Compar
         }
         // A channel that is no longer served: its product's latest takes its
         // place.
-        let after = product(base)
-            .and_then(|product| served.latest.get(product))
-            .and_then(|latest| served.versions.get(latest));
+        let latest = product(base).and_then(|product| served.latest.get(product));
+        // Nothing is known of what took its place: keep it for a later run.
+        if latest.is_some_and(|latest| served.unread.contains(latest)) {
+            continue;
+        }
+        let after = latest.and_then(|latest| served.versions.get(latest));
         out.changes.push(Change {
             before: before.clone(),
             after: after.cloned(),
@@ -243,29 +283,43 @@ fn product(base: &str) -> Option<&str> {
 }
 
 /// The docs plugin's published entries as one version at `/docs`, or `None`
-/// without any. Its older versions are pages below it.
-async fn plugin_version(state: &AppState, now: DateTime<Utc>) -> Result<Option<Version>, AppError> {
+/// without any. Its older versions are pages below it. A password-protected
+/// page still opens, so it is a page, without its words.
+async fn plugin_version(
+    state: &AppState,
+    repo: &DocsSyncsRepo,
+    id: i64,
+    started: Instant,
+    now: DateTime<Utc>,
+) -> Result<Option<Version>, AppError> {
     let types = PublicTypes::load(&state.plugin_surface, &state.pool).await;
     let pattern = crate::permalinks::pattern(state).await;
     let posts = PostsRepo::new(state.pool.clone());
     let mut pages = Vec::new();
     let mut after = 0;
     loop {
-        let rows = posts.published_after(after, BATCH).await?;
+        if stopped(repo, id, started).await? {
+            return Ok(None);
+        }
+        let rows = posts
+            .published_of_type_after(PLUGIN_TYPE, after, BATCH)
+            .await?;
         let last = i64::try_from(rows.len()).is_ok_and(|len| len < BATCH);
         after = rows.last().map_or(after, |post| post.id);
         for post in rows {
-            let is_doc = matches!(post.post_type, PostType::Custom(name) if name == PLUGIN_TYPE);
-            if !is_doc || !types.opens(post.post_type) || post.password_hash.is_some() {
+            if !types.opens(post.post_type) {
                 continue;
             }
             let address = pattern.path_for(&post);
             let Some(path) = below(&address) else {
                 continue;
             };
-            let text = BlockDocument::from_json(post.content)
-                .map(|document| words(&document, now))
-                .unwrap_or_default();
+            let text = match post.password_hash {
+                Some(_) => String::new(),
+                None => BlockDocument::from_json(post.content)
+                    .map(|document| words(&document, now))
+                    .unwrap_or_default(),
+            };
             pages.push(DocPage {
                 path,
                 title: post.title,
@@ -371,7 +425,8 @@ async fn read_bundle(
         }
         let redirects = index
             .redirects()
-            .map(|(from, to)| (from.to_owned(), to.to_owned()))
+            // A bundle's targets are inside its version, slash or not.
+            .map(|(from, to)| (from.to_owned(), to.trim_start_matches('/').to_owned()))
             .collect();
         Ok(Some(Version {
             base,

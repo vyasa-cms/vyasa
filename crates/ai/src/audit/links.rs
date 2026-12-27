@@ -26,6 +26,8 @@ pub struct FoundLink {
     pub href: String,
     /// The text of the link, with runs of white space made one space.
     pub text: String,
+    /// Whether a button holds it: a button cannot stay without its address.
+    pub button: bool,
 }
 
 /// The links a reader of `doc` gets at `now`, in reading order.
@@ -33,10 +35,17 @@ pub struct FoundLink {
 pub fn links(doc: &BlockDocument, now: DateTime<Utc>) -> Vec<FoundLink> {
     let mut out = Vec::new();
     visit(doc, now, &mut |block, path, place| {
+        let from = out.len();
         for piece in pieces(block, place) {
             match piece {
                 Piece::Html(html) => scan(&html, path, &mut out),
                 Piece::Link { href, text } => push(path, &href, &text, &mut out),
+            }
+        }
+        // Inside a list or footnotes a button shows as text, not as a button.
+        if block.kind == BlockKind::Button && place == Place::Own {
+            for link in &mut out[from..] {
+                link.button = true;
             }
         }
     });
@@ -220,6 +229,7 @@ fn push(path: &[usize], href: &str, text: &str, out: &mut Vec<FoundLink>) {
         block: path.to_vec(),
         href: href.to_owned(),
         text: text.split_whitespace().collect::<Vec<_>>().join(" "),
+        button: false,
     });
 }
 

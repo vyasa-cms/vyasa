@@ -23,7 +23,7 @@ CREATE UNIQUE INDEX docs_syncs_one_running ON docs_syncs ((true))
 CREATE TABLE docs_sync_findings (
     id           BIGINT PRIMARY KEY,
     sync_id      BIGINT NOT NULL REFERENCES docs_syncs (id) ON DELETE CASCADE,
-    kind         TEXT   NOT NULL,
+    kind         TEXT   NOT NULL CHECK (kind IN ('moved_link', 'gone_link')),
     -- A finding is in an entry or in a menu item.
     post_id      BIGINT REFERENCES posts (id) ON DELETE CASCADE,
     menu_item_id BIGINT REFERENCES menu_items (id) ON DELETE CASCADE,
@@ -33,7 +33,9 @@ CREATE TABLE docs_sync_findings (
     -- The new address of a moved page.
     target       TEXT,
     -- Fingerprint of the entry as the run read it.
-    read_hash    TEXT
+    read_hash    TEXT,
+    -- A person has to see to it, for example a button whose page is gone.
+    flag         BOOLEAN NOT NULL DEFAULT false
 );
 
 CREATE INDEX docs_sync_findings_sync ON docs_sync_findings (sync_id, id);

@@ -162,6 +162,7 @@ fn entries_and_menus_are_both_read() {
                 href: "/docs/engine/1/flags".to_owned(),
                 text: "flags".to_owned(),
                 broken: Broken::Gone,
+                flag: false,
             },
             Finding {
                 holder: Holder::Menu { item: 3 },
@@ -170,7 +171,54 @@ fn entries_and_menus_are_both_read() {
                 broken: Broken::Moved {
                     to: "/docs/engine/1/tuning".to_owned()
                 },
+                flag: false,
             },
         ]
     );
+}
+
+#[test]
+fn a_redirect_that_leads_nowhere_does_not_keep_the_link() {
+    let mut after = new("/docs/engine/1");
+    for (from, to) in [("tune", "old-tuning"), ("old-tuning", "nowhere")] {
+        after.redirects.push((from.to_owned(), to.to_owned()));
+    }
+    // The page is still found by its words.
+    assert_eq!(
+        check(Some(after), "/docs/engine/1/tune"),
+        Some(moved("/docs/engine/1/tuning"))
+    );
+}
+
+#[test]
+fn a_redirect_out_of_the_docs_keeps_the_link_and_is_where_it_moves() {
+    for to in ["/blog/tuning", "https://elsewhere.org/tuning"] {
+        let mut after = new("/docs/engine/1");
+        after.redirects.push(("tune".to_owned(), to.to_owned()));
+        assert_eq!(check(Some(after), "/docs/engine/1/tune"), None, "{to}");
+        let mut after = new("/docs/engine/2");
+        after.redirects.push(("tune".to_owned(), to.to_owned()));
+        assert_eq!(
+            check(Some(after), "/docs/engine/1/tune"),
+            Some(moved(to)),
+            "{to}"
+        );
+    }
+}
+
+#[test]
+fn a_button_whose_page_is_gone_is_for_a_person() {
+    let document = BlockDocument::from_json(json!({"schema_version": 1, "blocks": [
+        {"kind": "button", "attrs": {"label": "Flags", "href": "/docs/engine/1/flags"}},
+        {"kind": "button", "attrs": {"label": "Tuning", "href": "/docs/engine/1/tune"}}
+    ]}))
+    .unwrap();
+    let changes = [Change {
+        before: old(),
+        after: Some(new("/docs/engine/1")),
+    }];
+    let found = findings(&changes, &[], [(7, &document)], [], Utc::now());
+    let flags: Vec<_> = found.iter().map(|finding| finding.flag).collect();
+    // A moved button only gets a new address.
+    assert_eq!(flags, [true, false], "{found:?}");
 }

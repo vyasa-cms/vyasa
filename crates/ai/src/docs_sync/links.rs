@@ -30,7 +30,8 @@ pub struct Version {
     pub base: String,
     /// Its pages.
     pub pages: Vec<DocPage>,
-    /// Old paths that still open, each with the path it leads to.
+    /// Old paths, each with the path it leads to. A target outside the
+    /// version is a whole address: it starts with `/` or has a scheme.
     pub redirects: Vec<(String, String)>,
 }
 
@@ -106,6 +107,8 @@ pub struct Finding {
     pub text: String,
     /// What became of the address.
     pub broken: Broken,
+    /// A person has to see to it: a button whose page is gone.
+    pub flag: bool,
 }
 
 /// The links `changes` broke, in `entries` (by id and content) and in
@@ -123,6 +126,7 @@ pub fn findings<'a>(
         for link in links(document, now) {
             if let Some(broken) = judge(changes, hosts, &link.href) {
                 out.push(Finding {
+                    flag: link.button && broken == Broken::Gone,
                     holder: Holder::Entry {
                         id,
                         block: link.block,
@@ -138,6 +142,7 @@ pub fn findings<'a>(
         if let Some(broken) = judge(changes, hosts, url) {
             out.push(Finding {
                 holder: Holder::Menu { item },
+                flag: false,
                 href: url.to_owned(),
                 text: String::new(),
                 broken,
@@ -184,7 +189,15 @@ fn under<'a>(path: &'a str, base: &str) -> Option<&'a str> {
     }
 }
 
+/// Whether a redirect's target lies outside its version.
+fn outside(target: &str) -> bool {
+    target.starts_with('/') || target.contains("://")
+}
+
 fn address(base: &str, path: &str) -> String {
+    if outside(path) {
+        return path.to_owned();
+    }
     let base = base.trim_end_matches('/');
     if path.is_empty() {
         base.to_owned()
@@ -193,10 +206,29 @@ fn address(base: &str, path: &str) -> String {
     }
 }
 
+/// Redirects followed before an address counts as not opening.
+const HOPS: usize = 5;
+
 fn opens(version: &Version, path: &str) -> bool {
-    path.is_empty()
-        || version.pages.iter().any(|page| page.path == path)
-        || version.redirects.iter().any(|(from, _)| from == path)
+    let mut path = path;
+    for _ in 0..HOPS {
+        if path.is_empty() || version.pages.iter().any(|page| page.path == path) {
+            return true;
+        }
+        // A redirect is only as good as where it leads.
+        let Some((_, to)) = version.redirects.iter().find(|(from, _)| from == path) else {
+            return false;
+        };
+        if outside(to) {
+            return true;
+        }
+        path = to
+            .split(['#', '?'])
+            .next()
+            .unwrap_or_default()
+            .trim_matches('/');
+    }
+    false
 }
 
 /// The path in `after` that is clearly the old `path` of `before`.
@@ -211,7 +243,7 @@ fn successor(before: &Version, after: &Version, path: &str) -> Option<String> {
         .iter()
         .map(|(from, to)| (from.as_str(), to.as_str()))
         .collect();
-    if let Some(to) = redirects.get(path) {
+    if let Some(to) = redirects.get(path).filter(|_| opens(after, path)) {
         return Some((*to).to_owned());
     }
     // An old address of the old version stands for the page it led to.

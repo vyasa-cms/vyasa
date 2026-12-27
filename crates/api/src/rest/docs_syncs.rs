@@ -99,6 +99,8 @@ pub struct DocsSyncFinding {
     pub link_text: String,
     /// Where the page is now.
     pub target: Option<String>,
+    /// A person has to see to it: a button whose page is gone.
+    pub flag: bool,
     /// The entry or menu item changed or went away since it was read.
     pub stale: bool,
 }
@@ -273,6 +275,7 @@ pub async fn findings(
                 href: row.href,
                 link_text: row.link_text,
                 target: row.target,
+                flag: row.flag,
                 stale: outdated,
             }
         })

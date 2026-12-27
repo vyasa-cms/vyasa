@@ -5376,6 +5376,8 @@ export interface components {
         DocsSyncFinding: {
             /** @description Where the block is: its index, then the index inside it, and so on. */
             block: number[];
+            /** @description A person has to see to it: a button whose page is gone. */
+            flag: boolean;
             /** @description The address as written. Plain text written by people. */
             href: string;
             /** @description Its id. */

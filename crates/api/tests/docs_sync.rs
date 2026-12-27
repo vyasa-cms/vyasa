@@ -249,6 +249,8 @@ impl Site {
             "options",
             "redirects",
             "content_proposals",
+            "managed_entries",
+            "docs_channels",
         ] {
             let rows: Value = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
                 "SELECT coalesce(jsonb_agg(to_jsonb(t) ORDER BY to_jsonb(t)::text), '[]')
@@ -433,6 +435,37 @@ async fn the_docs_plugins_pages_are_compared_too() {
         )],
         "{report}"
     );
+
+    // A password-protected page still opens. One that is gone does not, and
+    // its managed entry does not hide it from the version.
+    site.sql(
+        "INSERT INTO managed_entries (post_id, plugin_id, ext_key) SELECT 72, id, 'install'
+         FROM plugins LIMIT 1",
+    )
+    .await;
+    site.page("More", &["/docs/guides/setup"]).await;
+    site.sql("UPDATE posts SET password_hash = 'x' WHERE id = 72")
+        .await;
+    let locked = site.sync().await;
+    assert!(site.found(&locked).is_empty(), "{locked}");
+
+    site.sql("UPDATE posts SET status = 'draft' WHERE id = 72")
+        .await;
+    let drafted = site.sync().await;
+    assert_eq!(
+        site.found(&drafted),
+        vec![finding("gone_link", "/docs/guides/setup", "")],
+        "{drafted}"
+    );
+}
+
+#[tokio::test]
+async fn an_older_served_version_keeps_its_links() {
+    let site = linked_site().await;
+    site.activate("2-0", true, &AFTER, &[]).await;
+    site.activate("1-0", false, &BEFORE, &[]).await;
+    let report = site.sync().await;
+    assert!(site.found(&report).is_empty(), "{report}");
 }
 
 #[tokio::test]
@@ -440,8 +473,15 @@ async fn a_docs_sync_needs_a_person_who_may_edit_others_posts() {
     let site = Site::start(true).await;
     let author = seed_user(site.db.pool(), Role::Author).await;
     let cookie = login_cookie(site.server.base(), &author.email, &author.password);
-    for (method, path) in [("POST", SYNCS), ("GET", SYNCS)] {
-        let (status, body) = site.send_as(&cookie, method, path, None);
+    for (method, path) in [
+        ("POST", ""),
+        ("GET", ""),
+        ("GET", "/1"),
+        ("GET", "/1/findings"),
+        ("POST", "/1/cancel"),
+    ] {
+        let path = format!("{SYNCS}{path}");
+        let (status, body) = site.send_as(&cookie, method, &path, None);
         assert_eq!(status, 403, "{method} {path}: {body}");
     }
 }

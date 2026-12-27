@@ -62,6 +62,8 @@ pub struct NewDocsSyncFinding {
     pub target: Option<String>,
     /// Fingerprint of the entry as read.
     pub read_hash: Option<String>,
+    /// A person has to see to it.
+    pub flag: bool,
 }
 
 /// A row of `docs_sync_findings`.
@@ -85,6 +87,8 @@ pub struct DocsSyncFindingRow {
     pub target: Option<String>,
     /// Fingerprint of the entry as read.
     pub read_hash: Option<String>,
+    /// A person has to see to it.
+    pub flag: bool,
 }
 
 /// Data access for docs syncs.
@@ -212,6 +216,7 @@ impl DocsSyncsRepo {
     ///
     /// # Errors
     /// Returns [`AppError::Db`] on database failure.
+    #[expect(clippy::too_many_arguments, reason = "one per part of the report")]
     pub async fn finish(
         &self,
         id: i64,
@@ -220,17 +225,20 @@ impl DocsSyncsRepo {
         findings: &[NewDocsSyncFinding],
         seen: &[(String, Value)],
         gone: &[String],
+        note: Option<&str>,
     ) -> Result<(), AppError> {
         let failed = |err: sqlx::Error| AppError::db(format!("docs sync store failed: {err}"));
         let mut tx = self.pool.begin().await.map_err(failed)?;
         let done = sqlx::query(
             "UPDATE docs_syncs
-             SET status = 'done', finished_at = now(), changes = $2, entries = $3
+             SET status = 'done', finished_at = now(), changes = $2, entries = $3,
+                 error = $4
              WHERE id = $1 AND status = 'running'",
         )
         .bind(id)
         .bind(changes)
         .bind(entries)
+        .bind(note)
         .execute(&mut *tx)
         .await
         .map_err(failed)?;
@@ -242,13 +250,13 @@ impl DocsSyncsRepo {
             sqlx::query(
                 "INSERT INTO docs_sync_findings
                      (id, sync_id, kind, post_id, menu_item_id, block, href, link_text,
-                      target, read_hash)
+                      target, read_hash, flag)
                  SELECT f.id, $1, f.kind, f.post_id, f.menu_item_id, f.block, f.href,
-                        f.link_text, f.target, f.read_hash
+                        f.link_text, f.target, f.read_hash, f.flag
                  FROM UNNEST($2::bigint[], $3::text[], $4::bigint[], $5::bigint[],
-                             $6::jsonb[], $7::text[], $8::text[], $9::text[], $10::text[])
+                             $6::jsonb[], $7::text[], $8::text[], $9::text[], $10::text[], $11::boolean[])
                      AS f(id, kind, post_id, menu_item_id, block, href, link_text,
-                          target, read_hash)
+                          target, read_hash, flag)
                  WHERE (f.post_id IS NULL
                         OR EXISTS (SELECT 1 FROM posts WHERE id = f.post_id))
                    AND (f.menu_item_id IS NULL
@@ -284,6 +292,7 @@ impl DocsSyncsRepo {
                     .map(|f| f.read_hash.as_deref())
                     .collect::<Vec<_>>(),
             )
+            .bind(chunk.iter().map(|f| f.flag).collect::<Vec<_>>())
             .execute(&mut *tx)
             .await
             .map_err(failed)?;
@@ -306,7 +315,8 @@ impl DocsSyncsRepo {
             .map_err(failed)?;
         sqlx::query(
             "DELETE FROM docs_syncs
-             WHERE id NOT IN (SELECT id FROM docs_syncs ORDER BY id DESC LIMIT $1)",
+             WHERE status <> 'running'
+               AND id NOT IN (SELECT id FROM docs_syncs ORDER BY id DESC LIMIT $1)",
         )
         .bind(KEPT)
         .execute(&mut *tx)
@@ -373,7 +383,8 @@ impl DocsSyncsRepo {
         limit: i64,
     ) -> Result<Vec<DocsSyncFindingRow>, AppError> {
         sqlx::query_as(
-            "SELECT id, kind, post_id, menu_item_id, block, href, link_text, target, read_hash
+            "SELECT id, kind, post_id, menu_item_id, block, href, link_text, target, read_hash,
+                    flag
              FROM docs_sync_findings
              WHERE sync_id = $1
                AND ($2::text IS NULL OR kind = $2)
