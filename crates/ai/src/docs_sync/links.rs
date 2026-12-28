@@ -113,7 +113,8 @@ pub struct Finding {
 }
 
 /// The links `changes` broke, in `entries` (by id and content) and in
-/// `menu` (by item id and address). `hosts` are the site's own.
+/// `menu` (by item id and address). `hosts` are the site's own. A page is
+/// said to have moved only to an address `lands` accepts.
 #[must_use]
 pub fn findings<'a>(
     changes: &[Change],
@@ -121,11 +122,16 @@ pub fn findings<'a>(
     entries: impl IntoIterator<Item = (i64, &'a BlockDocument)>,
     menu: impl IntoIterator<Item = (i64, &'a str)>,
     now: DateTime<Utc>,
+    lands: impl Fn(&str) -> bool,
 ) -> Vec<Finding> {
+    let judge = |href: &str| match judge(changes, hosts, href) {
+        Some(Broken::Moved { to }) if !lands(&to) => Some(Broken::Gone),
+        broken => broken,
+    };
     let mut out = Vec::new();
     for (id, document) in entries {
         for link in links(document, now) {
-            if let Some(broken) = judge(changes, hosts, &link.href) {
+            if let Some(broken) = judge(&link.href) {
                 out.push(Finding {
                     flag: link.button && broken == Broken::Gone,
                     holder: Holder::Entry {
@@ -140,7 +146,7 @@ pub fn findings<'a>(
         }
     }
     for (item, url) in menu {
-        if let Some(broken) = judge(changes, hosts, url) {
+        if let Some(broken) = judge(url) {
             out.push(Finding {
                 holder: Holder::Menu { item },
                 flag: false,
@@ -180,12 +186,9 @@ pub fn judge(changes: &[Change], hosts: &[String], href: &str) -> Option<Broken>
     )
 }
 
-/// Whether `href` must not be reported: one of the `served` versions still
-/// opens it, or it lies below an `unknown` address, one that could not be
-/// read. An address of one version may also be served by another: a bundle's
-/// page by a redirect of the entries' docs, and the other way round. Below a
-/// bundle's address the site shows no entry, so there the entries' docs count
-/// only through a redirect.
+/// Whether `href` must not be reported: it opens on the site as the `served`
+/// versions make it, or it leads below an `unknown` address, one that could
+/// not be read.
 #[must_use]
 pub fn still_opens<'a>(
     served: impl IntoIterator<Item = &'a Version>,
@@ -196,21 +199,69 @@ pub fn still_opens<'a>(
     let Some(asked) = own_path(hosts, href) else {
         return false;
     };
-    let found: Vec<(&Version, &str)> = served
-        .into_iter()
-        .filter_map(|version| Some((version, under(&asked, &key(&version.base))?)))
-        .collect();
-    let bundle = found
-        .iter()
-        .any(|(version, _)| version.base != ENTRIES_BASE);
-    found.iter().any(|&(version, path)| {
-        let hidden = bundle
-            && version.base == ENTRIES_BASE
-            && !version.redirects.iter().any(|(from, _)| from == path);
-        !hidden && opens(version, path)
-    }) || unknown
-        .into_iter()
-        .any(|base| under(&asked, &key(base)).is_some())
+    let served: Vec<&Version> = served.into_iter().collect();
+    let unknown: Vec<String> = unknown.into_iter().map(key).collect();
+    serves(&served, &unknown, asked)
+}
+
+/// Where the redirect of a version's `path` leads, and the version.
+fn redirect<'a>((version, path): (&'a Version, &str)) -> Option<(&'a Version, &'a str)> {
+    let (_, to) = version.redirects.iter().find(|(from, _)| from == path)?;
+    Some((version, to.as_str()))
+}
+
+/// Follows `asked` as the public site answers it, across the versions: below a
+/// bundle's address the bundle's page or redirect, and no entry; where that
+/// finds nothing, and everywhere else, the entries' docs. Their redirects
+/// lead to any address, a bundle's page too.
+fn serves(served: &[&Version], unknown: &[String], mut asked: String) -> bool {
+    for hop in 0..=HOPS {
+        if unknown.iter().any(|base| under(&asked, base).is_some()) {
+            return true;
+        }
+        let found = |entries: bool| {
+            served
+                .iter()
+                .filter(|version| (version.base == ENTRIES_BASE) == entries)
+                .filter_map(|version| Some((*version, under(&asked, &key(&version.base))?)))
+                .max_by_key(|(version, _)| version.base.len())
+        };
+        let (bundle, entries) = (found(false), found(true));
+        // A bundle's address shows the bundle's pages, never an entry.
+        let shown = bundle.or(entries);
+        if shown.is_some_and(|(version, path)| is_page(version, path)) {
+            return true;
+        }
+        if hop == HOPS {
+            break;
+        }
+        // The bundle answers first; the site's redirects only where it has
+        // nothing.
+        let Some((version, to)) = bundle
+            .and_then(redirect)
+            .or_else(|| entries.and_then(redirect))
+        else {
+            break;
+        };
+        if outside(to) {
+            return true;
+        }
+        asked = address(&version.base, target(version, to));
+    }
+    false
+}
+
+/// Whether a page that moved to `to` is there: an address outside the docs is
+/// taken at its word.
+#[must_use]
+pub fn lands<'a>(
+    served: impl IntoIterator<Item = &'a Version>,
+    unknown: impl IntoIterator<Item = &'a str>,
+    hosts: &[String],
+    to: &str,
+) -> bool {
+    own_path(hosts, to).is_none_or(|path| under(&path, ENTRIES_BASE).is_none())
+        || still_opens(served, unknown, hosts, to)
 }
 
 /// The rest of `path` under `base`, empty for `base` itself.
@@ -276,16 +327,21 @@ fn follow<'a>(version: &'a Version, mut path: &'a str) -> Option<End<'a>> {
         if outside(to) {
             return Some(End::Outside);
         }
-        // The entries' targets are addresses; a bundle's are page paths, in
-        // which `#` and `?` are part of the name.
-        path = if version.base == ENTRIES_BASE {
-            to.split(['#', '?']).next().unwrap_or_default()
-        } else {
-            to
-        }
-        .trim_matches('/');
+        path = target(version, to);
     }
     None
+}
+
+/// The page path a redirect of `version` to `to` asks for. The entries'
+/// targets are addresses; a bundle's are page paths, in which `#` and `?` are
+/// part of the name.
+fn target<'a>(version: &Version, to: &'a str) -> &'a str {
+    if version.base == ENTRIES_BASE {
+        to.split(['#', '?']).next().unwrap_or_default()
+    } else {
+        to
+    }
+    .trim_matches('/')
 }
 
 fn opens(version: &Version, path: &str) -> bool {

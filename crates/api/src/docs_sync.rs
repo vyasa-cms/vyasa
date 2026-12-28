@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 
 use vyasa_ai::docs_sync::links::{
-    findings, still_opens, words, Broken, Change, DocPage, Finding, Holder, Version,
+    findings, lands, still_opens, words, Broken, Change, DocPage, Finding, Holder, Version,
 };
 use vyasa_common::AppError;
 use vyasa_core::docs_bundles::cache::{Cache, Lookup};
@@ -87,10 +87,22 @@ struct Served {
 }
 
 impl Served {
-    /// Whether `href` still opens somewhere, or may: see [`still_opens`].
-    fn opens(&self, hosts: &[String], href: &str) -> bool {
-        let unread = self.unread.iter().map(String::as_str);
-        still_opens(self.versions.values(), unread, hosts, href)
+    /// The links `changes` broke that the site no longer opens: see
+    /// [`findings`], [`still_opens`] and [`lands`].
+    fn broken<'a>(
+        &self,
+        changes: &[Change],
+        hosts: &[String],
+        entries: impl IntoIterator<Item = (i64, &'a BlockDocument)>,
+        menu: impl IntoIterator<Item = (i64, &'a str)>,
+        now: chrono::DateTime<Utc>,
+    ) -> Vec<Finding> {
+        let unread = || self.unread.iter().map(String::as_str);
+        let lands = |to: &str| lands(self.versions.values(), unread(), hosts, to);
+        let mut found = findings(changes, hosts, entries, menu, now, lands);
+        found
+            .retain(|finding| !still_opens(self.versions.values(), unread(), hosts, &finding.href));
+        found
     }
 }
 
@@ -153,10 +165,7 @@ async fn sync(state: &AppState, repo: &DocsSyncsRepo, id: i64) -> Result<(), App
             }
             entries += documents.len();
             let read = documents.iter().map(|(id, document)| (*id, document));
-            for finding in findings(&compared.changes, &hosts, read, [], now) {
-                if served.opens(&hosts, &finding.href) {
-                    continue;
-                }
+            for finding in served.broken(&compared.changes, &hosts, read, [], now) {
                 found.push(row(finding, &hashes)?);
             }
             if last {
@@ -168,10 +177,7 @@ async fn sync(state: &AppState, repo: &DocsSyncsRepo, id: i64) -> Result<(), App
             items.extend(state.menus.items(menu.id).await?);
         }
         let menu = items.iter().map(|item| (item.id, item.url.as_str()));
-        for finding in findings(&compared.changes, &hosts, [], menu, now) {
-            if served.opens(&hosts, &finding.href) {
-                continue;
-            }
+        for finding in served.broken(&compared.changes, &hosts, [], menu, now) {
             found.push(row(finding, &HashMap::new())?);
         }
     }

@@ -152,6 +152,7 @@ fn entries_and_menus_are_both_read() {
         [(7, &document)],
         [(3, "/docs/engine/1/tune"), (4, "/about")],
         Utc::now(),
+        |_| true,
     );
     assert_eq!(
         found,
@@ -219,7 +220,7 @@ fn a_button_whose_page_is_gone_is_for_a_person() {
         before: old(),
         after: Some(new("/docs/engine/1")),
     }];
-    let found = findings(&changes, &[], [(7, &document)], [], Utc::now());
+    let found = findings(&changes, &[], [(7, &document)], [], Utc::now(), |_| true);
     let flags: Vec<_> = found.iter().map(|finding| finding.flag).collect();
     // A moved button only gets a new address.
     assert_eq!(flags, [true, false], "{found:?}");
@@ -294,6 +295,38 @@ fn an_address_another_version_serves_or_may_serve_is_not_broken() {
     let redirect = ("engine/1/flags".to_owned(), "flags".to_owned());
     entries.redirects.push(redirect);
     assert!(still_opens([&entries, &after], [], &[], href));
+
+    // A redirect to a page the bundle hides leads nowhere.
+    entries.pages = version("/docs", &[("engine/1/flags", "Flags", "Flags.")]).pages;
+    entries.redirects = vec![("engine/1/old".to_owned(), "engine/1/flags".to_owned())];
+    let old_href = "/docs/engine/1/old";
+    assert!(still_opens([&entries], [], &[], old_href));
+    assert!(!still_opens([&entries, &after], [], &[], old_href));
+    // One to the bundle's own page leads there.
+    entries.redirects = vec![("engine/1/old".to_owned(), "engine/1/install".to_owned())];
+    assert!(still_opens([&entries, &after], [], &[], old_href));
+}
+
+#[test]
+fn a_page_is_not_said_to_have_moved_to_an_address_that_does_not_open() {
+    let changes = [Change {
+        before: old(),
+        after: Some(new("/docs/engine/2")),
+    }];
+    let document = BlockDocument::from_json(json!({"schema_version": 1, "blocks": [{
+        "kind": "paragraph",
+        "attrs": {"text": "<a href=\"/docs/engine/1/install\">it</a>"}
+    }]}))
+    .unwrap();
+    let found = findings(&changes, &[], [(7, &document)], [], Utc::now(), |_| false);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].broken, Broken::Gone);
+
+    let after = new("/docs/engine/2");
+    assert!(lands([&after], [], &[], "/docs/engine/2/install"));
+    assert!(!lands([&after], [], &[], "/docs/engine/2/missing"));
+    assert!(lands([&after], [], &[], "https://example.com/x"));
+    assert!(lands([&after], [], &[], "/blog/x"));
 }
 
 #[test]
