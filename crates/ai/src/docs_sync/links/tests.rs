@@ -284,6 +284,16 @@ fn an_address_another_version_serves_or_may_serve_is_not_broken() {
     assert!(still_opens([], ["/docs/engine/1"], &[], href));
     assert!(!still_opens([&new("/docs/engine/1")], [], &[], href));
     assert!(!still_opens([], ["/docs/engine/2"], &[], href));
+
+    // An entry below a bundle's address is never shown; a redirect is.
+    let mut entries = version("/docs", &[("engine/1/flags", "Flags", "Flags.")]);
+    let after = new("/docs/engine/1");
+    assert!(still_opens([&entries], [], &[], href));
+    assert!(!still_opens([&entries, &after], [], &[], href));
+    entries.pages = version("/docs", &[("flags", "Flags", "Flags.")]).pages;
+    let redirect = ("engine/1/flags".to_owned(), "flags".to_owned());
+    entries.redirects.push(redirect);
+    assert!(still_opens([&entries, &after], [], &[], href));
 }
 
 #[test]

@@ -183,7 +183,9 @@ pub fn judge(changes: &[Change], hosts: &[String], href: &str) -> Option<Broken>
 /// Whether `href` must not be reported: one of the `served` versions still
 /// opens it, or it lies below an `unknown` address, one that could not be
 /// read. An address of one version may also be served by another: a bundle's
-/// page by a redirect of the entries' docs, and the other way round.
+/// page by a redirect of the entries' docs, and the other way round. Below a
+/// bundle's address the site shows no entry, so there the entries' docs count
+/// only through a redirect.
 #[must_use]
 pub fn still_opens<'a>(
     served: impl IntoIterator<Item = &'a Version>,
@@ -194,12 +196,19 @@ pub fn still_opens<'a>(
     let Some(asked) = own_path(hosts, href) else {
         return false;
     };
-    served
+    let found: Vec<(&Version, &str)> = served
         .into_iter()
-        .any(|version| under(&asked, &key(&version.base)).is_some_and(|path| opens(version, path)))
-        || unknown
-            .into_iter()
-            .any(|base| under(&asked, &key(base)).is_some())
+        .filter_map(|version| Some((version, under(&asked, &key(&version.base))?)))
+        .collect();
+    let bundle = found.iter().any(|(version, _)| version.base != ENTRIES_BASE);
+    found.iter().any(|&(version, path)| {
+        let hidden = bundle
+            && version.base == ENTRIES_BASE
+            && !version.redirects.iter().any(|(from, _)| from == path);
+        !hidden && opens(version, path)
+    }) || unknown
+        .into_iter()
+        .any(|base| under(&asked, &key(base)).is_some())
 }
 
 /// The rest of `path` under `base`, empty for `base` itself.
