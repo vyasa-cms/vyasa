@@ -13,6 +13,7 @@ pub mod audit;
 pub mod budget;
 pub mod catalog;
 pub mod circuit;
+pub mod docs_sync;
 pub mod failover;
 pub mod harness;
 pub mod import_cleanup;

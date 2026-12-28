@@ -94,6 +94,14 @@ pub fn address(product: &str, slug: &str, path: &str) -> String {
     out
 }
 
+/// `path` percent-encoded as [`address`] encodes it, `/` kept.
+#[must_use]
+pub fn encoded_path(path: &str) -> String {
+    let mut out = String::new();
+    encode_path(&mut out, path);
+    out
+}
+
 /// Appends `part` with every byte but the path characters of RFC 3986 (unreserved, sub-delims, `:`, `@`, `/`)
 /// percent-encoded.
 fn encode_path(out: &mut String, part: &str) {

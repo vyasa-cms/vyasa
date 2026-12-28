@@ -583,33 +583,38 @@ impl<'a> Addresses<'a> {
         }
     }
 
-    /// The path an internal address asks for; `None` for an address that
-    /// leaves the site, stays on the page or depends on where it is read.
     fn path(&self, address: &str) -> Option<String> {
-        let address = address.trim();
-        let absolute = ["https://", "http://"].iter().find_map(|scheme| {
-            let head = address.get(..scheme.len())?;
-            head.eq_ignore_ascii_case(scheme)
-                .then(|| &address[scheme.len()..])
-        });
-        let rest = absolute.or_else(|| address.strip_prefix("//"));
-        match rest {
-            Some(rest) => {
-                let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-                let (host, path) = rest.split_at(end);
-                self.hosts
-                    .iter()
-                    .any(|own| own.eq_ignore_ascii_case(host))
-                    .then(|| key(path))
-            }
-            None => address.starts_with('/').then(|| key(address)),
+        own_path(self.hosts, address)
+    }
+}
+
+/// The path an internal address asks for, as it is compared; `None` for an
+/// address that leaves the site, stays on the page or depends on where it is
+/// read.
+pub(crate) fn own_path(hosts: &[String], address: &str) -> Option<String> {
+    let address = address.trim();
+    let absolute = ["https://", "http://"].iter().find_map(|scheme| {
+        let head = address.get(..scheme.len())?;
+        head.eq_ignore_ascii_case(scheme)
+            .then(|| &address[scheme.len()..])
+    });
+    let rest = absolute.or_else(|| address.strip_prefix("//"));
+    match rest {
+        Some(rest) => {
+            let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+            let (host, path) = rest.split_at(end);
+            hosts
+                .iter()
+                .any(|own| own.eq_ignore_ascii_case(host))
+                .then(|| key(path))
         }
+        None => address.starts_with('/').then(|| key(address)),
     }
 }
 
 /// An address as it is compared: no query, fragment or slash at the end, and
 /// percent escapes decoded.
-fn key(address: &str) -> String {
+pub(crate) fn key(address: &str) -> String {
     let path = address.split(['?', '#']).next().unwrap_or("");
     let path = decoded(path.trim_end_matches('/'));
     if path.is_empty() {
@@ -619,7 +624,7 @@ fn key(address: &str) -> String {
     }
 }
 
-fn decoded(path: &str) -> String {
+pub(crate) fn decoded(path: &str) -> String {
     let bytes = path.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut at = 0;

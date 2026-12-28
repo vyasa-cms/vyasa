@@ -273,7 +273,7 @@ fn menu_slugs(tree: &Value, out: &mut HashSet<String>) {
 }
 
 /// The host of `site_url`, with its port where it names one.
-async fn hosts(state: &AppState) -> Vec<String> {
+pub(crate) async fn hosts(state: &AppState) -> Vec<String> {
     let url = state.options.get("site_url").await.ok();
     url.as_ref()
         .and_then(Value::as_str)

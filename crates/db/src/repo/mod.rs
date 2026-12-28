@@ -14,6 +14,7 @@ pub mod content_fields;
 pub mod content_proposals;
 pub mod content_types;
 pub mod docs_bundles;
+pub mod docs_syncs;
 pub mod imported_sources;
 pub mod managed;
 pub mod media;
@@ -57,6 +58,7 @@ pub use docs_bundles::{
     Activation, ActivationGate, ChannelSettings, DocsBundleRow, DocsBundlesRepo, DocsChannelRow,
     ImportLock, NewDocsBundle,
 };
+pub use docs_syncs::{DocsSyncFindingRow, DocsSyncRow, DocsSyncsRepo, NewDocsSyncFinding};
 pub use imported_sources::{ImportedSourceRow, ImportedSourcesRepo};
 pub use managed::{ManagedInfoRow, ManagedKeyLock, ManagedPostSnapshot, ManagedRepo, ManagedRow};
 pub use media::{MediaFilter, MediaRepo, MediaStats, NewMedia};

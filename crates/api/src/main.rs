@@ -30,6 +30,7 @@ mod docs_activate;
 mod docs_check;
 mod docs_import;
 mod docs_probe;
+mod docs_sync;
 #[cfg(test)]
 mod docs_sync_tests;
 #[cfg(test)]

@@ -16,6 +16,7 @@ pub mod comments;
 pub mod content_types;
 pub mod docs;
 pub mod docs_bundles;
+pub mod docs_syncs;
 pub mod embed_preview;
 pub mod export;
 pub mod forms;
@@ -294,7 +295,8 @@ fn admin_plan_routes() -> Guarded {
         })
 }
 
-/// Audits of the whole site. A report covers every author's pages.
+/// Audits and docs syncs of the whole site. A report covers every author's
+/// pages.
 fn audit_routes() -> Guarded {
     let access = Access::Cap(Capability::EditOthers);
     Guarded::new()
@@ -304,6 +306,17 @@ fn audit_routes() -> Guarded {
         .at("/audits/{id}", |r| r.get(access, audits::get))
         .at("/audits/{id}/findings", |r| r.get(access, audits::findings))
         .at("/audits/{id}/cancel", |r| r.post(access, audits::cancel))
+        .at("/docs-syncs", |r| {
+            r.get(access, docs_syncs::list)
+                .post(access, docs_syncs::start)
+        })
+        .at("/docs-syncs/{id}", |r| r.get(access, docs_syncs::get))
+        .at("/docs-syncs/{id}/findings", |r| {
+            r.get(access, docs_syncs::findings)
+        })
+        .at("/docs-syncs/{id}/cancel", |r| {
+            r.post(access, docs_syncs::cancel)
+        })
 }
 
 /// Accounts: listing, creation, identity, role, suspension, links; and

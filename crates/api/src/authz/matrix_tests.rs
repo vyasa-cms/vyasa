@@ -199,6 +199,11 @@ const BLIND_ROUTES: &[(&str, &str)] = &[
     ("/content-types/{slug}/fields/{key}", "DELETE"),
     ("/content-types/{slug}/fields/{key}", "PUT"),
     ("/content-types/{slug}/orphans/{key}/clean-up", "POST"),
+    ("/docs-syncs", "GET"),
+    ("/docs-syncs", "POST"),
+    ("/docs-syncs/{id}", "GET"),
+    ("/docs-syncs/{id}/cancel", "POST"),
+    ("/docs-syncs/{id}/findings", "GET"),
     // Docs bundles are off in the matrix (404); the handler has no check
     // of its own beyond the route's `publish_docs` (read 2026-12-06; the
     // preview-token handler 2026-12-07; the check handler 2026-12-07; the

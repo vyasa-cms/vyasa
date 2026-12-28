@@ -515,6 +515,29 @@ impl PostsRepo {
         .map_err(|err| AppError::db(format!("post list failed: {err}")))
     }
 
+    /// Like [`Self::published_after`], for one type of entry.
+    ///
+    /// # Errors
+    /// Returns [`AppError::Db`] on database failure.
+    pub async fn published_of_type_after(
+        &self,
+        post_type: &str,
+        after_id: i64,
+        limit: i64,
+    ) -> Result<Vec<PostRow>, AppError> {
+        sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT {POST_COLUMNS} FROM posts
+             WHERE status = 'published' AND type = $1 AND id > $2
+             ORDER BY id LIMIT $3"
+        )))
+        .bind(post_type)
+        .bind(after_id)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|err| AppError::db(format!("post list failed: {err}")))
+    }
+
     /// Opens a read-only `REPEATABLE READ` transaction so multi-page reads
     /// observe one consistent snapshot without rows shifting between queries.
     ///
