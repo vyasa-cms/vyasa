@@ -216,8 +216,13 @@ fn redirect<'a>((version, path): (&'a Version, &str)) -> Option<(&'a Version, &'
 
 /// A redirect of the site as the entries' docs hold it: the source as it is
 /// compared, and a target on one of the site's `hosts` without the host.
+/// None for a source with a query or a fragment: the site compares the path
+/// asked for, which has neither, so that redirect never answers.
 #[must_use]
-pub fn entry_redirect(hosts: &[String], from: &str, to: String) -> (String, String) {
+pub fn entry_redirect(hosts: &[String], from: &str, to: String) -> Option<(String, String)> {
+    if from.contains(['?', '#']) {
+        return None;
+    }
     let absolute = !to.starts_with('/') || to.starts_with("//");
     let to = match to.split_once("//") {
         Some((_, rest)) if absolute && own_path(hosts, &to).is_some() => {
@@ -230,7 +235,7 @@ pub fn entry_redirect(hosts: &[String], from: &str, to: String) -> (String, Stri
         }
         _ => to,
     };
-    (key(from), to)
+    Some((key(from), to))
 }
 
 /// Follows `asked` as the public site answers it, across the versions: below a

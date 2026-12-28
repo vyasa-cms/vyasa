@@ -370,7 +370,7 @@ async fn plugin_version(
         .await?
         .into_iter()
         .filter_map(|(from, to)| {
-            let (from, to) = entry_redirect(&hosts, &from, to);
+            let (from, to) = entry_redirect(&hosts, &from, to)?;
             Some((below(&from)?, below(&to).unwrap_or(to)))
         })
         .collect();

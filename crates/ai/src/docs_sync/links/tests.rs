@@ -427,7 +427,12 @@ fn an_entry_redirect_is_read_as_a_browser_asks_for_it() {
     assert!(!still_opens([&entries, &after], [], [], &[], "/docs/b"));
 
     let hosts = ["own.host".to_owned()];
-    let read = |to: &str| entry_redirect(&hosts, "/docs/caf%C3%A9", to.to_owned());
+    for from in ["/docs/old?v=1", "/docs/old#part"] {
+        assert_eq!(entry_redirect(&hosts, from, "/docs/new".to_owned()), None);
+    }
+    let read = |to: &str| {
+        entry_redirect(&hosts, "/docs/caf%C3%A9", to.to_owned()).expect("a plain source")
+    };
     assert_eq!(
         read("https://own.host/docs/engine/1/x?q#h"),
         ("/docs/café".to_owned(), "/docs/engine/1/x?q#h".to_owned())
