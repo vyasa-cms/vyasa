@@ -3,15 +3,17 @@
 //! Only a link that opened before the change and does not open after it is
 //! reported. A link that was already broken is the site audit's finding.
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use vyasa_common::slugify;
 use vyasa_core::docs_bundles::chrome::encoded_path;
 use vyasa_core::BlockDocument;
 
 use crate::audit::links::{links, pieces, read, visit, Piece};
-use crate::audit::rules::{key, own_path};
+use crate::audit::rules::{decoded, key, own_path};
 
 /// One page of a docs version.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -188,11 +190,12 @@ pub fn judge(changes: &[Change], hosts: &[String], href: &str) -> Option<Broken>
 
 /// Whether `href` must not be reported: it opens on the site as the `served`
 /// versions make it, or it leads below an `unknown` address, one that could
-/// not be read.
+/// not be read. `latest` is the address of each product's latest channel.
 #[must_use]
 pub fn still_opens<'a>(
     served: impl IntoIterator<Item = &'a Version>,
     unknown: impl IntoIterator<Item = &'a str>,
+    latest: impl IntoIterator<Item = &'a str>,
     hosts: &[String],
     href: &str,
 ) -> bool {
@@ -201,7 +204,8 @@ pub fn still_opens<'a>(
     };
     let served: Vec<&Version> = served.into_iter().collect();
     let unknown: Vec<String> = unknown.into_iter().map(key).collect();
-    serves(&served, &unknown, asked)
+    let latest: Vec<String> = latest.into_iter().map(key).collect();
+    serves(&served, &unknown, &latest, asked)
 }
 
 /// Where the redirect of a version's `path` leads, and the version.
@@ -210,12 +214,34 @@ fn redirect<'a>((version, path): (&'a Version, &str)) -> Option<(&'a Version, &'
     Some((version, to.as_str()))
 }
 
+/// A redirect of the site as the entries' docs hold it: the source as it is
+/// compared, and a target on one of the site's `hosts` without the host.
+#[must_use]
+pub fn entry_redirect(hosts: &[String], from: &str, to: String) -> (String, String) {
+    let absolute = !to.starts_with('/') || to.starts_with("//");
+    let to = match to.split_once("//") {
+        Some((_, rest)) if absolute && own_path(hosts, &to).is_some() => {
+            let path = &rest[rest.find(['/', '?', '#']).unwrap_or(rest.len())..];
+            if path.starts_with('/') {
+                path.to_owned()
+            } else {
+                format!("/{path}")
+            }
+        }
+        _ => to,
+    };
+    (key(from), to)
+}
+
 /// Follows `asked` as the public site answers it, across the versions: below a
 /// bundle's address the bundle's page or redirect, and no entry; where that
 /// finds nothing, and everywhere else, the entries' docs. Their redirects
 /// lead to any address, a bundle's page too.
-fn serves(served: &[&Version], unknown: &[String], mut asked: String) -> bool {
+fn serves(served: &[&Version], unknown: &[String], latest: &[String], mut asked: String) -> bool {
     for hop in 0..=HOPS {
+        if let Some(to) = routed(served, unknown, latest, &asked) {
+            asked = to;
+        }
         if unknown.iter().any(|base| under(&asked, base).is_some()) {
             return true;
         }
@@ -246,9 +272,38 @@ fn serves(served: &[&Version], unknown: &[String], mut asked: String) -> bool {
         if outside(to) {
             return true;
         }
-        asked = address(&version.base, target(version, to));
+        asked = address(&version.base, &target(version, to));
     }
     false
+}
+
+/// Where the site's docs routes send `asked` before any page answers:
+/// `/docs/{product}` to the product's latest channel, and a dotted version
+/// (`0.3`) to the channel with the hyphenated slug (`0-3`).
+fn routed(
+    served: &[&Version],
+    unknown: &[String],
+    latest: &[String],
+    asked: &str,
+) -> Option<String> {
+    let of_product = |base: &&String| base.rsplit_once('/').is_some_and(|(at, _)| at == asked);
+    if let Some(base) = latest.iter().find(of_product) {
+        return Some(base.clone());
+    }
+    let mut parts = under(asked, ENTRIES_BASE)?.splitn(3, '/');
+    let (product, slug) = (parts.next()?, parts.next()?);
+    let channel = |slug: &str| format!("{ENTRIES_BASE}/{product}/{slug}");
+    let exists = |base: String| {
+        served.iter().any(|version| key(&version.base) == base) || unknown.contains(&base)
+    };
+    let canonical = slugify(slug);
+    if !slug.contains('.') || exists(channel(slug)) || !exists(channel(&canonical)) {
+        return None;
+    }
+    let rest = parts
+        .next()
+        .map_or(String::new(), |rest| format!("/{rest}"));
+    Some(format!("{}{rest}", channel(&canonical)))
 }
 
 /// Whether a page that moved to `to` is there: an address outside the docs is
@@ -257,11 +312,12 @@ fn serves(served: &[&Version], unknown: &[String], mut asked: String) -> bool {
 pub fn lands<'a>(
     served: impl IntoIterator<Item = &'a Version>,
     unknown: impl IntoIterator<Item = &'a str>,
+    latest: impl IntoIterator<Item = &'a str>,
     hosts: &[String],
     to: &str,
 ) -> bool {
     own_path(hosts, to).is_none_or(|path| under(&path, ENTRIES_BASE).is_none())
-        || still_opens(served, unknown, hosts, to)
+        || still_opens(served, unknown, latest, hosts, to)
 }
 
 /// The rest of `path` under `base`, empty for `base` itself.
@@ -298,9 +354,9 @@ const HOPS: usize = 5;
 const ENTRIES_BASE: &str = "/docs";
 
 /// Where an address of a version ends up.
-enum End<'a> {
+enum End {
     /// A page of the version.
-    Page(&'a str),
+    Page(String),
     /// An address outside it.
     Outside,
 }
@@ -314,16 +370,17 @@ fn is_page(version: &Version, path: &str) -> bool {
 }
 
 /// Follows the redirects from `path`; `None` when it leads nowhere.
-fn follow<'a>(version: &'a Version, mut path: &'a str) -> Option<End<'a>> {
+fn follow(version: &Version, path: &str) -> Option<End> {
+    let mut path = Cow::Borrowed(path);
     for hop in 0..=HOPS {
-        if is_page(version, path) {
-            return Some(End::Page(path));
+        if is_page(version, &path) {
+            return Some(End::Page(path.into_owned()));
         }
         if hop == HOPS {
             break;
         }
         // A redirect is only as good as where it leads.
-        let (_, to) = version.redirects.iter().find(|(from, _)| from == path)?;
+        let (_, to) = version.redirects.iter().find(|(from, _)| *from == path)?;
         if outside(to) {
             return Some(End::Outside);
         }
@@ -333,15 +390,14 @@ fn follow<'a>(version: &'a Version, mut path: &'a str) -> Option<End<'a>> {
 }
 
 /// The page path a redirect of `version` to `to` asks for. The entries'
-/// targets are addresses; a bundle's are page paths, in which `#` and `?` are
-/// part of the name.
-fn target<'a>(version: &Version, to: &'a str) -> &'a str {
-    if version.base == ENTRIES_BASE {
-        to.split(['#', '?']).next().unwrap_or_default()
-    } else {
-        to
+/// targets are addresses, percent escapes and all; a bundle's are page paths,
+/// in which `#` and `?` are part of the name.
+fn target<'a>(version: &Version, to: &'a str) -> Cow<'a, str> {
+    if version.base != ENTRIES_BASE {
+        return Cow::Borrowed(to.trim_matches('/'));
     }
-    .trim_matches('/')
+    let path = to.split(['#', '?']).next().unwrap_or_default();
+    Cow::Owned(decoded(path.trim_matches('/')))
 }
 
 fn opens(version: &Version, path: &str) -> bool {
@@ -370,6 +426,7 @@ fn successor(before: &Version, after: &Version, path: &str) -> Option<String> {
     let Some(End::Page(path)) = follow(before, path) else {
         return None;
     };
+    let path = path.as_str();
     if is_page(after, path) {
         return Some(encoded_path(path));
     }

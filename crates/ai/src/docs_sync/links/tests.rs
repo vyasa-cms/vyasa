@@ -246,7 +246,7 @@ fn a_page_path_is_percent_encoded_and_an_entries_redirect_target_is_not() {
     }];
     assert_eq!(judge(&changes, &[], "/docs/tune"), Some(Broken::Gone));
     after.pages.retain(|page| page.path != "tune");
-    assert!(still_opens([&after], [], &[], "/docs/tune"));
+    assert!(still_opens([&after], [], [], &[], "/docs/tune"));
 }
 
 #[test]
@@ -281,30 +281,30 @@ fn a_bundle_redirect_target_is_a_page_name_whatever_is_in_it() {
 fn an_address_another_version_serves_or_may_serve_is_not_broken() {
     let bundle = old();
     let href = "/docs/engine/1/flags";
-    assert!(still_opens([&bundle], [], &[], href));
-    assert!(still_opens([], ["/docs/engine/1"], &[], href));
-    assert!(!still_opens([&new("/docs/engine/1")], [], &[], href));
-    assert!(!still_opens([], ["/docs/engine/2"], &[], href));
+    assert!(still_opens([&bundle], [], [], &[], href));
+    assert!(still_opens([], ["/docs/engine/1"], [], &[], href));
+    assert!(!still_opens([&new("/docs/engine/1")], [], [], &[], href));
+    assert!(!still_opens([], ["/docs/engine/2"], [], &[], href));
 
     // An entry below a bundle's address is never shown; a redirect is.
     let mut entries = version("/docs", &[("engine/1/flags", "Flags", "Flags.")]);
     let after = new("/docs/engine/1");
-    assert!(still_opens([&entries], [], &[], href));
-    assert!(!still_opens([&entries, &after], [], &[], href));
+    assert!(still_opens([&entries], [], [], &[], href));
+    assert!(!still_opens([&entries, &after], [], [], &[], href));
     entries.pages = version("/docs", &[("flags", "Flags", "Flags.")]).pages;
     let redirect = ("engine/1/flags".to_owned(), "flags".to_owned());
     entries.redirects.push(redirect);
-    assert!(still_opens([&entries, &after], [], &[], href));
+    assert!(still_opens([&entries, &after], [], [], &[], href));
 
     // A redirect to a page the bundle hides leads nowhere.
     entries.pages = version("/docs", &[("engine/1/flags", "Flags", "Flags.")]).pages;
     entries.redirects = vec![("engine/1/old".to_owned(), "engine/1/flags".to_owned())];
     let old_href = "/docs/engine/1/old";
-    assert!(still_opens([&entries], [], &[], old_href));
-    assert!(!still_opens([&entries, &after], [], &[], old_href));
+    assert!(still_opens([&entries], [], [], &[], old_href));
+    assert!(!still_opens([&entries, &after], [], [], &[], old_href));
     // One to the bundle's own page leads there.
     entries.redirects = vec![("engine/1/old".to_owned(), "engine/1/install".to_owned())];
-    assert!(still_opens([&entries, &after], [], &[], old_href));
+    assert!(still_opens([&entries, &after], [], [], &[], old_href));
 }
 
 #[test]
@@ -323,10 +323,10 @@ fn a_page_is_not_said_to_have_moved_to_an_address_that_does_not_open() {
     assert_eq!(found[0].broken, Broken::Gone);
 
     let after = new("/docs/engine/2");
-    assert!(lands([&after], [], &[], "/docs/engine/2/install"));
-    assert!(!lands([&after], [], &[], "/docs/engine/2/missing"));
-    assert!(lands([&after], [], &[], "https://example.com/x"));
-    assert!(lands([&after], [], &[], "/blog/x"));
+    assert!(lands([&after], [], [], &[], "/docs/engine/2/install"));
+    assert!(!lands([&after], [], [], &[], "/docs/engine/2/missing"));
+    assert!(lands([&after], [], [], &[], "https://example.com/x"));
+    assert!(lands([&after], [], [], &[], "/blog/x"));
 }
 
 #[test]
@@ -361,4 +361,102 @@ fn a_front_page_a_bundle_no_longer_has_is_gone() {
             "{base}"
         );
     }
+}
+
+#[test]
+fn the_docs_routes_answer_before_any_page() {
+    let latest = ["/docs/engine/2"];
+    let after = new("/docs/engine/2");
+    // `/docs/{product}` is the latest channel; nothing below it is.
+    assert!(still_opens([&after], [], latest, &[], "/docs/engine"));
+    assert!(!still_opens([&after], [], [], &[], "/docs/engine"));
+    assert!(!still_opens(
+        [&after],
+        [],
+        latest,
+        &[],
+        "/docs/engine/install"
+    ));
+    // It wins over an entry with that address.
+    let entries = version("/docs", &[("engine", "Engine", "Engine.")]);
+    let empty = version("/docs/engine/2", &[]);
+    assert!(still_opens([&entries], [], [], &[], "/docs/engine"));
+    assert!(!still_opens(
+        [&entries, &empty],
+        [],
+        latest,
+        &[],
+        "/docs/engine"
+    ));
+    // A dotted version is the hyphenated channel.
+    let dotted = new("/docs/engine/1-0");
+    assert!(still_opens(
+        [&dotted],
+        [],
+        [],
+        &[],
+        "/docs/engine/1.0/install"
+    ));
+    assert!(!still_opens(
+        [&dotted],
+        [],
+        [],
+        &[],
+        "/docs/engine/1.0/missing"
+    ));
+    assert!(still_opens(
+        [],
+        ["/docs/engine/1-0"],
+        [],
+        &[],
+        "/docs/engine/1.0/x"
+    ));
+}
+
+#[test]
+fn an_entry_redirect_is_read_as_a_browser_asks_for_it() {
+    let after = version("/docs/engine/1", &[("my page", "Mine", "Mine.")]);
+    let mut entries = version("/docs", &[]);
+    for (from, to) in [
+        ("a", "engine/1/my%20page"),
+        ("b", "engine/1/missing%20page"),
+    ] {
+        entries.redirects.push((from.to_owned(), to.to_owned()));
+    }
+    assert!(still_opens([&entries, &after], [], [], &[], "/docs/a"));
+    assert!(!still_opens([&entries, &after], [], [], &[], "/docs/b"));
+
+    let hosts = ["own.host".to_owned()];
+    let read = |to: &str| entry_redirect(&hosts, "/docs/caf%C3%A9", to.to_owned());
+    assert_eq!(
+        read("https://own.host/docs/engine/1/x?q#h"),
+        ("/docs/café".to_owned(), "/docs/engine/1/x?q#h".to_owned())
+    );
+    assert_eq!(read("//own.host").1, "/");
+    assert_eq!(
+        read("https://other.host/docs/x").1,
+        "https://other.host/docs/x"
+    );
+    assert_eq!(
+        read("/blog?at=https://own.host").1,
+        "/blog?at=https://own.host"
+    );
+}
+
+#[test]
+fn a_chain_of_redirects_stops_at_the_hop_limit() {
+    let chain = |length: usize| {
+        let mut entries = version("/docs", &[("end", "End", "End.")]);
+        for at in 0..length {
+            let to = if at + 1 == length {
+                "end".to_owned()
+            } else {
+                format!("hop{}", at + 1)
+            };
+            entries.redirects.push((format!("hop{at}"), to));
+        }
+        entries
+    };
+    assert!(still_opens([&chain(5)], [], [], &[], "/docs/hop0"));
+    assert!(!still_opens([&chain(6)], [], [], &[], "/docs/hop0"));
 }

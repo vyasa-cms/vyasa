@@ -13,7 +13,8 @@ use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 
 use vyasa_ai::docs_sync::links::{
-    findings, lands, still_opens, words, Broken, Change, DocPage, Finding, Holder, Version,
+    entry_redirect, findings, lands, still_opens, words, Broken, Change, DocPage, Finding, Holder,
+    Version,
 };
 use vyasa_common::AppError;
 use vyasa_core::docs_bundles::cache::{Cache, Lookup};
@@ -98,10 +99,18 @@ impl Served {
         now: chrono::DateTime<Utc>,
     ) -> Vec<Finding> {
         let unread = || self.unread.iter().map(String::as_str);
-        let lands = |to: &str| lands(self.versions.values(), unread(), hosts, to);
+        let latest = || self.latest.values().map(String::as_str);
+        let lands = |to: &str| lands(self.versions.values(), unread(), latest(), hosts, to);
         let mut found = findings(changes, hosts, entries, menu, now, lands);
-        found
-            .retain(|finding| !still_opens(self.versions.values(), unread(), hosts, &finding.href));
+        found.retain(|finding| {
+            !still_opens(
+                self.versions.values(),
+                unread(),
+                latest(),
+                hosts,
+                &finding.href,
+            )
+        });
         found
     }
 }
@@ -355,11 +364,15 @@ async fn plugin_version(
         }
     }
     pages.sort_by(|a, b| a.path.cmp(&b.path));
+    let hosts = crate::site_audit::hosts(state).await;
     let mut redirects: Vec<(String, String)> = SiteAuditsRepo::new(state.pool.clone())
         .redirects()
         .await?
         .into_iter()
-        .filter_map(|(from, to)| Some((below(&from)?, below(&to).unwrap_or(to))))
+        .filter_map(|(from, to)| {
+            let (from, to) = entry_redirect(&hosts, &from, to);
+            Some((below(&from)?, below(&to).unwrap_or(to)))
+        })
         .collect();
     // With no entry left, a redirect still opens its old address.
     if pages.is_empty() && redirects.is_empty() {
