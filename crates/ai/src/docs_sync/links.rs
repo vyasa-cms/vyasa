@@ -200,7 +200,9 @@ pub fn still_opens<'a>(
         .into_iter()
         .filter_map(|version| Some((version, under(&asked, &key(&version.base))?)))
         .collect();
-    let bundle = found.iter().any(|(version, _)| version.base != ENTRIES_BASE);
+    let bundle = found
+        .iter()
+        .any(|(version, _)| version.base != ENTRIES_BASE);
     found.iter().any(|&(version, path)| {
         let hidden = bundle
             && version.base == ENTRIES_BASE
