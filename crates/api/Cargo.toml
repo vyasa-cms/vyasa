@@ -40,7 +40,7 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal
 tracing = "0.1"
 utoipa = { version = "6", features = ["axum_extras", "chrono", "macros"] }
 utoipa-swagger-ui = { version = "10", features = ["axum", "vendored"] }
-rpassword = "7"
+rpassword = "8"
 sha2 = "0.11"
 hmac = "0.13"
 base64 = "0.23"
